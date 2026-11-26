@@ -1,2 +1,0 @@
-visible_marker
-changed
