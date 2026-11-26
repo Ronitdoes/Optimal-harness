@@ -98,6 +98,47 @@ fn instance(dir: &tempfile::TempDir) -> String {
         .to_owned()
 }
 
+#[tokio::test]
+async fn deleting_a_chat_closes_its_feed_and_removes_it_from_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::start(&dir.path().join("delete.sqlite"), &instance(&dir)).await;
+    harness.configure(config()).await;
+    let mut pipe = subscribe(&harness.endpoint, key(), 0).await.unwrap();
+    assert!(matches!(
+        time::timeout(Duration::from_secs(5), wire::read(&mut pipe))
+            .await
+            .unwrap()
+            .and_then(wire::version)
+            .unwrap(),
+        Frame::Snapshot { .. }
+    ));
+
+    assert!(matches!(
+        command(
+            &harness.endpoint,
+            Request::DeleteSession {
+                session: key().session
+            }
+        )
+        .await
+        .unwrap(),
+        Frame::Accepted
+    ));
+    assert!(matches!(
+        time::timeout(Duration::from_secs(5), wire::read(&mut pipe))
+            .await
+            .unwrap()
+            .and_then(wire::version)
+            .unwrap(),
+        Frame::SessionUnavailable
+    ));
+    assert!(matches!(
+        command(&harness.endpoint, Request::List).await.unwrap(),
+        Frame::Sessions { entries } if entries.is_empty()
+    ));
+    harness.shutdown().await;
+}
+
 async fn wait_ready(endpoint: &Endpoint) {
     time::timeout(Duration::from_secs(8), async {
         while command(endpoint, Request::List).await.is_err() {
@@ -140,6 +181,8 @@ async fn automatic_session_title_uses_the_first_saved_prompt() {
     let db = Database::open(scratch.path().join("titles.sqlite"))
         .await
         .unwrap();
+    db.configure("chat-auto-unsent", config()).await.unwrap();
+    assert!(db.navigation().await.unwrap().is_empty());
     for session in ["existing-session", "chat-auto-1-1"] {
         db.configure(session, config()).await.unwrap();
         let mut store = db.attach(session, "main").await.unwrap();
@@ -170,6 +213,7 @@ async fn automatic_session_title_uses_the_first_saved_prompt() {
             .unwrap();
     }
     let entries = db.navigation().await.unwrap();
+    assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].title.as_deref(), Some("Explain the agent loop"));
     assert_eq!(entries[1].key.session, "existing-session");
     assert_eq!(entries[1].title, None);
@@ -828,6 +872,25 @@ fn high_volume_projection_retains_stable_transcript_and_bounds_tool_details() {
         Message::text(Role::Assistant, "Message 2\nExact text 🦀")
     );
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn unknown_desktop_requests_receive_an_error_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(dir.path().join("unknown-request.sqlite"))
+        .await
+        .unwrap();
+    let service = Service::new(database, true).await.unwrap();
+    let (peer, mut client) = tokio::io::duplex(1024);
+    let connection = tokio::spawn(async move { service.connection(peer).await });
+    wire::write(&mut client, json!({ "type": "unsupported_request" }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        wire::read(&mut client).await.and_then(wire::version).unwrap(),
+        Frame::Error { message } if message == "invalid IPC packet"
+    ));
+    connection.await.unwrap().unwrap();
 }
 
 #[tokio::test]

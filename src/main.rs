@@ -119,7 +119,7 @@ fn print_usage() {
 async fn serve(args: &[std::ffi::OsString]) -> Result<()> {
     use anyhow::Context;
     use optimal::{
-        service::{Endpoint, Service},
+        service::{DEFAULT_INSTANCE, Endpoint, Service},
         session::sqlite::Database,
     };
     use tokio_util::sync::CancellationToken;
@@ -127,7 +127,7 @@ async fn serve(args: &[std::ffi::OsString]) -> Result<()> {
         .split_first()
         .context("serve requires a database path")?;
     let mut demo = false;
-    let mut instance = "default";
+    let mut instance = DEFAULT_INSTANCE;
     while let Some((flag, rest)) = args.split_first() {
         args = rest;
         match flag.to_str() {

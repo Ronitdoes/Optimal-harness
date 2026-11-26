@@ -23,6 +23,9 @@ pub struct Packet<T> {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     List,
+    DeleteSession {
+        session: String,
+    },
     Configure {
         session: String,
         configuration: SessionConfig,
@@ -120,6 +123,7 @@ pub struct SourceLine {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
     Accepted,
+    SessionUnavailable,
     Error {
         message: String,
     },

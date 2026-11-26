@@ -1,5 +1,9 @@
-use super::{Desktop, SessionEntry, theme::*};
-use gpui_kit::component::{Disableable, Selectable, button::Button};
+use super::{Desktop, Reply, Request, SessionEntry, theme::*};
+use gpui_kit::component::{
+    Disableable, Sizable, WindowExt,
+    button::ButtonVariants,
+    menu::{DropdownMenu, PopupMenuItem},
+};
 use gpui_kit::{
     Context, Div, PathPromptOptions, SharedString, Window, div, prelude::*, px, rgb, rgba,
 };
@@ -22,6 +26,16 @@ struct Project<'a> {
 }
 
 impl Projects {
+    pub(super) fn workspaces<'a>(
+        &'a self,
+        chats: &'a [SessionEntry],
+    ) -> impl Iterator<Item = &'a str> {
+        self.groups(chats)
+            .into_iter()
+            .map(|group| group.workspace)
+            .filter(|path| !path.is_empty())
+    }
+
     pub(super) fn new(startup_workspace: String) -> Self {
         Self {
             startup_workspace,
@@ -121,23 +135,21 @@ mod tests {
 
 impl Desktop {
     pub(super) fn session_sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let (status, status_color) = match self.service_ready {
-            Some(true) => ("Service connected", SUCCESS),
-            Some(false) => ("Service unavailable", GOLD),
-            None => ("Connecting to service", DIM),
-        };
-        panel(width)
-            .rounded(px(14.))
-            .border_1()
-            .border_color(rgba(LINE))
-            .shadow_sm()
+        div()
+            .w(px(width))
+            .flex_none()
+            .min_h_0()
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .p_2()
+                    .px_2()
+                    .pt_1()
+                    .pb_2()
                     .child(
                         row_button("sidebar-new", "New chat")
                             .flex_1()
@@ -179,26 +191,13 @@ impl Desktop {
                     .pb_3()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1()
                     .children(
                         self.projects
                             .groups(&self.sessions)
                             .into_iter()
                             .map(|project| self.project_group(project, cx)),
                     ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(rgba(LINE))
-                    .child(dot(status_color))
-                    .child(muted(status)),
             )
     }
 
@@ -286,8 +285,6 @@ impl Desktop {
                         .flex_col()
                         .pl_2()
                         .ml_3()
-                        .border_l_1()
-                        .border_color(rgba(LINE))
                         .when(count == 0, |list| {
                             list.child(muted("No chats").px_2().py_1())
                         })
@@ -322,21 +319,25 @@ impl Desktop {
             })
     }
 
-    fn chat_row(&self, entry: &SessionEntry, cx: &mut Context<Self>) -> Button {
+    fn chat_row(&self, entry: &SessionEntry, cx: &mut Context<Self>) -> Div {
         let key = entry.key.clone();
-        let name = entry.title.clone().unwrap_or_else(|| {
-            if key.session.starts_with("chat-auto-") {
-                "New chat".into()
-            } else {
-                key.session.clone()
-            }
-        });
-        row_button(
+        let name = self.session_title(&key).to_owned();
+        let active = self.selected.as_ref() == Some(&key);
+        let session = key.session.clone();
+        let menu_id = SharedString::from(format!("session-menu:{}:{}", key.session, key.branch));
+        let view = cx.weak_entity();
+        let menu_title = name.clone();
+        let select = row_button(
             SharedString::from(format!("session:{}:{}", key.session, key.branch)),
             name.clone(),
         )
-        .selected(self.selected.as_ref() == Some(&key))
+        .flex_1()
+        .flex_shrink_1()
+        .w_auto()
+        .min_w_0()
         .h(px(30.))
+        .rounded(px(8.))
+        .when(active, |row| row.bg(rgba(NAV_SELECTED)))
         .tooltip(name.clone())
         .child(
             div()
@@ -345,6 +346,7 @@ impl Desktop {
                 .flex()
                 .items_center()
                 .gap_2()
+                .text_color(rgb(if active { TEXT } else { MUTED }))
                 .child(div().min_w_0().flex_1().truncate().child(name))
                 .when(key.branch != "main", |row| {
                     row.child(muted(key.branch.clone()).max_w(px(48.)).truncate())
@@ -353,13 +355,70 @@ impl Desktop {
         .on_click(cx.listener(move |this, _, window, cx| {
             if this.selected.as_ref() != Some(&key) {
                 this.select(key.clone(), window, cx);
-                this.model_picker_open = false;
-                cx.notify();
             }
-        }))
+        }));
+        div().flex().items_center().gap_1().child(select).child(
+            icon_button(menu_id, "icons/ellipsis.svg", "Chat options")
+                .size(px(24.))
+                .disabled(self.deleting_sessions.contains(&session))
+                .dropdown_menu(move |menu, _, _| {
+                    let view = view.clone();
+                    let session = session.clone();
+                    let title = menu_title.clone();
+                    menu.item(
+                        PopupMenuItem::new("Delete chat…").on_click(move |_, window, app| {
+                            let _ = view.update(app, |this, cx| {
+                                this.confirm_delete_chat(session.clone(), &title, window, cx);
+                            });
+                        }),
+                    )
+                }),
+        )
     }
 
-    fn pick_project(&self, window: &Window, cx: &mut Context<Self>) {
+    fn confirm_delete_chat(
+        &self,
+        session: String,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("Delete “{title}”?");
+        let view = cx.weak_entity();
+        window.defer(cx, move |window, app| {
+            window.open_dialog(app, move |dialog, _, _| {
+                let session = session.clone();
+                let view = view.clone();
+                dialog
+                    .title(title.clone())
+                    .centered()
+                    .width(px(368.))
+                    .close_button(false)
+                    .on_ok(|_, _, _| false)
+                    .child(muted("This permanently deletes the chat and all its branches. Workspace files stay in place."))
+                    .footer(
+                        div().flex().justify_end().gap_2()
+                            .child(button("cancel-delete-chat", "Cancel").small().on_click(|_, window, app| {
+                                window.close_dialog(app);
+                            }))
+                            .child(button("confirm-delete-chat", "Delete chat").danger().small().on_click(move |_, window, app| {
+                                let _ = view.update(app, |this, cx| {
+                                    if this.deleting_sessions.insert(session.clone()) {
+                                        this.send(
+                                            Request::DeleteSession { session: session.clone() },
+                                            Reply::DeleteSession(session.clone()),
+                                        );
+                                        cx.notify();
+                                    }
+                                });
+                                window.close_dialog(app);
+                            })),
+                    )
+            });
+        });
+    }
+
+    pub(super) fn pick_project(&self, window: &Window, cx: &mut Context<Self>) {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,

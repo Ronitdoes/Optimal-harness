@@ -5,7 +5,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::{App, Div, ElementId, FontWeight, SharedString, div, prelude::*, px, rgb, rgba};
 
-pub const BG: u32 = 0x090909;
+pub const SHELL: u32 = 0x121213cf;
+pub const WORKSPACE: u32 = 0x161617;
+pub const NAV_HOVER: u32 = 0xffffff0c;
+pub const NAV_SELECTED: u32 = 0xffffff18;
+pub const TAB_OUTLINE: u32 = 0xffffff17;
+pub const SURFACE_RADIUS: f32 = 11.;
+pub const UI_FONT: &str = "Segoe UI Variable";
+pub const UI_FONT_SIZE: f32 = 14.;
 pub const TEXT: u32 = 0xfafafa;
 pub const MUTED: u32 = 0xa3a3a3;
 pub const DIM: u32 = 0x8a8a8a;
@@ -24,8 +31,7 @@ pub const FOCUS: u32 = 0x737373ff;
 pub const INPUT: u32 = 0x171717ff;
 pub const COMPOSER: u32 = 0x171717ff;
 pub const BUBBLE: u32 = 0x242424ff;
-pub const EDITOR: u32 = 0x111111ff;
-pub const CODE_BG: u32 = 0x0d0d0dff;
+pub const CODE_BG: u32 = 0x000000ff;
 pub const WARNING_SURFACE: u32 = 0x2b241dff;
 pub const WARNING_BORDER: u32 = 0x55432eff;
 
@@ -46,16 +52,17 @@ pub const CLOSE: &str = "icons/close.svg";
 pub const STOP: &str = "icons/square.svg";
 pub const LINK: &str = "icons/external-link.svg";
 pub const MODEL: &str = "icons/cpu.svg";
+pub const CHAT: &str = "icons/frame.svg";
 
 pub fn init(app: &mut App) {
     Theme::change(ThemeMode::Dark, None, app);
     Theme::update(app, |theme| {
-        theme.font_family = "Segoe UI".into();
-        theme.font_size = px(14.);
+        theme.font_family = UI_FONT.into();
+        theme.font_size = px(UI_FONT_SIZE);
         theme.radius = px(7.);
         theme.radius_lg = px(12.);
         theme.shadow = false;
-        theme.background = rgb(BG).into();
+        theme.background = rgba(SHELL).into();
         theme.foreground = rgb(TEXT).into();
         theme.border = rgba(LINE).into();
         theme.ring = rgba(FOCUS).into();
@@ -82,7 +89,7 @@ pub fn init(app: &mut App) {
         theme.input = rgba(LINE).into();
         theme.caret = rgb(ACCENT).into();
         theme.selection = rgba(SELECTED).into();
-        theme.title_bar = rgb(BG).into();
+        theme.title_bar = rgba(SHELL).into();
         theme.title_bar_border = rgba(LINE).into();
         theme.popover = rgba(CARD).into();
         theme.popover_foreground = rgb(TEXT).into();
@@ -122,17 +129,11 @@ pub fn brand(size: f32) -> Div {
 }
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(px(12.))
-        .text_color(rgb(MUTED))
-        .child(text.into())
+    div().text_color(rgb(MUTED)).child(text.into())
 }
 
 pub fn title(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text.into())
+    div().font_weight(FontWeight::SEMIBOLD).child(text.into())
 }
 
 pub fn dot(color: u32) -> Div {
@@ -140,7 +141,10 @@ pub fn dot(color: u32) -> Div {
 }
 
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).flex_none()
+    Button::new(id)
+        .label(label)
+        .text_size(px(UI_FONT_SIZE))
+        .flex_none()
 }
 
 pub fn icon_button(id: impl Into<ElementId>, path: &'static str, hint: &'static str) -> Button {
@@ -160,6 +164,7 @@ pub fn row_button(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Bu
     Button::new(id)
         .ghost()
         .w_full()
+        .text_size(px(UI_FONT_SIZE))
         .flex_none()
         .accessibility_label(name)
 }
@@ -170,10 +175,14 @@ pub fn run_button(active: bool, send_progress: f32, cx: &App) -> Button {
     } else {
         (UP, "Send", "Send · Enter")
     };
-    let button = action_icon(Button::new("submit-prompt").label(label), glyph)
-        .flex_none()
-        .h(px(34.))
-        .tooltip(hint);
+    let button = action_icon(
+        Button::new("submit-prompt").accessibility_label(label),
+        glyph,
+    )
+    .flex_none()
+    .size(px(34.))
+    .rounded(px(17.))
+    .tooltip(hint);
     if active {
         button.custom(
             ButtonCustomVariant::new(cx)
@@ -189,13 +198,7 @@ pub fn run_button(active: bool, send_progress: f32, cx: &App) -> Button {
 }
 
 pub fn panel(width: f32) -> Div {
-    div()
-        .w(px(width))
-        .flex_none()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .bg(rgba(PANEL))
+    div().w(px(width)).flex_none().min_h_0().flex().flex_col()
 }
 
 pub fn panel_header(name: &'static str) -> Div {
@@ -211,7 +214,7 @@ pub fn panel_header(name: &'static str) -> Div {
         .border_color(rgba(LINE))
         .child(
             Label::new(name)
-                .text_size(px(13.))
+                .text_size(px(UI_FONT_SIZE))
                 .font_weight(FontWeight::SEMIBOLD),
         )
 }

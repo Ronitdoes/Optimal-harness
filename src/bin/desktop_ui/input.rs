@@ -1,4 +1,4 @@
-use super::theme::{ACCENT, DIM, FOCUS, INPUT, LINE, TEXT};
+use super::theme::{ACCENT, DIM, FOCUS, INPUT, LINE, TEXT, UI_FONT_SIZE};
 use gpui_kit::{
     Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, IndentAdjustment, IntoElement, KeyDownEvent,
@@ -225,7 +225,7 @@ impl Input {
     fn paint_lines(&self, bounds: Bounds<Pixels>, window: &mut Window) -> (Vec<Line>, usize) {
         let line_height = px(20.);
         let style = window.text_style();
-        let font_size = px(if self.multiline { 15. } else { 13. });
+        let font_size = px(UI_FONT_SIZE);
         let mut ranges = Vec::new();
         let mut wrapper = self
             .multiline

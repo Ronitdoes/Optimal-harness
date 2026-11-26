@@ -1,8 +1,10 @@
+mod composer;
 mod connection;
 mod files;
 mod input;
 mod motion;
 mod projects;
+mod sessions;
 mod theme;
 mod view;
 
@@ -10,8 +12,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use connection::Connection;
 use gpui_kit::component::input::{InputEvent, InputState, RopeExt, TextareaState};
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, ListAlignment, ListOffset,
-    ListState, Window, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, ListOffset, ListState,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
 };
 use input::{Input, Submitted};
 use optimal::{
@@ -41,9 +43,10 @@ const SMOKE_DRAFT: &str = "This draft was entered while the prompt was sending."
 
 enum Reply {
     List,
+    DeleteSession(String),
     Configure(SessionKey, SessionConfig, bool),
     Prompt(SessionKey),
-    Control,
+    Control(SessionKey),
     Resolve(SessionKey),
     Settings,
     Artifact(SessionKey),
@@ -109,6 +112,8 @@ struct ReplyError {
 struct Fields {
     key: Entity<Input>,
     model_search: Entity<InputState>,
+    composer_models: Entity<InputState>,
+    composer_projects: Entity<InputState>,
     context_limit: Entity<InputState>,
     input_limit: Entity<InputState>,
     output_limit: Entity<InputState>,
@@ -120,7 +125,6 @@ struct FocusScopes {
     right: FocusHandle,
     conversation: FocusHandle,
     preview: FocusHandle,
-    permissions: FocusHandle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,8 +181,12 @@ struct Desktop {
     channel: mpsc::Sender<Update>,
     fields: Fields,
     sessions: Vec<SessionEntry>,
+    prepared_draft: Option<(SessionKey, SessionConfig)>,
+    auto_select_session: bool,
+    deleting_sessions: BTreeSet<String>,
     projects: projects::Projects,
     selected: Option<SessionKey>,
+    open_sessions: Vec<sessions::SessionTab>,
     transcript: Transcript,
     conversation_rows: Vec<ConversationRow>,
     expanded_thinking: BTreeSet<i64>,
@@ -188,11 +196,11 @@ struct Desktop {
     feed: CancellationToken,
     cursor: Arc<AtomicI64>,
     connected: bool,
+    feed_notice: Option<String>,
     service_ready: Option<bool>,
     submitting: bool,
     pending_prompt: Option<String>,
     model_picker_open: bool,
-    permissions_open: bool,
     token_limits_open: bool,
     new_permissions: Permissions,
     new_tokens: TokenLimits,
@@ -200,6 +208,7 @@ struct Desktop {
     right_pane: RightPane,
     layout: Option<motion::Layout>,
     motion: motion::DesktopMotion,
+    prompt_ripple: Entity<composer::PromptRipple>,
     focus: FocusScopes,
     files: files::Files,
     workspace: String,
@@ -228,16 +237,23 @@ impl Desktop {
         };
         let current = std::env::current_dir()
             .ok()
-            .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+            .map_or_else(String::new, |path| {
+                path.canonicalize()
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned()
+            });
         let fields = Fields {
             key: cx.new(|cx| Input::new("OpenRouter API key", String::new(), false, true, cx)),
             model_search: input(cx, "Search models"),
+            composer_models: input(cx, "Search models"),
+            composer_projects: input(cx, "Search projects"),
             context_limit: input(cx, "Default"),
             input_limit: input(cx, "Default"),
             output_limit: input(cx, "Default or auto"),
             prompt: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("Ask about your workspace…")
+                    .placeholder("Ask a question or describe a task…")
                     .auto_grow(1, 4)
                     .submit_on_enter(true)
             }),
@@ -260,35 +276,32 @@ impl Desktop {
         .detach();
         cx.subscribe(&fields.key, |this, _, _: &Submitted, cx| this.store_key(cx))
             .detach();
-        let list = ListState::new(0, ListAlignment::Top, px(300.));
-        let view = cx.weak_entity();
-        list.set_scroll_handler(move |event, _, app| {
-            let _ = view.update(app, |this, _| {
-                this.follow_tail = event.visible_range.end >= event.count;
-            });
-        });
         let this = Self {
             connection,
             runtime,
             channel,
             fields,
             sessions: Vec::new(),
+            prepared_draft: None,
+            auto_select_session: true,
+            deleting_sessions: BTreeSet::new(),
             projects: projects::Projects::new(current.clone()),
             selected: None,
+            open_sessions: Vec::new(),
             transcript: Transcript::default(),
             conversation_rows: Vec::new(),
             expanded_thinking: BTreeSet::new(),
-            list,
+            list: Self::conversation_list(cx),
             follow_tail: true,
             generation: 0,
             feed: CancellationToken::new(),
             cursor: Arc::default(),
             connected: false,
+            feed_notice: None,
             service_ready: None,
             submitting: false,
             pending_prompt: None,
             model_picker_open: false,
-            permissions_open: false,
             token_limits_open: false,
             new_permissions: Permissions::ShellOff,
             new_tokens: TokenLimits::default(),
@@ -296,12 +309,12 @@ impl Desktop {
             right_pane: RightPane::None,
             layout: None,
             motion: motion::DesktopMotion::default(),
+            prompt_ripple: cx.new(|_| composer::PromptRipple::default()),
             focus: FocusScopes {
                 sessions: cx.focus_handle(),
                 right: cx.focus_handle(),
                 conversation: cx.focus_handle(),
                 preview: cx.focus_handle(),
-                permissions: cx.focus_handle(),
             },
             files: files::Files::new(window, cx),
             workspace: current,
@@ -326,9 +339,23 @@ impl Desktop {
             let result = match connection.open().await {
                 Ok(mut client) => service::exchange(&mut client, request)
                     .await
-                    .map_err(|error| ReplyError {
-                        message: error.to_string(),
-                        unavailable: false,
+                    .map_err(|error| {
+                        let delete_disconnected = matches!(reply, Reply::DeleteSession(_))
+                            && error.downcast_ref::<std::io::Error>()
+                                .is_some_and(|error| matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::UnexpectedEof
+                                        | std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionReset
+                                ));
+                        ReplyError {
+                            message: if delete_disconnected {
+                                "The service closed the connection before confirming deletion. If you started the service separately, restart it with the updated optimal.exe.".into()
+                            } else {
+                                error.to_string()
+                            },
+                            unavailable: false,
+                        }
                     }),
                 Err(error) => Err(ReplyError {
                     message: error.to_string(),
@@ -350,42 +377,73 @@ impl Desktop {
         });
     }
 
-    fn select(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.feed.cancel();
         self.feed = CancellationToken::new();
-        self.cursor = Arc::default();
+        self.cursor = Arc::new(AtomicI64::new(self.transcript.cursor));
         self.generation += 1;
-        self.selected = Some(key.clone());
-        self.permissions_open = false;
-        self.transcript = Transcript::default();
-        self.conversation_rows.clear();
-        self.expanded_thinking.clear();
-        self.list.reset(0);
-        self.follow_tail = true;
+        self.transcript.disconnected();
         self.files.reset(window, cx);
-        self.detail = None;
-        self.artifact = None;
+        self.feed_notice = None;
         self.connected = false;
-        self.submitting = self.pending_prompt.is_some();
         self.populate();
         self.populate_token_limits(window, cx);
         if self.right_pane == RightPane::Files {
             self.load_workspace_root();
         }
-        self.spawn_feed(key);
+        if let Some(key) = self.selected.clone() {
+            self.spawn_feed(key);
+        }
+    }
+
+    fn forget_session(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.sessions.retain(|entry| entry.key.session != session);
+        self.open_sessions
+            .retain(|tab| tab.key.as_ref().is_none_or(|key| key.session != session));
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|key| key.session == session)
+        {
+            let next = self
+                .open_sessions
+                .iter()
+                .rfind(|tab| tab.shown)
+                .map(|tab| tab.key.clone())
+                .unwrap_or_else(|| {
+                    self.sessions
+                        .iter()
+                        .find(|entry| {
+                            entry
+                                .config
+                                .as_ref()
+                                .is_some_and(|config| config.workspace == self.workspace)
+                        })
+                        .or_else(|| self.sessions.first())
+                        .map(|entry| entry.key.clone())
+                });
+            if let Some(next) = next {
+                self.select(next, window, cx);
+            } else {
+                self.activate_session(None, window, cx);
+            }
+            self.reveal_prompt(window, cx);
+        }
+        self.send(Request::List, Reply::List);
     }
 
     fn populate(&mut self) {
-        let Some(key) = self.selected.as_ref() else {
-            return;
-        };
-        if let Some(entry) = self.sessions.iter().find(|entry| &entry.key == key) {
-            if let Some(config) = &entry.config {
-                self.workspace.clone_from(&config.workspace);
-                self.model.clone_from(&config.model);
-            } else {
-                self.workspace.clear();
-            }
+        if let Some(config) = self.selected_config() {
+            let workspace = config.workspace.clone();
+            let model = config.model.clone();
+            self.workspace = workspace;
+            self.model = model;
+        } else if self
+            .sessions
+            .iter()
+            .any(|entry| Some(&entry.key) == self.selected.as_ref())
+        {
+            self.workspace.clear();
         }
     }
 
@@ -404,7 +462,13 @@ impl Desktop {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.submitting || self.pending_prompt.is_some() {
+        if self.submitting
+            || self.pending_prompt.is_some()
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|key| self.deleting_sessions.contains(&key.session))
+        {
             return;
         }
         let text = self.fields.prompt.read(cx).value().to_string();
@@ -416,6 +480,7 @@ impl Desktop {
         self.motion.send_prompt();
         self.notice = None;
         let Some(key) = self.selected.clone() else {
+            self.auto_select_session = false;
             self.create_session(self.workspace.clone(), true, cx);
             return;
         };
@@ -455,7 +520,7 @@ impl Desktop {
         if let Some(key) = self.selected.clone()
             && self.transcript.activity.active
         {
-            self.send(Request::Stop { key }, Reply::Control);
+            self.send(Request::Stop { key: key.clone() }, Reply::Control(key));
         }
     }
 
@@ -467,11 +532,22 @@ impl Desktop {
         if self.submitting {
             return;
         }
-        self.create_session(workspace, false, cx);
+        self.auto_select_session = false;
+        self.model_picker_open = false;
+        if self.right_pane == RightPane::Files {
+            self.right_pane = RightPane::None;
+        }
+        self.switch_session(None, window, cx);
+        if !self.submitting {
+            self.workspace = workspace;
+            self.notice = None;
+        }
         self.focus_prompt(window, cx);
+        cx.notify();
     }
 
     fn create_session(&mut self, workspace: String, send_draft: bool, cx: &mut Context<Self>) {
+        self.show_session_tab(None);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -532,6 +608,12 @@ impl Desktop {
             .iter()
             .find(|entry| Some(&entry.key) == self.selected.as_ref())
             .and_then(|entry| entry.config.as_ref())
+            .or_else(|| {
+                self.prepared_draft
+                    .as_ref()
+                    .filter(|(key, _)| Some(key) == self.selected.as_ref())
+                    .map(|(_, config)| config)
+            })
     }
 
     fn persist_configuration(&mut self, configuration: SessionConfig) {
@@ -596,7 +678,6 @@ impl Desktop {
             self.persist_configuration(configuration);
         } else if self.selected.is_none() {
             self.new_permissions = permissions;
-            self.permissions_open = false;
         }
         cx.notify();
     }
@@ -614,7 +695,11 @@ impl Desktop {
         self.model_picker_open = false;
         self.right_pane = if already_open { RightPane::None } else { pane };
         if self.right_pane == RightPane::Files {
-            self.load_workspace_root();
+            if self.selected.is_none() && !self.submitting && !self.workspace.is_empty() {
+                self.create_session(self.workspace.clone(), false, cx);
+            } else {
+                self.load_workspace_root();
+            }
         }
         cx.notify();
     }
@@ -627,7 +712,6 @@ impl Desktop {
 
     fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model_picker_open = !self.model_picker_open;
-        self.permissions_open = false;
         if self.model_picker_open {
             self.populate_token_limits(window, cx);
             self.send(
@@ -718,12 +802,17 @@ impl Desktop {
                 self.transcript.disconnected();
                 self.connected = false;
                 self.service_ready = Some(false);
-                self.notice = Some(message);
+                self.feed_notice = Some(message);
             }
             Update::Feed(epoch, frame) if epoch == self.generation => {
                 match frame {
+                    Frame::SessionUnavailable => {
+                        if let Some(key) = self.selected.clone() {
+                            self.forget_session(&key.session, window, cx);
+                        }
+                    }
                     Frame::Error { message } => {
-                        self.notice = Some(message);
+                        self.feed_notice = Some(message);
                         self.connected = false;
                         self.feed.cancel();
                     }
@@ -755,7 +844,6 @@ impl Desktop {
                                     }
                                 }
                                 if pending_before < self.transcript.pending.len()
-                                    && self.connected
                                     && self.right_pane == RightPane::None
                                     && !self.model_picker_open
                                 {
@@ -763,7 +851,7 @@ impl Desktop {
                                 }
                                 self.cursor.store(self.transcript.cursor, Ordering::Release);
                                 if !self.connected && self.transcript.synced() {
-                                    self.notice = None;
+                                    self.feed_notice = None;
                                     self.connected = true;
                                     self.service_ready = Some(true);
                                 }
@@ -804,7 +892,7 @@ impl Desktop {
                                 }
                             }
                             Err(error) => {
-                                self.notice = Some(error.to_string());
+                                self.feed_notice = Some(error.to_string());
                                 self.feed.cancel();
                                 self.feed = CancellationToken::new();
                                 self.generation += 1;
@@ -823,14 +911,11 @@ impl Desktop {
                     .apply(pending, result.map_err(|error| error.message));
             }
             Update::Reply(reply, result) => {
-                let originating = match &reply {
-                    Reply::Configuration(key, _) | Reply::Resolve(key) | Reply::Artifact(key) => {
-                        Some(key)
-                    }
-                    _ => None,
-                };
-                if originating.is_some_and(|key| self.selected.as_ref() != Some(key)) {
+                if self.handle_background_reply(&reply, &result) {
                     return;
+                }
+                if let Reply::DeleteSession(session) = &reply {
+                    self.deleting_sessions.remove(session);
                 }
                 let sends_prompt = matches!(reply, Reply::Prompt(_) | Reply::Configure(_, _, true));
                 if matches!(
@@ -854,6 +939,9 @@ impl Desktop {
                         if sends_prompt {
                             self.restore_prompt(window, cx);
                         }
+                        if matches!(reply, Reply::DeleteSession(_)) {
+                            self.send(Request::List, Reply::List);
+                        }
                         self.notice = Some(error.message);
                         return;
                     }
@@ -864,8 +952,19 @@ impl Desktop {
                     return;
                 }
                 match (reply, frame) {
-                    (Reply::List, Frame::Sessions { entries }) => {
+                    (Reply::DeleteSession(session), Frame::Accepted) => {
+                        self.forget_session(&session, window, cx);
+                    }
+                    (Reply::List, Frame::Sessions { mut entries }) => {
+                        entries.retain(|entry| {
+                            !entry.key.session.starts_with("chat-auto-") || entry.title.is_some()
+                        });
                         self.sessions = entries;
+                        if self.prepared_draft.as_ref().is_some_and(|(draft, _)| {
+                            self.sessions.iter().any(|entry| &entry.key == draft)
+                        }) {
+                            self.prepared_draft = None;
+                        }
                         if self.selected.is_none()
                             && let Some(smoke) = self.smoke.clone()
                         {
@@ -893,7 +992,8 @@ impl Desktop {
                                     );
                                 }
                             }
-                        } else if self.selected.is_none() {
+                        } else if self.selected.is_none() && self.auto_select_session {
+                            self.auto_select_session = false;
                             if let Some(entry) = self.sessions.first() {
                                 self.select(entry.key.clone(), window, cx);
                             }
@@ -905,17 +1005,14 @@ impl Desktop {
                         self.model_picker_open = false;
                         self.new_permissions = Permissions::ShellOff;
                         self.projects.reveal(&configuration.workspace);
-                        self.sessions.retain(|entry| entry.key != key);
-                        self.sessions.insert(
-                            0,
-                            SessionEntry {
-                                key: key.clone(),
-                                config: Some(configuration),
-                                title: None,
-                            },
-                        );
-                        self.select(key.clone(), window, cx);
-                        self.send(Request::List, Reply::List);
+                        self.prepared_draft = Some((key.clone(), configuration));
+                        if let Some(tab) =
+                            self.open_sessions.iter_mut().find(|tab| tab.key.is_none())
+                        {
+                            tab.key = Some(key.clone());
+                        }
+                        self.selected = Some(key.clone());
+                        self.connect_session(window, cx);
                         if send_draft && let Some(text) = self.pending_prompt.clone() {
                             self.send_prompt(key, text, cx);
                         }
@@ -923,7 +1020,11 @@ impl Desktop {
                     (Reply::Configuration(key, configuration), Frame::Accepted) => {
                         self.model.clone_from(&configuration.model);
                         self.model_picker_open = false;
-                        self.permissions_open = false;
+                        if let Some((draft, saved)) = &mut self.prepared_draft
+                            && draft.session == key.session
+                        {
+                            *saved = configuration.clone();
+                        }
                         for entry in &mut self.sessions {
                             if entry.key.session == key.session {
                                 entry.config = Some(configuration.clone());
@@ -1066,8 +1167,8 @@ async fn listen(
             .await?;
             loop {
                 let frame = wire::version(wire::read(&mut stream).await?)?;
-                let failed = matches!(frame, Frame::Error { .. });
-                if channel.send(Update::Feed(generation, frame)).await.is_err() || failed {
+                let feed_ended = matches!(frame, Frame::Error { .. } | Frame::SessionUnavailable);
+                if channel.send(Update::Feed(generation, frame)).await.is_err() || feed_ended {
                     return Ok(());
                 }
             }
@@ -1112,6 +1213,10 @@ fn open_window(
                 ..Default::default()
             }),
             window_min_size: Some(size(px(700.), px(500.))),
+            window_background: WindowBackgroundAppearance::Blurred,
+            // Keep on-demand transitions responsive when power or focus changes.
+            inactive_frame_interval: Some(Duration::from_millis(16)),
+            low_power_frame_interval: None,
             ..Default::default()
         },
         app,
@@ -1179,7 +1284,11 @@ pub fn run() -> Result<()> {
         }
     }
     let managed = state.is_some() || (instance.is_none() && smoke.is_none());
-    let connection = Connection::new(instance.unwrap_or_else(|| "default".into()), managed, state)?;
+    let connection = Connection::new(
+        instance.unwrap_or_else(|| service::DEFAULT_INSTANCE.into()),
+        managed,
+        state,
+    )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let handle = runtime.handle().clone();
     let verified = Rc::new(Cell::new(false));

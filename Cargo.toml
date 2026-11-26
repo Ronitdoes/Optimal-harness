@@ -11,7 +11,7 @@ default-run = "optimal"
 
 [features]
 default = ["keychain", "openrouter", "persistence", "probes", "workspace"]
-desktop = ["dep:gpui-kit", "dep:gpui-ce-motion", "service", "workspace", "windows-sys/Win32_UI_WindowsAndMessaging"]
+desktop = ["dep:gpui-kit", "dep:gpui-ce-motion", "dep:syntect", "service", "workspace", "windows-sys/Win32_UI_WindowsAndMessaging"]
 service = ["persistence", "openrouter", "keychain", "dep:libc", "tokio/fs"]
 openrouter = ["dep:reqwest"]
 probes = ["dep:reqwest", "dep:rusqlite", "dep:tempfile", "dep:windows-sys"]
@@ -58,6 +58,7 @@ windows-sys = { version = "0.61", optional = true, features = [
     "Win32_System_WindowsProgramming",
 ] }
 regex = { version = "1", optional = true, default-features = false, features = ["std", "unicode"] }
+syntect = { version = "=5.3.0", optional = true, default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 zeroize = { version = "1", optional = true }
 
 [[bin]]

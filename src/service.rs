@@ -28,11 +28,15 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub use transport::{Client, Endpoint};
 
+// Give the desktop and its bundled service a shared endpoint that supports session deletion.
+pub const DEFAULT_INSTANCE: &str = "desktop-v2";
+
 #[derive(Clone)]
 pub struct Service {
     database: Database,
     demo: bool,
     live: Arc<Mutex<Live>>,
+    session_changes: Arc<tokio::sync::Mutex<()>>,
     runs: TaskTracker,
 }
 
@@ -65,6 +69,7 @@ impl Service {
             database,
             demo,
             live: Arc::default(),
+            session_changes: Arc::default(),
             runs: TaskTracker::new(),
         })
     }
@@ -104,11 +109,12 @@ impl Service {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let packet = time::timeout(Duration::from_secs(6), wire::read::<Request>(&mut stream))
+        let read = time::timeout(Duration::from_secs(6), wire::read::<Request>(&mut stream))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request did not arrive"))??;
-        let request = match wire::version(packet) {
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request did not arrive"))?;
+        let request = match read.and_then(wire::version) {
             Ok(request) => request,
+            Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
             Err(error) => {
                 return wire::write(
                     &mut stream,
@@ -144,6 +150,18 @@ impl Service {
             } => {
                 backend::validate(&mut configuration, self.demo, self.database.path()).await?;
                 self.database.configure(&session, configuration).await?;
+            }
+            Request::DeleteSession { session } => {
+                let _change = self.session_changes.lock().await;
+                {
+                    let live = self.live.lock().expect("service live state");
+                    ensure!(
+                        live.controls.is_none()
+                            || live.key.as_ref().is_none_or(|key| key.session != session),
+                        "Stop this chat's run before deleting it."
+                    );
+                }
+                self.database.delete_session(&session).await?;
             }
             Request::Start { key, input } => self.start(key, input).await?,
             Request::Stop { key } => {
@@ -218,6 +236,7 @@ impl Service {
         if let Start::Prompt { text } = &input {
             check_prompt(text)?;
         }
+        let change = self.session_changes.lock().await;
         let configuration = self.database.configuration(&key).await?;
         let cancellation = CancellationToken::new();
         let (controls, queue) = RunQueue::new();
@@ -238,6 +257,7 @@ impl Service {
                 }),
             };
         }
+        drop(change);
         let (accepted, response) = oneshot::channel();
         let service = self.clone();
         let mut job = RunJob {
@@ -431,9 +451,10 @@ impl Service {
             // Sample live state before reading the journal. A committed event
             // can retire a stale sample, and a cleared sample follows its commit.
             let (activity, preview) = self.snapshot(&key);
-            let head = match self.database.feed_head(&key).await {
-                Ok(head) if (0..=head.through).contains(&after) => head,
-                Ok(_) => {
+            let head = match self.database.find_feed_head(&key).await {
+                Ok(Some(head)) if (0..=head.through).contains(&after) => head,
+                Ok(None) => return wire::write(&mut writer, Frame::SessionUnavailable).await,
+                Ok(Some(_)) => {
                     return wire::write(
                         &mut writer,
                         Frame::Error {
@@ -457,7 +478,7 @@ impl Service {
                 loop {
                     let page = self
                         .database
-                        .feed_page(head, after)
+                        .feed_page(&key.session, head, after)
                         .await
                         .map_err(io::Error::other)?;
                     if page.is_empty() {

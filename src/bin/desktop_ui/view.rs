@@ -1,16 +1,18 @@
 use super::{
-    ConversationRow, Desktop, Permissions, Reply, RightPane, SmokeMode,
+    ConversationRow, Desktop, Reply, RightPane, SmokeMode,
     motion::{COMPACT_WIDTH, Dock, Entrances, Layout, MotionFrame, reveal},
     theme::*,
 };
+use gpui_kit::base::{Tab, Tabs};
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
     button::ButtonVariants,
-    input::{Input, Textarea},
+    input::Input,
+    menu::{DropdownMenu, PopupMenuItem},
 };
 use gpui_kit::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyDownEvent, Render, Window, WindowControlArea, div, list, prelude::*, px, rgb, rgba,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    Render, SharedString, Window, WindowControlArea, div, list, prelude::*, px, rgb, rgba,
 };
 use optimal::{
     agent::RunState,
@@ -21,7 +23,8 @@ use optimal::{
 use std::path::Path;
 
 const CONVERSATION_WIDTH: f32 = 744.;
-const SESSIONS_INSET: f32 = 12.;
+const SESSIONS_INSET: f32 = 5.;
+const CAPTION_BUTTON_WIDTH: f32 = 46.;
 
 fn dock_shell(width: f32, left: bool, panel: Option<Div>, focus: &FocusHandle) -> Option<Div> {
     (width > 0.01).then(|| {
@@ -32,7 +35,9 @@ fn dock_shell(width: f32, left: bool, panel: Option<Div>, focus: &FocusHandle) -
             .flex()
             .when(left, |dock| dock.justify_end())
             .overflow_hidden()
-            .when(!left, |dock| dock.bg(rgba(PANEL)))
+            .when(!left, |dock| {
+                dock.rounded(px(SURFACE_RADIUS)).bg(rgb(WORKSPACE))
+            })
             .when_some(panel, |dock, panel| dock.track_focus(focus).child(panel))
     })
 }
@@ -51,7 +56,6 @@ impl Render for Desktop {
             previous,
             Entrances {
                 preview: layout.preview,
-                permissions: layout.show_conversation() && self.permissions_open,
                 empty: layout.show_conversation() && empty,
                 running: !empty && (self.transcript.activity.active || self.submitting),
             },
@@ -65,7 +69,7 @@ impl Render for Desktop {
                 .flex()
                 .flex_none()
                 .w(px(width))
-                .p(px(SESSIONS_INSET))
+                .px(px(SESSIONS_INSET))
                 .child(self.session_sidebar(width - 2. * SESSIONS_INSET, cx))
         });
         let pane = layout.right.map(|dock| {
@@ -84,10 +88,9 @@ impl Render for Desktop {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
-            .text_size(px(14.))
+            .font_family(UI_FONT)
+            .text_size(px(UI_FONT_SIZE))
             .line_height(px(22.))
             .on_key_down(cx.listener(Self::shortcuts))
             .child(self.titlebar(window, layout.sessions, cx))
@@ -96,6 +99,10 @@ impl Render for Desktop {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .gap(px(4.))
+                    .pr(px(7.))
+                    .pb(px(7.))
+                    .when(motion.sessions_width <= 0.01, |body| body.pl(px(7.)))
                     .overflow_hidden()
                     .children(dock_shell(
                         motion.sessions_width,
@@ -150,8 +157,7 @@ impl Desktop {
             || (previous.right != layout.right && self.focus.right.contains_focused(window, cx))
             || (!layout.preview && self.focus.preview.contains_focused(window, cx))
             || (!layout.show_conversation()
-                && self.focus.conversation.contains_focused(window, cx))
-            || (!self.permissions_open && self.focus.permissions.contains_focused(window, cx));
+                && self.focus.conversation.contains_focused(window, cx));
         if lost_focus {
             if layout.show_conversation() {
                 self.focus_prompt(window, cx);
@@ -225,7 +231,7 @@ impl Desktop {
         self.focus_prompt(window, cx);
     }
 
-    fn workspace_name(&self) -> String {
+    pub(super) fn workspace_name(&self) -> String {
         let workspace = &self.workspace;
         Path::new(workspace)
             .file_name()
@@ -235,42 +241,44 @@ impl Desktop {
     }
 
     fn titlebar(&self, window: &Window, show_sessions: bool, cx: &mut Context<Self>) -> Div {
-        let title_text = self.selected.as_ref().map(|key| self.session_title(key));
         let activity_selected = self.right_pane == RightPane::Activity && !self.model_picker_open;
         let files_selected = self.right_pane == RightPane::Files && !self.model_picker_open;
         let approvals = self.transcript.pending.len();
         div()
-            .h(px(48.))
+            .h(px(44.))
             .flex_none()
             .flex()
             .items_center()
-            .pl_3()
-            .gap_2()
-            .bg(rgb(BG))
-            .border_b_1()
-            .border_color(rgba(LINE))
+            .pl(px(10.))
+            .gap(px(6.))
             .child(
                 icon_button("toggle-sessions", NAV, "Sessions · Ctrl+B")
+                    .size(px(30.))
                     .selected(show_sessions)
                     .toggled(show_sessions)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sessions(window, cx))),
             )
             .child(
                 div()
+                    .id("titlebar-brand")
+                    .window_control_area(WindowControlArea::Drag)
+                    .h_full()
+                    .w(px(90.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(brand(24.))
+                    .child(title("Optimal")),
+            )
+            .children(self.session_tabs(window, show_sessions, cx))
+            .child(
+                div()
                     .id("titlebar-drag")
                     .window_control_area(WindowControlArea::Drag)
                     .h_full()
-                    .flex()
-                    .items_center()
-                    .min_w_0()
-                    .flex_1()
-                    .gap_2()
-                    .child(brand(24.))
-                    .child(title("Optimal").flex_none())
-                    .when_some(title_text, |bar, name| {
-                        bar.child(muted("/").text_color(rgb(DIM)))
-                            .child(muted(name.to_owned()).min_w_0().truncate())
-                    }),
+                    .min_w(px(24.))
+                    .flex_1(),
             )
             .child(
                 div()
@@ -279,16 +287,19 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .pr_3()
+                    .pr_2()
                     .when(!show_sessions, |bar| {
                         bar.child(
-                            action_icon(button("new-session", "New chat"), PLUS).on_click(
-                                cx.listener(|this, _, window, cx| this.new_session(window, cx)),
-                            ),
+                            action_icon(button("new-session", "New chat"), PLUS)
+                                .w(px(100.))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.new_session(window, cx)),
+                                ),
                         )
                     })
                     .child(
                         icon_button("toggle-activity", ACTIVITY, "Activity and approvals")
+                            .size(px(30.))
                             .selected(activity_selected)
                             .toggled(activity_selected)
                             .when(approvals > 0, |button| button.text_color(rgb(GOLD)))
@@ -298,6 +309,7 @@ impl Desktop {
                     )
                     .child(
                         icon_button("toggle-files", FOLDER, "Workspace files")
+                            .size(px(30.))
                             .selected(files_selected)
                             .toggled(files_selected)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -318,8 +330,6 @@ impl Desktop {
                 div()
                     .flex()
                     .h_full()
-                    .border_l_1()
-                    .border_color(rgba(LINE))
                     .child(caption_button(
                         "minimize",
                         "icons/window-minimize.svg",
@@ -340,6 +350,157 @@ impl Desktop {
                         WindowControlArea::Close,
                     )),
             )
+    }
+
+    fn session_tabs(
+        &self,
+        window: &Window,
+        show_sidebar: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        const MIN_TAB: f32 = 122.;
+        const MAX_TAB: f32 = 202.;
+        const GAP: f32 = 4.;
+        const OVERFLOW: f32 = 30.;
+        // Leave space for the brand, drag area, application actions and caption buttons.
+        let chrome = 258. + 3. * CAPTION_BUTTON_WIDTH + if show_sidebar { 0. } else { 104. };
+        let available = f32::from(window.viewport_size().width) - chrome;
+        let tabs: Vec<_> = self.open_sessions.iter().filter(|tab| tab.shown).collect();
+        if tabs.is_empty() {
+            return None;
+        }
+        let fits = |width: f32| (((width + GAP) / (MIN_TAB + GAP)) as usize).max(1);
+        let overflow = tabs.len() > fits(available);
+        let strip_width = available - if overflow { OVERFLOW + GAP } else { 0. };
+        let visible = fits(strip_width).min(tabs.len());
+        let tab_width = ((strip_width + GAP) / visible as f32 - GAP).clamp(MIN_TAB, MAX_TAB);
+        let active = tabs
+            .iter()
+            .position(|tab| tab.key == self.selected)
+            .unwrap_or(0);
+        let is_visible =
+            |index: usize| index < visible.saturating_sub(1) || index == active.max(visible - 1);
+        let mut strip = Tabs::new("working-sessions")
+            .flex()
+            .items_center()
+            .gap(px(GAP));
+        let mut hidden = Vec::new();
+        for (index, tab) in tabs.iter().enumerate() {
+            let key = tab.key.clone();
+            let name = key.as_ref().map_or_else(
+                || "New chat".to_owned(),
+                |key| {
+                    let title = self.session_title(key);
+                    if key.branch == "main" {
+                        title.to_owned()
+                    } else {
+                        format!("{title} · {}", key.branch)
+                    }
+                },
+            );
+            if !is_visible(index) {
+                hidden.push((key, name));
+                continue;
+            }
+            let selected = self.selected == key;
+            let id = key.as_ref().map_or_else(
+                || "draft-tab".to_owned(),
+                |key| format!("session-tab:{}:{}", key.session, key.branch),
+            );
+            strip =
+                strip.child(
+                    div()
+                        .w(px(tab_width))
+                        .h(px(29.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .when(selected, |pill| {
+                            pill.bg(rgba(NAV_SELECTED))
+                                .border_1()
+                                .border_color(rgba(TAB_OUTLINE))
+                                .pr(px(3.))
+                        })
+                        .child(
+                            Tab::new(SharedString::from(id.clone()))
+                                .accessibility_label(name.clone())
+                                .set_position(index + 1, tabs.len())
+                                .selected(selected)
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .rounded_full()
+                                .px(px(9.))
+                                .when(selected, |tab| tab.pl(px(8.)).pr(px(3.)))
+                                .border_1()
+                                .border_color(rgba(0))
+                                .text_color(rgb(if selected { TEXT } else { MUTED }))
+                                .when(!selected, |tab| {
+                                    tab.hover(|style| style.bg(rgba(NAV_HOVER)))
+                                })
+                                .focus_visible(|style| style.border_color(rgba(FOCUS)))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(icon(CHAT, 13.))
+                                        .child(div().min_w_0().truncate().child(name)),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.switch_session(key.clone(), window, cx)
+                                })),
+                        )
+                        .when(selected, |pill| {
+                            pill.child(
+                                icon_button(
+                                    SharedString::from(format!("{id}:close")),
+                                    CLOSE,
+                                    "Close tab",
+                                )
+                                .size(px(23.))
+                                .rounded_full()
+                                .text_color(rgb(MUTED))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.close_session_tab(window, cx),
+                                )),
+                            )
+                        }),
+                );
+        }
+        let view = cx.weak_entity();
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(GAP))
+                .child(strip)
+                .when(!hidden.is_empty(), |bar| {
+                    bar.child(
+                        icon_button("more-sessions", "icons/ellipsis.svg", "More sessions")
+                            .size(px(OVERFLOW))
+                            .dropdown_menu(move |menu, _, _| {
+                                hidden
+                                    .iter()
+                                    .fold(menu.scrollable(true), |menu, (key, name)| {
+                                        let view = view.clone();
+                                        let key = key.clone();
+                                        menu.item(PopupMenuItem::new(name.clone()).on_click(
+                                            move |_, window, app| {
+                                                let _ = view.update(app, |this, cx| {
+                                                    this.switch_session(key.clone(), window, cx)
+                                                });
+                                            },
+                                        ))
+                                    })
+                            }),
+                    )
+                }),
+        )
     }
 
     fn conversation(
@@ -384,6 +545,8 @@ impl Desktop {
             .when(!layout.split, |pane| pane.flex_1().min_w_0())
             .min_h_0()
             .overflow_hidden()
+            .rounded(px(SURFACE_RADIUS))
+            .bg(rgb(WORKSPACE))
             .flex()
             .flex_col()
             .items_center()
@@ -391,6 +554,7 @@ impl Desktop {
             .when_some(
                 self.notice
                     .as_deref()
+                    .or(self.feed_notice.as_deref())
                     .or_else(|| run_notice.filter(|_| empty))
                     .map(str::to_owned),
                 |pane, message| {
@@ -474,7 +638,7 @@ impl Desktop {
                             9.,
                             0.12,
                         ))
-                        .child(self.composer(true, motion, window, cx)),
+                        .child(self.composer(layout.stacked, motion, window, cx)),
                 )
             })
             .when(!empty, |pane| {
@@ -572,8 +736,7 @@ impl Desktop {
                             |row, thinking| row.child(thinking),
                         )
                         .when(!preview.text.is_empty(), |row| {
-                            row.child(assistant_heading().mb_2())
-                                .child(markdown(&preview.text))
+                            row.child(markdown(&preview.text))
                         })
                     },
                 ),
@@ -713,248 +876,6 @@ impl Desktop {
                 )
             })
     }
-
-    fn composer(
-        &self,
-        stacked: bool,
-        motion: &MotionFrame,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let active = self.transcript.activity.active;
-        let sending = self.pending_prompt.is_some();
-        let input = self.fields.prompt.read(cx);
-        let focused = input.focus_handle(cx).is_focused(window);
-        let draft = input.value();
-        let has_draft = !draft.trim().is_empty();
-        let model = self.model.as_str();
-        let model = model.split_once('/').map_or(model, |(_, id)| id);
-        let context = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .text_color(rgb(DIM))
-            .child(icon(FOLDER, 13.))
-            .child(muted(self.workspace_name()).min_w_0().truncate())
-            .when_some(self.selected.as_ref(), |bar, key| {
-                bar.child(muted("·").text_color(rgb(DIM)))
-                    .child(muted(key.branch.clone()).max_w(px(120.)).truncate())
-            });
-        let locked = sending || self.submitting;
-        let card = div()
-            .id("composer")
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgba(if focused { FOCUS } else { LINE }))
-            .bg(rgba(COMPOSER))
-            .child(
-                div().w_full().min_h(px(48.)).px_3().pt_3().child(
-                    Textarea::new(&self.fields.prompt)
-                        .appearance(false)
-                        .aria_label("Message")
-                        .w_full(),
-                ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .pb_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                icon_button(
-                                    "composer-files",
-                                    FOLDER,
-                                    "Browse files and insert a path",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| this.toggle_pane(RightPane::Files, cx),
-                                )),
-                            )
-                            .child(
-                                icon_button(
-                                    "composer-permissions",
-                                    SHIELD,
-                                    "Workspace permissions",
-                                )
-                                .selected(self.permissions_open)
-                                .aria_expanded(self.permissions_open)
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.permissions_open = !this.permissions_open;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                action_icon(
-                                    button(
-                                        "composer-model",
-                                        if model.is_empty() {
-                                            "Select model"
-                                        } else {
-                                            model
-                                        },
-                                    )
-                                    .ghost(),
-                                    MODEL,
-                                )
-                                .flex_shrink_1()
-                                .max_w(px(if stacked { 160. } else { 228. }))
-                                .min_w_0()
-                                .dropdown_caret(true)
-                                .aria_expanded(self.model_picker_open)
-                                .selected(self.model_picker_open)
-                                .tooltip(self.model.clone())
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| this.toggle_model_picker(window, cx),
-                                )),
-                            )
-                            .when(active && has_draft, |bar| {
-                                bar.child(button("steer", "Steer").disabled(locked).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.submit(window, cx);
-                                        this.focus_prompt(window, cx);
-                                    }),
-                                ))
-                            })
-                            .child(
-                                run_button(active, motion.send, cx)
-                                    .disabled(!active && (!has_draft || locked))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if active {
-                                            this.stop();
-                                        } else {
-                                            this.submit(window, cx);
-                                            this.focus_prompt(window, cx);
-                                        }
-                                    })),
-                            ),
-                    ),
-            );
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .when(self.permissions_open, |composer| {
-                composer.child(
-                    reveal(self.permissions_menu(cx), motion.permissions, 0., 8., 0.64)
-                        .track_focus(&self.focus.permissions),
-                )
-            })
-            .child(card)
-            .child(
-                div()
-                    .min_h(px(35.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .child(context)
-                    .when(sending || motion.send < 1., |bar| {
-                        bar.child(reveal(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_color(rgb(ACCENT))
-                                .child(icon(UP, 10.))
-                                .child(
-                                    muted(if sending { "Sending…" } else { "Sent" })
-                                        .text_color(rgb(ACCENT)),
-                                ),
-                            motion.send,
-                            0.,
-                            6.,
-                            0.45,
-                        ))
-                    }),
-            )
-    }
-
-    fn permissions_menu(&self, cx: &mut Context<Self>) -> Div {
-        let selected = self.permissions();
-        let locked =
-            self.submitting || self.transcript.activity.active || self.workspace.is_empty();
-        div()
-            .mb_2()
-            .p_2()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgba(LINE))
-            .bg(rgba(COMPOSER))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(title("Workspace permissions"))
-            .child(muted(if self.workspace.is_empty() {
-                "This session has no workspace."
-            } else if locked {
-                "Permissions can change between runs."
-            } else if selected.is_none() {
-                "Writes are off in this session."
-            } else {
-                "Writes are enabled."
-            }))
-            .children(
-                [
-                    (Permissions::ShellOff, "Shell off", "Ask before writes"),
-                    (
-                        Permissions::ShellOn,
-                        "Shell on",
-                        "Ask before writes and shell commands",
-                    ),
-                    (
-                        Permissions::FullControl,
-                        "Full control",
-                        "Run workspace writes and sandboxed shell commands without asking",
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, (mode, name, detail))| {
-                    row_button(("permission-mode", index), format!("{name}. {detail}"))
-                        .selected(selected == Some(mode))
-                        .disabled(locked)
-                        .h(px(50.))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .whitespace_normal()
-                                .child(title(name))
-                                .child(muted(detail)),
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.choose_permissions(mode, cx)),
-                        )
-                }),
-            )
-    }
 }
 
 fn caption_button(
@@ -965,20 +886,20 @@ fn caption_button(
     div()
         .id(id)
         .window_control_area(area)
-        .w(px(34.))
+        .w(px(CAPTION_BUTTON_WIDTH))
         .h_full()
         .flex()
         .items_center()
         .justify_center()
-        .text_color(rgb(MUTED))
+        .text_color(rgb(TEXT))
         .hover(move |style| {
             if area == WindowControlArea::Close {
-                style.bg(rgb(0x9b3c4e)).text_color(rgb(TEXT))
+                style.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
             } else {
                 style.bg(rgba(HOVER)).text_color(rgb(TEXT))
             }
         })
-        .child(icon(path, 14.))
+        .child(icon(path, 18.))
 }
 
 fn transcript_row(
@@ -1036,24 +957,8 @@ fn transcript_row(
                 )
                 .on_click(show),
         ),
-        _ => div()
-            .w_full()
-            .py_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(assistant_heading())
-            .child(body),
+        _ => div().w_full().py_3().child(body),
     }
-}
-
-fn assistant_heading() -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(brand(22.))
-        .child(title("Optimal"))
 }
 
 fn tool_call_row(call: &ToolCall) -> Div {
@@ -1099,7 +1004,6 @@ fn open_tool_detail(
 
 fn label(title: &'static str) -> Div {
     div()
-        .text_xs()
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(rgb(MUTED))
         .child(title)
@@ -1113,9 +1017,12 @@ fn token_field(name: &'static str, state: &Entity<gpui_kit::component::input::In
         .gap_2()
         .child(muted(name))
         .child(
-            div()
-                .w(px(124.))
-                .child(Input::new(state).aria_label(name).small()),
+            div().w(px(124.)).child(
+                Input::new(state)
+                    .aria_label(name)
+                    .small()
+                    .text_size(px(UI_FONT_SIZE)),
+            ),
         )
 }
 
@@ -1136,8 +1043,6 @@ impl Desktop {
         let no_matches = models.peek().is_none() && !filter.is_empty();
         let locked = self.submitting || self.transcript.activity.active;
         panel(Dock::Models.width())
-            .border_l_1()
-            .border_color(rgba(LINE))
             .child(panel_header("OpenRouter models").child(
                 icon_button("close-models", CLOSE, "Close model picker").on_click(
                     cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)),
@@ -1174,7 +1079,8 @@ impl Desktop {
                         Input::new(&self.fields.model_search)
                             .aria_label("Search models")
                             .prefix(icon(SEARCH, 14.))
-                            .small(),
+                            .small()
+                            .text_size(px(UI_FONT_SIZE)),
                     ),
             )
             .child(
@@ -1270,8 +1176,6 @@ impl Desktop {
                     .and_then(|id| self.transcript.items.iter().rev().find(|row| row.id == id))
             });
         panel(Dock::Activity.width())
-            .border_l_1()
-            .border_color(rgba(LINE))
             .child(panel_header("Activity").child(
                 icon_button("close-activity", CLOSE, "Close activity").on_click(
                     cx.listener(|this, _, _, cx| this.toggle_pane(RightPane::Activity, cx)),
@@ -1290,7 +1194,6 @@ impl Desktop {
                     .when_some(self.transcript.latest_decision, |pane, (id, decision)| {
                         pane.child(
                             div()
-                                .text_sm()
                                 .text_color(rgb(if decision == Decision::Allow {
                                     ACCENT
                                 } else {
@@ -1322,7 +1225,6 @@ impl Desktop {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_sm()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(rgb(GOLD))
                                     .child(format!("Approve {}", approval.operation.name())),
@@ -1356,7 +1258,6 @@ impl Desktop {
                         Some(row) => pane.child(detail_view(row)),
                         None => pane.child(
                             div()
-                                .text_sm()
                                 .text_color(rgb(MUTED))
                                 .child("Open a tool result to inspect its output."),
                         ),
@@ -1495,13 +1396,13 @@ fn inline(text: &str) -> gpui_kit::StyledText {
 fn code(text: &str) -> Div {
     div()
         .font_family("Consolas")
-        .text_size(px(13.))
+        .text_size(px(UI_FONT_SIZE))
         .line_height(px(21.))
         .p_3()
         .rounded(px(8.))
         .border_1()
         .border_color(rgba(LINE))
-        .bg(rgb(CODE_BG))
+        .bg(rgba(CODE_BG))
         .child(text.to_owned())
 }
 
@@ -1524,10 +1425,9 @@ fn diff_text(text: &str) -> Div {
     let rest = lines.count();
     div()
         .font_family("Consolas")
-        .text_xs()
         .flex()
         .flex_col()
-        .bg(rgb(CODE_BG))
+        .bg(rgba(CODE_BG))
         .p_2()
         .rounded_md()
         .children(visible)
@@ -1546,7 +1446,7 @@ fn diff_text(text: &str) -> Div {
 }
 
 fn detail_view(row: &TranscriptItem) -> Div {
-    let mut out = div().flex().flex_col().gap_2().text_sm();
+    let mut out = div().flex().flex_col().gap_2();
     for part in &row.message.content {
         let Content::ToolResult { result, .. } = part else {
             continue;

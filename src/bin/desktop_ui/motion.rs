@@ -9,7 +9,7 @@ const DOCK_DURATION: Duration = Duration::from_millis(240);
 const ENTER_DURATION: Duration = Duration::from_millis(200);
 
 pub(super) const COMPACT_WIDTH: f32 = 970.;
-const SESSIONS_WIDTH: f32 = 244.;
+const SESSIONS_WIDTH: f32 = 308.;
 const SPLIT_WIDTH: f32 = 720.;
 const STACKED_COMPOSER_WIDTH: f32 = 520.;
 
@@ -85,7 +85,6 @@ pub(super) struct DesktopMotion {
     right: MotionState,
     dock_body: Entrance,
     preview: Entrance,
-    permissions: Entrance,
     empty_mark: Entrance,
     empty_heading: Entrance,
     run: Entrance,
@@ -100,7 +99,6 @@ impl Default for DesktopMotion {
             right: MotionState::default(),
             dock_body: Entrance::default(),
             preview: Entrance::default(),
-            permissions: Entrance::default(),
             empty_mark: Entrance::default(),
             empty_heading: Entrance::default(),
             run: Entrance::default(),
@@ -114,7 +112,6 @@ pub(super) struct MotionFrame {
     pub(super) right_width: f32,
     pub(super) dock_body: f32,
     pub(super) preview: f32,
-    pub(super) permissions: f32,
     pub(super) empty_mark: f32,
     pub(super) empty_heading: f32,
     pub(super) run: f32,
@@ -125,7 +122,6 @@ pub(super) struct MotionFrame {
 #[derive(Default)]
 pub(super) struct Entrances {
     pub(super) preview: bool,
-    pub(super) permissions: bool,
     pub(super) empty: bool,
     pub(super) running: bool,
 }
@@ -181,7 +177,6 @@ impl DesktopMotion {
             right_width,
             dock_body: frame.enter(&mut self.dock_body, layout.right.is_some(), 0),
             preview: frame.enter(&mut self.preview, entrances.preview, 0),
-            permissions: frame.enter(&mut self.permissions, entrances.permissions, 0),
             empty_mark: frame.enter(&mut self.empty_mark, entrances.empty, 0),
             empty_heading: frame.enter(&mut self.empty_heading, entrances.empty, 60),
             run: frame.enter(&mut self.run, entrances.running, 0),
@@ -258,7 +253,7 @@ pub(super) fn reveal(element: Div, progress: f32, x: f32, y: f32, initial_opacit
         .opacity(initial_opacity + (1. - initial_opacity) * progress)
 }
 
-fn reduced_motion() -> bool {
+pub(super) fn reduced_motion() -> bool {
     let mut enabled = 0;
     // SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to the supplied pointer.
     let success = unsafe {

@@ -3,9 +3,18 @@ use gpui_kit::component::{
     Selectable, Sizable,
     input::{Input, InputEvent, InputState},
 };
-use gpui_kit::{Context, Div, Entity, Window, div, prelude::*, px, rgb, rgba};
+use gpui_kit::{
+    Context, Div, Entity, HighlightStyle, SharedString, StyledText, Window, div, prelude::*, px,
+    rgb, rgba,
+};
 use optimal::protocol::desktop::{DirectoryEntry, EntryKind, Frame, Request, SourceLine};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    path::Path,
+    sync::OnceLock,
+};
+use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
 pub enum Pending {
     Directory(String, u64),
@@ -24,9 +33,109 @@ struct Directory {
 }
 
 struct Source {
-    lines: Vec<SourceLine>,
+    lines: Vec<PreviewLine>,
     truncated: bool,
     next_line: Option<usize>,
+}
+
+struct PreviewLine {
+    number: usize,
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+fn highlight_source(path: &str, lines: Vec<SourceLine>) -> Vec<PreviewLine> {
+    static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
+    let syntaxes = SYNTAXES.get_or_init(SyntaxSet::load_defaults_nonewlines);
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path);
+    let syntax = syntaxes
+        .find_syntax_by_extension(name)
+        .or_else(|| {
+            let extension = name.rsplit_once('.')?.1;
+            syntaxes.find_syntax_by_extension(extension).or_else(|| {
+                matches!(extension, "ts" | "tsx" | "jsx" | "mjs" | "cjs")
+                    .then(|| syntaxes.find_syntax_by_extension("js"))
+                    .flatten()
+            })
+        })
+        .or_else(|| {
+            lines
+                .first()
+                .and_then(|line| syntaxes.find_syntax_by_first_line(&line.text))
+        });
+    let mut highlighter = syntax.map(|syntax| {
+        let theme = &THEMES.get_or_init(ThemeSet::load_defaults).themes["base16-ocean.dark"];
+        HighlightLines::new(syntax, theme)
+    });
+    lines
+        .into_iter()
+        .map(|line| {
+            let text = line.text.replace('\t', "    ");
+            let mut offset = 0;
+            let highlights = highlighter
+                .as_mut()
+                .and_then(|highlighter| highlighter.highlight_line(&text, syntaxes).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(style, token)| {
+                    let start = offset;
+                    offset += token.len();
+                    let color = style.foreground;
+                    let ink = u32::from_be_bytes([0, color.r, color.g, color.b]);
+                    (
+                        start..offset,
+                        HighlightStyle {
+                            color: Some(rgb(ink).into()),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            PreviewLine {
+                number: line.number,
+                text: text.into(),
+                highlights,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod highlighting_tests {
+    use super::*;
+
+    #[test]
+    fn python_preview_keeps_utf8_offsets_and_colors_tokens() {
+        let lines = highlight_source(
+            "script.py",
+            vec![SourceLine {
+                number: 7,
+                text: "\treturn \"café\" # comment".into(),
+            }],
+        );
+        let line = &lines[0];
+        assert_eq!(line.number, 7);
+        assert_eq!(line.text.as_str(), "    return \"café\" # comment");
+        assert!(
+            line.highlights
+                .iter()
+                .all(|(range, _)| line.text.get(range.clone()).is_some())
+        );
+        let color = |token: &str| {
+            let offset = line.text.find(token).unwrap();
+            line.highlights
+                .iter()
+                .find(|(range, _)| range.contains(&offset))
+                .and_then(|(_, style)| style.color)
+        };
+        assert!(color("return").is_some());
+        assert!(color("comment").is_some());
+        assert_ne!(color("return"), color("comment"));
+    }
 }
 
 struct Tab {
@@ -116,7 +225,7 @@ impl Files {
                         truncated,
                         next_line,
                     }) => Load::Ready(Source {
-                        lines,
+                        lines: highlight_source(&tab.path, lines),
                         truncated,
                         next_line,
                     }),
@@ -202,8 +311,6 @@ impl Desktop {
         let mut rows = Vec::new();
         self.directory_rows(".", 0, &filter, &mut rows, cx);
         panel(super::motion::Dock::Files.width())
-            .border_l_1()
-            .border_color(rgba(LINE))
             .child(
                 panel_header("Workspace files").child(
                     div()
@@ -228,7 +335,8 @@ impl Desktop {
                     Input::new(&self.files.filter)
                         .prefix(icon(SEARCH, 14.))
                         .aria_label("Filter workspace files")
-                        .small(),
+                        .small()
+                        .text_size(px(UI_FONT_SIZE)),
                 ),
             )
             .child(
@@ -357,9 +465,9 @@ impl Desktop {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .bg(rgba(EDITOR))
-                .border_l_1()
-                .border_color(rgba(LINE))
+                .rounded(px(SURFACE_RADIUS))
+                .overflow_hidden()
+                .bg(rgb(WORKSPACE))
                 .child(
                     div()
                         .h(px(53.))
@@ -454,9 +562,8 @@ impl Desktop {
                     .min_h_0()
                     .flex_1()
                     .py_2()
-                    .bg(rgb(CODE_BG))
                     .font_family("Consolas")
-                    .text_size(px(13.))
+                    .text_size(px(UI_FONT_SIZE))
                     .line_height(px(22.))
                     .when(lines.is_empty(), |editor| {
                         editor.child(
@@ -469,15 +576,10 @@ impl Desktop {
                         )
                     })
                     .children(lines.iter().map(|line| {
-                        let color = if line.text.trim_start().starts_with("//") {
-                            DIM
-                        } else {
-                            TEXT
-                        };
                         div()
                             .flex()
                             .items_start()
-                            .text_color(rgb(color))
+                            .text_color(rgb(TEXT))
                             .child(
                                 div()
                                     .w(px(52.))
@@ -490,12 +592,10 @@ impl Desktop {
                                     .child(line.number.to_string()),
                             )
                             .child(
-                                div()
-                                    .flex_none()
-                                    .whitespace_nowrap()
-                                    .pl_3()
-                                    .pr_3()
-                                    .child(line.text.replace('\t', "    ")),
+                                div().flex_none().whitespace_nowrap().pl_3().pr_3().child(
+                                    StyledText::new(line.text.clone())
+                                        .with_highlights(line.highlights.clone()),
+                                ),
                             )
                     })),
             )
