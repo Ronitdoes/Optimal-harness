@@ -1,0 +1,1294 @@
+mod connection;
+mod files;
+mod input;
+mod motion;
+mod projects;
+mod theme;
+mod view;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use connection::Connection;
+use gpui_kit::component::input::{InputEvent, InputState, RopeExt, TextareaState};
+use gpui_kit::{
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, ListAlignment, ListOffset,
+    ListState, Window, WindowBounds, WindowOptions, px, size,
+};
+use input::{Input, Submitted};
+use optimal::{
+    model::{Content, Role, TokenLimits},
+    protocol::desktop::{
+        self as wire, Frame, Request, SessionConfig, SessionEntry, SessionKey, Start, Transcript,
+    },
+    service,
+    tools::Decision,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{runtime::Handle, sync::mpsc, time};
+use tokio_util::sync::CancellationToken;
+
+const ANSWER: &str = "The service is connected.\n\nThe transcript can be replayed exactly once.";
+const SMOKE_PROMPT: &str = "Check the service connection.";
+const SMOKE_DRAFT: &str = "This draft was entered while the prompt was sending.";
+
+enum Reply {
+    List,
+    Configure(SessionKey, SessionConfig, bool),
+    Prompt(SessionKey),
+    Control,
+    Resolve(SessionKey),
+    Settings,
+    Artifact(SessionKey),
+    Configuration(SessionKey, SessionConfig),
+    Workspace(files::Pending),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightPane {
+    None,
+    Activity,
+    Files,
+}
+
+#[derive(Clone, Copy)]
+enum ConversationRow {
+    Message(usize),
+    Activity {
+        first: usize,
+        end: usize,
+        expanded: bool,
+    },
+}
+
+#[derive(Clone)]
+struct Smoke {
+    mode: SmokeMode,
+    done: Rc<Cell<bool>>,
+}
+
+#[derive(Clone)]
+enum SmokeMode {
+    Conversation {
+        long: bool,
+    },
+    Prepare {
+        workspace: String,
+    },
+    Vote {
+        index: usize,
+        race: Rc<RefCell<Race>>,
+    },
+}
+
+#[derive(Default)]
+struct Race {
+    pending: [Option<i64>; 2],
+    decisions: [Option<(i64, Decision)>; 2],
+    submitted: bool,
+}
+
+enum Update {
+    Reply(Reply, std::result::Result<Frame, ReplyError>),
+    Feed(u64, Frame),
+    Disconnected(u64, String),
+}
+
+struct ReplyError {
+    message: String,
+    unavailable: bool,
+}
+
+struct Fields {
+    key: Entity<Input>,
+    model_search: Entity<InputState>,
+    context_limit: Entity<InputState>,
+    input_limit: Entity<InputState>,
+    output_limit: Entity<InputState>,
+    prompt: Entity<TextareaState>,
+}
+
+struct FocusScopes {
+    sessions: FocusHandle,
+    right: FocusHandle,
+    conversation: FocusHandle,
+    preview: FocusHandle,
+    permissions: FocusHandle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Permissions {
+    ShellOff,
+    ShellOn,
+    FullControl,
+}
+
+impl Permissions {
+    fn apply(self, config: &mut SessionConfig) {
+        let has_workspace = !config.workspace.is_empty();
+        config.allow_write = has_workspace;
+        config.allow_shell = has_workspace && self != Self::ShellOff;
+        config.full_control = has_workspace && self == Self::FullControl;
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn composer_modes_enable_writes_and_choose_shell_access() {
+        let mut config = SessionConfig {
+            tokens: Default::default(),
+            workspace: "workspace".into(),
+            model: "model".into(),
+            protected: vec!["private.txt".into()],
+            allow_write: false,
+            allow_shell: false,
+            full_control: false,
+        };
+        for (mode, shell, full_control) in [
+            (Permissions::ShellOff, false, false),
+            (Permissions::ShellOn, true, false),
+            (Permissions::FullControl, true, true),
+        ] {
+            mode.apply(&mut config);
+            assert!(config.allow_write);
+            assert_eq!(config.allow_shell, shell);
+            assert_eq!(config.full_control, full_control);
+        }
+        assert_eq!(config.protected, ["private.txt"]);
+        config.workspace.clear();
+        Permissions::FullControl.apply(&mut config);
+        assert!(!config.allow_write && !config.allow_shell && !config.full_control);
+    }
+}
+
+struct Desktop {
+    connection: Connection,
+    runtime: Handle,
+    channel: mpsc::Sender<Update>,
+    fields: Fields,
+    sessions: Vec<SessionEntry>,
+    projects: projects::Projects,
+    selected: Option<SessionKey>,
+    transcript: Transcript,
+    conversation_rows: Vec<ConversationRow>,
+    expanded_thinking: BTreeSet<i64>,
+    list: ListState,
+    follow_tail: bool,
+    generation: u64,
+    feed: CancellationToken,
+    cursor: Arc<AtomicI64>,
+    connected: bool,
+    service_ready: Option<bool>,
+    submitting: bool,
+    pending_prompt: Option<String>,
+    model_picker_open: bool,
+    permissions_open: bool,
+    token_limits_open: bool,
+    new_permissions: Permissions,
+    new_tokens: TokenLimits,
+    sessions_open: bool,
+    right_pane: RightPane,
+    layout: Option<motion::Layout>,
+    motion: motion::DesktopMotion,
+    focus: FocusScopes,
+    files: files::Files,
+    workspace: String,
+    model: String,
+    models: Vec<String>,
+    credential: String,
+    detail: Option<usize>,
+    artifact: Option<String>,
+    notice: Option<String>,
+    smoke: Option<Smoke>,
+    smoke_started: bool,
+    preview_renders: usize,
+}
+
+impl Desktop {
+    fn new(
+        connection: Connection,
+        runtime: Handle,
+        channel: mpsc::Sender<Update>,
+        smoke: Option<Smoke>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = |cx: &mut Context<Self>, hint| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+        };
+        let current = std::env::current_dir()
+            .ok()
+            .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        let fields = Fields {
+            key: cx.new(|cx| Input::new("OpenRouter API key", String::new(), false, true, cx)),
+            model_search: input(cx, "Search models"),
+            context_limit: input(cx, "Default"),
+            input_limit: input(cx, "Default"),
+            output_limit: input(cx, "Default or auto"),
+            prompt: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("Ask about your workspace…")
+                    .auto_grow(1, 4)
+                    .submit_on_enter(true)
+            }),
+        };
+        cx.subscribe_in(
+            &fields.prompt,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                InputEvent::PressEnter { shift: true, .. } => {}
+            },
+        )
+        .detach();
+        cx.subscribe(&fields.model_search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&fields.key, |this, _, _: &Submitted, cx| this.store_key(cx))
+            .detach();
+        let list = ListState::new(0, ListAlignment::Top, px(300.));
+        let view = cx.weak_entity();
+        list.set_scroll_handler(move |event, _, app| {
+            let _ = view.update(app, |this, _| {
+                this.follow_tail = event.visible_range.end >= event.count;
+            });
+        });
+        let this = Self {
+            connection,
+            runtime,
+            channel,
+            fields,
+            sessions: Vec::new(),
+            projects: projects::Projects::new(current.clone()),
+            selected: None,
+            transcript: Transcript::default(),
+            conversation_rows: Vec::new(),
+            expanded_thinking: BTreeSet::new(),
+            list,
+            follow_tail: true,
+            generation: 0,
+            feed: CancellationToken::new(),
+            cursor: Arc::default(),
+            connected: false,
+            service_ready: None,
+            submitting: false,
+            pending_prompt: None,
+            model_picker_open: false,
+            permissions_open: false,
+            token_limits_open: false,
+            new_permissions: Permissions::ShellOff,
+            new_tokens: TokenLimits::default(),
+            sessions_open: true,
+            right_pane: RightPane::None,
+            layout: None,
+            motion: motion::DesktopMotion::default(),
+            focus: FocusScopes {
+                sessions: cx.focus_handle(),
+                right: cx.focus_handle(),
+                conversation: cx.focus_handle(),
+                preview: cx.focus_handle(),
+                permissions: cx.focus_handle(),
+            },
+            files: files::Files::new(window, cx),
+            workspace: current,
+            model: "baidu/ernie-5.5-flash-preview:free".into(),
+            models: Vec::new(),
+            credential: String::new(),
+            detail: None,
+            artifact: None,
+            notice: None,
+            smoke,
+            smoke_started: false,
+            preview_renders: 0,
+        };
+        this.send(Request::List, Reply::List);
+        this
+    }
+
+    fn send(&self, request: Request, reply: Reply) {
+        let connection = self.connection.clone();
+        let channel = self.channel.clone();
+        self.runtime.spawn(async move {
+            let result = match connection.open().await {
+                Ok(mut client) => service::exchange(&mut client, request)
+                    .await
+                    .map_err(|error| ReplyError {
+                        message: error.to_string(),
+                        unavailable: false,
+                    }),
+                Err(error) => Err(ReplyError {
+                    message: error.to_string(),
+                    unavailable: true,
+                }),
+            };
+            let _ = channel.send(Update::Reply(reply, result)).await;
+        });
+    }
+
+    fn set_draft(&self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields.prompt.update(cx, |input, cx| {
+            let end = value.len();
+            input.set_value(value, window, cx);
+            if end > 0 && input.focus_handle(cx).is_focused(window) {
+                let end = input.text().offset_to_position(end);
+                input.set_cursor_position(end, window, cx);
+            }
+        });
+    }
+
+    fn select(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.feed.cancel();
+        self.feed = CancellationToken::new();
+        self.cursor = Arc::default();
+        self.generation += 1;
+        self.selected = Some(key.clone());
+        self.permissions_open = false;
+        self.transcript = Transcript::default();
+        self.conversation_rows.clear();
+        self.expanded_thinking.clear();
+        self.list.reset(0);
+        self.follow_tail = true;
+        self.files.reset(window, cx);
+        self.detail = None;
+        self.artifact = None;
+        self.connected = false;
+        self.submitting = self.pending_prompt.is_some();
+        self.populate();
+        self.populate_token_limits(window, cx);
+        if self.right_pane == RightPane::Files {
+            self.load_workspace_root();
+        }
+        self.spawn_feed(key);
+    }
+
+    fn populate(&mut self) {
+        let Some(key) = self.selected.as_ref() else {
+            return;
+        };
+        if let Some(entry) = self.sessions.iter().find(|entry| &entry.key == key) {
+            if let Some(config) = &entry.config {
+                self.workspace.clone_from(&config.workspace);
+                self.model.clone_from(&config.model);
+            } else {
+                self.workspace.clear();
+            }
+        }
+    }
+
+    fn spawn_feed(&self, key: SessionKey) {
+        let connection = self.connection.clone();
+        let generation = self.generation;
+        let channel = self.channel.clone();
+        let cursor = self.cursor.clone();
+        let cancellation = self.feed.clone();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                () = cancellation.cancelled() => (),
+                () = listen(connection, key, generation, channel, cursor) => (),
+            }
+        });
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.submitting || self.pending_prompt.is_some() {
+            return;
+        }
+        let text = self.fields.prompt.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.pending_prompt = Some(text.clone());
+        self.set_draft(String::new(), window, cx);
+        self.motion.send_prompt();
+        self.notice = None;
+        let Some(key) = self.selected.clone() else {
+            self.create_session(self.workspace.clone(), true, cx);
+            return;
+        };
+        self.send_prompt(key, text, cx);
+    }
+
+    fn send_prompt(&mut self, key: SessionKey, text: String, cx: &mut Context<Self>) {
+        self.submitting = true;
+        let request = if self.transcript.activity.active {
+            Request::Steer {
+                key: key.clone(),
+                text,
+            }
+        } else {
+            Request::Start {
+                key: key.clone(),
+                input: Start::Prompt { text },
+            }
+        };
+        self.send(request, Reply::Prompt(key));
+        cx.notify();
+    }
+
+    fn restore_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.motion.cancel_send();
+        if let Some(mut text) = self.pending_prompt.take() {
+            let draft = self.fields.prompt.read(cx).value();
+            if !draft.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&draft);
+            }
+            self.set_draft(text, window, cx);
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(key) = self.selected.clone()
+            && self.transcript.activity.active
+        {
+            self.send(Request::Stop { key }, Reply::Control);
+        }
+    }
+
+    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_session_in(self.workspace.clone(), window, cx);
+    }
+
+    fn new_session_in(&mut self, workspace: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.submitting {
+            return;
+        }
+        self.create_session(workspace, false, cx);
+        self.focus_prompt(window, cx);
+    }
+
+    fn create_session(&mut self, workspace: String, send_draft: bool, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let session = format!("chat-auto-{}-{now}", std::process::id());
+        let key = SessionKey {
+            session: session.clone(),
+            branch: "main".into(),
+        };
+        self.submitting = true;
+        self.model_picker_open = false;
+        let protected = self
+            .selected_config()
+            .filter(|config| config.workspace == workspace)
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .filter_map(|entry| entry.config.as_ref())
+                    .find(|config| config.workspace == workspace)
+            })
+            .map_or_else(Vec::new, |config| config.protected.clone());
+        let mut configuration = SessionConfig {
+            tokens: self.new_tokens.clone(),
+            workspace,
+            model: self.model.clone(),
+            protected,
+            allow_write: false,
+            allow_shell: false,
+            full_control: false,
+        };
+        self.new_permissions.apply(&mut configuration);
+        self.send(
+            Request::Configure {
+                session,
+                configuration: configuration.clone(),
+            },
+            Reply::Configure(key, configuration, send_draft),
+        );
+        cx.notify();
+    }
+
+    fn session_title<'a>(&'a self, key: &'a SessionKey) -> &'a str {
+        self.sessions
+            .iter()
+            .find(|entry| &entry.key == key)
+            .and_then(|entry| entry.title.as_deref())
+            .unwrap_or_else(|| {
+                if key.session.starts_with("chat-auto-") {
+                    "New chat"
+                } else {
+                    &key.session
+                }
+            })
+    }
+
+    fn selected_config(&self) -> Option<&SessionConfig> {
+        self.sessions
+            .iter()
+            .find(|entry| Some(&entry.key) == self.selected.as_ref())
+            .and_then(|entry| entry.config.as_ref())
+    }
+
+    fn persist_configuration(&mut self, configuration: SessionConfig) {
+        let key = self
+            .selected
+            .clone()
+            .expect("configuration belongs to the selected session");
+        self.submitting = true;
+        self.send(
+            Request::Configure {
+                session: key.session.clone(),
+                configuration: configuration.clone(),
+            },
+            Reply::Configuration(key, configuration),
+        );
+    }
+
+    fn choose_model(&mut self, model: String, cx: &mut Context<Self>) {
+        if self.submitting || self.transcript.activity.active {
+            return;
+        }
+        if let Some(mut configuration) = self.selected_config().cloned() {
+            if configuration.model != model {
+                configuration.tokens.max_context_tokens = None;
+                configuration.tokens.max_input_tokens = None;
+            }
+            configuration.model = model;
+            self.persist_configuration(configuration);
+        } else {
+            if self.model != model {
+                self.new_tokens.max_context_tokens = None;
+                self.new_tokens.max_input_tokens = None;
+            }
+            self.model = model;
+            self.model_picker_open = false;
+        }
+        cx.notify();
+    }
+
+    fn permissions(&self) -> Option<Permissions> {
+        if let Some(config) = self.selected_config() {
+            if !config.allow_write {
+                return None;
+            }
+            return Some(if config.full_control {
+                Permissions::FullControl
+            } else if config.allow_shell {
+                Permissions::ShellOn
+            } else {
+                Permissions::ShellOff
+            });
+        }
+        Some(self.new_permissions)
+    }
+
+    fn choose_permissions(&mut self, permissions: Permissions, cx: &mut Context<Self>) {
+        if self.submitting || self.transcript.activity.active || self.workspace.is_empty() {
+            return;
+        }
+        if let Some(mut configuration) = self.selected_config().cloned() {
+            permissions.apply(&mut configuration);
+            self.persist_configuration(configuration);
+        } else if self.selected.is_none() {
+            self.new_permissions = permissions;
+            self.permissions_open = false;
+        }
+        cx.notify();
+    }
+
+    fn focus_prompt(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields
+            .prompt
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
+    fn toggle_pane(&mut self, pane: RightPane, cx: &mut Context<Self>) {
+        let already_open = !self.model_picker_open && self.right_pane == pane;
+        self.model_picker_open = false;
+        self.right_pane = if already_open { RightPane::None } else { pane };
+        if self.right_pane == RightPane::Files {
+            self.load_workspace_root();
+        }
+        cx.notify();
+    }
+
+    fn resolve(&self, id: i64, decision: Decision) {
+        if let Some(key) = self.selected.clone() {
+            self.send(Request::Resolve { id, decision }, Reply::Resolve(key));
+        }
+    }
+
+    fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_picker_open = !self.model_picker_open;
+        self.permissions_open = false;
+        if self.model_picker_open {
+            self.populate_token_limits(window, cx);
+            self.send(
+                Request::Settings {
+                    load_models: self.models.is_empty(),
+                },
+                Reply::Settings,
+            );
+        }
+        cx.notify();
+    }
+
+    fn populate_token_limits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tokens = self
+            .selected_config()
+            .map_or(&self.new_tokens, |config| &config.tokens);
+        let text = |value: Option<u64>| value.map_or_else(String::new, |n| n.to_string());
+        let output = if tokens.provider_selected_output {
+            "auto".into()
+        } else {
+            text(tokens.max_output_tokens)
+        };
+        for (field, value) in [
+            (&self.fields.context_limit, text(tokens.max_context_tokens)),
+            (&self.fields.input_limit, text(tokens.max_input_tokens)),
+            (&self.fields.output_limit, output),
+        ] {
+            field.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+    }
+
+    fn save_token_limits(&mut self, cx: &mut Context<Self>) {
+        if self.submitting || self.transcript.activity.active {
+            return;
+        }
+        let parse = |value: &str| match value.trim() {
+            "" => Ok(None),
+            value => value
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(Some)
+                .ok_or("Enter a positive token limit or leave it blank."),
+        };
+        let output = self.fields.output_limit.read(cx).value();
+        let automatic = output.trim().eq_ignore_ascii_case("auto");
+        let tokens = (|| {
+            Ok::<_, &str>(TokenLimits {
+                max_context_tokens: parse(&self.fields.context_limit.read(cx).value())?,
+                max_input_tokens: parse(&self.fields.input_limit.read(cx).value())?,
+                max_output_tokens: if automatic { None } else { parse(&output)? },
+                provider_selected_output: automatic,
+            })
+        })();
+        match tokens {
+            Ok(tokens) => {
+                if let Some(mut configuration) = self.selected_config().cloned() {
+                    configuration.tokens = tokens;
+                    self.persist_configuration(configuration);
+                } else {
+                    self.new_tokens = tokens;
+                }
+                self.notice = None;
+            }
+            Err(message) => self.notice = Some(message.into()),
+        }
+        cx.notify();
+    }
+
+    fn store_key(&mut self, cx: &mut Context<Self>) {
+        let key = zeroize::Zeroizing::new(self.fields.key.read(cx).text.clone());
+        match optimal::credentials::store_openrouter(&key) {
+            Ok(()) => {
+                self.fields
+                    .key
+                    .update(cx, |field, cx| field.set(String::new(), cx));
+                self.notice = Some("API key saved in Windows Credential Manager.".into());
+                self.send(Request::Settings { load_models: true }, Reply::Settings);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn handle(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        match update {
+            Update::Disconnected(epoch, message) if epoch == self.generation => {
+                self.transcript.disconnected();
+                self.connected = false;
+                self.service_ready = Some(false);
+                self.notice = Some(message);
+            }
+            Update::Feed(epoch, frame) if epoch == self.generation => {
+                match frame {
+                    Frame::Error { message } => {
+                        self.notice = Some(message);
+                        self.connected = false;
+                        self.feed.cancel();
+                    }
+                    frame => {
+                        let had_preview = self.transcript.preview.is_some();
+                        let pending_before = self.transcript.pending.len();
+                        let before = self.transcript.items.len();
+                        let rows_before = self.conversation_rows.len();
+                        match self.transcript.apply(frame) {
+                            Ok(()) => {
+                                self.append_conversation_rows(before);
+                                let after = self.conversation_rows.len()
+                                    + usize::from(self.transcript.preview.is_some());
+                                let previous_count = rows_before + usize::from(had_preview);
+                                let committed = before != self.transcript.items.len();
+                                if committed || had_preview || self.transcript.preview.is_some() {
+                                    // The latest activity row can grow while replaying results.
+                                    let tail = if committed {
+                                        rows_before.saturating_sub(1)
+                                    } else {
+                                        rows_before
+                                    };
+                                    self.list.splice(tail..previous_count, after - tail);
+                                    if self.follow_tail {
+                                        self.list.scroll_to(ListOffset {
+                                            item_ix: after,
+                                            offset_in_item: px(0.),
+                                        });
+                                    }
+                                }
+                                if pending_before < self.transcript.pending.len()
+                                    && self.connected
+                                    && self.right_pane == RightPane::None
+                                    && !self.model_picker_open
+                                {
+                                    self.right_pane = RightPane::Activity;
+                                }
+                                self.cursor.store(self.transcript.cursor, Ordering::Release);
+                                if !self.connected && self.transcript.synced() {
+                                    self.notice = None;
+                                    self.connected = true;
+                                    self.service_ready = Some(true);
+                                }
+                                if self.transcript.synced()
+                                    && !self.smoke_started
+                                    && let Some(smoke) = &self.smoke
+                                    && !matches!(smoke.mode, SmokeMode::Vote { .. })
+                                {
+                                    self.smoke_started = true;
+                                    if matches!(smoke.mode, SmokeMode::Conversation { long: true })
+                                    {
+                                        self.detail = self
+                                            .transcript
+                                            .items
+                                            .iter()
+                                            .rposition(|row| row.message.role == Role::Tool);
+                                        self.right_pane = RightPane::Activity;
+                                    }
+                                    let prepare = matches!(smoke.mode, SmokeMode::Prepare { .. });
+                                    let text = if prepare {
+                                        "Write the demo file"
+                                    } else {
+                                        SMOKE_PROMPT
+                                    };
+                                    self.submit_smoke_prompt(text, !prepare, window, cx);
+                                }
+                                if let Some(smoke) = &self.smoke
+                                    && let SmokeMode::Conversation { long } = smoke.mode
+                                    && self.transcript.items.iter().any(|row| {
+                                        row.message.role == Role::Assistant
+                                            && row.message.content.iter().any(|part| matches!(part, Content::Text { text } if text == ANSWER))
+                                    }) {
+                                    smoke.done.set(self.preview_renders >= 2
+                                        && self.transcript.items.len() >= if long { 2203 } else { 2 }
+                                        && (!long || self.detail.is_some())
+                                        && self.fields.prompt.read(cx).value().as_str() == SMOKE_DRAFT);
+                                    cx.quit();
+                                }
+                            }
+                            Err(error) => {
+                                self.notice = Some(error.to_string());
+                                self.feed.cancel();
+                                self.feed = CancellationToken::new();
+                                self.generation += 1;
+                                self.connected = false;
+                                self.transcript.disconnected();
+                                if let Some(key) = self.selected.clone() {
+                                    self.spawn_feed(key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Update::Reply(Reply::Workspace(pending), result) => {
+                self.files
+                    .apply(pending, result.map_err(|error| error.message));
+            }
+            Update::Reply(reply, result) => {
+                let originating = match &reply {
+                    Reply::Configuration(key, _) | Reply::Resolve(key) | Reply::Artifact(key) => {
+                        Some(key)
+                    }
+                    _ => None,
+                };
+                if originating.is_some_and(|key| self.selected.as_ref() != Some(key)) {
+                    return;
+                }
+                let sends_prompt = matches!(reply, Reply::Prompt(_) | Reply::Configure(_, _, true));
+                if matches!(
+                    reply,
+                    Reply::Prompt(_) | Reply::Configure(..) | Reply::Configuration(_, _)
+                ) {
+                    self.submitting = !sends_prompt && self.pending_prompt.is_some();
+                }
+                let frame = match result {
+                    Ok(frame) => {
+                        if self.service_ready == Some(false) {
+                            self.notice = None;
+                        }
+                        self.service_ready = Some(true);
+                        frame
+                    }
+                    Err(error) => {
+                        if error.unavailable {
+                            self.service_ready = Some(false);
+                        }
+                        if sends_prompt {
+                            self.restore_prompt(window, cx);
+                        }
+                        self.notice = Some(error.message);
+                        return;
+                    }
+                };
+                if sends_prompt && !matches!(frame, Frame::Accepted) {
+                    self.restore_prompt(window, cx);
+                    self.notice = Some("The service did not acknowledge the prompt.".into());
+                    return;
+                }
+                match (reply, frame) {
+                    (Reply::List, Frame::Sessions { entries }) => {
+                        self.sessions = entries;
+                        if self.selected.is_none()
+                            && let Some(smoke) = self.smoke.clone()
+                        {
+                            match smoke.mode {
+                                SmokeMode::Conversation { long: false } => {
+                                    self.smoke_started = true;
+                                    self.workspace.clear();
+                                    self.model = "optimal/demo".into();
+                                    self.submit_smoke_prompt(SMOKE_PROMPT, true, window, cx);
+                                }
+                                SmokeMode::Conversation { long: true } => {
+                                    self.configure_smoke("desktop-smoke", String::new())
+                                }
+                                SmokeMode::Prepare { workspace } => {
+                                    self.configure_smoke("desktop-approvals", workspace)
+                                }
+                                SmokeMode::Vote { .. } => {
+                                    self.select(
+                                        SessionKey {
+                                            session: "desktop-approvals".into(),
+                                            branch: "main".into(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        } else if self.selected.is_none() {
+                            if let Some(entry) = self.sessions.first() {
+                                self.select(entry.key.clone(), window, cx);
+                            }
+                        } else if !self.model_picker_open {
+                            self.populate();
+                        }
+                    }
+                    (Reply::Configure(key, configuration, send_draft), Frame::Accepted) => {
+                        self.model_picker_open = false;
+                        self.new_permissions = Permissions::ShellOff;
+                        self.projects.reveal(&configuration.workspace);
+                        self.sessions.retain(|entry| entry.key != key);
+                        self.sessions.insert(
+                            0,
+                            SessionEntry {
+                                key: key.clone(),
+                                config: Some(configuration),
+                                title: None,
+                            },
+                        );
+                        self.select(key.clone(), window, cx);
+                        self.send(Request::List, Reply::List);
+                        if send_draft && let Some(text) = self.pending_prompt.clone() {
+                            self.send_prompt(key, text, cx);
+                        }
+                    }
+                    (Reply::Configuration(key, configuration), Frame::Accepted) => {
+                        self.model.clone_from(&configuration.model);
+                        self.model_picker_open = false;
+                        self.permissions_open = false;
+                        for entry in &mut self.sessions {
+                            if entry.key.session == key.session {
+                                entry.config = Some(configuration.clone());
+                            }
+                        }
+                        self.populate_token_limits(window, cx);
+                    }
+                    (Reply::Prompt(key), Frame::Accepted) => {
+                        self.pending_prompt = None;
+                        if key.session.starts_with("chat-auto-") {
+                            self.send(Request::List, Reply::List);
+                        }
+                    }
+                    (Reply::Resolve(_), Frame::Decision { id, recorded }) => {
+                        self.transcript.pending.remove(&id);
+                        self.transcript.latest_decision = Some((id, recorded));
+                    }
+                    (
+                        Reply::Settings,
+                        Frame::Settings {
+                            saved_key,
+                            environment_key,
+                            models,
+                        },
+                    ) => {
+                        self.credential = if saved_key {
+                            "Windows Credential Manager"
+                        } else if environment_key {
+                            "Service environment"
+                        } else {
+                            "Add an OpenRouter key"
+                        }
+                        .into();
+                        if !models.is_empty() {
+                            self.models = models;
+                        }
+                    }
+                    (Reply::Artifact(_), Frame::Artifact { text }) => self.artifact = Some(text),
+                    _ => (),
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn append_conversation_rows(&mut self, start: usize) {
+        for (index, item) in self.transcript.items.iter().enumerate().skip(start) {
+            let content = &item.message.content;
+            let has_calls = content
+                .iter()
+                .any(|part| matches!(part, Content::ToolCall(_)));
+            let is_result = item.message.role == Role::Tool;
+            let has_visible_content = content
+                .iter()
+                .any(|part| matches!(part, Content::Text { text } | Content::Reasoning { text } if !text.trim().is_empty()));
+            if !is_result && (!has_calls || has_visible_content) {
+                self.conversation_rows.push(ConversationRow::Message(index));
+            }
+            if is_result || has_calls {
+                if let Some(ConversationRow::Activity { end, .. }) =
+                    self.conversation_rows.last_mut()
+                {
+                    *end = index + 1;
+                } else {
+                    self.conversation_rows.push(ConversationRow::Activity {
+                        first: index,
+                        end: index + 1,
+                        expanded: false,
+                    });
+                }
+            }
+        }
+    }
+
+    fn submit_smoke_prompt(
+        &mut self,
+        text: &str,
+        enter_followup: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_draft(text.into(), window, cx);
+        self.submit(window, cx);
+        if !self.fields.prompt.read(cx).value().is_empty()
+            || self.pending_prompt.as_deref() != Some(text)
+        {
+            cx.quit();
+        } else if enter_followup {
+            self.set_draft(SMOKE_DRAFT.into(), window, cx);
+        }
+    }
+
+    fn configure_smoke(&self, session: &str, workspace: String) {
+        let key = SessionKey {
+            session: session.into(),
+            branch: "main".into(),
+        };
+        let configuration = SessionConfig {
+            tokens: Default::default(),
+            allow_write: !workspace.is_empty(),
+            workspace,
+            model: "optimal/demo".into(),
+            allow_shell: false,
+            full_control: false,
+            protected: Vec::new(),
+        };
+        self.send(
+            Request::Configure {
+                session: key.session.clone(),
+                configuration: configuration.clone(),
+            },
+            Reply::Configure(key, configuration, false),
+        );
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.feed.cancel();
+    }
+}
+
+async fn listen(
+    connection: Connection,
+    key: SessionKey,
+    generation: u64,
+    channel: mpsc::Sender<Update>,
+    cursor: Arc<AtomicI64>,
+) {
+    loop {
+        let result = async {
+            let mut stream = connection.open().await?;
+            wire::write(
+                &mut stream,
+                Request::Subscribe {
+                    key: key.clone(),
+                    after: cursor.load(Ordering::Acquire),
+                },
+            )
+            .await?;
+            loop {
+                let frame = wire::version(wire::read(&mut stream).await?)?;
+                let failed = matches!(frame, Frame::Error { .. });
+                if channel.send(Update::Feed(generation, frame)).await.is_err() || failed {
+                    return Ok(());
+                }
+            }
+        }
+        .await;
+        let Err(error): Result<()> = result else {
+            return;
+        };
+        let message = format!("Reconnecting to the Optimal service · {error}");
+        if channel
+            .send(Update::Disconnected(generation, message))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        time::sleep(Duration::from_millis(350)).await;
+    }
+}
+
+fn open_window(
+    app: &mut App,
+    connection: Connection,
+    runtime: Handle,
+    smoke: Option<Smoke>,
+) -> Result<Entity<Desktop>> {
+    let mut bounds = Bounds::centered(None, size(px(1210.), px(790.)), app);
+    if smoke
+        .as_ref()
+        .is_some_and(|smoke| matches!(smoke.mode, SmokeMode::Vote { index: 1, .. }))
+    {
+        bounds.origin.x += px(84.);
+        bounds.origin.y += px(35.);
+    }
+    let (updates, mut incoming) = mpsc::channel(48);
+    let (window, entity) = gpui_kit::open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui_kit::TitlebarOptions {
+                title: Some("Optimal".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(700.), px(500.))),
+            ..Default::default()
+        },
+        app,
+        move |window, cx| {
+            let desktop =
+                cx.new(|cx| Desktop::new(connection, runtime, updates, smoke, window, cx));
+            desktop.update(cx, |desktop, cx| desktop.focus_prompt(window, cx));
+            desktop
+        },
+    )?;
+    let view = entity.downgrade();
+    app.spawn(async move |cx| {
+        while let Some(update) = incoming.recv().await {
+            let mut batch = vec![update];
+            while batch.len() < 32 {
+                match incoming.try_recv() {
+                    Ok(update) => batch.push(update),
+                    Err(_) => break,
+                }
+            }
+            let result = window.update(cx, |_, window, app| {
+                view.update(app, |this, cx| {
+                    for update in batch {
+                        this.handle(update, window, cx);
+                    }
+                    cx.notify();
+                })
+            });
+            if !matches!(result, Ok(Ok(()))) {
+                break;
+            }
+        }
+    })
+    .detach();
+    Ok(entity)
+}
+
+pub fn run() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mut smoke = None;
+    let mut instance = None;
+    let mut state = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--instance" => instance = Some(args.next().context("--instance needs a name")?),
+            "--data-dir" => {
+                state = Some(args.next().context("--data-dir needs a directory")?.into())
+            }
+            "--service-smoke" => smoke = Some(SmokeMode::Conversation { long: false }),
+            "--stress-smoke" => smoke = Some(SmokeMode::Conversation { long: true }),
+            "--prepare-approval-smoke" => {
+                smoke = Some(SmokeMode::Prepare {
+                    workspace: args
+                        .next()
+                        .context("--prepare-approval-smoke needs a scratch workspace")?,
+                })
+            }
+            "--approval-smoke" => {
+                smoke = Some(SmokeMode::Vote {
+                    index: 0,
+                    race: Rc::default(),
+                })
+            }
+            _ => bail!("unknown desktop option"),
+        }
+    }
+    let managed = state.is_some() || (instance.is_none() && smoke.is_none());
+    let connection = Connection::new(instance.unwrap_or_else(|| "default".into()), managed, state)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let handle = runtime.handle().clone();
+    let verified = Rc::new(Cell::new(false));
+    let opened = Rc::new(Cell::new(false));
+    let result = verified.clone();
+    let window_opened = opened.clone();
+    let verify = smoke.is_some();
+    let check_message = match &smoke {
+        Some(SmokeMode::Conversation { long: true }) => {
+            "GPUI replayed 2,200 historical rows and rendered the streamed answer."
+        }
+        Some(SmokeMode::Conversation { long: false }) => {
+            "GPUI rendered live previews and the committed service transcript."
+        }
+        Some(SmokeMode::Prepare { .. }) => {
+            "GPUI rendered a pending approval and closed its connection."
+        }
+        Some(SmokeMode::Vote { .. }) => {
+            "Two GPUI windows restored the approval and rendered the same recorded decision."
+        }
+        None => "",
+    };
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |app: &mut App| {
+            gpui_kit::init(app);
+            theme::init(app);
+            let launched = (|| -> Result<Vec<Entity<Desktop>>> {
+                let first = open_window(
+                    app,
+                    connection.clone(),
+                    handle.clone(),
+                    smoke.clone().map(|mode| Smoke {
+                        mode,
+                        done: result.clone(),
+                    }),
+                )?;
+                if let Some(SmokeMode::Vote { race, .. }) = &smoke {
+                    let second = open_window(
+                        app,
+                        connection,
+                        handle,
+                        Some(Smoke {
+                            mode: SmokeMode::Vote {
+                                index: 1,
+                                race: race.clone(),
+                            },
+                            done: result.clone(),
+                        }),
+                    )?;
+                    Ok(vec![first, second])
+                } else {
+                    Ok(vec![first])
+                }
+            })();
+            let windows = match launched {
+                Ok(windows) => {
+                    window_opened.set(true);
+                    windows
+                }
+                Err(error) => {
+                    eprintln!("Opening the desktop failed: {error}");
+                    app.quit();
+                    return;
+                }
+            };
+            app.on_window_closed(|app, _| {
+                if app.windows().is_empty() {
+                    app.quit();
+                }
+            })
+            .detach();
+            app.activate(true);
+            if let Some(mode) = smoke {
+                let executor = app.background_executor().clone();
+                app.spawn(async move |cx| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    while std::time::Instant::now() < deadline && !result.get() {
+                        executor.timer(Duration::from_millis(40)).await;
+                        if let SmokeMode::Vote { race, .. } = &mode {
+                            let mut race = race.borrow_mut();
+                            if let [Some(first), Some(second)] = race.pending
+                                && first == second
+                                && !race.submitted
+                            {
+                                race.submitted = true;
+                                let _ = windows[0]
+                                    .update(cx, |view, _| view.resolve(first, Decision::Allow));
+                                let _ = windows[1]
+                                    .update(cx, |view, _| view.resolve(second, Decision::Deny));
+                            }
+                            if let [Some(left), Some(right)] = race.decisions {
+                                result.set(race.submitted && left == right);
+                                break;
+                            }
+                        }
+                    }
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+        });
+    ensure!(opened.get(), "the GPUI desktop window did not open");
+    if verify {
+        ensure!(
+            verified.get(),
+            "the GPUI service smoke did not reach its expected state"
+        );
+        println!("PASS: {check_message}");
+    }
+    Ok(())
+}

@@ -1,0 +1,1025 @@
+use super::*;
+use crate::{
+    agent::{Agent, RunEvent, RunLimits, RunQueue, RunState},
+    model::{
+        FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelProvider, ModelRequest,
+        ModelSink,
+    },
+    session::{MemorySessionStore, SessionStore},
+};
+use serde_json::json;
+use std::{fs, process::Command, time::Duration};
+
+fn scratch() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
+}
+
+fn workspace(path: &Path) -> Workspace {
+    Workspace::open(
+        path,
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            full_control: false,
+            protected_paths: vec!["protected.txt".into()],
+        },
+        WorkspacePrograms::discover(),
+    )
+    .unwrap()
+}
+
+fn call(run: &WorkspaceRun, name: &str, args: Value) -> ValidatedCall {
+    let definition = run
+        .definitions()
+        .iter()
+        .find(|definition| definition.name == name)
+        .unwrap();
+    definition
+        .validate(&crate::model::ToolCall {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn full_control_skips_manual_approval_but_respects_protected_paths() {
+    let directory = scratch();
+    let normal = workspace(directory.path()).start_run();
+    let full = Workspace::open(
+        directory.path(),
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            full_control: true,
+            protected_paths: vec!["protected.txt".into()],
+        },
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
+    for (name, args) in [
+        (
+            "write_file",
+            json!({"path":"ordinary.txt", "content":"fixture"}),
+        ),
+        ("execute_command", json!({"command":"echo fixture"})),
+    ] {
+        let operation = call(&full, name, args);
+        assert!(normal.requires_approval(&operation));
+        assert!(!full.requires_approval(&operation));
+        assert_eq!(full.authorize(&operation).await, Decision::Allow);
+    }
+    let protected = call(
+        &full,
+        "write_file",
+        json!({"path":"protected.txt","content":"fixture"}),
+    );
+    assert_eq!(full.authorize(&protected).await, Decision::Deny);
+    assert_ne!(normal.approval_scope(), full.approval_scope());
+}
+
+async fn tool(run: &WorkspaceRun, name: &str, args: Value) -> ToolOutcome {
+    let call = call(run, name, args);
+    if run.authorize(&call).await == Decision::Deny {
+        return ToolOutcome::Denied;
+    }
+    run.execute(&call, &CancellationToken::new()).await
+}
+
+#[tokio::test]
+async fn creates_and_reads_an_ntfs_workspace_file() {
+    let scratch = scratch();
+    let workspace = workspace(scratch.path());
+    files::create(
+        &workspace.0.root,
+        &Relative::parse("created.txt").unwrap(),
+        "created\r\n",
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let run = workspace.start_run();
+    assert_eq!(
+        fs::read(scratch.path().join("created.txt")).unwrap(),
+        b"created\r\n"
+    );
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    assert!(
+        matches!(tool(&run, "read_file", json!({"path":"created.txt"})).await,
+            ToolOutcome::Success { result } if result["lines"][0]["text"] == "created"
+        )
+    );
+}
+
+#[cfg(feature = "persistence")]
+#[tokio::test]
+async fn workspace_excludes_its_session_database_and_sidecars() {
+    let scratch = scratch();
+    let path = scratch.path();
+    let db = crate::session::sqlite::Database::open(path.join("conversation.sqlite"))
+        .await
+        .unwrap();
+    let _store = db.attach("fixture", "main").await.unwrap();
+    let mut grant = WorkspaceGrant {
+        allow_shell: true,
+        ..Default::default()
+    };
+    grant.protect_database(path, db.path()).unwrap();
+    fs::write(path.join("ordinary.txt"), "visible fixture").unwrap();
+    let run = Workspace::open(path, grant, WorkspacePrograms::default())
+        .unwrap()
+        .start_run();
+    assert_eq!(
+        tool(&run, "read_file", json!({"path":"conversation.sqlite"})).await,
+        ToolOutcome::Denied
+    );
+    assert_eq!(
+        tool(&run, "read_file", json!({"path":"conversation.sqlite-wal"})).await,
+        ToolOutcome::Denied
+    );
+    let listing = result(tool(&run, "list_files", json!({})).await);
+    assert_eq!(
+        listing["entries"],
+        json!([{"path":"ordinary.txt","kind":"file"}])
+    );
+    let shell = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({"command":"type ordinary.txt"}),
+        )
+        .await,
+    );
+    assert_eq!(shell["exit_code"], 0, "{shell}");
+    assert_eq!(
+        shell["stdout"].as_str().unwrap().trim(),
+        "visible fixture",
+        "{shell}"
+    );
+    let protected = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({"command":"type conversation.sqlite"}),
+        )
+        .await,
+    );
+    assert_eq!(protected["stdout"], "", "{protected}");
+    assert_ne!(protected["exit_code"], 0, "{protected}");
+}
+
+fn result(outcome: ToolOutcome) -> Value {
+    match outcome {
+        ToolOutcome::Success { result } | ToolOutcome::Applied { result } => result,
+        other => panic!("expected success: {other:?}"),
+    }
+}
+
+#[test]
+fn appcontainer_can_run_cmd_and_capture_output() {
+    let cancel = CancellationToken::new();
+    let sandbox = runner::Sandbox::new(true).unwrap();
+    let output = sandbox
+        .run(
+            &runner::system32().unwrap().join("cmd.exe"),
+            runner::Arguments::Cmd("echo restricted & echo diagnostic 1>&2 & echo test>out.txt"),
+            &[],
+            &cancel,
+            std::time::Duration::from_secs(5),
+            runner::OUTPUT_LIMIT,
+        )
+        .unwrap();
+    assert_eq!(output.code, Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "restricted");
+    assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "diagnostic");
+    assert_eq!(fs::read(sandbox.work.join("out.txt")).unwrap(), b"test\r\n");
+    fs::write(
+        sandbox.work.join("script.cmd"),
+        "@echo off\r\necho batch worked\r\nexit /b 17\r\n",
+    )
+    .unwrap();
+    let output = sandbox
+        .run(
+            &runner::system32().unwrap().join("cmd.exe"),
+            runner::Arguments::Cmd("script.cmd"),
+            &[],
+            &cancel,
+            Duration::from_secs(5),
+            runner::OUTPUT_LIMIT,
+        )
+        .unwrap();
+    assert_eq!(output.code, Some(17));
+    assert_eq!(output.stdout, b"batch worked\r\n");
+}
+
+fn git(path: &Path, args: &[&str]) -> String {
+    let executable = WorkspacePrograms::discover()
+        .git
+        .expect("Git for Windows is required");
+    let out = Command::new(executable)
+        .current_dir(path)
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Phase 2 fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+struct Script {
+    calls: Vec<(&'static str, Value)>,
+    model: ModelCapabilities,
+    contexts: Mutex<Vec<String>>,
+}
+
+impl Script {
+    fn new(calls: Vec<(&'static str, Value)>) -> Self {
+        Self {
+            calls,
+            model: ModelCapabilities {
+                id: "phase2-fixture".into(),
+                supports_tools: true,
+                supports_reasoning: false,
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                context_tokens: None,
+                max_input_tokens: None,
+                max_output_tokens: None,
+            },
+            contexts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn agent<'a>(&'a self, run: &'a WorkspaceRun) -> Agent<'a> {
+        Agent {
+            provider: self,
+            model: &self.model.id,
+            tools: run,
+            policy: run,
+            instructions: &[],
+            limits: RunLimits::default(),
+        }
+    }
+}
+
+impl ModelProvider for Script {
+    fn name(&self) -> &str {
+        "phase2-fixture"
+    }
+
+    fn capabilities(&self, _: &str) -> Option<&ModelCapabilities> {
+        Some(&self.model)
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        emit: &'a mut ModelSink<'_>,
+    ) -> BoxFuture<'a, std::result::Result<FinishReason, ModelError>> {
+        Box::pin(async move {
+            let mut contexts = self.contexts.lock().unwrap();
+            contexts.push(serde_json::to_string(request.messages).unwrap());
+            emit(ModelEvent::Started { request_id: None })?;
+            if contexts.len() > 1 {
+                emit(ModelEvent::TextDelta("Workspace checked.".into()))?;
+                return Ok(FinishReason::Stop);
+            }
+            for (index, (name, arguments)) in self.calls.iter().enumerate() {
+                let index = u32::try_from(index).unwrap();
+                emit(ModelEvent::ToolCallStarted {
+                    index,
+                    id: format!("fixture-{index}"),
+                    name: (*name).into(),
+                })?;
+                emit(ModelEvent::ToolArgumentsDelta {
+                    index,
+                    delta: arguments.to_string(),
+                })?;
+            }
+            Ok(FinishReason::ToolCalls)
+        })
+    }
+}
+
+#[tokio::test]
+async fn protected_file_and_git_history_never_reach_client_store_or_model() {
+    let scratch = scratch();
+    let path = scratch.path();
+    const MARKER: &str = "PHASE2_SECRET_79867cbc4555";
+    git(path, &["init", "-q"]);
+    fs::write(path.join("protected.txt"), format!("{MARKER}\n")).unwrap();
+    fs::write(path.join("ordinary.txt"), "baseline\n").unwrap();
+    git(path, &["add", "."]);
+    git(path, &["commit", "-qm", "fixture baseline"]);
+    fs::write(path.join("protected.txt"), format!("modified {MARKER}\n")).unwrap();
+    fs::write(path.join("ordinary.txt"), "PHASE2_VISIBLE\n").unwrap();
+    git(path, &["add", "protected.txt", "ordinary.txt"]);
+    git(path, &["gc", "--quiet"]);
+    let pack = fs::read_dir(path.join(".git/objects/pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+        .unwrap();
+    let run = workspace(path).start_run();
+    let script = Script::new(vec![
+        ("read_file", json!({"path":"PROTECTED.txt"})),
+        ("read_file", json!({"path":"ordinary.txt"})),
+        ("search", json!({"pattern":"PHASE2_"})),
+        (
+            "search",
+            json!({"pattern":"protected|ordinary","mode":"filename"}),
+        ),
+        ("git_diff", json!({})),
+        (
+            "execute_command",
+            json!({"command": format!(
+            "type \"{}\" & type \"{}\" & type .git\\HEAD & type ordinary.txt",
+            path.join("protected.txt").display(), pack.display())}),
+        ),
+    ]);
+    let mut client = Vec::new();
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = script
+        .agent(&run)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Inspect this workspace.".into()),
+            &CancellationToken::new(),
+            |event| {
+                if let RunEvent::ToolResult { result, .. } = event {
+                    client.push(result.clone())
+                }
+            },
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed, "{report:?}");
+    assert_eq!(client[0]["status"], "denied");
+    for value in &client[1..] {
+        assert_eq!(value["status"], "success", "{value}");
+        assert!(
+            value.to_string().contains(if value == &client[3] {
+                "ordinary.txt"
+            } else {
+                "PHASE2_VISIBLE"
+            }),
+            "{value}"
+        );
+    }
+    assert!(!client[3].to_string().contains("protected.txt"));
+    assert!(!client[4].to_string().contains("protected.txt"));
+    assert_eq!(
+        client[5]["result"]["stderr"]
+            .as_str()
+            .unwrap()
+            .matches("denied")
+            .count(),
+        2
+    );
+    for channel in [
+        serde_json::to_string(&client).unwrap(),
+        serde_json::to_string(store.history()).unwrap(),
+        script.contexts.lock().unwrap().join("\n"),
+    ] {
+        assert!(!channel.contains(MARKER));
+        assert!(channel.contains("PHASE2_VISIBLE"));
+    }
+
+    // The same grant must fail closed when the host source has a package ACL.
+    let status = Command::new(runner::system32().unwrap().join("icacls.exe"))
+        .arg(path.join("protected.txt"))
+        .args(["/grant", "*S-1-15-2-2:(R)"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let denied = workspace(path).start_run();
+    for (name, args) in [
+        ("search", json!({"pattern":"PHASE2_"})),
+        ("git_diff", json!({})),
+        ("execute_command", json!({"command":"type ordinary.txt"})),
+    ] {
+        assert_eq!(tool(&denied, name, args).await, ToolOutcome::Denied);
+    }
+    assert_eq!(
+        result(tool(&denied, "read_file", json!({"path":"ordinary.txt"})).await)["lines"][0]["text"],
+        "PHASE2_VISIBLE"
+    );
+}
+
+#[tokio::test]
+async fn an_unapplied_edit_can_fix_a_test_in_isolation_and_preserve_user_changes() {
+    let scratch = scratch();
+    let path = scratch.path();
+    git(path, &["init", "-q"]);
+    fs::write(path.join("code.txt"), "incorrect\r\nexisting\r\n").unwrap();
+    fs::write(path.join("staged.txt"), "baseline\n").unwrap();
+    fs::write(path.join("check.cmd"),
+        "@echo off\r\nset /p value=<code.txt\r\nif \"%value%\"==\"correct\" exit /b 0\r\nexit /b 3\r\n").unwrap();
+    git(path, &["add", "."]);
+    git(path, &["commit", "-qm", "fixture baseline"]);
+    fs::write(
+        path.join("code.txt"),
+        "incorrect\r\nuser unrelated change\r\n",
+    )
+    .unwrap();
+    fs::write(path.join("staged.txt"), "user staged change\n").unwrap();
+    git(path, &["add", "staged.txt"]);
+    fs::write(path.join("untracked.txt"), "user untracked change\n").unwrap();
+    let index = fs::read(path.join(".git/index")).unwrap();
+    let run = workspace(path).start_run();
+
+    let before = result(tool(&run, "execute_command", json!({"command":"check.cmd"})).await);
+    assert_eq!(before["exit_code"], 3, "{before}");
+    let base = result(tool(&run, "read_file", json!({"path":"code.txt"})).await);
+    let edit = result(tool(&run, "edit_file", json!({
+        "path":"code.txt","revision":base["revision"],"old_text":"incorrect","new_text":"correct"
+    })).await);
+    assert_eq!(edit["edit"], "unapplied");
+    let patch = edit["diff"].as_str().unwrap();
+    assert!(patch.contains("\n-incorrect\r\n+correct\r\n"));
+    assert!(patch.contains("\n user unrelated change\r\n"));
+    assert!(!patch.contains("\n+user") && !patch.contains("\n-user"));
+
+    let test = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({"command":"check.cmd","use_preview":true}),
+        )
+        .await,
+    );
+    assert_eq!(test["exit_code"], 0, "{test}");
+    assert_eq!(test["preview"], "code.txt");
+    let created = result(
+        tool(
+            &run,
+            "write_file",
+            json!({"path":"agent.txt","content":"agent created\n"}),
+        )
+        .await,
+    );
+    assert_eq!(created["edit"], "applied");
+    assert!(
+        created["diff"]
+            .as_str()
+            .unwrap()
+            .contains("\n+agent created\n")
+    );
+    let diff = result(tool(&run, "git_diff", json!({})).await);
+    let status = diff["porcelain"].as_str().unwrap();
+    for expected in [
+        " M code.txt",
+        "M  staged.txt",
+        "?? agent.txt",
+        "?? untracked.txt",
+    ] {
+        assert!(status.contains(expected), "{diff}");
+    }
+    assert!(
+        diff["staged"]
+            .as_str()
+            .unwrap()
+            .contains("+user staged change")
+    );
+    assert!(
+        diff["unstaged"]
+            .as_str()
+            .unwrap()
+            .contains("+user unrelated change")
+    );
+    assert!(!diff["unstaged"].as_str().unwrap().contains("+correct"));
+    assert_eq!(
+        fs::read(path.join("code.txt")).unwrap(),
+        b"incorrect\r\nuser unrelated change\r\n"
+    );
+    assert_eq!(
+        fs::read(path.join("untracked.txt")).unwrap(),
+        b"user untracked change\n"
+    );
+    assert_eq!(fs::read(path.join(".git/index")).unwrap(), index);
+}
+
+#[tokio::test]
+async fn git_view_honors_local_line_endings_and_ignore_rules() {
+    let scratch = scratch();
+    let path = scratch.path();
+    git(path, &["init", "-q"]);
+    fs::write(path.join("normalized.txt"), "one\ntwo\n").unwrap();
+    git(path, &["add", "normalized.txt"]);
+    git(path, &["commit", "-qm", "fixture baseline"]);
+    git(path, &["config", "core.autocrlf", "true"]);
+    fs::write(path.join("normalized.txt"), "one\r\ntwo\r\n").unwrap();
+    fs::write(path.join(".git/info/exclude"), "local-only.txt\n").unwrap();
+    fs::write(path.join("local-only.txt"), "ignored by this repository\n").unwrap();
+    let run = workspace(path).start_run();
+    let view = result(tool(&run, "git_diff", json!({})).await);
+    let status = Command::new(WorkspacePrograms::discover().git.unwrap())
+        .current_dir(path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(view["porcelain"], String::from_utf8(status.stdout).unwrap());
+    assert!(
+        !view["porcelain"]
+            .as_str()
+            .unwrap()
+            .contains("local-only.txt")
+    );
+    assert_eq!(view["unstaged"], "", "{view}");
+}
+
+#[tokio::test]
+async fn competing_in_place_and_rename_saves_win_and_preview_preserves_bom_and_crlf() {
+    let scratch = scratch();
+    let workspace = workspace(scratch.path());
+    let path = Relative::parse("document.txt").unwrap();
+    let target = scratch.path().join(path.text());
+    fs::write(&target, b"\xef\xbb\xbffirst\r\nsecond\r\n").unwrap();
+    let run = workspace.start_run();
+    let read = result(tool(&run, "read_file", json!({"path":path.text()})).await);
+    assert_eq!(read["bom"], true);
+    assert_eq!(read["lines"][0]["text"], "first");
+    let revision = read["revision"].as_str().unwrap();
+    let change = || files::Change::Edit {
+        old: "first\nsecond",
+        new: "changed\nsecond",
+    };
+    let cancel = CancellationToken::new();
+    let preview = files::prepare_preview(&workspace.0.root, &path, revision, change()).unwrap();
+    let (unapplied, _) = preview.confirm(&workspace.0.root, &cancel).unwrap();
+    assert_eq!(unapplied["edit"], "unapplied");
+    assert!(
+        unapplied["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-\u{feff}first\r\n+\u{feff}changed\r\n")
+    );
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"\xef\xbb\xbffirst\r\nsecond\r\n"
+    );
+
+    let preview = files::prepare_preview(&workspace.0.root, &path, revision, change()).unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| fs::write(&target, b"user saved in place\n").unwrap())
+            .join()
+            .unwrap();
+    });
+    assert!(matches!(
+        preview.confirm(&workspace.0.root, &cancel),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"user saved in place\n");
+
+    let read = result(tool(&run, "read_file", json!({"path":path.text()})).await);
+    let revised = read["revision"].as_str().unwrap();
+    let preview = files::prepare_preview(
+        &workspace.0.root,
+        &path,
+        revised,
+        files::Change::Edit {
+            old: "user saved in place",
+            new: "proposed",
+        },
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let editor = scratch.path().join("editor.tmp");
+                fs::write(&editor, b"user saved in place\n").unwrap();
+                fs::rename(editor, &target).unwrap();
+            })
+            .join()
+            .unwrap();
+    });
+    assert!(matches!(
+        preview.confirm(&workspace.0.root, &cancel),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"user saved in place\n");
+}
+
+#[test]
+fn competing_creators_publish_exactly_one_complete_version() {
+    let scratch = scratch();
+    let target = scratch.path().join("race.txt");
+    let first = files::StagedFile::new(scratch.path(), "one\r\n").unwrap();
+    let second = files::StagedFile::new(scratch.path(), "two\r\n").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let (left, right) = std::thread::scope(|scope| {
+        let target = &target;
+        let barrier = &barrier;
+        let other = scope.spawn(move || {
+            barrier.wait();
+            first.publish(target)
+        });
+        barrier.wait();
+        let right = second.publish(target);
+        (other.join().unwrap(), right)
+    });
+    let winner = match (left, right) {
+        (Ok(()), Err(Error::Conflict)) => b"one\r\n",
+        (Err(Error::Conflict), Ok(())) => b"two\r\n",
+        result => panic!("unexpected race result: {result:?}"),
+    };
+    assert_eq!(fs::read(target).unwrap(), winner);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+}
+
+fn junction(alias: &Path, target: &Path) {
+    let status = Command::new(runner::system32().unwrap().join("cmd.exe"))
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(alias)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "mklink failed: {:?}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[tokio::test]
+async fn workspace_paths_reject_links_junctions_traversal_and_streams() {
+    let scratch = scratch();
+    let path = scratch.path().join("repo");
+    let outside = scratch.path().join("outside");
+    fs::create_dir(&path).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "outside bytes").unwrap();
+    fs::hard_link(outside.join("secret.txt"), path.join("hard.txt")).unwrap();
+    junction(&path.join("junction"), &outside);
+    let run = workspace(&path).start_run();
+    for path in [
+        "../outside/secret.txt",
+        "hard.txt",
+        "junction/secret.txt",
+        "ordinary.txt:stream",
+    ] {
+        assert_eq!(
+            tool(&run, "read_file", json!({"path":path})).await,
+            ToolOutcome::Denied,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        tool(
+            &run,
+            "write_file",
+            json!({"path":"junction/new.txt", "content":"blocked"})
+        )
+        .await,
+        ToolOutcome::Denied
+    );
+    assert_eq!(
+        tool(&run, "execute_command", json!({"command":"dir /a"})).await,
+        ToolOutcome::Denied
+    );
+    assert!(!outside.join("new.txt").exists());
+}
+
+#[tokio::test]
+async fn aliases_share_the_mutation_lock_through_cancelled_runner_cleanup() {
+    let scratch = scratch();
+    let path = scratch.path().join("repo");
+    let alias = scratch.path().join("alias");
+    fs::create_dir(&path).unwrap();
+    junction(&alias, &path);
+    fs::write(path.join("ordinary.txt"), "read while busy\n").unwrap();
+    fs::write(path.join("hold.cmd"), "@echo off\r\n:hold\r\ngoto hold\r\n").unwrap();
+    let first = workspace(&path).start_run();
+    let second_workspace = workspace(&alias);
+    let second = second_workspace.start_run();
+    let mutation = first.mutation.clone();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        let script = Script::new(vec![("execute_command", json!({"command":"hold.cmd"}))]);
+        let (_, mut queue) = RunQueue::new();
+        script
+            .agent(&first)
+            .run(
+                &mut MemorySessionStore::default(),
+                &mut queue,
+                Some("Hold this test open.".into()),
+                &task_cancel,
+                |event| {
+                    if matches!(event, RunEvent::State(RunState::Cancelled)) {
+                        assert!(matches!(
+                            Mutation::default().acquire(&second_workspace.0.root),
+                            Err(Error::Busy)
+                        ));
+                    }
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mutation.lock().unwrap().lease.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let read = result(tool(&second, "read_file", json!({"path":"ordinary.txt"})).await);
+    assert_eq!(read["lines"][0]["text"], "read while busy");
+    let create = json!({"path":"second.txt", "content":"after cleanup"});
+    assert_eq!(
+        tool(&second, "write_file", create.clone()).await,
+        ToolOutcome::Failed {
+            message: Error::Busy.to_string()
+        }
+    );
+    assert!(!task.is_finished());
+    cancel.cancel();
+    let report = tokio::time::timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.state, RunState::Cancelled);
+    assert_eq!(
+        result(tool(&second, "write_file", create).await)["edit"],
+        "applied"
+    );
+    assert_eq!(fs::read(path.join("second.txt")).unwrap(), b"after cleanup");
+}
+
+#[test]
+fn runner_cancels_a_live_descendant_and_bounds_command_output() {
+    let sandbox = runner::Sandbox::new(true).unwrap();
+    let cmd = runner::system32().unwrap().join("cmd.exe");
+    let cancel = CancellationToken::new();
+    fs::write(
+        sandbox.work.join("hold.cmd"),
+        "@echo off\r\nstart \"\" /b cmd.exe /d /c child.cmd\r\n:hold\r\ngoto hold\r\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.work.join("child.cmd"),
+        "@echo off\r\necho child>child.ready\r\n:hold\r\ngoto hold\r\n",
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let limit = std::time::Instant::now() + Duration::from_secs(5);
+            while !sandbox.work.join("child.ready").is_file() && std::time::Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.cancel();
+        });
+        assert!(matches!(
+            sandbox.run(
+                &cmd,
+                runner::Arguments::Cmd("hold.cmd"),
+                &[],
+                &cancel,
+                Duration::from_secs(8),
+                runner::OUTPUT_LIMIT
+            ),
+            Err(Error::Cancelled)
+        ));
+        waiter.join().unwrap();
+    });
+    assert!(sandbox.work.join("child.ready").is_file());
+    let output = sandbox
+        .run(
+            &cmd,
+            runner::Arguments::Cmd("for /l %i in (0,1,9999) do @echo xxxxxxxxxxxxxxxxxxxxx"),
+            &[],
+            &CancellationToken::new(),
+            Duration::from_secs(5),
+            1024,
+        )
+        .unwrap();
+    assert!(output.truncated);
+    assert_eq!(output.stdout.len() + output.stderr.len(), 1024);
+}
+
+#[test]
+fn appcontainer_loopback_fixture() {
+    use std::{
+        env,
+        io::ErrorKind,
+        net::{SocketAddr, TcpStream},
+    };
+    let Ok(address) = env::var("OPTIMAL_PHASE2_TEST_LOOPBACK") else {
+        return;
+    };
+    assert!(env::var_os("OPENROUTER_API_KEY").is_none());
+    let address: SocketAddr = address.parse().unwrap();
+    let attempt = TcpStream::connect_timeout(&address, Duration::from_millis(750));
+    assert!(matches!(attempt, Err(error)
+        if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::TimedOut)));
+}
+
+#[test]
+fn appcontainer_cannot_reach_the_hosts_loopback_listener() {
+    use std::{
+        env,
+        io::ErrorKind,
+        net::{TcpListener, TcpStream},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let control = TcpStream::connect(address).unwrap();
+    assert_eq!(listener.accept().unwrap().1, control.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let sandbox = runner::Sandbox::new(false).unwrap();
+    let executable = sandbox.bin.join("loopback.exe");
+    fs::copy(env::current_exe().unwrap(), &executable).unwrap();
+    let response = sandbox
+        .run(
+            &executable,
+            runner::Arguments::Argv(&[
+                "--exact".into(),
+                "workspace::tests::appcontainer_loopback_fixture".into(),
+            ]),
+            &[("OPTIMAL_PHASE2_TEST_LOOPBACK", &address.to_string())],
+            &CancellationToken::new(),
+            Duration::from_secs(5),
+            runner::OUTPUT_LIMIT,
+        )
+        .unwrap();
+    assert_eq!(
+        response.code,
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&response.stdout)
+    );
+    assert!(String::from_utf8_lossy(&response.stdout).contains("1 passed"));
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
+}
+
+#[tokio::test]
+async fn oversized_utf8_line_has_a_forward_continuation() {
+    let scratch = scratch();
+    let line = "界\\".repeat(6_000);
+    fs::write(
+        scratch.path().join("long.txt"),
+        format!("{line}\r\nafter\r\n"),
+    )
+    .unwrap();
+    let workspace = workspace(scratch.path());
+    let run = workspace.start_run();
+    let mut offset = 0;
+    let mut collected = String::new();
+    loop {
+        let page = result(
+            tool(
+                &run,
+                "read_file",
+                json!({
+                    "path": "long.txt", "start_line": 1, "max_lines": 1, "byte_offset": offset,
+                }),
+            )
+            .await,
+        );
+        collected.push_str(page["lines"][0]["text"].as_str().unwrap());
+        assert_eq!(
+            page["next_line"],
+            if page["next_byte_offset"].is_null() {
+                2
+            } else {
+                1
+            }
+        );
+        let Some(next) = page["next_byte_offset"].as_u64() else {
+            break;
+        };
+        assert!(next > offset);
+        offset = next;
+    }
+    assert_eq!(collected, line);
+}
+
+#[tokio::test]
+async fn large_generated_tree_does_not_block_scoped_search_shell_or_git() {
+    let scratch = scratch();
+    let path = scratch.path();
+    fs::create_dir(path.join("src")).unwrap();
+    fs::create_dir(path.join("target")).unwrap();
+    fs::create_dir(path.join("references")).unwrap();
+    fs::create_dir(path.join("references/nested")).unwrap();
+    git(&path.join("references/nested"), &["init", "-q"]);
+    fs::write(path.join("src/main.rs"), "visible_marker\n").unwrap();
+    fs::write(path.join("target/tracked.txt"), "fixture\n").unwrap();
+    fs::write(path.join(".gitignore"), "/target/\n").unwrap();
+    git(path, &["init", "-q"]);
+    git(path, &["add", ".gitignore", "src"]);
+    git(path, &["add", "-f", "target/tracked.txt"]);
+    git(path, &["commit", "-qm", "fixture"]);
+    for index in 0..=8192 {
+        fs::File::create(path.join(format!("target/{index:05}.bin"))).unwrap();
+    }
+    fs::write(path.join("src/main.rs"), "visible_marker\nchanged\n").unwrap();
+    let workspace = workspace(path);
+    let run = workspace.start_run();
+    let listing = result(tool(&run, "list_files", json!({})).await);
+    assert!(
+        listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "target" && entry["copy_status"] == "excluded")
+    );
+    let search = result(
+        tool(
+            &run,
+            "search",
+            json!({"path":"src","pattern":"visible_marker"}),
+        )
+        .await,
+    );
+    assert_eq!(search["matches"], json!(["src/main.rs:1:visible_marker"]));
+    let output = result(tool(&run, "execute_command", json!({"command":"echo hi"})).await);
+    assert_eq!(output["exit_code"], 0);
+    assert_eq!(output["stdout"].as_str().unwrap().trim(), "hi");
+    let status = result(tool(&run, "git_status", json!({})).await);
+    assert_eq!(
+        status["porcelain"].as_str().unwrap().trim(),
+        "M src/main.rs"
+    );
+    assert_eq!(
+        status["excluded_directories"],
+        json!(["references/nested", "target"])
+    );
+}
+
+#[tokio::test]
+async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
+    let scratch = scratch();
+    let path = scratch.path();
+    fs::create_dir(path.join("src")).unwrap();
+    fs::create_dir(path.join("large")).unwrap();
+    fs::File::create(path.join("large/data.bin"))
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    fs::write(path.join(".gitignore"), "*.tmp\n!keep.tmp\n").unwrap();
+    fs::write(path.join("src/skip.tmp"), "fixture_match\n").unwrap();
+    fs::write(path.join("src/keep.tmp"), "fixture_match\n").unwrap();
+    let workspace = Workspace::open(
+        path,
+        WorkspaceGrant {
+            allow_shell: true,
+            ..WorkspaceGrant::default()
+        },
+        WorkspacePrograms::default(),
+    )
+    .unwrap();
+    let run = workspace.start_run();
+    let listing = result(tool(&run, "list_files", json!({})).await);
+    assert!(
+        listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "large" && entry["copy_status"] == "over_limit")
+    );
+    let names = result(
+        tool(
+            &run,
+            "search",
+            json!({"path":"src","mode":"filename","pattern":r"\.tmp$"}),
+        )
+        .await,
+    );
+    assert_eq!(names["matches"], json!(["src/keep.tmp"]));
+    let content = result(tool(&run, "search", json!({"pattern":"fixture_match"})).await);
+    assert_eq!(content["matches"], json!(["src/keep.tmp:1:fixture_match"]));
+    let output = tool(&run, "execute_command", json!({"command":"echo hi"})).await;
+    assert!(matches!(output, ToolOutcome::Failed { message }
+        if message.contains("large/data.bin") && message.contains("per-file copy limit")));
+    let output = tool(&run, "execute_command", json!({"command":"x".repeat(4097)})).await;
+    assert!(matches!(output, ToolOutcome::Failed { message }
+        if message.contains("4096-byte input limit")));
+    let read = tool(
+        &run,
+        "read_file",
+        json!({"path":"src/keep.tmp","max_lines":450}),
+    )
+    .await;
+    assert!(
+        matches!(read, ToolOutcome::Failed { message } if message.contains("400-line page limit"))
+    );
+}

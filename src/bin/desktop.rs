@@ -1,9 +1,13 @@
 #[cfg(windows)]
+#[path = "desktop_ui/mod.rs"]
+mod desktop_ui;
+
+#[cfg(windows)]
 mod windows {
     use anyhow::{Result, ensure};
-    use gpui::{
-        App, Application, Bounds, Context, IntoElement, Window, WindowBounds, WindowOptions, div,
-        prelude::*, px, rgb, size,
+    use gpui_kit::{
+        App, Bounds, Context, IntoElement, Window, WindowBounds, WindowOptions, div, prelude::*,
+        px, rgb, size,
     };
     use optimal::protocol::{Command, DEMO_STEPS, EventKind, VERSION, connect};
     use std::{cell::Cell, rc::Rc, time::Duration};
@@ -61,7 +65,7 @@ mod windows {
         let window_opened = Rc::new(Cell::new(false));
         let result = verified.clone();
         let opened = window_opened.clone();
-        Application::new().run(move |cx: &mut App| {
+        gpui_kit::application().run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(500.), px(280.)), cx);
             let window = cx.open_window(
                 WindowOptions {
@@ -84,12 +88,12 @@ mod windows {
                 }
             };
             opened.set(true);
-            cx.on_window_closed(|cx| cx.quit()).detach();
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
             cx.activate(true);
             cx.spawn(async move |cx| {
                 if commands.send(Command::start_demo(1)).is_err() {
                     eprintln!("The Tokio command receiver closed.");
-                    cx.update(|cx| cx.quit()).ok();
+                    cx.update(|cx| cx.quit());
                     return;
                 }
                 while let Some(event) = events.recv().await {
@@ -119,12 +123,12 @@ mod windows {
                         cx.notify();
                         true
                     });
-                    if !matches!(update, Ok(true)) {
+                    if !update {
                         break;
                     }
                 }
                 if smoke {
-                    cx.update(|cx| cx.quit()).ok();
+                    cx.update(|cx| cx.quit());
                 }
             })
             .detach();
@@ -133,7 +137,7 @@ mod windows {
                 let timer = cx.background_executor().timer(Duration::from_secs(8));
                 cx.spawn(async move |cx| {
                     timer.await;
-                    cx.update(|cx| cx.quit()).ok();
+                    cx.update(|cx| cx.quit());
                 })
                 .detach();
             }
@@ -152,10 +156,14 @@ mod windows {
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    windows::run()
+    if std::env::args().any(|arg| arg == "--smoke") {
+        windows::run()
+    } else {
+        desktop_ui::run()
+    }
 }
 
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("The Phase 0 desktop probe requires Windows.")
+    anyhow::bail!("This GPUI desktop build targets Windows.")
 }

@@ -1,0 +1,740 @@
+use super::*;
+use crate::{
+    agent::{Agent, RunEvent, RunLimits, RunQueue, RunState},
+    model::{
+        Content, FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelProvider,
+        ModelRequest, ModelSink, TokenUsage, ToolCall,
+    },
+    tools::{Field, FieldType, ToolDefinition, ToolPolicy, ToolRegistry},
+};
+use std::{
+    env, fs,
+    path::Path,
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tokio_util::sync::CancellationToken;
+
+const SESSION: &str = "fixture";
+const ANSWER: &str = "One durable answer.";
+const RESULT: &str = "fixture diff";
+
+fn spec() -> RunSpec {
+    RunSpec {
+        provider: "fixture".into(),
+        model: "local".into(),
+        scope: json!({"workspace":1}),
+    }
+}
+
+fn definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "mutate".into(),
+        description: "Report one fixture mutation.".into(),
+        fields: [(
+            "path".into(),
+            Field {
+                kind: FieldType::String,
+                required: true,
+            },
+        )]
+        .into(),
+    }
+}
+
+fn tool(path: &str) -> ToolCall {
+    ToolCall {
+        id: "fixture-call".into(),
+        name: "mutate".into(),
+        arguments: json!({ "path": path }).to_string(),
+    }
+}
+
+fn bound(path: &str) -> BoundCall {
+    BoundCall {
+        call: definition().validate(&tool(path)).unwrap(),
+        manual: true,
+    }
+}
+
+fn assistant_call() -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![Content::ToolCall(tool("exact.txt"))],
+        metadata: Default::default(),
+    }
+}
+
+fn outcome() -> ToolOutcome {
+    ToolOutcome::Applied {
+        result: json!({ "path": "exact.txt", "diff": RESULT }),
+    }
+}
+
+fn answer() -> Message {
+    let mut answer = Message::text(Role::Assistant, ANSWER);
+    answer.metadata.usage = Some(TokenUsage {
+        prompt_tokens: 17,
+        completion_tokens: 3,
+        total_tokens: 20,
+        cost: Some(serde_json::Number::from_f64(0.00025).unwrap()),
+    });
+    answer
+}
+
+async fn setup(path: &Path) -> (Database, SqliteSessionStore) {
+    let db = Database::open(path).await.unwrap();
+    let store = db.attach(SESSION, "main").await.unwrap();
+    (db, store)
+}
+
+#[tokio::test]
+async fn forced_exit_fixture() {
+    let (Some(path), Ok(stage)) = (
+        env::var_os("OPTIMAL_PHASE3_CRASH_DB"),
+        env::var("OPTIMAL_PHASE3_CRASH_STAGE"),
+    ) else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    let (db, mut store) = setup(&path).await;
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "Complete the fixture.")])
+        .await
+        .unwrap();
+
+    if stage == "before_final_commit" {
+        let id = store.run().unwrap();
+        let _: () = db
+            .work(move |db| {
+                let tx = immediate(db)?;
+                let run = active(&tx, id)?;
+                end(&tx, run, RunStatus::Completed, Some(answer()))?;
+                std::process::exit(86);
+            })
+            .await
+            .unwrap();
+    }
+    if stage == "after_final_commit" {
+        store
+            .finish(RunStatus::Completed, Some(answer()))
+            .await
+            .unwrap();
+        std::process::exit(86);
+    }
+
+    let batch = store
+        .propose(assistant_call(), vec![bound("exact.txt")])
+        .await
+        .unwrap();
+    let id = batch.calls[0].approval_id.unwrap();
+    if stage == "pending" {
+        std::process::exit(86);
+    }
+    db.resolve(id, Decision::Allow).await.unwrap();
+    if stage == "approved" {
+        std::process::exit(86);
+    }
+    store
+        .call(id, bound("exact.txt"), CallUpdate::Claim)
+        .await
+        .unwrap();
+    if stage == "claimed" {
+        std::process::exit(86);
+    }
+    store
+        .call(id, bound("exact.txt"), CallUpdate::Start)
+        .await
+        .unwrap();
+    fs::write(path.with_extension("effect"), b"one effect").unwrap();
+    if stage == "executed" {
+        std::process::exit(86);
+    }
+    store
+        .call(
+            id,
+            bound("exact.txt"),
+            CallUpdate::Record {
+                outcome: outcome(),
+                context_omitted: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stage, "recorded");
+    std::process::exit(86);
+}
+
+#[tokio::test]
+async fn crash_recovery_distinguishes_transactions_and_never_runs_a_claim_again() {
+    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let test = env::current_exe().unwrap();
+    for stage in [
+        "before_final_commit",
+        "after_final_commit",
+        "pending",
+        "approved",
+        "claimed",
+        "executed",
+        "recorded",
+    ] {
+        let path = scratch.path().join(format!("{stage}.sqlite"));
+        let child = Command::new(&test)
+            .arg("--exact")
+            .arg("session::sqlite::journal::tests::forced_exit_fixture")
+            .env("OPTIMAL_PHASE3_CRASH_DB", &path)
+            .env("OPTIMAL_PHASE3_CRASH_STAGE", stage)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(86),
+            "{stage}: {}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        let db = Database::open(&path).await.unwrap();
+        db.recover().await.unwrap();
+        let events = db.replay(SESSION, 0).await.unwrap();
+        let last = events.last().unwrap().sequence;
+        assert!(
+            events
+                .iter()
+                .enumerate()
+                .all(|(index, event)| event.sequence == index as i64 + 1)
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "message"
+                    && event.payload["content"][0]["text"] == ANSWER)
+                .count(),
+            usize::from(stage == "after_final_commit")
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "run_finished" && event.payload == "completed")
+                .count(),
+            usize::from(stage == "after_final_commit")
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "dispatch_claimed")
+                .count(),
+            usize::from(matches!(stage, "claimed" | "executed" | "recorded"))
+        );
+
+        if matches!(stage, "pending" | "approved") {
+            let pending = db.pending().await.unwrap();
+            assert_eq!(pending.len(), usize::from(stage == "pending"));
+            let approval = events
+                .iter()
+                .find(|event| event.kind == "approval_pending")
+                .unwrap()
+                .payload["id"]
+                .as_i64()
+                .unwrap();
+            if let Some(request) = pending.first() {
+                assert_eq!(request.id, approval);
+                assert_eq!(request.call.arguments()["path"], "exact.txt");
+                assert_eq!(
+                    db.resolve(approval, Decision::Allow).await.unwrap(),
+                    Decision::Allow
+                );
+            }
+            let mut store = db.attach(SESSION, "main").await.unwrap();
+            let fixture = Fixture::new(true);
+            let report = fixture
+                .agent()
+                .run(
+                    &mut store,
+                    &mut RunQueue::new().1,
+                    None,
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .await;
+            assert_eq!(report.state, RunState::Completed, "{report:?}");
+            assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                db.resolve(approval, Decision::Deny).await.unwrap(),
+                Decision::Allow
+            );
+            assert_eq!(
+                db.replay(SESSION, last)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.kind == "dispatch_claimed")
+                    .count(),
+                1
+            );
+        } else {
+            assert!(db.pending().await.unwrap().is_empty());
+            assert_eq!(
+                events.last().unwrap().payload,
+                if stage == "after_final_commit" {
+                    "completed"
+                } else {
+                    "interrupted"
+                }
+            );
+            db.recover().await.unwrap();
+            assert!(db.replay(SESSION, last).await.unwrap().is_empty());
+        }
+        assert_eq!(
+            path.with_extension("effect").exists(),
+            matches!(stage, "executed" | "recorded")
+        );
+        if matches!(stage, "claimed" | "executed" | "recorded") {
+            let tool_event = events
+                .iter()
+                .find(|event| event.kind == "tool_recorded")
+                .unwrap();
+            let state = if stage == "recorded" {
+                "applied"
+            } else {
+                "outcome_unknown"
+            };
+            assert_eq!(tool_event.payload["outcome"]["status"], state);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "message"
+                        && event.payload["content"][0]["result"]["status"] == state)
+                    .count(),
+                1
+            );
+            assert!(
+                db.resolve(tool_event.payload["id"].as_i64().unwrap(), Decision::Allow)
+                    .await
+                    .is_err()
+            );
+        }
+        if stage == "recorded" {
+            let record = events
+                .iter()
+                .find(|event| event.kind == "tool_recorded")
+                .unwrap();
+            let diff = record.payload["artifacts"]["diff"].as_str().unwrap();
+            assert_eq!(db.artifact(diff).await.unwrap().unwrap(), RESULT.as_bytes());
+        }
+        if stage == "after_final_commit" {
+            let mut store = db.attach(SESSION, "main").await.unwrap();
+            assert!(store.begin(spec(), true).await.is_err());
+            assert_eq!(store.history().last().unwrap(), &answer());
+            let cost = db
+                .work(|db| {
+                    Ok(db.query_row("SELECT cost FROM usage", [], |row| row.get::<_, String>(0))?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(cost, "0.00025");
+        }
+    }
+}
+
+struct Fixture {
+    model: ModelCapabilities,
+    definitions: Vec<ToolDefinition>,
+    launches: AtomicUsize,
+    contexts: Mutex<Vec<Vec<Message>>>,
+}
+
+impl Fixture {
+    fn new(tools: bool) -> Self {
+        Self {
+            model: ModelCapabilities {
+                id: "local".into(),
+                supports_tools: tools,
+                supports_reasoning: false,
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                context_tokens: None,
+                max_input_tokens: None,
+                max_output_tokens: None,
+            },
+            definitions: vec![definition()],
+            launches: AtomicUsize::new(0),
+            contexts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn agent(&self) -> Agent<'_> {
+        Agent {
+            provider: self,
+            tools: self,
+            policy: self,
+            model: "local",
+            instructions: &[],
+            limits: RunLimits::default(),
+        }
+    }
+}
+
+impl ModelProvider for Fixture {
+    fn name(&self) -> &str {
+        "fixture"
+    }
+    fn capabilities(&self, _: &str) -> Option<&ModelCapabilities> {
+        Some(&self.model)
+    }
+    fn stream<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        emit: &'a mut ModelSink<'_>,
+    ) -> BoxFuture<'a, std::result::Result<FinishReason, ModelError>> {
+        Box::pin(async move {
+            self.contexts
+                .lock()
+                .unwrap()
+                .push(request.messages.to_vec());
+            emit(ModelEvent::Started { request_id: None })?;
+            if !request.tools.is_empty()
+                && request.tool_choice.is_none()
+                && request.messages.last().unwrap().role == Role::User
+            {
+                let proposal = tool("exact.txt");
+                emit(ModelEvent::ToolCallStarted {
+                    index: 0,
+                    id: proposal.id,
+                    name: proposal.name,
+                })?;
+                emit(ModelEvent::ToolArgumentsDelta {
+                    index: 0,
+                    delta: proposal.arguments,
+                })?;
+                Ok(FinishReason::ToolCalls)
+            } else {
+                emit(ModelEvent::TextDelta(ANSWER.into()))?;
+                Ok(FinishReason::Stop)
+            }
+        })
+    }
+}
+
+impl ToolPolicy for Fixture {
+    fn authorize<'a>(&'a self, _: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(async { Decision::Allow })
+    }
+    fn requires_approval(&self, _: &ValidatedCall) -> bool {
+        true
+    }
+    fn approval_scope(&self) -> Value {
+        spec().scope
+    }
+}
+
+impl ToolRegistry for Fixture {
+    fn definitions(&self) -> &[ToolDefinition] {
+        &self.definitions
+    }
+    fn execute<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        _: &'a CancellationToken,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        Box::pin(async move {
+            assert_eq!(call.arguments()["path"], "exact.txt");
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            outcome()
+        })
+    }
+}
+
+#[tokio::test]
+async fn approval_races_launch_at_most_once_and_cancellation_rejects_stale_replies() {
+    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    for (index, replies) in [
+        Some((Decision::Allow, Decision::Allow)),
+        Some((Decision::Allow, Decision::Deny)),
+        Some((Decision::Deny, Decision::Deny)),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = scratch.path().join(format!("race-{index}.sqlite"));
+        let (db, mut store) = setup(&path).await;
+        let other = Database::open(path).await.unwrap();
+        let tool = Arc::new(Fixture::new(true));
+        let client = tool.clone();
+        let (id_tx, id_rx) = oneshot::channel();
+        let cancellation = CancellationToken::new();
+        let owner_token = cancellation.clone();
+        let run = tokio::spawn(async move {
+            let mut notify = Some(id_tx);
+            client
+                .agent()
+                .run(
+                    &mut store,
+                    &mut RunQueue::new().1,
+                    Some("Run the fixture.".into()),
+                    &owner_token,
+                    move |event| {
+                        if let RunEvent::ApprovalRequested { id, .. } = event
+                            && let Some(tx) = notify.take()
+                        {
+                            let _ = tx.send(id);
+                        }
+                    },
+                )
+                .await
+        });
+        let id = tokio::time::timeout(Duration::from_secs(5), id_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.pending().await.unwrap()[0].id, id);
+        assert!(other.recover().await.is_err());
+        let decision = if let Some((a, b)) = replies {
+            let (left, right) = tokio::join!(db.resolve(id, a), other.resolve(id, b));
+            let left = left.unwrap();
+            assert_eq!(left, right.unwrap());
+            Some(left)
+        } else {
+            cancellation.cancel();
+            None
+        };
+        let report = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.state,
+            if decision.is_some() {
+                RunState::Completed
+            } else {
+                RunState::Cancelled
+            },
+            "{report:?}"
+        );
+        let expected = usize::from(decision == Some(Decision::Allow));
+        assert_eq!(tool.launches.load(Ordering::SeqCst), expected);
+        let journal = db.replay(SESSION, 0).await.unwrap();
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|event| event.kind == "approval_resolved")
+                .count(),
+            usize::from(decision.is_some())
+        );
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|event| event.kind == "dispatch_claimed")
+                .count(),
+            expected
+        );
+        if decision.is_none() {
+            assert!(db.resolve(id, Decision::Allow).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn deadline_closes_a_resumed_batch_without_losing_its_recorded_result() {
+    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (db, mut store) = setup(&scratch.path().join("deadline.sqlite")).await;
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "Run the fixture.")])
+        .await
+        .unwrap();
+    let mut second = tool("next.txt");
+    second.id = "next".into();
+    let mut proposal = assistant_call();
+    proposal.content.push(Content::ToolCall(second.clone()));
+    let first = bound("exact.txt");
+    let batch = store
+        .propose(
+            proposal,
+            vec![
+                first.clone(),
+                BoundCall {
+                    call: definition().validate(&second).unwrap(),
+                    manual: true,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let done = batch.calls[0].approval_id.unwrap();
+    let pending = batch.calls[1].approval_id.unwrap();
+    db.resolve(done, Decision::Allow).await.unwrap();
+    store
+        .call(done, first.clone(), CallUpdate::Claim)
+        .await
+        .unwrap();
+    store
+        .call(done, first.clone(), CallUpdate::Start)
+        .await
+        .unwrap();
+    store
+        .call(
+            done,
+            first,
+            CallUpdate::Record {
+                outcome: outcome(),
+                context_omitted: false,
+            },
+        )
+        .await
+        .unwrap();
+    drop(store);
+    db.recover().await.unwrap();
+    let mut store = db.attach(SESSION, "main").await.unwrap();
+    let fixture = Fixture::new(true);
+    let mut agent = fixture.agent();
+    agent.limits.wall_time = Duration::ZERO;
+    let report = agent
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            None,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    report.result.unwrap();
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store.history()[2],
+        tool_message(&tool("exact.txt").id, &outcome())
+    );
+    assert_eq!(
+        store.history()[3],
+        tool_message("next", &ToolOutcome::Skipped)
+    );
+    assert_eq!(
+        fixture.contexts.lock().unwrap()[0][1..],
+        store.history()[..4]
+    );
+    assert!(db.resolve(pending, Decision::Allow).await.is_err());
+}
+
+#[tokio::test]
+async fn changed_arguments_invalidate_the_exact_approval() {
+    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (db, mut store) = setup(&scratch.path().join("binding.sqlite")).await;
+    store.begin(spec(), false).await.unwrap();
+    let batch = store
+        .propose(assistant_call(), vec![bound("exact.txt")])
+        .await
+        .unwrap();
+    let id = batch.calls[0].approval_id.unwrap();
+    db.resolve(id, Decision::Allow).await.unwrap();
+    assert!(
+        store
+            .call(id, bound("changed.txt"), CallUpdate::Claim)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .call(id, bound("exact.txt"), CallUpdate::Claim)
+            .await
+            .is_err()
+    );
+    assert!(db.resolve(id, Decision::Allow).await.is_err());
+    store.finish(RunStatus::Cancelled, None).await.unwrap();
+    let events = db.replay(SESSION, 0).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "approval_invalidated")
+    );
+    assert!(!events.iter().any(|event| event.kind == "dispatch_claimed"));
+}
+
+#[tokio::test]
+async fn compacted_history_survives_reopen_and_fork_with_original_messages() {
+    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let path = scratch.path().join("history.sqlite");
+    let (db, mut main) = setup(&path).await;
+    let old = format!(
+        "Preserve this earlier constraint. {}",
+        "older transcript ".repeat(90)
+    );
+    main.begin(spec(), false).await.unwrap();
+    main.append(vec![Message::text(Role::User, old.clone())])
+        .await
+        .unwrap();
+    main.finish(
+        RunStatus::Completed,
+        Some(Message::text(Role::Assistant, "Observed.")),
+    )
+    .await
+    .unwrap();
+    let fixture = Fixture::new(false);
+    let mut agent = fixture.agent();
+    agent.limits.tokens.max_context_tokens = Some(400);
+    let report = agent
+        .run(
+            &mut main,
+            &mut RunQueue::new().1,
+            Some("Keep the exact latest question.".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed, "{report:?}");
+    assert!(
+        main.checkpoint()
+            .unwrap()
+            .summary
+            .contains("Preserve this earlier constraint")
+    );
+    assert_eq!(main.history()[0], Message::text(Role::User, old.clone()));
+    let context = fixture.contexts.lock().unwrap()[0].clone();
+    assert!(context.iter().any(|message| message == &Message::text(Role::User, "Keep the exact latest question.")));
+    assert!(
+        !context
+            .iter()
+            .any(|message| message == &Message::text(Role::User, old.clone()))
+    );
+    drop(main);
+    db.fork(SESSION, "main", "alternative").await.unwrap();
+    let reopened = Database::open(path).await.unwrap();
+    let mut alternative = reopened.attach(SESSION, "alternative").await.unwrap();
+    assert_eq!(alternative.history().len(), 4);
+    assert_eq!(alternative.checkpoint().unwrap().through, 2);
+    alternative.begin(spec(), false).await.unwrap();
+    alternative
+        .append(vec![Message::text(Role::User, "Try a branch.")])
+        .await
+        .unwrap();
+    alternative
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "Branch answer.")),
+        )
+        .await
+        .unwrap();
+    drop(alternative);
+    assert_eq!(
+        reopened
+            .attach(SESSION, "main")
+            .await
+            .unwrap()
+            .history()
+            .len(),
+        4
+    );
+    let journal = reopened.replay(SESSION, 0).await.unwrap();
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|event| event.kind == "compaction")
+            .count(),
+        1
+    );
+    assert!(journal.iter().any(|event| event.branch == "alternative"
+        && event.kind == "message"
+        && event.payload["content"][0]["text"] == "Branch answer."));
+}

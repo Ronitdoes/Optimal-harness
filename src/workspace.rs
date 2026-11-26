@@ -1,0 +1,635 @@
+//! Workspace tools for the qualified Windows filesystem and command runner.
+
+mod files;
+mod paths;
+mod runner;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use crate::{
+    model::BoxFuture,
+    tools::{
+        Decision, Field, FieldType, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry,
+        ValidatedCall,
+    },
+};
+use paths::{Relative, Root};
+use serde_json::Value;
+use std::{
+    ffi::OsStr,
+    io,
+    os::windows::io::{FromRawHandle, OwnedHandle},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::{
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+    System::Threading::CreateEventW,
+};
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("Operation is outside the workspace grant.")]
+    Denied,
+    #[error("The workspace changed since it was observed, or the destination already exists.")]
+    Conflict,
+    #[error("Required workspace isolation is unavailable.")]
+    ScopeUnavailable,
+    #[error("Another run holds the workspace mutation lock.")]
+    Busy,
+    #[error("The command runner could not start in isolation.")]
+    Runner(#[source] io::Error),
+    #[error("The command runner could not confirm process cleanup.")]
+    Cleanup,
+    #[error("Workspace I/O failed.")]
+    Io(#[from] io::Error),
+    #[error(
+        "The workspace copy exceeds {limit} entries at '{path}'. Search a narrower path or remove large directories from the copy."
+    )]
+    TreeLimit { path: String, limit: usize },
+    #[error(
+        "The source ACL audit exceeds {limit} entries at '{path}'. Use a smaller workspace for subprocesses."
+    )]
+    AuditLimit { path: String, limit: usize },
+    #[error("Cannot copy '{path}' because it exceeds the {limit}-byte per-file copy limit.")]
+    CopyFileLimit { path: String, limit: u64 },
+    #[error("Adding '{path}' exceeds the {limit}-byte workspace copy limit.")]
+    CopyBytesLimit { path: String, limit: u64 },
+    #[error("The file exceeds the {limit}-byte read limit.")]
+    ReadFileLimit { limit: usize },
+    #[error(
+        "max_lines exceeds the {limit}-line page limit. Use at most {limit} lines and continue with next_line."
+    )]
+    ReadLineLimit { limit: usize },
+    #[error("The proposed contents for '{path}' exceed the {limit}-byte file limit.")]
+    EditSizeLimit { path: String, limit: usize },
+    #[error(
+        "The patch for '{path}' exceeds the diff size or complexity limit. Split the edit into smaller changes."
+    )]
+    PatchLimit { path: String },
+    #[error("{operation} exceeded the {limit}-byte output limit.")]
+    OutputLimit {
+        operation: &'static str,
+        limit: usize,
+    },
+    #[error("The command line exceeds the {limit}-UTF-16-unit limit. Shorten the command.")]
+    CommandLineLimit { limit: usize },
+    #[error("The shell command exceeds the {limit}-byte input limit. Shorten the command.")]
+    ShellCommandLimit { limit: usize },
+    #[error("The runner has more than {limit} configured portable runtime files.")]
+    RuntimeFileLimit { limit: usize },
+    #[error("The workspace operation received an invalid argument.")]
+    Invalid,
+    #[error("The file is not UTF-8 text.")]
+    Text,
+    #[error("The old text occurs more than once.")]
+    AmbiguousEdit,
+    #[error("The command exceeded its time limit.")]
+    Timeout,
+    #[error("The requested workspace program is unavailable.")]
+    ProgramUnavailable,
+    #[error("Git could not inspect the scoped repository view.")]
+    Git,
+    #[error("The workspace operation was cancelled.")]
+    Cancelled,
+}
+
+/// The client establishes this grant independently of model-supplied arguments.
+#[derive(Default, Clone)]
+pub struct WorkspaceGrant {
+    pub allow_write: bool,
+    pub allow_shell: bool,
+    pub full_control: bool,
+    pub protected_paths: Vec<String>,
+}
+
+#[cfg(feature = "persistence")]
+impl WorkspaceGrant {
+    pub fn protect_database(&mut self, root: &Path, database: &Path) -> anyhow::Result<()> {
+        let root = Root::open(root)?;
+        if let Some(path) = root.relative_name(database)? {
+            for suffix in ["", "-wal", "-shm", "-journal", ".runner.lock"] {
+                let protected = format!("{path}{suffix}");
+                Relative::parse(&protected)?;
+                self.protected_paths.push(protected);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Host-selected installed programs and portable shell runtime files.
+#[derive(Default, Clone)]
+pub struct WorkspacePrograms {
+    pub ripgrep: Option<PathBuf>,
+    pub git: Option<PathBuf>,
+    pub command_files: Vec<PathBuf>,
+}
+
+impl WorkspacePrograms {
+    pub fn discover() -> Self {
+        use std::env;
+        Self {
+            ripgrep: env::var_os("OPTIMAL_RG").map(PathBuf::from).or_else(|| {
+                env::split_paths(&env::var_os("PATH")?)
+                    .filter(|directory| directory.is_absolute())
+                    .map(|directory| directory.join("rg.exe"))
+                    .find(|candidate| candidate.is_file())
+            }),
+            git: env::var_os("OPTIMAL_GIT").map(PathBuf::from).or_else(|| {
+                let directory = PathBuf::from(env::var_os("ProgramFiles")?);
+                let git = directory.join("Git/mingw64/bin/git.exe");
+                git.is_file().then_some(git)
+            }),
+            command_files: env::var_os("OPTIMAL_TOOL_FILES")
+                .map_or_else(Vec::new, |value| env::split_paths(&value).collect()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Workspace(Arc<WorkspaceInner>);
+
+struct WorkspaceInner {
+    root: Root,
+    grant: WorkspaceGrant,
+    protected: Vec<Relative>,
+    programs: WorkspacePrograms,
+    definitions: Vec<ToolDefinition>,
+}
+
+impl Workspace {
+    pub fn open(
+        root: &Path,
+        grant: WorkspaceGrant,
+        programs: WorkspacePrograms,
+    ) -> anyhow::Result<Self> {
+        let root = Root::open(root)?;
+        let protected = grant
+            .protected_paths
+            .iter()
+            .map(|value| Relative::parse(value))
+            .collect::<Result<_>>()?;
+        let programs = WorkspacePrograms {
+            ripgrep: match programs.ripgrep {
+                Some(file) => match trusted_file(&root, &file) {
+                    Ok(file) => Some(file),
+                    Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                },
+                None => None,
+            },
+            git: programs
+                .git
+                .map(|file| trusted_file(&root, &file))
+                .transpose()?,
+            command_files: programs
+                .command_files
+                .iter()
+                .map(|file| trusted_file(&root, file))
+                .collect::<Result<_>>()?,
+        };
+        Ok(Self(Arc::new(WorkspaceInner {
+            root,
+            grant,
+            protected,
+            programs,
+            definitions: definitions(),
+        })))
+    }
+
+    /// Use one handle for each agent run, including its terminal cleanup.
+    pub fn start_run(&self) -> WorkspaceRun {
+        WorkspaceRun {
+            workspace: self.0.clone(),
+            mutation: Arc::new(Mutex::new(Mutation::default())),
+            worker: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+}
+
+fn trusted_file(root: &Root, path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(Error::ProgramUnavailable);
+    }
+    let resolved = std::fs::canonicalize(path)?;
+    if root.contains(&resolved) || !resolved.is_file() {
+        return Err(Error::ProgramUnavailable);
+    }
+    Ok(resolved)
+}
+
+impl WorkspaceInner {
+    fn allows(&self, path: &Relative) -> bool {
+        !self
+            .protected
+            .iter()
+            .any(|prefix| paths::is_prefix(prefix, path))
+            && !path.parts().any(|part| {
+                let name = part.to_ascii_lowercase();
+                matches!(
+                    name.as_str(),
+                    ".git"
+                        | ".agents"
+                        | ".codex"
+                        | ".aws"
+                        | ".ssh"
+                        | ".gnupg"
+                        | ".npmrc"
+                        | ".pypirc"
+                        | ".netrc"
+                        | "_netrc"
+                        | ".git-credentials"
+                        | ".env"
+                        | "id_ed25519"
+                        | "id_rsa"
+                ) || name.starts_with(".env.")
+                    || name.starts_with(".optimal-stage-")
+            })
+    }
+
+    fn scoped(&self, value: &str) -> Result<Relative> {
+        let path = Relative::parse(value)?;
+        if self.allows(&path) {
+            Ok(path)
+        } else {
+            Err(Error::Denied)
+        }
+    }
+}
+
+pub struct WorkspaceRun {
+    workspace: Arc<WorkspaceInner>,
+    mutation: Arc<Mutex<Mutation>>,
+    worker: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl ToolPolicy for WorkspaceRun {
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(async move {
+            if Operation::parse(&self.workspace, call).is_ok() {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            }
+        })
+    }
+
+    fn requires_approval(&self, call: &ValidatedCall) -> bool {
+        !self.workspace.grant.full_control
+            && Operation::parse(&self.workspace, call).is_ok_and(|operation| operation.mutates())
+    }
+
+    fn approval_scope(&self) -> Value {
+        use std::os::windows::ffi::OsStrExt;
+        let encoded = |path: &Path| path.as_os_str().encode_wide().collect::<Vec<_>>();
+        let workspace = &self.workspace;
+        let mut scope = serde_json::json!({
+            "workspace": workspace.root.identity.bytes(),
+            "workspace_path": workspace.root.display_name(),
+            "write": workspace.grant.allow_write,
+            "shell": workspace.grant.allow_shell,
+            "protected": workspace.grant.protected_paths,
+            "ripgrep": workspace.programs.ripgrep.as_deref().map(encoded),
+            "git": workspace.programs.git.as_deref().map(encoded),
+            "command_files": workspace.programs.command_files.iter().map(|path| encoded(path)).collect::<Vec<_>>(),
+        });
+        if workspace.grant.full_control {
+            scope["full_control"] = true.into();
+        }
+        scope
+    }
+}
+
+impl ToolRegistry for WorkspaceRun {
+    fn definitions(&self) -> &[ToolDefinition] {
+        &self.workspace.definitions
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        Box::pin(async move {
+            let worker = self.worker.clone().lock_owned().await;
+            let cancel = cancellation.child_token();
+            let _cancel_on_drop = cancel.clone().drop_guard();
+            let workspace = self.workspace.clone();
+            let mutation = self.mutation.clone();
+            let call = call.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _worker = worker;
+                let operation = Operation::parse(&workspace, &call)?;
+                check_cancel(&cancel)?;
+                if operation.mutates() {
+                    mutation
+                        .lock()
+                        .expect("workspace mutation state")
+                        .acquire(&workspace.root)?;
+                }
+                let commits = matches!(operation, Operation::Create(..));
+                let result = operation.run(&workspace, &mutation, &cancel);
+                if matches!(result, Err(Error::Cleanup)) {
+                    mutation.lock().expect("workspace mutation state").poison();
+                }
+                result.map(|result| {
+                    if commits {
+                        ToolOutcome::Applied { result }
+                    } else {
+                        ToolOutcome::Success { result }
+                    }
+                })
+            })
+            .await;
+            match result {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(Error::Denied | Error::ScopeUnavailable)) => ToolOutcome::Denied,
+                Ok(Err(Error::Cancelled)) => ToolOutcome::Interrupted,
+                Ok(Err(error)) => ToolOutcome::Failed {
+                    message: error.to_string(),
+                },
+                Err(_) => ToolOutcome::Failed {
+                    message: "The workspace worker stopped.".into(),
+                },
+            }
+        })
+    }
+
+    fn awaits_cancellation(&self) -> bool {
+        true
+    }
+
+    fn finish_run(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            let _worker = self.worker.lock().await;
+            *self.mutation.lock().expect("workspace mutation state") = Mutation::default();
+        })
+    }
+}
+
+#[derive(Default)]
+struct Mutation {
+    lease: Option<OwnedHandle>,
+    proposal: Option<Arc<files::Proposal>>,
+}
+
+impl Mutation {
+    fn acquire(&mut self, root: &Root) -> Result<()> {
+        if self.lease.is_some() {
+            return Ok(());
+        }
+        let id = root.identity.bytes();
+        let key = format!("Local\\Optimal.Workspace.{id:02x?}");
+        let name = paths::wide(OsStr::new(&key));
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        let error = unsafe { GetLastError() };
+        if handle.is_null() {
+            return Err(Error::ScopeUnavailable);
+        }
+        // The named object and thus ownership last until the final handle closes.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if error == ERROR_ALREADY_EXISTS {
+            return Err(Error::Busy);
+        }
+        self.lease = Some(handle);
+        Ok(())
+    }
+
+    fn poison(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            // Continue denying writes if Windows could not confirm that the job is empty.
+            std::mem::forget(lease);
+        }
+    }
+}
+
+fn check_cancel(cancellation: &CancellationToken) -> Result<()> {
+    if cancellation.is_cancelled() {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+enum Operation<'a> {
+    Read(Relative, usize, usize, usize),
+    List(Relative),
+    Search(Relative, &'a str, bool),
+    Create(Relative, &'a str),
+    Preview(Relative, &'a str, files::Change<'a>),
+    Shell(&'a str, bool),
+    Git(bool),
+}
+
+impl<'a> Operation<'a> {
+    fn parse(workspace: &WorkspaceInner, call: &'a ValidatedCall) -> Result<Self> {
+        let string = |name: &str| call.arguments().get(name).and_then(Value::as_str);
+        let required = |name: &str| string(name).ok_or(Error::Invalid);
+        let path = || workspace.scoped(required("path")?);
+        let folder = || workspace.scoped(string("path").unwrap_or("."));
+        let number = |name: &str, default: usize| {
+            call.arguments().get(name).map_or(Ok(default), |value| {
+                value
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or(Error::Invalid)
+            })
+        };
+        let revision = || {
+            let value = required("revision")?;
+            if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                Ok(value)
+            } else {
+                Err(Error::Invalid)
+            }
+        };
+        match call.name() {
+            "read_file" => Ok(Self::Read(
+                path()?,
+                number("start_line", 1)?,
+                number("max_lines", 200)?,
+                number("byte_offset", 0)?,
+            )),
+            "list_files" => Ok(Self::List(folder()?)),
+            "search" => {
+                let pattern = required("pattern")?;
+                if pattern.is_empty() || pattern.len() > 2048 || pattern.contains('\0') {
+                    return Err(Error::Invalid);
+                }
+                let filenames = match string("mode").unwrap_or("content") {
+                    "content" => false,
+                    "filename" => true,
+                    _ => return Err(Error::Invalid),
+                };
+                Ok(Self::Search(folder()?, pattern, filenames))
+            }
+            "write_file" if workspace.grant.allow_write => {
+                let target = path()?;
+                let contents = required("content")?;
+                if string("revision").is_some() {
+                    Ok(Self::Preview(
+                        target,
+                        revision()?,
+                        files::Change::Replace(contents),
+                    ))
+                } else {
+                    Ok(Self::Create(target, contents))
+                }
+            }
+            "edit_file" if workspace.grant.allow_write => Ok(Self::Preview(
+                path()?,
+                revision()?,
+                files::Change::Edit {
+                    old: required("old_text")?,
+                    new: required("new_text")?,
+                },
+            )),
+            "execute_command" if workspace.grant.allow_shell => {
+                let command = required("command")?;
+                if command.is_empty() || command.contains('\0') {
+                    return Err(Error::Invalid);
+                }
+                let use_preview = call
+                    .arguments()
+                    .get("use_preview")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(Self::Shell(command, use_preview))
+            }
+            "git_status" => Ok(Self::Git(false)),
+            "git_diff" => Ok(Self::Git(true)),
+            _ => Err(Error::Denied),
+        }
+    }
+
+    fn mutates(&self) -> bool {
+        matches!(self, Self::Create(..) | Self::Preview(..) | Self::Shell(..))
+    }
+
+    fn run(
+        self,
+        workspace: &WorkspaceInner,
+        mutation: &Mutex<Mutation>,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        let root = &workspace.root;
+        match self {
+            Self::Read(path, start, count, offset) => {
+                files::read(root, &path, start, count, offset)
+            }
+            Self::List(path) => view::list(workspace, &path, cancel),
+            Self::Search(path, pattern, names) => {
+                view::search(workspace, &path, pattern, names, cancel)
+            }
+            Self::Create(path, contents) => files::create(root, &path, contents, cancel),
+            Self::Preview(path, revision, change) => {
+                mutation.lock().expect("workspace mutation state").proposal = None;
+                let (result, proposal) = files::preview(root, &path, revision, change, cancel)?;
+                mutation.lock().expect("workspace mutation state").proposal =
+                    proposal.map(Arc::new);
+                Ok(result)
+            }
+            Self::Shell(command, use_preview) => {
+                const SHELL_LIMIT: usize = 4096;
+                if command.len() > SHELL_LIMIT {
+                    return Err(Error::ShellCommandLimit { limit: SHELL_LIMIT });
+                }
+                let preview = if use_preview {
+                    Some(
+                        mutation
+                            .lock()
+                            .expect("workspace mutation state")
+                            .proposal
+                            .clone()
+                            .ok_or(Error::Invalid)?,
+                    )
+                } else {
+                    None
+                };
+                view::shell(workspace, command, preview.as_deref(), cancel)
+            }
+            Self::Git(diff) => view::git(workspace, diff, cancel),
+        }
+    }
+}
+
+fn definitions() -> Vec<ToolDefinition> {
+    use FieldType::{Boolean, Integer, String as Text};
+    type Fields = &'static [(&'static str, FieldType, bool)];
+    let definitions: [(&str, &str, Fields); 8] = [
+        (
+            "read_file",
+            "Read up to 400 lines of a UTF-8 workspace file with a revision for edits. Continue with next_line and, when present, next_byte_offset as byte_offset.",
+            &[
+                ("path", Text, true),
+                ("start_line", Integer, false),
+                ("max_lines", Integer, false),
+                ("byte_offset", Integer, false),
+            ],
+        ),
+        (
+            "list_files",
+            "List allowed entries in one workspace directory. The default path is '.'. Check directory copy_status for excluded, over_limit, or unavailable views. A subprocess copy can contain up to 8192 entries.",
+            &[("path", Text, false)],
+        ),
+        (
+            "search",
+            "Search a workspace path with a regular expression. Set mode to 'filename' to match paths. Narrow the path if results are truncated, or use list_files and read_file for a small manual survey.",
+            &[
+                ("path", Text, false),
+                ("pattern", Text, true),
+                ("mode", Text, false),
+            ],
+        ),
+        (
+            "write_file",
+            "Create a new UTF-8 file atomically. Supply a revision to propose a replacement of an existing file.",
+            &[
+                ("path", Text, true),
+                ("content", Text, true),
+                ("revision", Text, false),
+            ],
+        ),
+        (
+            "edit_file",
+            "Propose a precise edit against a read revision. Existing-file changes are returned as unapplied patches.",
+            &[
+                ("path", Text, true),
+                ("revision", Text, true),
+                ("old_text", Text, true),
+                ("new_text", Text, true),
+            ],
+        ),
+        (
+            "execute_command",
+            "Run an approved Windows command in an isolated copy. Set use_preview to test the latest unapplied edit from this run in the copy.",
+            &[("command", Text, true), ("use_preview", Boolean, false)],
+        ),
+        (
+            "git_status",
+            "Show staged, unstaged and untracked changes in the scoped workspace.",
+            &[],
+        ),
+        (
+            "git_diff",
+            "Show scoped staged and unstaged patches along with status for untracked files.",
+            &[],
+        ),
+    ];
+    definitions
+        .into_iter()
+        .map(|(name, description, fields)| ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            fields: fields
+                .iter()
+                .map(|&(name, kind, required)| (name.into(), Field { kind, required }))
+                .collect(),
+        })
+        .collect()
+}

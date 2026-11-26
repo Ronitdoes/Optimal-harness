@@ -1,0 +1,122 @@
+use super::RunEvent;
+use crate::model::{
+    Content, FinishReason, Message, MessageMetadata, ModelError, ModelEvent, Role, TokenUsage,
+    ToolCall,
+};
+use serde_json::Value;
+use std::{collections::BTreeMap, mem};
+
+pub(super) struct Response {
+    started: bool,
+    metadata: MessageMetadata,
+    text: String,
+    reasoning: String,
+    calls: BTreeMap<u32, ToolCall>,
+}
+
+impl Response {
+    pub(super) fn new(provider: &str, model: &str) -> Self {
+        Self {
+            started: false,
+            metadata: MessageMetadata {
+                provider: Some(provider.into()),
+                model: Some(model.into()),
+                ..Default::default()
+            },
+            text: String::new(),
+            reasoning: String::new(),
+            calls: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        event: ModelEvent,
+        preview: impl FnOnce(RunEvent<'_>),
+    ) -> Result<(), ModelError> {
+        if let ModelEvent::Started { request_id } = event {
+            if mem::replace(&mut self.started, true) {
+                return Err(ModelError::Protocol("duplicate message start"));
+            }
+            self.metadata.request_id = request_id;
+            return Ok(());
+        }
+        if !self.started {
+            return Err(ModelError::Protocol("event before message start"));
+        }
+        match event {
+            ModelEvent::Started { .. } => unreachable!(),
+            ModelEvent::TextDelta(text) => {
+                self.text.push_str(&text);
+                preview(RunEvent::TextDelta(&text));
+            }
+            ModelEvent::ReasoningDelta(text) => {
+                self.reasoning.push_str(&text);
+                preview(RunEvent::ReasoningDelta(&text));
+            }
+            ModelEvent::ToolCallStarted { index, id, name } => {
+                if id.trim().is_empty() || name.trim().is_empty() || self.calls.contains_key(&index)
+                {
+                    return Err(ModelError::Protocol("invalid or duplicate tool start"));
+                }
+                self.calls.insert(
+                    index,
+                    ToolCall {
+                        id,
+                        name,
+                        arguments: String::new(),
+                    },
+                );
+            }
+            ModelEvent::ToolArgumentsDelta { index, delta } => {
+                self.calls
+                    .get_mut(&index)
+                    .ok_or(ModelError::Protocol("arguments before tool start"))?
+                    .arguments
+                    .push_str(&delta);
+            }
+            ModelEvent::ContinuationDelta(data) => {
+                let Value::Array(mut details) = data else {
+                    return Err(ModelError::Protocol("invalid continuation delta"));
+                };
+                let accumulated = self
+                    .metadata
+                    .continuation
+                    .get_or_insert_with(|| Value::Array(vec![]))
+                    .as_array_mut()
+                    .expect("continuation is accumulated as an array");
+                accumulated.append(&mut details);
+            }
+            ModelEvent::UsageUpdated(usage) => self.metadata.usage = Some(usage),
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_message(mut self, reason: FinishReason) -> Result<Message, ModelError> {
+        if !self.started {
+            return Err(ModelError::Protocol(
+                "response completed before message start",
+            ));
+        }
+        let mut content = Vec::new();
+        if !self.text.is_empty() {
+            content.push(Content::Text { text: self.text });
+        }
+        if !self.reasoning.is_empty() {
+            content.push(Content::Reasoning {
+                text: self.reasoning,
+            });
+        }
+        content.extend(self.calls.into_values().map(Content::ToolCall));
+        self.metadata.finish_reason = Some(reason);
+        Ok(Message {
+            role: Role::Assistant,
+            content,
+            metadata: self.metadata,
+        })
+    }
+
+    pub(super) fn usage(&self) -> Option<TokenUsage> {
+        self.metadata.usage.clone()
+    }
+}

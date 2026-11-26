@@ -1,0 +1,8 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"fixture-call","choices":[{"index":0,"delta":{"role":"assistant","reasoning_details":[{"type":"reasoning.text","index":0,"text":"Check"}],"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{\"name\":"}}]},"finish_reason":null}]}
+
+data: {"id":"fixture-call","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":" the sample","signature":"fixture-signature"}],"tool_calls":[{"index":0,"function":{"arguments":"\"sample\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"fixture-call","choices":[{"index":0,"delta":{"content":"Looking up the sample."},"finish_reason":null}]}
+

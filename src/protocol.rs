@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(feature = "service")]
+pub mod desktop;
+
 pub const VERSION: u16 = 1;
 pub const DEMO_STEPS: u8 = 5;
 

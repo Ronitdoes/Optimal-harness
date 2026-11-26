@@ -1,0 +1,456 @@
+use crate::model::{
+    Content, FinishReason, Message, ModelError, ModelEvent, ModelRequest, ModelSink, Role,
+    TokenUsage,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
+    let messages = request
+        .messages
+        .iter()
+        .map(|message| encode_message(message, request.model))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut body = json!({
+        "model": request.model,
+        "messages": messages,
+        "stream": true,
+    });
+    if let Some(limit) = request.max_output_tokens {
+        body["max_tokens"] = json!(limit);
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = json!(
+            request
+                .tools
+                .iter()
+                .map(|tool| json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.schema(),
+                    }
+                }))
+                .collect::<Vec<_>>()
+        );
+        body["provider"] = json!({ "require_parameters": true });
+    }
+    if let Some(choice) = request.tool_choice {
+        body["tool_choice"] = json!(choice);
+    }
+    Ok(body)
+}
+
+fn encode_message(message: &Message, model: &str) -> Result<Value, ModelError> {
+    let role = match message.role {
+        Role::System => "system",
+        Role::Developer => "developer",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    if let Role::Tool = message.role {
+        let [Content::ToolResult { call_id, result }] = message.content.as_slice() else {
+            return Err(ModelError::Request("tool message must contain one result"));
+        };
+        return Ok(json!({ "role": role, "tool_call_id": call_id, "content": result.to_string() }));
+    }
+
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut parts = Vec::new();
+    let mut calls = Vec::new();
+    for content in &message.content {
+        match content {
+            Content::Text { text: delta } => {
+                text.push_str(delta);
+                if message.role == Role::User {
+                    parts.push(json!({ "type": "text", "text": delta }));
+                }
+            }
+            Content::Image { url } if message.role == Role::User => {
+                parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+            }
+            Content::Reasoning { text } if message.role == Role::Assistant => {
+                reasoning.push_str(text)
+            }
+            Content::ToolCall(call) if message.role == Role::Assistant => calls.push(json!({
+                "id": call.id,
+                "type": "function",
+                "function": { "name": call.name, "arguments": call.arguments },
+            })),
+            _ => {
+                return Err(ModelError::Request(
+                    "content block is incompatible with message role",
+                ));
+            }
+        }
+    }
+    let mut result = json!({ "role": role, "content": text });
+    if parts.iter().any(|part| part["type"] == "image_url") {
+        result["content"] = json!(parts);
+    }
+    if !calls.is_empty() {
+        result["tool_calls"] = json!(calls);
+    }
+    if message.role == Role::Assistant
+        && message.metadata.provider.as_deref() == Some("openrouter")
+        && message.metadata.model.as_deref() == Some(model)
+    {
+        if let Some(details) = &message.metadata.continuation {
+            result["reasoning_details"] = Value::Array(reassemble_reasoning(details)?);
+        } else if !reasoning.is_empty() {
+            result["reasoning"] = json!(reasoning);
+        }
+    }
+    Ok(result)
+}
+
+fn reassemble_reasoning(details: &Value) -> Result<Vec<Value>, ModelError> {
+    let fragments = details
+        .as_array()
+        .ok_or(ModelError::Request("invalid OpenRouter continuation data"))?;
+    let mut positions = BTreeMap::new();
+    let mut blocks: Vec<Map<String, Value>> = Vec::new();
+    for fragment in fragments {
+        let fragment = fragment
+            .as_object()
+            .ok_or(ModelError::Request("invalid OpenRouter reasoning fragment"))?;
+        let position = fragment
+            .get("index")
+            .and_then(Value::as_u64)
+            .zip(fragment.get("type").and_then(Value::as_str))
+            .map(|key| *positions.entry(key).or_insert(blocks.len()));
+        if let Some(index) = position.filter(|index| *index < blocks.len()) {
+            for (key, value) in fragment {
+                if value.is_null() {
+                    continue;
+                }
+                if matches!(key.as_str(), "text" | "summary" | "signature" | "data")
+                    && let Some(delta) = value.as_str()
+                    && let Some(Value::String(text)) = blocks[index].get_mut(key)
+                {
+                    text.push_str(delta);
+                } else {
+                    blocks[index].insert(key.clone(), value.clone());
+                }
+            }
+        } else {
+            blocks.push(fragment.clone());
+        }
+    }
+    Ok(blocks.into_iter().map(Value::Object).collect())
+}
+
+#[derive(Deserialize)]
+struct Chunk {
+    id: Option<String>,
+    choices: Option<Vec<Choice>>,
+    usage: Option<TokenUsage>,
+    error: Option<ErrorBody>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ErrorBody {
+    code: Option<Value>,
+    message: Option<Value>,
+    metadata: Option<Value>,
+}
+
+impl ErrorBody {
+    pub(super) fn context_overflow(&self) -> bool {
+        fn overflow(code: Option<&str>, message: Option<&str>) -> bool {
+            if matches!(
+                code,
+                Some("context_length_exceeded" | "context_window_exceeded")
+            ) {
+                return true;
+            }
+            let message = message.unwrap_or_default().to_ascii_lowercase();
+            message.contains("maximum context length is") && message.contains("tokens")
+                || message.contains("maximum context length") && message.contains("exceeds")
+                || message.contains("prompt is too long") && message.contains("tokens")
+                || message.contains("exceeds the context window")
+        }
+        overflow(
+            self.code.as_ref().and_then(Value::as_str),
+            self.message.as_ref().and_then(Value::as_str),
+        ) || self
+            .metadata
+            .as_ref()
+            .and_then(|v| v.get("raw"))
+            .is_some_and(|raw| {
+                let parsed = raw
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let value = parsed.as_ref().unwrap_or(raw);
+                let error = value.get("error").unwrap_or(value);
+                overflow(
+                    error["code"].as_str(),
+                    error["message"].as_str().or_else(|| value.as_str()),
+                )
+            })
+    }
+
+    fn into_error(self) -> ModelError {
+        if self.context_overflow() {
+            ModelError::ContextOverflow
+        } else {
+            ModelError::Provider { code: self.code() }
+        }
+    }
+
+    fn code(&self) -> Option<u16> {
+        let code = self.code.as_ref()?;
+        code.as_u64()
+            .and_then(|value| value.try_into().ok())
+            .or_else(|| code.as_str()?.parse().ok())
+    }
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    index: u32,
+    #[serde(default)]
+    delta: Delta,
+    finish_reason: Option<String>,
+    error: Option<ErrorBody>,
+}
+
+#[derive(Default, Deserialize)]
+struct Delta {
+    role: Option<String>,
+    content: Option<String>,
+    reasoning: Option<String>,
+    reasoning_content: Option<String>,
+    reasoning_details: Option<Vec<Value>>,
+    tool_calls: Option<Vec<ToolDelta>>,
+}
+
+impl Delta {
+    fn has_payload(&self) -> bool {
+        self.content.as_ref().is_some_and(|value| !value.is_empty())
+            || self
+                .reasoning
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+            || self
+                .reasoning_content
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+            || self
+                .reasoning_details
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+            || self
+                .tool_calls
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+    }
+}
+
+#[derive(Deserialize)]
+struct ToolDelta {
+    index: u32,
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Default, Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Default)]
+struct ToolHeader {
+    id: Option<String>,
+    name: Option<String>,
+    announced: bool,
+}
+
+#[derive(Default)]
+pub(super) struct StreamCodec {
+    started: bool,
+    request_id: Option<String>,
+    calls: BTreeMap<u32, ToolHeader>,
+    finish: Option<FinishReason>,
+    usage_received: bool,
+    done: bool,
+}
+
+impl StreamCodec {
+    pub(super) fn push(&mut self, data: &str, emit: &mut ModelSink<'_>) -> Result<(), ModelError> {
+        if self.done {
+            return Err(ModelError::Protocol("data after the terminal marker"));
+        }
+        if data.trim() == "[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        let chunk: Chunk =
+            serde_json::from_str(data).map_err(|_| ModelError::Protocol("malformed chat chunk"))?;
+        if let Some(error) = chunk.error {
+            return Err(error.into_error());
+        }
+        let choices = chunk
+            .choices
+            .ok_or(ModelError::Protocol("chat chunk missing choices"))?;
+        if choices.len() > 1 {
+            return Err(ModelError::Protocol("multiple response choices"));
+        }
+        if !self.started {
+            self.started = true;
+            self.request_id = chunk.id.clone();
+            emit(ModelEvent::Started {
+                request_id: chunk.id,
+            })?;
+        } else if let Some(id) = chunk.id {
+            if self
+                .request_id
+                .as_ref()
+                .is_some_and(|current| current != &id)
+            {
+                return Err(ModelError::Protocol("request ID changed during streaming"));
+            }
+            self.request_id = Some(id);
+        }
+
+        let has_usage = chunk.usage.is_some();
+        if let Some(choice) = choices.into_iter().next() {
+            self.push_choice(choice, has_usage, emit)?;
+        }
+        if let Some(usage) = chunk.usage {
+            if std::mem::replace(&mut self.usage_received, true) {
+                return Err(ModelError::Protocol("duplicate usage frame"));
+            }
+            emit(ModelEvent::UsageUpdated(usage))?;
+        }
+        Ok(())
+    }
+
+    fn push_choice(
+        &mut self,
+        choice: Choice,
+        has_usage: bool,
+        emit: &mut ModelSink<'_>,
+    ) -> Result<(), ModelError> {
+        if let Some(error) = choice.error {
+            return Err(error.into_error());
+        }
+        if choice.index != 0
+            || choice
+                .delta
+                .role
+                .as_deref()
+                .is_some_and(|role| role != "assistant")
+        {
+            return Err(ModelError::Protocol("unexpected chat choice"));
+        }
+        let reason = match choice.finish_reason.as_deref() {
+            Some("stop") => Some(FinishReason::Stop),
+            Some("tool_calls") => Some(FinishReason::ToolCalls),
+            Some("length") => Some(FinishReason::Length),
+            Some("content_filter") => Some(FinishReason::ContentFilter),
+            Some("error") => return Err(ModelError::Provider { code: None }),
+            Some(other) => Some(FinishReason::Unknown(other.into())),
+            None => None,
+        };
+        if let Some(finish) = &self.finish {
+            // OpenRouter repeats the finish reason in its content-free usage chunk.
+            if has_usage && !choice.delta.has_payload() && reason.as_ref() == Some(finish) {
+                return Ok(());
+            }
+            return Err(ModelError::Protocol("unexpected choice after finish"));
+        }
+        let delta = choice.delta;
+        if let Some(text) = delta.content.filter(|value| !value.is_empty()) {
+            emit(ModelEvent::TextDelta(text))?;
+        }
+        let reasoning = delta
+            .reasoning
+            .filter(|value| !value.is_empty())
+            .or(delta.reasoning_content.filter(|value| !value.is_empty()));
+        if let Some(text) = reasoning {
+            emit(ModelEvent::ReasoningDelta(text))?;
+        } else if let Some(details) = &delta.reasoning_details {
+            for detail in details {
+                let text = match detail["type"].as_str() {
+                    Some("reasoning.text") => detail["text"].as_str(),
+                    Some("reasoning.summary") => detail["summary"].as_str(),
+                    _ => None,
+                };
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    emit(ModelEvent::ReasoningDelta(text.to_owned()))?;
+                }
+            }
+        }
+        if let Some(details) = delta.reasoning_details.filter(|value| !value.is_empty()) {
+            emit(ModelEvent::ContinuationDelta(Value::Array(details)))?;
+        }
+        for tool in delta.tool_calls.into_iter().flatten() {
+            self.push_tool(tool, emit)?;
+        }
+        self.finish = reason;
+        Ok(())
+    }
+
+    fn push_tool(&mut self, tool: ToolDelta, emit: &mut ModelSink<'_>) -> Result<(), ModelError> {
+        const MAX_HEADER_BYTES: usize = 1024;
+
+        if tool.kind.as_deref().is_some_and(|kind| kind != "function") {
+            return Err(ModelError::Protocol("unsupported tool call type"));
+        }
+        let header = self.calls.entry(tool.index).or_default();
+        let function = tool.function.unwrap_or_default();
+        for (slot, value) in [(&mut header.id, tool.id), (&mut header.name, function.name)] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                if slot.is_some() || value.len() > MAX_HEADER_BYTES {
+                    return Err(ModelError::Protocol("invalid or repeated tool header"));
+                }
+                *slot = Some(value);
+            }
+        }
+        if let (false, Some(id), Some(name)) = (header.announced, &header.id, &header.name) {
+            header.announced = true;
+            emit(ModelEvent::ToolCallStarted {
+                index: tool.index,
+                id: id.clone(),
+                name: name.clone(),
+            })?;
+        }
+        if let Some(delta) = function.arguments.filter(|value| !value.is_empty()) {
+            if !header.announced {
+                return Err(ModelError::Protocol(
+                    "tool arguments arrived before a complete header",
+                ));
+            }
+            emit(ModelEvent::ToolArgumentsDelta {
+                index: tool.index,
+                delta,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<FinishReason, ModelError> {
+        if !self.done {
+            return Err(ModelError::Interrupted);
+        }
+        let reason = self.finish.ok_or(ModelError::Protocol(
+            "terminal marker without a finish reason",
+        ))?;
+        if matches!(reason, FinishReason::ToolCalls | FinishReason::Stop)
+            && self.calls.values().any(|call| !call.announced)
+        {
+            return Err(ModelError::Protocol(
+                "finish with an incomplete tool header",
+            ));
+        }
+        Ok(reason)
+    }
+}
