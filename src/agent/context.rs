@@ -2,7 +2,7 @@ use super::{RunError, RunLimits};
 use crate::{
     model::{
         Content, FinishReason, Message, ModelCapabilities, ModelError, ModelRequest,
-        OutputLimitSource, Role, ToolChoice,
+        OutputLimitSource, ReasoningSetting, Role, ToolChoice,
     },
     session::{Checkpoint, SessionStore},
     tools::{Field, FieldType, ToolDefinition, ToolOutcome, ValidatedCall},
@@ -10,7 +10,6 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const DEFAULT_CONTEXT: u64 = 4_096;
 const DEFAULT_OUTPUT: u64 = 32_768;
 const IMAGE_TOKENS: u64 = 1_500;
 const ARTIFACT_PAGE_BYTES: usize = 2_048;
@@ -27,6 +26,10 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    pub(super) fn window(self) -> u64 {
+        self.window
+    }
+
     pub(super) fn resolve(limits: &RunLimits, model: &ModelCapabilities, can_omit: bool) -> Self {
         let requested = &limits.tokens;
         let context = model.context_tokens.filter(|&n| n > 0);
@@ -38,7 +41,11 @@ impl Budget {
             (Some(known), None) => known,
             (None, configured) => configured.unwrap_or(fallback),
         };
-        let window = ceiling(context, requested.max_context_tokens, DEFAULT_CONTEXT);
+        let window = ceiling(
+            context,
+            requested.max_context_tokens,
+            crate::model::DEFAULT_CONTEXT_TOKENS,
+        );
         let provider_selected = requested.provider_selected_output
             && can_omit
             && model.max_output_tokens.is_some_and(|n| n > 0 && n < window);
@@ -97,6 +104,8 @@ pub(super) struct Prompt<'a> {
     pub(super) tools: &'a [ToolDefinition],
     pub(super) choice: Option<ToolChoice>,
     pub(super) retrieval: bool,
+    pub(super) task_start: Option<usize>,
+    pub(super) reasoning: ReasoningSetting,
 }
 
 #[derive(Clone, Copy)]
@@ -136,9 +145,15 @@ pub(super) async fn prepare(
         ..*prompt
     };
     let prompt = &prepared_prompt;
-    let focus = history
-        .iter()
-        .rposition(|message| message.role == Role::User);
+    let task_start = prompt
+        .task_start
+        .or_else(|| store.task_start())
+        .unwrap_or_else(|| {
+            history
+                .iter()
+                .rposition(|message| message.role == Role::User)
+                .unwrap_or(history.len())
+        });
     let tail = history
         .iter()
         .rposition(|message| message.role != Role::Tool && !message.is_incomplete())
@@ -153,10 +168,10 @@ pub(super) async fn prepare(
     });
     let keep = newest_batch.map_or(tail, |batch| batch.min(tail));
     let existing = store.checkpoint().filter(|saved| saved.through <= keep);
-    let current = assemble(history, prompt.instructions, focus, existing);
+    let current = assemble(history, prompt.instructions, task_start, existing);
     let input = estimate(&current, prompt, rejected.is_none());
     let compacted = if input > target {
-        compact(history, prompt, focus, existing, keep, target)
+        compact(history, prompt, task_start, existing, keep, target)
     } else {
         None
     };
@@ -166,14 +181,14 @@ pub(super) async fn prepare(
         } else if (input > limit || (rejected.is_some() && input > target))
             && let Some(batch) = newest_batch
             && let Some((messages, input, tools, checkpoint)) = preview_batch(
-                history, prompt, focus, existing, keep, batch, target, limit, input,
+                history, prompt, task_start, existing, keep, batch, target, limit, input,
             )
         {
             (messages, input, checkpoint, Some(tools))
         } else if input <= limit {
             (current, input, None, None)
         } else if let Some((messages, input, checkpoint)) =
-            compact(history, prompt, focus, existing, keep, limit)
+            compact(history, prompt, task_start, existing, keep, limit)
         {
             (messages, input, Some(checkpoint), None)
         } else {
@@ -226,12 +241,12 @@ pub(super) async fn prepare(
 fn assemble(
     history: &[Message],
     instructions: &[Message],
-    focus: Option<usize>,
+    task_start: usize,
     saved: Option<&Checkpoint>,
 ) -> Vec<Message> {
     let mut messages = instructions.to_vec();
     if let Some(saved) = saved {
-        messages.extend(summary_context(history, focus, saved));
+        messages.extend(summary_context(history, task_start, saved));
     }
     messages.extend(
         history[saved.map_or(0, |saved| saved.through)..]
@@ -245,7 +260,7 @@ fn assemble(
 fn compact(
     history: &[Message],
     prompt: &Prompt<'_>,
-    focus: Option<usize>,
+    task_start: usize,
     existing: Option<&Checkpoint>,
     keep: usize,
     target: u64,
@@ -256,8 +271,12 @@ fn compact(
         .collect();
     let fixed = fixed_cost(prompt);
     let mut suffix = counts.iter().sum::<u64>();
+    let mut task_cost = 0;
     for (index, cost) in counts.iter().copied().enumerate().take(keep) {
         suffix -= cost;
+        if index >= task_start && history[index].role == Role::User {
+            task_cost += cost;
+        }
         let through = index + 1;
         if (through == 1 && keep > 1)
             || history[through].role == Role::Tool
@@ -265,27 +284,27 @@ fn compact(
         {
             continue;
         }
-        let focus_cost = focus
-            .filter(|&pos| pos < through)
-            .map_or(0, |pos| counts[pos]);
-        let available = target.saturating_sub(pad(fixed + suffix + focus_cost));
-        if available < 24 {
+        let required = fixed + suffix + task_cost;
+        if pad(required) > target {
             continue;
         }
-        let saved = Checkpoint {
+        let available = target - pad(required);
+        let mut saved = Checkpoint {
             through,
-            summary: summarize(&history[..through], focus, (available / 3).min(512)),
+            summary: summarize(&history[..through], task_start, (available / 3).min(512)),
         };
-        let summary = summary_context(history, focus, &saved);
-        let input =
-            pad(fixed + suffix + summary.iter().map(|m| self::cost(m, prompt)).sum::<u64>());
-        if input <= target {
-            return Some((
-                assemble(history, prompt.instructions, focus, Some(&saved)),
-                input,
-                saved,
-            ));
-        }
+        let summary_cost = summary_message(&saved).map_or(0, |m| self::cost(&m, prompt));
+        let input = if pad(required + summary_cost) <= target {
+            pad(required + summary_cost)
+        } else {
+            saved.summary.clear();
+            pad(required)
+        };
+        return Some((
+            assemble(history, prompt.instructions, task_start, Some(&saved)),
+            input,
+            saved,
+        ));
     }
     None
 }
@@ -293,7 +312,7 @@ fn compact(
 fn preview_batch(
     history: &[Message],
     prompt: &Prompt<'_>,
-    focus: Option<usize>,
+    task_start: usize,
     existing: Option<&Checkpoint>,
     keep: usize,
     batch: usize,
@@ -314,12 +333,15 @@ fn preview_batch(
             let encoded = result.to_string();
             let status = result["status"].as_str().unwrap_or("result");
             let excerpt = &encoded[..encoded.floor_char_boundary(preview_bytes.min(encoded.len()))];
-            let preview = json!({
+            let mut preview = json!({
                 "status": status, "preview": excerpt, "captured_bytes": encoded.len(),
                 "capture_truncated": capture_truncated(result),
                 "context_truncated": true,
                 "output_ref": output_reference(index, &encoded),
             });
+            if let Some(code) = result.get("code") {
+                preview["code"] = code.clone();
+            }
             if preview.to_string().len() >= encoded.len() {
                 continue;
             }
@@ -340,7 +362,7 @@ fn preview_batch(
             tools: &tools,
             ..*prompt
         };
-        let messages = assemble(&projected, shaped.instructions, focus, existing);
+        let messages = assemble(&projected, shaped.instructions, task_start, existing);
         let input = estimate(&messages, &shaped, false);
         if input <= target {
             return Some((messages, input, tools, None));
@@ -348,7 +370,7 @@ fn preview_batch(
         if let Some((messages, input, checkpoint)) = compact(
             &projected,
             &shaped,
-            focus,
+            task_start,
             existing,
             keep,
             target.min(original_input.saturating_sub(1)),
@@ -357,7 +379,7 @@ fn preview_batch(
             compact(
                 &projected,
                 &shaped,
-                focus,
+                task_start,
                 existing,
                 keep,
                 limit.min(original_input.saturating_sub(1)),
@@ -401,7 +423,7 @@ pub(super) fn read_output(history: &[Message], call: &ValidatedCall) -> ToolOutc
         index.and_then(|index| history.get(index).map(|message| (index, message))),
         offset,
         max_bytes,
-    ) && let [Content::ToolResult { result, .. }] = message.content.as_slice()
+    ) && let [Content::ToolResult { call_id, result }] = message.content.as_slice()
     {
         let text = result.to_string();
         if text.is_char_boundary(offset) && output_reference(index, &text) == reference {
@@ -409,6 +431,7 @@ pub(super) fn read_output(history: &[Message], call: &ValidatedCall) -> ToolOutc
             return ToolOutcome::Success {
                 result: json!({
                     "output_ref": reference,
+                    "call_id": call_id,
                     "text": &text[offset..end],
                     "next_offset": (end < text.len()).then_some(end),
                     "capture_truncated": capture_truncated(result),
@@ -418,6 +441,7 @@ pub(super) fn read_output(history: &[Message], call: &ValidatedCall) -> ToolOutc
     }
     ToolOutcome::Failed {
         message: "Invalid tool output reference, UTF-8 offset, or page size.".into(),
+        code: Some(crate::tools::ToolFailureCode::InvalidArgument),
     }
 }
 
@@ -509,6 +533,8 @@ pub(super) fn usage_prefix(
         tools: request.tools,
         choice: request.tool_choice,
         retrieval: false,
+        task_start: None,
+        reasoning: request.reasoning,
     };
     let mut digest = begin_digest(&prompt);
     for message in request.messages.iter().chain([assistant]) {
@@ -537,6 +563,9 @@ fn begin_digest(prompt: &Prompt<'_>) -> Sha256 {
         &mut digest,
         &(prompt.provider, prompt.model, prompt.choice, tools),
     );
+    if !prompt.reasoning.is_auto() {
+        hash_json(&mut digest, &prompt.reasoning);
+    }
     digest
 }
 
@@ -608,23 +637,34 @@ fn estimate(messages: &[Message], prompt: &Prompt<'_>, allow_anchor: bool) -> u6
     pad(16 + tool_cost(prompt.tools) + messages.iter().map(|m| cost(m, prompt)).sum::<u64>())
 }
 
-fn summary_context(history: &[Message], focus: Option<usize>, saved: &Checkpoint) -> Vec<Message> {
+fn summary_message(saved: &Checkpoint) -> Option<Message> {
     // Keep previous transcript data at user-level trust rather than strengthening it.
-    let mut context = vec![Message::text(
-        Role::User,
-        format!("Earlier conversation excerpts\n{}", saved.summary),
-    )];
-    if let Some(index) = focus.filter(|&index| index < saved.through) {
-        context.push(history[index].clone());
-    }
-    context
+    (!saved.summary.is_empty()).then(|| {
+        Message::text(
+            Role::User,
+            format!("Earlier conversation excerpts\n{}", saved.summary),
+        )
+    })
 }
 
-fn summarize(history: &[Message], focus: Option<usize>, budget_tokens: u64) -> String {
+fn summary_context(
+    history: &[Message],
+    task_start: usize,
+    saved: &Checkpoint,
+) -> impl Iterator<Item = Message> {
+    summary_message(saved).into_iter().chain(
+        history[task_start.min(saved.through)..saved.through]
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .cloned(),
+    )
+}
+
+fn summarize(history: &[Message], task_start: usize, budget_tokens: u64) -> String {
     let mut snippets = Vec::new();
     let mut remaining_tokens = budget_tokens;
     for (index, message) in history.iter().enumerate().rev() {
-        if focus == Some(index) || message.is_incomplete() {
+        if (index >= task_start && message.role == Role::User) || message.is_incomplete() {
             continue;
         }
         for item in &message.content {
@@ -696,6 +736,8 @@ mod tests {
             tools,
             choice: None,
             retrieval: true,
+            task_start: None,
+            reasoning: ReasoningSetting::Auto,
         }
     }
 
@@ -779,6 +821,7 @@ mod tests {
             id: "tencent/hy3".into(),
             supports_tools: false,
             supports_reasoning: false,
+            reasoning: None,
             input_modalities: vec![],
             output_modalities: vec![],
             context_tokens: Some(262_144),
@@ -840,6 +883,7 @@ mod tests {
             tools: &[],
             tool_choice: None,
             max_output_tokens: Some(100),
+            reasoning: Default::default(),
         };
         assistant.metadata.usage_prefix = Some(usage_prefix("fixture", &request, &assistant));
         messages.push(assistant);
@@ -863,6 +907,14 @@ mod tests {
         assert_eq!(
             estimate(&messages, &changed_model, true),
             estimate(&messages, &changed_model, false)
+        );
+        let changed_effort = Prompt {
+            reasoning: ReasoningSetting::Effort(crate::model::ReasoningEffort::High),
+            ..same
+        };
+        assert_eq!(
+            estimate(&messages, &changed_effort, true),
+            estimate(&messages, &changed_effort, false)
         );
         assert_eq!(
             estimate(&messages[1..], &same, true),
@@ -927,8 +979,136 @@ mod tests {
                 panic!("expected captured output")
             };
             assert!(result["text"].as_str().unwrap().contains("xxxx"));
+            assert_eq!(result["call_id"], id);
             assert_eq!(result["next_offset"], ARTIFACT_PAGE_BYTES);
             assert_eq!(result["capture_truncated"], true);
         }
+    }
+
+    #[cfg(feature = "persistence")]
+    #[tokio::test]
+    async fn active_prompt_and_steering_survive_compaction_restart_and_fork() {
+        use crate::session::{RunSpec, RunStatus, sqlite::Database};
+
+        let scratch = crate::test_scratch();
+        let path = scratch.path().join("compaction.sqlite");
+        let db = Database::open(&path).await.unwrap();
+        let mut store = db.attach("task", "main").await.unwrap();
+        let spec = || RunSpec {
+            model: "fixture".into(),
+            provider: "fixture".into(),
+            scope: Value::Null,
+            reasoning: Default::default(),
+        };
+        store.begin(spec(), false).await.unwrap();
+        store
+            .append(vec![Message::text(Role::User, "A different earlier task.")])
+            .await
+            .unwrap();
+        store
+            .finish(
+                RunStatus::Completed,
+                Some(Message::text(Role::Assistant, "Earlier answer.")),
+            )
+            .await
+            .unwrap();
+        store.begin(spec(), false).await.unwrap();
+        let required = [
+            Message::text(
+                Role::User,
+                format!(
+                    "{}Keep ZEBRA-42 and keep all writes in scratch.",
+                    "Original instruction. ".repeat(11)
+                ),
+            ),
+            Message::text(
+                Role::User,
+                "Preserve the intermediate steering instruction exactly.",
+            ),
+            Message::text(
+                Role::User,
+                "Continue using the latest steering instruction.",
+            ),
+        ];
+        let mut calls = Message::text(Role::Assistant, "Reading the results.");
+        calls.content.push(Content::ToolCall(ToolCall {
+            id: "evidence".into(),
+            name: "execute".into(),
+            arguments: "{}".into(),
+        }));
+        let latest = tool_message(
+            "evidence",
+            &ToolOutcome::Success {
+                result: json!("result ".repeat(1_200)),
+            },
+        );
+        store
+            .append(vec![
+                required[0].clone(),
+                Message::text(Role::Assistant, "older assistant analysis ".repeat(150)),
+                required[1].clone(),
+                Message::text(Role::Assistant, "intermediate output ".repeat(150)),
+                required[2].clone(),
+                calls.clone(),
+                latest,
+            ])
+            .await
+            .unwrap();
+        let instructions = [Message::text(
+            Role::System,
+            "System instructions remain exact.",
+        )];
+        let prompt = prompt(&instructions, &[]);
+        let assert_context = |prepared: &Prepared| {
+            assert_eq!(prepared.messages.first(), instructions.first());
+            assert_eq!(
+                prepared
+                    .messages
+                    .iter()
+                    .filter(|m| required.contains(m))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                required
+            );
+            assert!(prepared.messages.contains(&calls));
+            assert!(
+                matches!(prepared.messages.last().unwrap().content.as_slice(),
+                [Content::ToolResult { call_id, result }] if call_id == "evidence" && result["context_truncated"] == true)
+            );
+        };
+        let prepared = prepare(&mut store, &prompt, budget(1050, 150), None)
+            .await
+            .unwrap();
+        assert_context(&prepared);
+        assert!(store.checkpoint().is_some());
+        store.finish(RunStatus::Interrupted, None).await.unwrap();
+        drop((store, db));
+
+        let reopened = Database::open(&path).await.unwrap();
+        let mut resumed = reopened.attach("task", "main").await.unwrap();
+        resumed.begin(spec(), true).await.unwrap();
+        assert_eq!(resumed.task_start(), Some(2));
+        assert_context(
+            &prepare(&mut resumed, &prompt, budget(1050, 150), None)
+                .await
+                .unwrap(),
+        );
+        assert!(matches!(
+            prepare(&mut resumed, &prompt, budget(120, 50), None).await,
+            Err(RunError::Limit("context tokens"))
+        ));
+        resumed.finish(RunStatus::Interrupted, None).await.unwrap();
+        drop(resumed);
+
+        reopened.fork("task", "main", "alternate").await.unwrap();
+        let mut fork = reopened.attach("task", "alternate").await.unwrap();
+        fork.begin(spec(), true).await.unwrap();
+        assert_eq!(fork.task_start(), Some(2));
+        assert_context(
+            &prepare(&mut fork, &prompt, budget(1050, 150), None)
+                .await
+                .unwrap(),
+        );
+        fork.finish(RunStatus::Interrupted, None).await.unwrap();
     }
 }

@@ -45,7 +45,7 @@ impl Response {
             return Err(ModelError::Protocol("event before message start"));
         }
         match event {
-            ModelEvent::Started { .. } => unreachable!(),
+            ModelEvent::Started { .. } | ModelEvent::RequestAttempted => unreachable!(),
             ModelEvent::TextDelta(text) => {
                 self.text.push_str(&text);
                 preview(RunEvent::TextDelta(&text));

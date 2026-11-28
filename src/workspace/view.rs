@@ -1,7 +1,8 @@
+mod audit;
 mod search;
 
 use super::{
-    Error, Result, WorkspaceInner, check_cancel,
+    Error, Result, SubprocessDeadline, WorkspaceInner, check_cancel,
     paths::{self, Relative},
     runner::{self, Arguments, Captured, Sandbox},
 };
@@ -23,6 +24,7 @@ const MAX_AUDIT_ENTRIES: usize = 262_144;
 const MAX_COPY: u64 = 128 * 1024 * 1024;
 const MAX_COPY_FILE: u64 = 32 * 1024 * 1024;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(15);
+const SHELL_TIMEOUT: Duration = Duration::from_secs(45);
 const GIT_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_GLOBAL", "NUL"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -107,12 +109,12 @@ enum ViewEntry<'a> {
 fn walk(
     workspace: &WorkspaceInner,
     path: &Relative,
-    cancel: &CancellationToken,
+    check: &impl Fn() -> Result<()>,
     visit: &mut impl FnMut(&Relative, ViewEntry<'_>) -> Result<bool>,
 ) -> Result<()> {
     let directory = workspace.root.directory(path)?;
     for entry in fs::read_dir(&directory.path)? {
-        check_cancel(cancel)?;
+        check()?;
         let entry = entry?;
         let child = path
             .child(&entry.file_name())
@@ -127,7 +129,7 @@ fn walk(
             if omitted_directory(&child, &entry.path())? {
                 visit(&child, ViewEntry::OmittedDirectory)?;
             } else if visit(&child, ViewEntry::Directory)? {
-                walk(workspace, &child, cancel, visit)?;
+                walk(workspace, &child, check, visit)?;
             }
         } else {
             visit(&child, ViewEntry::File(&entry))?;
@@ -174,17 +176,22 @@ fn copy_status(
     }
     let mut entries = 0;
     let mut remaining = MAX_COPY;
-    let result = walk(workspace, path, cancel, &mut |path, entry| {
-        match entry {
-            ViewEntry::OmittedDirectory => return Ok(false),
-            ViewEntry::File(entry) => {
-                charge_copy(entry.metadata()?.len(), path.text(), &mut remaining)?
+    let result = walk(
+        workspace,
+        path,
+        &|| check_cancel(cancel),
+        &mut |path, entry| {
+            match entry {
+                ViewEntry::OmittedDirectory => return Ok(false),
+                ViewEntry::File(entry) => {
+                    charge_copy(entry.metadata()?.len(), path.text(), &mut remaining)?
+                }
+                ViewEntry::Directory => (),
             }
-            ViewEntry::Directory => (),
-        }
-        charge_entry(&mut entries, path)?;
-        Ok(true)
-    });
+            charge_entry(&mut entries, path)?;
+            Ok(true)
+        },
+    );
     match result {
         Ok(()) => Ok(None),
         Err(
@@ -195,54 +202,21 @@ fn copy_status(
     }
 }
 
-fn audit_source(
-    directory: &Path,
-    entries: &mut usize,
-    depth: usize,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    if depth > 128 {
-        return Err(Error::ScopeUnavailable);
-    }
-    for entry in fs::read_dir(directory)? {
-        check_cancel(cancel)?;
-        *entries += 1;
-        if *entries > MAX_AUDIT_ENTRIES {
-            return Err(Error::AuditLimit {
-                path: ".".into(),
-                limit: MAX_AUDIT_ENTRIES,
-            });
-        }
-        let entry = entry?;
-        // Both handle opens below check the reparse flag on the object that
-        // is actually audited. Directory handles stay pinned through recursion.
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            let guard = paths::open_directory(&path)?;
-            paths::audit_acl(&guard)?;
-            audit_source(&path, entries, depth + 1, cancel)?;
-        } else {
-            paths::audit_leaf(&path)?;
-        }
-    }
-    Ok(())
-}
-
 fn audited_sandbox(
     workspace: &WorkspaceInner,
     writable: bool,
-    cancel: &CancellationToken,
+    deadline: SubprocessDeadline<'_>,
 ) -> Result<Sandbox> {
+    deadline.check(Error::SetupTimeout("auditing workspace permissions"))?;
     let root = workspace.root.directory(&Relative::parse(".")?)?;
     // Exclusions affect the snapshot. The package must still be unable to
     // access the original workspace, including excluded directories.
     paths::audit_acl(workspace.root.root_handle())?;
-    audit_source(&root.path, &mut 0, 0, cancel).map_err(|error| match error {
-        Error::Cancelled | Error::AuditLimit { .. } => error,
+    audit::source(&root.path, deadline).map_err(|error| match error {
+        Error::Cancelled | Error::AuditLimit { .. } | Error::SetupTimeout(_) => error,
         _ => Error::ScopeUnavailable,
     })?;
-    check_cancel(cancel)?;
-    let sandbox = Sandbox::new(writable)?;
+    let sandbox = Sandbox::new_until(writable, deadline)?;
     if workspace.root.contains(&fs::canonicalize(&sandbox.work)?) {
         return Err(Error::ScopeUnavailable);
     }
@@ -253,13 +227,15 @@ fn snapshot(
     workspace: &WorkspaceInner,
     path: &Relative,
     sandbox: &Sandbox,
-    cancel: &CancellationToken,
+    deadline: SubprocessDeadline<'_>,
     remaining: &mut u64,
 ) -> Result<BTreeSet<String>> {
+    let check = || deadline.check(Error::SetupTimeout("copying the workspace"));
+    check()?;
     fs::create_dir_all(path.join(&sandbox.work))?;
     let mut entries = 0;
     let mut omitted = BTreeSet::new();
-    walk(workspace, path, cancel, &mut |path, entry| {
+    walk(workspace, path, &check, &mut |path, entry| {
         if matches!(entry, ViewEntry::OmittedDirectory) {
             omitted.insert(path.text().to_owned());
             return Ok(false);
@@ -268,7 +244,7 @@ fn snapshot(
         let destination = path.join(&sandbox.work);
         match entry {
             ViewEntry::Directory => fs::create_dir(destination)?,
-            ViewEntry::File(_) => copy_source(workspace, path, &destination, remaining, cancel)?,
+            ViewEntry::File(_) => copy_source(workspace, path, &destination, remaining, &check)?,
             ViewEntry::OmittedDirectory => unreachable!(),
         }
         Ok(true)
@@ -281,7 +257,7 @@ fn copy_source(
     source: &Relative,
     destination: &Path,
     remaining: &mut u64,
-    cancel: &CancellationToken,
+    check: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     let path = source.text();
     let (_parent, source) = workspace.root.file(source)?;
@@ -292,7 +268,7 @@ fn copy_source(
     let mut output = fs::File::create_new(destination)?;
     let mut bytes = 0;
     while input.limit() != 0 {
-        check_cancel(cancel)?;
+        check()?;
         let copied = io::copy(&mut (&mut input).take(128 * 1024), &mut output)?;
         if copied == 0 {
             break;
@@ -342,6 +318,7 @@ pub(super) fn search(
         Err(
             Error::ProgramUnavailable
             | Error::AuditLimit { .. }
+            | Error::SetupTimeout(_)
             | Error::TreeLimit { .. }
             | Error::CopyFileLimit { .. }
             | Error::CopyBytesLimit { .. },
@@ -360,7 +337,8 @@ fn search_with_ripgrep(
         .ripgrep
         .as_ref()
         .ok_or(Error::ProgramUnavailable)?;
-    let sandbox = audited_sandbox(workspace, false, cancel)?;
+    let deadline = SubprocessDeadline::new(cancel, SHELL_TIMEOUT);
+    let sandbox = audited_sandbox(workspace, false, deadline)?;
     let rg = match program(rg, &sandbox.bin) {
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
             return Err(Error::ProgramUnavailable);
@@ -372,7 +350,7 @@ fn search_with_ripgrep(
         workspace,
         &Relative::parse(".")?,
         &sandbox,
-        cancel,
+        deadline,
         &mut remaining,
     )?;
     let args = arguments(&[
@@ -414,39 +392,56 @@ pub(super) fn shell(
     workspace: &WorkspaceInner,
     command: &str,
     preview: Option<&super::files::Proposal>,
+    unicode_output: bool,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    let sandbox = audited_sandbox(workspace, true, cancel)?;
+    shell_until(
+        workspace,
+        command,
+        preview,
+        unicode_output,
+        SubprocessDeadline::new(cancel, SHELL_TIMEOUT),
+    )
+}
+
+pub(super) fn shell_until(
+    workspace: &WorkspaceInner,
+    command: &str,
+    preview: Option<&super::files::Proposal>,
+    unicode_output: bool,
+    deadline: SubprocessDeadline<'_>,
+) -> Result<Value> {
+    let sandbox = audited_sandbox(workspace, true, deadline)?;
     let mut remaining = MAX_COPY;
     snapshot(
         workspace,
         &Relative::parse(".")?,
         &sandbox,
-        cancel,
+        deadline,
         &mut remaining,
     )?;
     if let Some(preview) = preview {
+        deadline.check(Error::SetupTimeout("applying the workspace preview"))?;
         preview.apply_in_copy(&workspace.root, &sandbox.work)?;
     }
     if workspace.programs.command_files.len() > 32 {
         return Err(Error::RuntimeFileLimit { limit: 32 });
     }
     for file in &workspace.programs.command_files {
-        check_cancel(cancel)?;
+        deadline.check(Error::SetupTimeout("copying command tools"))?;
         program(file, &sandbox.bin)?;
     }
-    let output = sandbox.run(
+    let output = sandbox.run_until(
         &runner::system32()?.join("cmd.exe"),
-        Arguments::Cmd(command),
+        Arguments::Cmd(command, unicode_output),
         &[],
-        cancel,
-        Duration::from_secs(45),
+        deadline,
         runner::OUTPUT_LIMIT,
     )?;
     Ok(json!({
         "exit_code": output.code,
-        "stdout": String::from_utf8_lossy(&output.stdout),
-        "stderr": String::from_utf8_lossy(&output.stderr),
+        "stdout": runner::decode_shell_output(&output.stdout, unicode_output, output.truncated),
+        "stderr": runner::decode_shell_output(&output.stderr, unicode_output, output.truncated),
         "truncated": output.truncated,
         "output_limit_bytes": runner::OUTPUT_LIMIT,
         "preview": preview.map(|proposal| proposal.path.text()),
@@ -463,7 +458,8 @@ pub(super) fn git(
         .git
         .as_ref()
         .ok_or(Error::ProgramUnavailable)?;
-    let sandbox = audited_sandbox(workspace, false, cancel)?;
+    let deadline = SubprocessDeadline::new(cancel, SHELL_TIMEOUT);
+    let sandbox = audited_sandbox(workspace, false, deadline)?;
     let git = program(binary, &sandbox.bin)?;
     let installed = binary.parent().ok_or(Error::ProgramUnavailable)?;
     // The standard Git for Windows native binary uses these adjacent libraries.
@@ -484,7 +480,7 @@ pub(super) fn git(
         workspace,
         &Relative::parse(".")?,
         &sandbox,
-        cancel,
+        deadline,
         &mut remaining,
     )?;
     let has_head = git_metadata(workspace, &sandbox.work, cancel, &mut remaining)?;
@@ -702,7 +698,7 @@ fn git_metadata(
         &head_path,
         &dot_git.join("HEAD"),
         remaining,
-        cancel,
+        &|| check_cancel(cancel),
     )?;
     let head = fs::read(dot_git.join("HEAD"))?;
     let head = std::str::from_utf8(&head)
@@ -775,7 +771,7 @@ fn git_metadata(
                     &source(&file)?,
                     &dot_git.join(&file),
                     remaining,
-                    cancel,
+                    &|| check_cancel(cancel),
                 )?;
             }
         }
@@ -790,7 +786,9 @@ fn copy_optional(
     cancel: &CancellationToken,
     remaining: &mut u64,
 ) -> Result<bool> {
-    match copy_source(workspace, source, destination, remaining, cancel) {
+    match copy_source(workspace, source, destination, remaining, &|| {
+        check_cancel(cancel)
+    }) {
         Ok(()) => Ok(true),
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),

@@ -26,6 +26,7 @@ pub async fn demo(store: &mut dyn SessionStore) -> Result<()> {
         id: DEMO_MODEL.into(),
         supports_tools: true,
         supports_reasoning: false,
+        reasoning: None,
         input_modalities: vec!["text".into()],
         output_modalities: vec!["text".into()],
         context_tokens: Some(200_000),
@@ -515,6 +516,7 @@ impl ToolRegistry for Arithmetic {
                 },
                 None => ToolOutcome::Failed {
                     message: "Result or operand exceeds the signed 64-bit integer range.".into(),
+                    code: None,
                 },
             }
         })

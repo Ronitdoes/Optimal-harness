@@ -364,6 +364,7 @@ impl Service {
             instructions: &instructions,
             limits: RunLimits {
                 tokens: config.tokens.clone(),
+                reasoning: config.reasoning,
                 ..RunLimits::default()
             },
         };
@@ -489,6 +490,7 @@ impl Service {
                         if event.branch != key.branch
                             && (event.kind.starts_with("approval_")
                                 || event.kind.starts_with("run_")
+                                || event.kind == "model_attempt"
                                 || event.kind == "preview_started")
                         {
                             continue;

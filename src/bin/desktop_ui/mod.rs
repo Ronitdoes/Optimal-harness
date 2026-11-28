@@ -12,21 +12,23 @@ use anyhow::{Context as _, Result, bail, ensure};
 use connection::Connection;
 use gpui_kit::component::input::{InputEvent, InputState, RopeExt, TextareaState};
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, ListOffset, ListState,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FollowMode, ListState,
     Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
 };
 use input::{Input, Submitted};
 use optimal::{
-    model::{Content, Role, TokenLimits},
+    agent::RunState,
+    model::{Content, Message, ReasoningCapabilities, ReasoningSetting, Role, TokenLimits},
     protocol::desktop::{
         self as wire, Frame, Request, SessionConfig, SessionEntry, SessionKey, Start, Transcript,
+        TranscriptItem,
     },
     service,
     tools::Decision,
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::{
         Arc,
@@ -49,6 +51,7 @@ enum Reply {
     Control(SessionKey),
     Resolve(SessionKey),
     Settings,
+    Catalog,
     Artifact(SessionKey),
     Configuration(SessionKey, SessionConfig),
     Workspace(files::Pending),
@@ -100,6 +103,7 @@ struct Race {
 
 enum Update {
     Reply(Reply, std::result::Result<Frame, ReplyError>),
+    ContextWindows(BTreeMap<String, u64>),
     Feed(u64, Frame),
     Disconnected(u64, String),
 }
@@ -111,6 +115,7 @@ struct ReplyError {
 
 struct Fields {
     key: Entity<Input>,
+    chat_search: Entity<InputState>,
     model_search: Entity<InputState>,
     composer_models: Entity<InputState>,
     composer_projects: Entity<InputState>,
@@ -151,6 +156,7 @@ mod permission_tests {
     fn composer_modes_enable_writes_and_choose_shell_access() {
         let mut config = SessionConfig {
             tokens: Default::default(),
+            reasoning: Default::default(),
             workspace: "workspace".into(),
             model: "model".into(),
             protected: vec!["private.txt".into()],
@@ -173,6 +179,43 @@ mod permission_tests {
         Permissions::FullControl.apply(&mut config);
         assert!(!config.allow_write && !config.allow_shell && !config.full_control);
     }
+
+    #[test]
+    fn a_model_change_resets_reasoning_and_model_specific_token_caps() {
+        use optimal::model::ReasoningEffort;
+
+        let mut model = "first".into();
+        let mut tokens = TokenLimits {
+            max_context_tokens: Some(200),
+            max_input_tokens: Some(100),
+            max_output_tokens: Some(50),
+            ..TokenLimits::default()
+        };
+        let selected = ReasoningSetting::Effort(ReasoningEffort::High);
+        let mut reasoning = selected;
+        set_model(&mut model, &mut tokens, &mut reasoning, "first".into());
+        assert_eq!(reasoning, selected);
+        set_model(&mut model, &mut tokens, &mut reasoning, "second".into());
+        assert_eq!(model, "second");
+        assert_eq!(reasoning, ReasoningSetting::Auto);
+        assert_eq!(tokens.max_context_tokens, None);
+        assert_eq!(tokens.max_input_tokens, None);
+        assert_eq!(tokens.max_output_tokens, Some(50));
+    }
+}
+
+fn set_model(
+    model: &mut String,
+    tokens: &mut TokenLimits,
+    reasoning: &mut ReasoningSetting,
+    next: String,
+) {
+    if *model != next {
+        tokens.max_context_tokens = None;
+        tokens.max_input_tokens = None;
+        *reasoning = ReasoningSetting::Auto;
+        *model = next;
+    }
 }
 
 struct Desktop {
@@ -181,15 +224,19 @@ struct Desktop {
     channel: mpsc::Sender<Update>,
     fields: Fields,
     sessions: Vec<SessionEntry>,
+    sessions_loaded: bool,
     prepared_draft: Option<(SessionKey, SessionConfig)>,
     auto_select_session: bool,
     deleting_sessions: BTreeSet<String>,
     projects: projects::Projects,
     selected: Option<SessionKey>,
+    hovered_tab: Option<Option<SessionKey>>,
     open_sessions: Vec<sessions::SessionTab>,
     transcript: Transcript,
     conversation_rows: Vec<ConversationRow>,
     expanded_thinking: BTreeSet<i64>,
+    expanded_prompts: BTreeSet<i64>,
+    copied_prompt: Option<i64>,
     list: ListState,
     follow_tail: bool,
     generation: u64,
@@ -199,24 +246,35 @@ struct Desktop {
     feed_notice: Option<String>,
     service_ready: Option<bool>,
     submitting: bool,
-    pending_prompt: Option<String>,
+    pending_prompt: Option<(i64, String)>,
+    local_prompts: Vec<TranscriptItem>,
+    next_local_prompt: i64,
     model_picker_open: bool,
     token_limits_open: bool,
     new_permissions: Permissions,
     new_tokens: TokenLimits,
+    new_reasoning: ReasoningSetting,
     sessions_open: bool,
+    sidebar_search_open: bool,
     right_pane: RightPane,
     layout: Option<motion::Layout>,
+    pane_widths: motion::PaneWidths,
     motion: motion::DesktopMotion,
     prompt_ripple: Entity<composer::PromptRipple>,
+    status_loader: Entity<view::StatusLoader>,
     focus: FocusScopes,
     files: files::Files,
     workspace: String,
     model: String,
     models: Vec<String>,
+    reasoning_models: BTreeMap<String, ReasoningCapabilities>,
+    context_windows: BTreeMap<String, u64>,
+    context_catalog_requested: bool,
+    models_loading: bool,
     credential: String,
     detail: Option<usize>,
     artifact: Option<String>,
+    artifact_loading: bool,
     notice: Option<String>,
     smoke: Option<Smoke>,
     smoke_started: bool,
@@ -245,6 +303,7 @@ impl Desktop {
             });
         let fields = Fields {
             key: cx.new(|cx| Input::new("OpenRouter API key", String::new(), false, true, cx)),
+            chat_search: input(cx, "Search"),
             model_search: input(cx, "Search models"),
             composer_models: input(cx, "Search models"),
             composer_projects: input(cx, "Search projects"),
@@ -274,6 +333,20 @@ impl Desktop {
             }
         })
         .detach();
+        cx.subscribe(&fields.chat_search, |this, input, event, cx| match event {
+            InputEvent::Change => {
+                if !input.read(cx).value().trim().is_empty() {
+                    this.sidebar_search_open = true;
+                }
+                cx.notify();
+            }
+            InputEvent::Blur if input.read(cx).value().trim().is_empty() => {
+                this.sidebar_search_open = false;
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
         cx.subscribe(&fields.key, |this, _, _: &Submitted, cx| this.store_key(cx))
             .detach();
         let this = Self {
@@ -282,15 +355,19 @@ impl Desktop {
             channel,
             fields,
             sessions: Vec::new(),
+            sessions_loaded: false,
             prepared_draft: None,
             auto_select_session: true,
             deleting_sessions: BTreeSet::new(),
             projects: projects::Projects::new(current.clone()),
             selected: None,
+            hovered_tab: None,
             open_sessions: Vec::new(),
             transcript: Transcript::default(),
             conversation_rows: Vec::new(),
             expanded_thinking: BTreeSet::new(),
+            expanded_prompts: BTreeSet::new(),
+            copied_prompt: None,
             list: Self::conversation_list(cx),
             follow_tail: true,
             generation: 0,
@@ -301,15 +378,21 @@ impl Desktop {
             service_ready: None,
             submitting: false,
             pending_prompt: None,
+            local_prompts: Vec::new(),
+            next_local_prompt: -1,
             model_picker_open: false,
             token_limits_open: false,
             new_permissions: Permissions::ShellOff,
             new_tokens: TokenLimits::default(),
+            new_reasoning: ReasoningSetting::Auto,
             sessions_open: true,
+            sidebar_search_open: false,
             right_pane: RightPane::None,
             layout: None,
+            pane_widths: motion::PaneWidths::default(),
             motion: motion::DesktopMotion::default(),
             prompt_ripple: cx.new(|_| composer::PromptRipple::default()),
+            status_loader: cx.new(|_| view::StatusLoader::default()),
             focus: FocusScopes {
                 sessions: cx.focus_handle(),
                 right: cx.focus_handle(),
@@ -320,15 +403,21 @@ impl Desktop {
             workspace: current,
             model: "baidu/ernie-5.5-flash-preview:free".into(),
             models: Vec::new(),
+            reasoning_models: BTreeMap::new(),
+            context_windows: BTreeMap::new(),
+            context_catalog_requested: false,
+            models_loading: true,
             credential: String::new(),
             detail: None,
             artifact: None,
+            artifact_loading: false,
             notice: None,
             smoke,
             smoke_started: false,
             preview_renders: 0,
         };
         this.send(Request::List, Reply::List);
+        this.send(Request::Settings { load_models: true }, Reply::Catalog);
         this
     }
 
@@ -386,6 +475,7 @@ impl Desktop {
         self.files.reset(window, cx);
         self.feed_notice = None;
         self.connected = false;
+        self.artifact_loading = false;
         self.populate();
         self.populate_token_limits(window, cx);
         if self.right_pane == RightPane::Files {
@@ -400,6 +490,14 @@ impl Desktop {
         self.sessions.retain(|entry| entry.key.session != session);
         self.open_sessions
             .retain(|tab| tab.key.as_ref().is_none_or(|key| key.session != session));
+        if self
+            .hovered_tab
+            .as_ref()
+            .and_then(|key| key.as_ref())
+            .is_some_and(|key| key.session == session)
+        {
+            self.hovered_tab = None;
+        }
         if self
             .selected
             .as_ref()
@@ -475,9 +573,17 @@ impl Desktop {
         if text.trim().is_empty() {
             return;
         }
-        self.pending_prompt = Some(text.clone());
+        let id = self.next_local_prompt;
+        self.next_local_prompt -= 1;
+        self.pending_prompt = Some((id, text.clone()));
+        self.local_prompts.push(TranscriptItem {
+            id,
+            message: Message::text(Role::User, text.clone()),
+        });
+        self.motion.show_prompt(id);
+        self.sync_transcript_list(self.conversation_rows.len(), false);
         self.set_draft(String::new(), window, cx);
-        self.motion.send_prompt();
+        self.scroll_to_bottom(cx);
         self.notice = None;
         let Some(key) = self.selected.clone() else {
             self.auto_select_session = false;
@@ -505,8 +611,13 @@ impl Desktop {
     }
 
     fn restore_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.motion.cancel_send();
-        if let Some(mut text) = self.pending_prompt.take() {
+        if let Some((id, mut text)) = self.pending_prompt.take()
+            && let Some(index) = self.local_prompts.iter().position(|prompt| prompt.id == id)
+        {
+            self.local_prompts.remove(index);
+            self.sync_transcript_list(self.conversation_rows.len(), false);
+            self.motion.cancel_prompt();
+            self.expanded_prompts.remove(&id);
             let draft = self.fields.prompt.read(cx).value();
             if !draft.is_empty() {
                 text.push_str("\n\n");
@@ -571,6 +682,7 @@ impl Desktop {
             .map_or_else(Vec::new, |config| config.protected.clone());
         let mut configuration = SessionConfig {
             tokens: self.new_tokens.clone(),
+            reasoning: self.new_reasoning,
             workspace,
             model: self.model.clone(),
             protected,
@@ -636,19 +748,48 @@ impl Desktop {
             return;
         }
         if let Some(mut configuration) = self.selected_config().cloned() {
-            if configuration.model != model {
-                configuration.tokens.max_context_tokens = None;
-                configuration.tokens.max_input_tokens = None;
-            }
-            configuration.model = model;
+            set_model(
+                &mut configuration.model,
+                &mut configuration.tokens,
+                &mut configuration.reasoning,
+                model,
+            );
             self.persist_configuration(configuration);
         } else {
-            if self.model != model {
-                self.new_tokens.max_context_tokens = None;
-                self.new_tokens.max_input_tokens = None;
-            }
-            self.model = model;
+            set_model(
+                &mut self.model,
+                &mut self.new_tokens,
+                &mut self.new_reasoning,
+                model,
+            );
             self.model_picker_open = false;
+        }
+        cx.notify();
+    }
+
+    fn reasoning(&self) -> ReasoningSetting {
+        self.selected_config()
+            .map_or(self.new_reasoning, |config| config.reasoning)
+    }
+
+    fn choose_reasoning(&mut self, model: &str, setting: ReasoningSetting, cx: &mut Context<Self>) {
+        if self.submitting
+            || self.pending_prompt.is_some()
+            || self.transcript.activity.active
+            || self.model != model
+            || self.reasoning() == setting
+            || !self
+                .reasoning_models
+                .get(model)
+                .is_some_and(|capability| capability.allows(setting))
+        {
+            return;
+        }
+        if let Some(mut configuration) = self.selected_config().cloned() {
+            configuration.reasoning = setting;
+            self.persist_configuration(configuration);
+        } else if self.selected.is_none() {
+            self.new_reasoning = setting;
         }
         cx.notify();
     }
@@ -690,6 +831,51 @@ impl Desktop {
             .focus(window, cx);
     }
 
+    pub(super) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.follow_tail = true;
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
+    pub(super) fn copy_prompt(&mut self, id: i64, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+        self.copied_prompt = Some(id);
+        cx.notify();
+        let timer = cx.background_executor().timer(Duration::from_millis(1500));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_prompt == Some(id) {
+                    this.copied_prompt = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sessions_open {
+            self.toggle_sessions(window, cx);
+        }
+        self.sidebar_search_open = true;
+        self.fields
+            .chat_search
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_search_open = false;
+        self.fields
+            .chat_search
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.focus_prompt(window, cx);
+        cx.notify();
+    }
+
     fn toggle_pane(&mut self, pane: RightPane, cx: &mut Context<Self>) {
         let already_open = !self.model_picker_open && self.right_pane == pane;
         self.model_picker_open = false;
@@ -714,12 +900,10 @@ impl Desktop {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.populate_token_limits(window, cx);
-            self.send(
-                Request::Settings {
-                    load_models: self.models.is_empty(),
-                },
-                Reply::Settings,
-            );
+            if !self.models_loading {
+                self.models_loading = true;
+                self.send(Request::Settings { load_models: true }, Reply::Settings);
+            }
         }
         cx.notify();
     }
@@ -789,6 +973,7 @@ impl Desktop {
                     .key
                     .update(cx, |field, cx| field.set(String::new(), cx));
                 self.notice = Some("API key saved in Windows Credential Manager.".into());
+                self.models_loading = true;
                 self.send(Request::Settings { load_models: true }, Reply::Settings);
             }
             Err(error) => self.notice = Some(error.to_string()),
@@ -796,89 +981,95 @@ impl Desktop {
         cx.notify();
     }
 
+    fn load_missing_context_limit(&mut self) {
+        if self.context_catalog_requested || self.models_loading || self.smoke.is_some() {
+            return;
+        }
+        let Some(context) = self.transcript.prompt_context.as_ref() else {
+            return;
+        };
+        if self.context_limit(context).is_some() {
+            return;
+        }
+        self.context_catalog_requested = true;
+        let channel = self.channel.clone();
+        self.runtime.spawn(async move {
+            if let Ok(windows) = optimal::openrouter::public_context_windows().await {
+                let _ = channel.send(Update::ContextWindows(windows)).await;
+            }
+        });
+    }
+
     fn handle(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
+            Update::ContextWindows(windows) => {
+                for (model, limit) in windows {
+                    self.context_windows.entry(model).or_insert(limit);
+                }
+            }
             Update::Disconnected(epoch, message) if epoch == self.generation => {
+                let rows_before = self.conversation_rows.len();
                 self.transcript.disconnected();
                 self.connected = false;
                 self.service_ready = Some(false);
                 self.feed_notice = Some(message);
+                self.sync_transcript_list(rows_before, false);
             }
-            Update::Feed(epoch, frame) if epoch == self.generation => {
-                match frame {
-                    Frame::SessionUnavailable => {
-                        if let Some(key) = self.selected.clone() {
-                            self.forget_session(&key.session, window, cx);
-                        }
+            Update::Feed(epoch, frame) if epoch == self.generation => match frame {
+                Frame::SessionUnavailable => {
+                    if let Some(key) = self.selected.clone() {
+                        self.forget_session(&key.session, window, cx);
                     }
-                    Frame::Error { message } => {
-                        self.feed_notice = Some(message);
-                        self.connected = false;
-                        self.feed.cancel();
-                    }
-                    frame => {
-                        let had_preview = self.transcript.preview.is_some();
-                        let pending_before = self.transcript.pending.len();
-                        let before = self.transcript.items.len();
-                        let rows_before = self.conversation_rows.len();
-                        match self.transcript.apply(frame) {
-                            Ok(()) => {
-                                self.append_conversation_rows(before);
-                                let after = self.conversation_rows.len()
-                                    + usize::from(self.transcript.preview.is_some());
-                                let previous_count = rows_before + usize::from(had_preview);
-                                let committed = before != self.transcript.items.len();
-                                if committed || had_preview || self.transcript.preview.is_some() {
-                                    // The latest activity row can grow while replaying results.
-                                    let tail = if committed {
-                                        rows_before.saturating_sub(1)
-                                    } else {
-                                        rows_before
-                                    };
-                                    self.list.splice(tail..previous_count, after - tail);
-                                    if self.follow_tail {
-                                        self.list.scroll_to(ListOffset {
-                                            item_ix: after,
-                                            offset_in_item: px(0.),
-                                        });
-                                    }
-                                }
-                                if pending_before < self.transcript.pending.len()
-                                    && self.right_pane == RightPane::None
-                                    && !self.model_picker_open
-                                {
+                }
+                Frame::Error { message } => {
+                    self.feed_notice = Some(message);
+                    self.connected = false;
+                    self.feed.cancel();
+                }
+                frame => {
+                    let pending_before = self.transcript.pending.len();
+                    let before = self.transcript.items.len();
+                    let rows_before = self.conversation_rows.len();
+                    match self.transcript.apply(frame) {
+                        Ok(()) => {
+                            self.append_conversation_rows(before);
+                            let committed = before != self.transcript.items.len();
+                            self.sync_transcript_list(rows_before, committed);
+                            if pending_before < self.transcript.pending.len()
+                                && self.right_pane == RightPane::None
+                                && !self.model_picker_open
+                            {
+                                self.right_pane = RightPane::Activity;
+                            }
+                            self.cursor.store(self.transcript.cursor, Ordering::Release);
+                            if !self.connected && self.transcript.synced() {
+                                self.feed_notice = None;
+                                self.connected = true;
+                                self.service_ready = Some(true);
+                            }
+                            if self.transcript.synced()
+                                && !self.smoke_started
+                                && let Some(smoke) = &self.smoke
+                                && !matches!(smoke.mode, SmokeMode::Vote { .. })
+                            {
+                                self.smoke_started = true;
+                                if matches!(smoke.mode, SmokeMode::Conversation { long: true }) {
+                                    self.detail = self
+                                        .transcript
+                                        .items
+                                        .iter()
+                                        .rposition(|row| row.message.role == Role::Tool);
                                     self.right_pane = RightPane::Activity;
                                 }
-                                self.cursor.store(self.transcript.cursor, Ordering::Release);
-                                if !self.connected && self.transcript.synced() {
-                                    self.feed_notice = None;
-                                    self.connected = true;
-                                    self.service_ready = Some(true);
-                                }
-                                if self.transcript.synced()
-                                    && !self.smoke_started
-                                    && let Some(smoke) = &self.smoke
-                                    && !matches!(smoke.mode, SmokeMode::Vote { .. })
-                                {
-                                    self.smoke_started = true;
-                                    if matches!(smoke.mode, SmokeMode::Conversation { long: true })
-                                    {
-                                        self.detail = self
-                                            .transcript
-                                            .items
-                                            .iter()
-                                            .rposition(|row| row.message.role == Role::Tool);
-                                        self.right_pane = RightPane::Activity;
-                                    }
-                                    let prepare = matches!(smoke.mode, SmokeMode::Prepare { .. });
-                                    let text = if prepare {
-                                        "Write the demo file"
-                                    } else {
-                                        SMOKE_PROMPT
-                                    };
-                                    self.submit_smoke_prompt(text, !prepare, window, cx);
-                                }
-                                if let Some(smoke) = &self.smoke
+                                let prepare = matches!(smoke.mode, SmokeMode::Prepare { .. });
+                                let text = if prepare {
+                                    "Write the demo file"
+                                } else {
+                                    SMOKE_PROMPT
+                                };
+                                self.submit_smoke_prompt(text, !prepare, window, cx);
+                            }
+                            if let Some(smoke) = &self.smoke
                                     && let SmokeMode::Conversation { long } = smoke.mode
                                     && self.transcript.items.iter().any(|row| {
                                         row.message.role == Role::Assistant
@@ -886,26 +1077,27 @@ impl Desktop {
                                     }) {
                                     smoke.done.set(self.preview_renders >= 2
                                         && self.transcript.items.len() >= if long { 2203 } else { 2 }
+                                        && self.local_prompts.is_empty()
                                         && (!long || self.detail.is_some())
                                         && self.fields.prompt.read(cx).value().as_str() == SMOKE_DRAFT);
                                     cx.quit();
                                 }
-                            }
-                            Err(error) => {
-                                self.feed_notice = Some(error.to_string());
-                                self.feed.cancel();
-                                self.feed = CancellationToken::new();
-                                self.generation += 1;
-                                self.connected = false;
-                                self.transcript.disconnected();
-                                if let Some(key) = self.selected.clone() {
-                                    self.spawn_feed(key);
-                                }
+                        }
+                        Err(error) => {
+                            self.feed_notice = Some(error.to_string());
+                            self.feed.cancel();
+                            self.feed = CancellationToken::new();
+                            self.generation += 1;
+                            self.connected = false;
+                            self.transcript.disconnected();
+                            self.sync_transcript_list(rows_before, false);
+                            if let Some(key) = self.selected.clone() {
+                                self.spawn_feed(key);
                             }
                         }
                     }
                 }
-            }
+            },
             Update::Reply(Reply::Workspace(pending), result) => {
                 self.files
                     .apply(pending, result.map_err(|error| error.message));
@@ -914,15 +1106,23 @@ impl Desktop {
                 if self.handle_background_reply(&reply, &result) {
                     return;
                 }
-                if let Reply::DeleteSession(session) = &reply {
-                    self.deleting_sessions.remove(session);
+                match &reply {
+                    Reply::DeleteSession(session) => {
+                        self.deleting_sessions.remove(session);
+                    }
+                    Reply::List => self.sessions_loaded = true,
+                    Reply::Settings | Reply::Catalog => self.models_loading = false,
+                    Reply::Artifact(_) => self.artifact_loading = false,
+                    _ => {}
                 }
                 let sends_prompt = matches!(reply, Reply::Prompt(_) | Reply::Configure(_, _, true));
                 if matches!(
                     reply,
                     Reply::Prompt(_) | Reply::Configure(..) | Reply::Configuration(_, _)
                 ) {
+                    let rows_before = self.conversation_rows.len();
                     self.submitting = !sends_prompt && self.pending_prompt.is_some();
+                    self.sync_transcript_list(rows_before, false);
                 }
                 let frame = match result {
                     Ok(frame) => {
@@ -933,6 +1133,9 @@ impl Desktop {
                         frame
                     }
                     Err(error) => {
+                        if matches!(reply, Reply::Catalog) {
+                            return;
+                        }
                         if error.unavailable {
                             self.service_ready = Some(false);
                         }
@@ -1013,7 +1216,7 @@ impl Desktop {
                         }
                         self.selected = Some(key.clone());
                         self.connect_session(window, cx);
-                        if send_draft && let Some(text) = self.pending_prompt.clone() {
+                        if send_draft && let Some((_, text)) = self.pending_prompt.clone() {
                             self.send_prompt(key, text, cx);
                         }
                     }
@@ -1043,11 +1246,13 @@ impl Desktop {
                         self.transcript.latest_decision = Some((id, recorded));
                     }
                     (
-                        Reply::Settings,
+                        Reply::Settings | Reply::Catalog,
                         Frame::Settings {
                             saved_key,
                             environment_key,
                             models,
+                            reasoning_models,
+                            context_windows,
                         },
                     ) => {
                         self.credential = if saved_key {
@@ -1060,7 +1265,9 @@ impl Desktop {
                         .into();
                         if !models.is_empty() {
                             self.models = models;
+                            self.reasoning_models = reasoning_models;
                         }
+                        self.context_windows.extend(context_windows);
                     }
                     (Reply::Artifact(_), Frame::Artifact { text }) => self.artifact = Some(text),
                     _ => (),
@@ -1077,10 +1284,25 @@ impl Desktop {
                 .iter()
                 .any(|part| matches!(part, Content::ToolCall(_)));
             let is_result = item.message.role == Role::Tool;
-            let has_visible_content = content
+            let has_visible_text = content
                 .iter()
-                .any(|part| matches!(part, Content::Text { text } | Content::Reasoning { text } if !text.trim().is_empty()));
-            if !is_result && (!has_calls || has_visible_content) {
+                .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()));
+            if item.message.role == Role::User
+                && let Some(local) = self
+                    .local_prompts
+                    .iter()
+                    .position(|prompt| prompt.message.content == *content)
+            {
+                let local_id = self.local_prompts.remove(local).id;
+                self.motion.confirm_prompt(local_id, item.id);
+                if self.expanded_prompts.remove(&local_id) {
+                    self.expanded_prompts.insert(item.id);
+                }
+                if self.copied_prompt == Some(local_id) {
+                    self.copied_prompt = None;
+                }
+            }
+            if !is_result && (!has_calls || has_visible_text) {
                 self.conversation_rows.push(ConversationRow::Message(index));
             }
             if is_result || has_calls {
@@ -1099,6 +1321,33 @@ impl Desktop {
         }
     }
 
+    fn has_response_tail(&self) -> bool {
+        self.transcript.preview.is_some()
+            || (!self.conversation_rows.is_empty()
+                && self.transcript.activity.active
+                && self.transcript.activity.state.is_some_and(|state| state != RunState::Idle))
+    }
+
+    fn sync_transcript_list(&mut self, rows_before: usize, committed: bool) {
+        let previous_count = self.list.item_count();
+        let tail_count = self.local_prompts.len() + usize::from(self.has_response_tail());
+        let after = self.conversation_rows.len() + tail_count;
+        if committed || previous_count > rows_before || tail_count > 0 {
+            // The latest activity row can grow while replaying results.
+            let tail = if committed {
+                rows_before.saturating_sub(1)
+            } else {
+                rows_before
+            }
+            .min(previous_count)
+            .min(after);
+            self.list.splice(tail..previous_count, after - tail);
+            if self.follow_tail {
+                self.list.set_follow_mode(FollowMode::Tail);
+            }
+        }
+    }
+
     fn submit_smoke_prompt(
         &mut self,
         text: &str,
@@ -1109,7 +1358,11 @@ impl Desktop {
         self.set_draft(text.into(), window, cx);
         self.submit(window, cx);
         if !self.fields.prompt.read(cx).value().is_empty()
-            || self.pending_prompt.as_deref() != Some(text)
+            || self.pending_prompt.as_ref().is_none_or(|(id, pending)| {
+                pending != text
+                    || self.local_prompts.last().is_none_or(|prompt| prompt.id != *id)
+                    || self.list.item_count() <= self.conversation_rows.len()
+            })
         {
             cx.quit();
         } else if enter_followup {
@@ -1124,6 +1377,7 @@ impl Desktop {
         };
         let configuration = SessionConfig {
             tokens: Default::default(),
+            reasoning: Default::default(),
             allow_write: !workspace.is_empty(),
             workspace,
             model: "optimal/demo".into(),
@@ -1213,7 +1467,7 @@ fn open_window(
                 ..Default::default()
             }),
             window_min_size: Some(size(px(700.), px(500.))),
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: WindowBackgroundAppearance::MicaBackdrop,
             // Keep on-demand transitions responsive when power or focus changes.
             inactive_frame_interval: Some(Duration::from_millis(16)),
             low_power_frame_interval: None,
@@ -1242,6 +1496,7 @@ fn open_window(
                     for update in batch {
                         this.handle(update, window, cx);
                     }
+                    this.load_missing_context_limit();
                     cx.notify();
                 })
             });

@@ -11,7 +11,7 @@ use serde_json::json;
 use std::{fs, process::Command, time::Duration};
 
 fn scratch() -> tempfile::TempDir {
-    tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
+    crate::test_scratch()
 }
 
 fn workspace(path: &Path) -> Workspace {
@@ -176,6 +176,167 @@ fn result(outcome: ToolOutcome) -> Value {
     }
 }
 
+#[tokio::test]
+async fn nested_creation_respects_scope_and_publishes_once() {
+    let scratch = scratch();
+    let workspace = workspace(scratch.path());
+    let run = workspace.start_run();
+    let path = "parent/nested/file.txt";
+    let first = tool(&run, "write_file", json!({"path":path,"content":"first"}));
+    let second = tool(&run, "write_file", json!({"path":path,"content":"second"}));
+    let (left, right) = tokio::join!(first, second);
+    let winner = match (left, right) {
+        (ToolOutcome::Applied { .. }, ToolOutcome::Failed { message, .. }) => {
+            assert_eq!(message, Error::Conflict.to_string());
+            "first"
+        }
+        (ToolOutcome::Failed { message, .. }, ToolOutcome::Applied { .. }) => {
+            assert_eq!(message, Error::Conflict.to_string());
+            "second"
+        }
+        outcomes => panic!("unexpected creation outcomes: {outcomes:?}"),
+    };
+    let page = result(tool(&run, "read_file", json!({"path":path})).await);
+    assert_eq!(page["lines"][0]["text"], winner);
+    assert_eq!(
+        fs::read_dir(scratch.path().join("parent/nested"))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    for path in [
+        "../qa-outside/child/file.txt",
+        "protected.txt/nested/file.txt",
+        ".env/child/file.txt",
+    ] {
+        assert_eq!(
+            tool(&run, "write_file", json!({"path":path,"content":"blocked"})).await,
+            ToolOutcome::Denied
+        );
+    }
+    assert!(!scratch.path().join("protected.txt").exists());
+    assert!(!scratch.path().join(".env").exists());
+
+    let invalid = tool(
+        &run,
+        "write_file",
+        json!({"path":"invalid/nested/file.txt","content":"\u{0}"}),
+    )
+    .await;
+    assert!(matches!(invalid, ToolOutcome::Failed { .. }));
+    assert!(!scratch.path().join("invalid").exists());
+}
+
+#[test]
+fn abandoned_parent_pins_block_renames_and_remove_only_created_empty_directories() {
+    let scratch = scratch();
+    let existing = scratch.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    let root = Root::open(scratch.path()).unwrap();
+    let cancel = CancellationToken::new();
+    let path = Relative::parse("existing/created/nested/file.txt").unwrap();
+    let (parents, _) = root.create_target(&path, &cancel).unwrap();
+    let created = existing.join("created");
+    assert!(fs::rename(&created, existing.join("renamed")).is_err());
+    cancel.cancel();
+    drop(parents);
+    assert!(existing.is_dir());
+    assert!(!created.exists());
+    assert!(matches!(
+        files::create(&root, &path, "data", &cancel),
+        Err(Error::Cancelled)
+    ));
+    assert!(!created.exists());
+
+    let (parents, file) = root
+        .create_target(&path, &CancellationToken::new())
+        .unwrap();
+    fs::write(&file, "written by another process").unwrap();
+    drop(parents);
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "written by another process"
+    );
+}
+
+#[tokio::test]
+async fn workspace_failures_distinguish_missing_paths_permissions_and_invalid_arguments() {
+    use ToolFailureCode::*;
+    let scratch = scratch();
+    let run = workspace(scratch.path()).start_run();
+    for (name, path) in [
+        ("read_file", "missing.txt"),
+        ("read_file", "missing/file.txt"),
+        ("list_files", "missing"),
+    ] {
+        let outcome = tool(&run, name, json!({"path":path})).await;
+        assert!(
+            matches!(
+                outcome,
+                ToolOutcome::Failed {
+                    code: Some(NotFound),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+    let denied_file = scratch.path().join("unreadable.txt");
+    fs::write(&denied_file, "access is controlled by its DACL").unwrap();
+    let icacls = runner::system32().unwrap().join("icacls.exe");
+    let set_acl = |arguments: &[&str]| {
+        let status = Command::new(&icacls)
+            .arg(&denied_file)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "icacls failed: {status:?}");
+    };
+    set_acl(&["/deny", "*S-1-1-0:(R)"]);
+    let permission = tool(&run, "read_file", json!({"path":"unreadable.txt"})).await;
+    set_acl(&["/remove:d", "*S-1-1-0"]);
+    assert!(matches!(
+        permission,
+        ToolOutcome::Failed {
+            code: Some(PermissionDenied),
+            ..
+        }
+    ));
+    let protected = tool(&run, "read_file", json!({"path":"protected.txt"})).await;
+    assert_eq!(protected, ToolOutcome::Denied);
+    let invalid = tool(
+        &run,
+        "read_file",
+        json!({"path":"missing.txt","start_line":0}),
+    )
+    .await;
+    assert!(matches!(
+        invalid,
+        ToolOutcome::Failed {
+            code: Some(InvalidArgument),
+            ..
+        }
+    ));
+    let invalid_regex = tool(&run, "search", json!({"pattern":"[","mode":"filename"})).await;
+    assert!(matches!(
+        invalid_regex,
+        ToolOutcome::Failed {
+            code: Some(InvalidArgument),
+            ..
+        }
+    ));
+    assert!(matches!(
+        tool(&run, "list_files", json!({})).await,
+        ToolOutcome::Success { .. }
+    ));
+    let old = json!({"status":"failed","message":"old journal error"});
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<ToolOutcome>(old.clone()).unwrap()).unwrap(),
+        old
+    );
+}
+
 #[test]
 fn appcontainer_can_run_cmd_and_capture_output() {
     let cancel = CancellationToken::new();
@@ -183,7 +344,10 @@ fn appcontainer_can_run_cmd_and_capture_output() {
     let output = sandbox
         .run(
             &runner::system32().unwrap().join("cmd.exe"),
-            runner::Arguments::Cmd("echo restricted & echo diagnostic 1>&2 & echo test>out.txt"),
+            runner::Arguments::Cmd(
+                "echo restricted & echo diagnostic 1>&2 & echo test>out.txt",
+                false,
+            ),
             &[],
             &cancel,
             std::time::Duration::from_secs(5),
@@ -202,7 +366,7 @@ fn appcontainer_can_run_cmd_and_capture_output() {
     let output = sandbox
         .run(
             &runner::system32().unwrap().join("cmd.exe"),
-            runner::Arguments::Cmd("script.cmd"),
+            runner::Arguments::Cmd("script.cmd", false),
             &[],
             &cancel,
             Duration::from_secs(5),
@@ -211,6 +375,177 @@ fn appcontainer_can_run_cmd_and_capture_output() {
         .unwrap();
     assert_eq!(output.code, Some(17));
     assert_eq!(output.stdout, b"batch worked\r\n");
+    let environment = sandbox
+        .run(
+            &runner::system32().unwrap().join("cmd.exe"),
+            runner::Arguments::Cmd("set", false),
+            &[],
+            &cancel,
+            Duration::from_secs(5),
+            runner::OUTPUT_LIMIT,
+        )
+        .unwrap();
+    let mut names: Vec<_> = String::from_utf8_lossy(&environment.stdout)
+        .lines()
+        .filter_map(|entry| {
+            entry
+                .split_once('=')
+                .map(|(name, _)| name.to_ascii_lowercase())
+        })
+        .collect();
+    // cmd can synthesize PROMPT when it initializes without a console.
+    names.retain(|name| name != "prompt");
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "comspec",
+            "localappdata",
+            "path",
+            "pathext",
+            "systemroot",
+            "temp",
+            "tmp"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shell_preserves_native_grouping_batch_redirection_and_unicode() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let scratch = scratch();
+    let workspace = workspace(scratch.path());
+    let run = workspace.start_run();
+    fs::write(
+        scratch.path().join("child script.cmd"),
+        "@echo off\r\necho child\r\n1>&2 echo stderr\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+    fs::write(scratch.path().join("parent script.cmd"), concat!(
+        "@echo off\r\n",
+        "call \"child script.cmd\" >\"nested result.txt\" 2>&1\r\n",
+        "if errorlevel 1 exit /b 3\r\n",
+        "for /f \"delims=\" %%L in ('type \"nested result.txt\" 2^>nul') do @echo nested=%%L\r\n",
+        "exit /b 17\r\n",
+    )).unwrap();
+
+    let program = runner::system32().unwrap().join("cmd.exe");
+    let tail =
+        r#"(for %c in (alpha beta) do @echo %c) & echo TAIL_ONCE & call "parent script.cmd""#;
+    let line = runner::command_line(&program, runner::Arguments::Cmd(tail, false)).unwrap();
+    assert_eq!(
+        String::from_utf16(&line).unwrap(),
+        format!("\"{}\" /D /S /C \"{tail}\"\0", program.display())
+    );
+    let output = result(tool(&run, "execute_command", json!({"command":tail})).await);
+    assert_eq!(output["exit_code"], 17);
+    assert_eq!(
+        output["stdout"],
+        "alpha\r\nbeta\r\nTAIL_ONCE \r\nnested=child\r\nnested=stderr\r\n"
+    );
+    assert_eq!(output["stderr"], "");
+    assert!(!scratch.path().join("nested result.txt").exists());
+    let native = Command::new(program)
+        .current_dir(scratch.path())
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/D", "/S", "/C"])
+        .raw_arg(format!("\"{tail}\""))
+        .output()
+        .unwrap();
+    assert_eq!(native.status.code(), Some(17));
+    assert_eq!(native.stdout, output["stdout"].as_str().unwrap().as_bytes());
+    assert_eq!(native.stderr, output["stderr"].as_str().unwrap().as_bytes());
+    fs::remove_file(scratch.path().join("nested result.txt")).unwrap();
+
+    let unicode = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "command":"(echo café 東京 🧪) & (1>&2 echo café 東京 🧪)", "unicode_output":true,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        unicode["stdout"].as_str().unwrap().trim_end(),
+        "café 東京 🧪"
+    );
+    assert_eq!(
+        unicode["stderr"].as_str().unwrap().trim_end(),
+        "café 東京 🧪"
+    );
+    assert_eq!(
+        runner::decode_shell_output(&[b'a', 0, 0x3e, 0xd8, 0xea], true, true),
+        "a"
+    );
+}
+
+#[tokio::test]
+async fn qa_ledger_detects_the_withdrawal_defect_and_passes_with_the_preview() {
+    const LEDGER: &str = include_str!("../../tests/fixtures/qa-ledger/ledger.cmd");
+    const CHECKS: &str = include_str!("../../tests/fixtures/qa-ledger/checks.cmd");
+    const CORRECT: &str = "if /i \"!verb!\"==\"withdraw\" set /a next=balance-amount";
+    const DEFECT: &str = "if /i \"!verb!\"==\"withdraw\" set /a next=balance+amount";
+    let batch = |text: &str| format!("{}\r\n", text.lines().collect::<Vec<_>>().join("\r\n"));
+    let scratch = scratch();
+    let path = scratch.path();
+    let defective = batch(&LEDGER.replace(CORRECT, DEFECT));
+    assert!(defective.contains(DEFECT));
+    fs::write(path.join("ledger.cmd"), &defective).unwrap();
+    fs::write(path.join("checks.cmd"), batch(CHECKS)).unwrap();
+    let run = workspace(path).start_run();
+    let red = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({"command":"call checks.cmd"}),
+        )
+        .await,
+    );
+    let red_text = red["stdout"].as_str().unwrap();
+    assert_eq!(red["exit_code"], 1, "{red}");
+    assert!(
+        red_text.contains("FAIL withdraw expected=0:A0001 1300 actual=0:A0001 1700"),
+        "{red}"
+    );
+    assert!(red_text.contains("FAIL overdraft"), "{red}");
+    assert!(red_text.contains("RESULT checks=13 failures=5"), "{red}");
+
+    let source = result(tool(&run, "read_file", json!({"path":"ledger.cmd"})).await);
+    let preview = result(tool(&run, "edit_file", json!({
+        "path":"ledger.cmd", "revision":source["revision"], "old_text":DEFECT, "new_text":CORRECT,
+    })).await);
+    assert_eq!(preview["edit"], "unapplied");
+    let green = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({"command":"call checks.cmd", "use_preview":true}),
+        )
+        .await,
+    );
+    let green_text = green["stdout"].as_str().unwrap();
+    assert_eq!(green["exit_code"], 0, "{green}");
+    assert!(
+        green_text.contains("RESULT checks=13 failures=0"),
+        "{green}"
+    );
+    assert_eq!(
+        green_text
+            .lines()
+            .filter(|line| line.starts_with("PASS "))
+            .count(),
+        13
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("ledger.cmd")).unwrap(),
+        defective
+    );
+    assert!(!path.join("ledger.tsv").exists());
+    assert!(!path.join("ledger-capture.txt").exists());
 }
 
 fn git(path: &Path, args: &[&str]) -> String {
@@ -254,6 +589,7 @@ impl Script {
                 id: "phase2-fixture".into(),
                 supports_tools: true,
                 supports_reasoning: false,
+                reasoning: None,
                 input_modalities: vec!["text".into()],
                 output_modalities: vec!["text".into()],
                 context_tokens: None,
@@ -621,19 +957,23 @@ async fn competing_in_place_and_rename_saves_win_and_preview_preserves_bom_and_c
 #[test]
 fn competing_creators_publish_exactly_one_complete_version() {
     let scratch = scratch();
-    let target = scratch.path().join("race.txt");
-    let first = files::StagedFile::new(scratch.path(), "one\r\n").unwrap();
-    let second = files::StagedFile::new(scratch.path(), "two\r\n").unwrap();
+    let root = Root::open(scratch.path()).unwrap();
+    let relative = Relative::parse("race.txt").unwrap();
+    let cancel = CancellationToken::new();
+    let (mut first_parent, target) = root.create_target(&relative, &cancel).unwrap();
+    let (mut second_parent, _) = root.create_target(&relative, &cancel).unwrap();
+    let first = files::StagedFile::new(&first_parent, scratch.path(), "one\r\n").unwrap();
+    let second = files::StagedFile::new(&second_parent, scratch.path(), "two\r\n").unwrap();
     let barrier = std::sync::Barrier::new(2);
     let (left, right) = std::thread::scope(|scope| {
         let target = &target;
         let barrier = &barrier;
         let other = scope.spawn(move || {
             barrier.wait();
-            first.publish(target)
+            first.publish(target, &mut first_parent)
         });
         barrier.wait();
-        let right = second.publish(target);
+        let right = second.publish(target, &mut second_parent);
         (other.join().unwrap(), right)
     });
     let winner = match (left, right) {
@@ -747,7 +1087,8 @@ async fn aliases_share_the_mutation_lock_through_cancelled_runner_cleanup() {
     assert_eq!(
         tool(&second, "write_file", create.clone()).await,
         ToolOutcome::Failed {
-            message: Error::Busy.to_string()
+            message: Error::Busy.to_string(),
+            code: None,
         }
     );
     assert!(!task.is_finished());
@@ -790,7 +1131,7 @@ fn runner_cancels_a_live_descendant_and_bounds_command_output() {
         assert!(matches!(
             sandbox.run(
                 &cmd,
-                runner::Arguments::Cmd("hold.cmd"),
+                runner::Arguments::Cmd("hold.cmd", false),
                 &[],
                 &cancel,
                 Duration::from_secs(8),
@@ -804,7 +1145,10 @@ fn runner_cancels_a_live_descendant_and_bounds_command_output() {
     let output = sandbox
         .run(
             &cmd,
-            runner::Arguments::Cmd("for /l %i in (0,1,9999) do @echo xxxxxxxxxxxxxxxxxxxxx"),
+            runner::Arguments::Cmd(
+                "for /l %i in (0,1,9999) do @echo xxxxxxxxxxxxxxxxxxxxx",
+                false,
+            ),
             &[],
             &CancellationToken::new(),
             Duration::from_secs(5),
@@ -868,6 +1212,51 @@ fn appcontainer_cannot_reach_the_hosts_loopback_listener() {
     );
     assert!(String::from_utf8_lossy(&response.stdout).contains("1 passed"));
     assert!(matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
+}
+
+#[tokio::test]
+async fn byte_offsets_are_zero_based_utf8_indices_after_the_bom() {
+    let scratch = scratch();
+    fs::write(
+        scratch.path().join("offsets.txt"),
+        "\u{feff}UNTRUSTED\r\né🧪z\r\nlast\r\n",
+    )
+    .unwrap();
+    let run = workspace(scratch.path()).start_run();
+    for (line, offset, expected) in [
+        (1, 1, "NTRUSTED"),
+        (2, 0, "é🧪z"),
+        (2, 2, "🧪z"),
+        (2, 6, "z"),
+        (2, 7, ""),
+    ] {
+        let page = result(
+            tool(
+                &run,
+                "read_file",
+                json!({"path":"offsets.txt", "start_line":line,"byte_offset":offset,"max_lines":1}),
+            )
+            .await,
+        );
+        assert_eq!(page["lines"][0]["text"], expected);
+        assert_eq!(page["next_line"], line + 1);
+        assert_eq!(page["bom"], true);
+    }
+    for offset in [1, 3, 4, 5, 8] {
+        let error = tool(
+            &run,
+            "read_file",
+            json!({"path":"offsets.txt", "start_line":2,"byte_offset":offset}),
+        )
+        .await;
+        assert!(matches!(
+            error,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::InvalidArgument),
+                ..
+            }
+        ));
+    }
 }
 
 #[tokio::test]
@@ -963,6 +1352,93 @@ async fn large_generated_tree_does_not_block_scoped_search_shell_or_git() {
         status["excluded_directories"],
         json!(["references/nested", "target"])
     );
+
+    // The excluded tree still participates in the source permission check on each call.
+    let acl = Command::new(runner::system32().unwrap().join("icacls.exe"))
+        .arg(path.join("target/08000.bin"))
+        .args(["/grant", "*S-1-15-2-2:(R)"])
+        .output()
+        .unwrap();
+    assert!(acl.status.success(), "{acl:?}");
+    assert_eq!(
+        tool(&run, "execute_command", json!({"command":"echo hi"})).await,
+        ToolOutcome::Denied
+    );
+}
+
+#[test]
+fn shell_deadline_covers_the_workspace_audit() {
+    let scratch = scratch();
+    let workspace = workspace(scratch.path());
+    let cancel = CancellationToken::new();
+    let outcome = view::shell_until(
+        &workspace.0,
+        "echo should not run",
+        None,
+        false,
+        SubprocessDeadline::new(&cancel, Duration::ZERO),
+    );
+    assert!(matches!(
+        outcome,
+        Err(Error::SetupTimeout("auditing workspace permissions"))
+    ));
+}
+
+#[test]
+fn the_shared_deadline_applies_after_command_launch() {
+    let sandbox = runner::Sandbox::new(true).unwrap();
+    fs::write(
+        sandbox.work.join("hold.cmd"),
+        "@echo off\r\n:loop\r\ngoto loop\r\n",
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let program = runner::system32().unwrap().join("cmd.exe");
+    let outcome = sandbox.run_until(
+        &program,
+        runner::Arguments::Cmd("hold.cmd", false),
+        &[],
+        SubprocessDeadline::new(&cancel, Duration::from_secs(2)),
+        runner::OUTPUT_LIMIT,
+    );
+    assert!(matches!(outcome, Err(Error::Timeout)));
+    let recovery = sandbox
+        .run(
+            &program,
+            runner::Arguments::Cmd("echo alive", false),
+            &[],
+            &cancel,
+            Duration::from_secs(5),
+            runner::OUTPUT_LIMIT,
+        )
+        .unwrap();
+    assert_eq!(recovery.code, Some(0));
+}
+
+#[tokio::test]
+#[ignore = "measures a caller-selected Windows workspace"]
+async fn measure_shell_startup_on_windows_workspace() {
+    let root = PathBuf::from(
+        std::env::var_os("OPTIMAL_SHELL_BENCHMARK_ROOT").expect("set OPTIMAL_SHELL_BENCHMARK_ROOT"),
+    );
+    let workspace = workspace(&root);
+    let run = workspace.start_run();
+    for _ in 0..2 {
+        let start = Instant::now();
+        let outcome = tool(
+            &run,
+            "execute_command",
+            json!({"command":"echo RETEST_ALIVE"}),
+        )
+        .await;
+        println!(
+            "execute_command elapsed {:.2}s",
+            start.elapsed().as_secs_f64()
+        );
+        let output = result(outcome);
+        assert_eq!(output["exit_code"], 0);
+        assert_eq!(output["stdout"].as_str().unwrap().trim(), "RETEST_ALIVE");
+    }
 }
 
 #[tokio::test]
@@ -1008,11 +1484,15 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
     let content = result(tool(&run, "search", json!({"pattern":"fixture_match"})).await);
     assert_eq!(content["matches"], json!(["src/keep.tmp:1:fixture_match"]));
     let output = tool(&run, "execute_command", json!({"command":"echo hi"})).await;
-    assert!(matches!(output, ToolOutcome::Failed { message }
-        if message.contains("large/data.bin") && message.contains("per-file copy limit")));
+    assert!(
+        matches!(output, ToolOutcome::Failed { message, code: Some(ToolFailureCode::LimitExceeded) }
+        if message.contains("large/data.bin") && message.contains("per-file copy limit"))
+    );
     let output = tool(&run, "execute_command", json!({"command":"x".repeat(4097)})).await;
-    assert!(matches!(output, ToolOutcome::Failed { message }
-        if message.contains("4096-byte input limit")));
+    assert!(
+        matches!(output, ToolOutcome::Failed { message, code: Some(ToolFailureCode::LimitExceeded) }
+        if message.contains("4096-byte input limit"))
+    );
     let read = tool(
         &run,
         "read_file",
@@ -1020,6 +1500,6 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
     )
     .await;
     assert!(
-        matches!(read, ToolOutcome::Failed { message } if message.contains("400-line page limit"))
+        matches!(read, ToolOutcome::Failed { message, code: Some(ToolFailureCode::LimitExceeded) } if message.contains("400-line page limit"))
     );
 }

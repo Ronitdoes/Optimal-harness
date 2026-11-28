@@ -152,14 +152,46 @@ impl ValidatedCall {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolOutcome {
-    Success { result: Value },
-    Applied { result: Value },
-    Failed { message: String },
+    Success {
+        result: Value,
+    },
+    Applied {
+        result: Value,
+    },
+    Failed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ToolFailureCode>,
+    },
     Denied,
     Interrupted,
     Skipped,
     OutputOmitted,
     OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolFailureCode {
+    NotFound,
+    PermissionDenied,
+    LimitExceeded,
+    InvalidArgument,
+}
+
+impl ToolOutcome {
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::Success { .. } => "success",
+            Self::Applied { .. } => "applied",
+            Self::Failed { .. } => "failed",
+            Self::Denied => "denied",
+            Self::Interrupted => "interrupted",
+            Self::Skipped => "skipped",
+            Self::OutputOmitted => "output_omitted",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 use crate::model::{
-    Content, FinishReason, Message, ModelError, ModelEvent, ModelRequest, ModelSink, Role,
-    TokenUsage,
+    Content, FinishReason, Message, ModelError, ModelEvent, ModelRequest, ModelSink,
+    ReasoningSetting, Role, TokenUsage,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -35,7 +35,15 @@ pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
                 }))
                 .collect::<Vec<_>>()
         );
+    }
+    if !request.tools.is_empty() || !request.reasoning.is_auto() {
         body["provider"] = json!({ "require_parameters": true });
+    }
+    match request.reasoning {
+        ReasoningSetting::Auto => (),
+        ReasoningSetting::On => body["reasoning"] = json!({"enabled": true}),
+        ReasoningSetting::Off => body["reasoning"] = json!({"enabled": false}),
+        ReasoningSetting::Effort(effort) => body["reasoning"] = json!({"effort": effort}),
     }
     if let Some(choice) = request.tool_choice {
         body["tool_choice"] = json!(choice);

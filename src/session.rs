@@ -1,5 +1,5 @@
 use crate::{
-    model::{BoxFuture, Message, ModelAttempt},
+    model::{BoxFuture, Message, ModelAttempt, ReasoningSetting},
     tools::{Decision, ToolOutcome, ValidatedCall},
 };
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,14 @@ pub struct RunSpec {
     pub provider: String,
     pub model: String,
     pub scope: Value,
+    #[serde(default, skip_serializing_if = "ReasoningSetting::is_auto")]
+    pub reasoning: ReasoningSetting,
+}
+
+impl RunSpec {
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.model == other.model && self.scope == other.scope
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,11 +83,25 @@ pub struct Checkpoint {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolDispatch {
+    pub position: usize,
+    pub duration_ms: u64,
+    pub outcome: &'static str,
+}
+
 /// One branch's conversation and the journal for its current run.
 pub trait SessionStore: Send {
     fn history(&self) -> &[Message];
+    fn task_start(&self) -> Option<usize> {
+        None
+    }
     fn is_durable(&self) -> bool {
         false
+    }
+
+    fn suspended_spec(&mut self) -> BoxFuture<'_, StoreResult<Option<RunSpec>>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn begin_preview(&mut self) -> BoxFuture<'_, StoreResult<Option<i64>>> {
@@ -142,6 +164,10 @@ pub trait SessionStore: Send {
         Box::pin(async { Ok(()) })
     }
 
+    fn record_tool_dispatch(&mut self, _dispatch: ToolDispatch) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn checkpoint(&self) -> Option<&Checkpoint> {
         None
     }
@@ -159,11 +185,27 @@ pub struct SessionError(pub String);
 pub struct MemorySessionStore {
     messages: Vec<Message>,
     checkpoint: Option<Checkpoint>,
+    task_start: Option<usize>,
 }
 
 impl SessionStore for MemorySessionStore {
     fn history(&self) -> &[Message] {
         &self.messages
+    }
+
+    fn task_start(&self) -> Option<usize> {
+        self.task_start
+    }
+
+    fn begin(
+        &mut self,
+        _spec: RunSpec,
+        resume: bool,
+    ) -> BoxFuture<'_, StoreResult<Option<ToolBatch>>> {
+        if !resume {
+            self.task_start = Some(self.messages.len());
+        }
+        Box::pin(async { Ok(None) })
     }
 
     fn append(&mut self, messages: Vec<Message>) -> BoxFuture<'_, StoreResult<()>> {

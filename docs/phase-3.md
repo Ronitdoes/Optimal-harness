@@ -31,7 +31,9 @@ Opening a durable workspace session also reconciles interrupted runs. A suspende
 
 Each database has one execution owner. Approval and replay clients can connect while the owner is running. Replay emits JSON lines in per-session sequence order across branches. Pass the last applied sequence as the optional final argument to receive later events. The final assistant message and run completion share a SQLite transaction. The durable CLI prints final text after that transaction commits.
 
-Branches share the recorded prefix at the time of the fork. Select one with `--branch`. When the context budget is tight, the model receives a compact excerpt and recent complete messages, including the current user prompt. Replay includes compaction events and the original messages. Tool receipts include content-addressed diff or large-output references when available. Provider-reported tokens and cost are recorded for committed assistant messages when available.
+Branches share the recorded prefix at the time of the fork. Select one with `--branch`. When the context budget is tight, the model receives a compact excerpt and recent complete messages. The current task’s original prompt and steering messages keep their original text and order across compaction and resume. A new prompt starts a new task. If the required context cannot fit, the run reports a context limit. Replay includes compaction events and the original messages. Large tool results can be read by reference, and retrieval returns the original call ID.
+
+Replay records model attempts with duration in milliseconds, provider HTTP request and retry counts, terminal category, and provider-reported usage when available. Tool-dispatch events record duration, the call’s zero-based position in its batch, and the outcome category. A model turn using the offline provider has zero HTTP requests. These diagnostic events omit prompts, tool arguments, tool output, and credentials.
 
 ## Offline verification
 

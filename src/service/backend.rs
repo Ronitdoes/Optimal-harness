@@ -7,7 +7,7 @@ use crate::{
     tools::{Decision, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry, ValidatedCall},
 };
 use anyhow::{Context, Result, ensure};
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const DEMO_MODEL: &str = "optimal/demo";
@@ -136,7 +136,7 @@ pub(super) async fn workspace_view(
             };
             Ok(serde_json::from_value(result)?)
         }
-        ToolOutcome::Failed { message } => anyhow::bail!("{message}"),
+        ToolOutcome::Failed { message, .. } => anyhow::bail!("{message}"),
         _ => anyhow::bail!("This path is unavailable in the workspace."),
     }
 }
@@ -147,14 +147,27 @@ pub(super) async fn settings(demo: bool, load_models: bool) -> Result<Frame> {
     #[cfg(not(windows))]
     let saved_key = false;
     let environment_key = std::env::var_os("OPENROUTER_API_KEY").is_some();
+    let mut reasoning_models = BTreeMap::new();
+    let mut context_windows = BTreeMap::new();
     let models = if demo {
+        if let Some(window) = Demo::new().0.context_tokens {
+            context_windows.insert(DEMO_MODEL.into(), window);
+        }
         vec![DEMO_MODEL.into()]
     } else if load_models && (saved_key || environment_key) {
         crate::openrouter::OpenRouter::connect_configured()
             .await?
             .models()
             .take(2048)
-            .map(|model| model.id.clone())
+            .map(|model| {
+                if let Some(reasoning) = &model.reasoning {
+                    reasoning_models.insert(model.id.clone(), reasoning.clone());
+                }
+                if let Some(window) = model.context_tokens {
+                    context_windows.insert(model.id.clone(), window);
+                }
+                model.id.clone()
+            })
             .collect()
     } else {
         Vec::new()
@@ -163,6 +176,8 @@ pub(super) async fn settings(demo: bool, load_models: bool) -> Result<Frame> {
         saved_key,
         environment_key,
         models,
+        reasoning_models,
+        context_windows,
     })
 }
 
@@ -192,6 +207,7 @@ impl Demo {
             id: DEMO_MODEL.into(),
             supports_tools: true,
             supports_reasoning: false,
+            reasoning: None,
             input_modalities: vec!["text".into()],
             output_modalities: vec!["text".into()],
             context_tokens: Some(200_000),

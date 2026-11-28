@@ -3,12 +3,12 @@ mod response;
 
 use crate::{
     model::{
-        Content, FinishReason, Message, ModelAttempt, ModelError, ModelEvent, ModelProvider,
-        ModelRequest, Role, TokenLimits, ToolCall, ToolChoice,
+        Content, FinishReason, Message, ModelAttempt, ModelAttemptOutcome, ModelError, ModelEvent,
+        ModelProvider, ModelRequest, ReasoningSetting, Role, TokenLimits, ToolCall, ToolChoice,
     },
     session::{
         BatchCall, BoundCall, CallState, CallUpdate, RunSpec, RunStatus, SessionError,
-        SessionStore, ToolBatch, tool_message,
+        SessionStore, ToolBatch, ToolDispatch, tool_message,
     },
     tools::{
         Decision, ToolDefinition, ToolError, ToolOutcome, ToolPolicy, ToolRegistry, ValidatedCall,
@@ -111,6 +111,7 @@ pub struct RunReport {
 #[derive(Debug, Clone)]
 pub struct RunLimits {
     pub tokens: TokenLimits,
+    pub reasoning: ReasoningSetting,
     pub wall_time: Duration,
 }
 
@@ -118,6 +119,7 @@ impl Default for RunLimits {
     fn default() -> Self {
         Self {
             tokens: TokenLimits::default(),
+            reasoning: ReasoningSetting::Auto,
             wall_time: Duration::from_secs(600),
         }
     }
@@ -195,14 +197,35 @@ impl Agent<'_> {
             },
             reads: ReadProgress::default(),
             partial: None,
+            task_start: None,
+            reasoning: self.limits.reasoning,
         };
         let _cancel_on_exit = run.fence.cancellation.clone().drop_guard();
-        let spec = RunSpec {
+        let mut spec = RunSpec {
             provider: self.provider.name().into(),
             model: self.model.into(),
             scope: self.policy.approval_scope(),
+            reasoning: self.limits.reasoning,
         };
-        let result = match store.begin(spec, prompt.is_none()).await {
+        let resume = prompt.is_none();
+        let beginning = async {
+            if resume
+                && let Some(saved) = store.suspended_spec().await?
+                && spec.same_binding(&saved)
+            {
+                spec.reasoning = saved.reasoning;
+            }
+            if !spec.reasoning.is_auto() {
+                self.provider
+                    .capabilities(self.model)
+                    .ok_or(RunError::UnknownModel)?
+                    .validate_reasoning(spec.reasoning)?;
+            }
+            run.reasoning = spec.reasoning;
+            Ok::<_, RunError>(store.begin(spec, resume).await?)
+        }
+        .await;
+        let result = match beginning {
             Ok(resumed) => {
                 let result = self
                     .run_turns(store, queue, prompt, resumed, &mut run)
@@ -224,7 +247,7 @@ impl Agent<'_> {
                     Err(error) => Err(error.into()),
                 }
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         };
         run.fence.cancellation.cancel();
         let state = match &result {
@@ -252,6 +275,7 @@ impl Agent<'_> {
         run: &mut Run<'_>,
     ) -> Result<Message, RunError> {
         if let Some(text) = prompt {
+            run.task_start = Some(store.history().len());
             store.append(vec![Message::text(Role::User, text)]).await?;
         }
         let capabilities = self
@@ -354,6 +378,8 @@ impl Agent<'_> {
                 tools: offered_tools,
                 choice: None,
                 retrieval: capabilities.supports_tools && !recovering_length,
+                task_start: run.task_start,
+                reasoning: run.reasoning,
             };
             let (mut assistant, reason, offered_tools) = match run
                 .request_turn(self.provider, store, &prompt, budget, run.fence.deadline)
@@ -456,6 +482,8 @@ impl Agent<'_> {
                 tools: offered_tools,
                 choice: (!offered_tools.is_empty()).then_some(ToolChoice::None),
                 retrieval: false,
+                task_start: run.task_start,
+                reasoning: run.reasoning,
             };
             let (mut message, reason) = match run
                 .request_turn(self.provider, store, &prompt, budget, deadline)
@@ -595,6 +623,8 @@ struct Run<'a> {
     fence: RunFence,
     reads: ReadProgress,
     partial: Option<Message>,
+    task_start: Option<usize>,
+    reasoning: ReasoningSetting,
 }
 
 #[derive(Default)]
@@ -672,15 +702,21 @@ impl Run<'_> {
                 tools: &prepared.tools,
                 tool_choice: prompt.choice,
                 max_output_tokens: prepared.output,
+                reasoning: prompt.reasoning,
             };
             let attempt = ModelAttempt {
                 requested_output_tokens: prepared.output,
                 output_limit_source: prepared.source,
                 estimated_input_tokens: Some(prepared.input),
+                context_window_tokens: Some(budget.window()),
                 context_limit_fallback: budget.fallback,
                 context_overflow: false,
                 usage: None,
                 finish_reason: None,
+                duration_ms: None,
+                provider_requests: 0,
+                provider_retries: 0,
+                outcome: None,
             };
             match self
                 .model_turn(provider, request, attempt, store, deadline)
@@ -721,7 +757,12 @@ impl Run<'_> {
         }
         self.transition(RunState::WaitingForModel);
         let mut response = Response::new(provider.name(), request.model);
+        let mut requests = 0_u32;
         let mut sink = |event| {
+            if matches!(event, ModelEvent::RequestAttempted) {
+                requests = requests.saturating_add(1);
+                return Ok(());
+            }
             if matches!(event, ModelEvent::Started { .. })
                 && self.state == RunState::WaitingForModel
             {
@@ -729,13 +770,20 @@ impl Run<'_> {
             }
             response.apply(event, |event| (self.emit)(event))
         };
+        let started = Instant::now();
         let terminal = self
             .fence
             .wait_until(deadline, provider.stream(request.clone(), &mut sink))
             .await
             .and_then(|result| result.map_err(Into::into));
+        attempt.duration_ms = Some(elapsed_ms(started));
+        attempt.provider_requests = requests;
+        attempt.provider_retries = requests.saturating_sub(1);
         attempt.usage = response.usage();
-        attempt.finish_reason = terminal.as_ref().ok().cloned();
+        attempt.finish_reason = terminal.as_ref().ok().map(|reason| match reason {
+            FinishReason::Unknown(_) => FinishReason::Unknown("unsupported".into()),
+            reason => reason.clone(),
+        });
         attempt.context_overflow =
             matches!(&terminal, Err(RunError::Model(ModelError::ContextOverflow)));
         let completed = terminal.and_then(|reason| {
@@ -759,6 +807,7 @@ impl Run<'_> {
             Err(RunError::Cancelled) => ModelOutcome::Failed(ModelError::Cancelled),
             Err(_) => ModelOutcome::Failed(ModelError::Interrupted),
         };
+        attempt.outcome = Some(attempt_outcome(completed.as_ref().err()));
         (self.emit)(RunEvent::ModelEnded(&outcome));
         self.model_outcome = Some(outcome);
         store.record_model_attempt(attempt).await?;
@@ -874,8 +923,9 @@ impl Run<'_> {
         self.transition(RunState::ExecutingTools);
         let mut batch = vec![proposal.assistant];
         let mut only_rereads = !proposal.calls.is_empty();
-        for (entry, existing) in proposal.calls.iter().zip(decisions) {
+        for (position, (entry, existing)) in proposal.calls.iter().zip(decisions).enumerate() {
             let call = &entry.bound.call;
+            let mut dispatch_ms = None;
             let (outcome, claimed) = if let Some(outcome) = existing {
                 (outcome, false)
             } else {
@@ -907,14 +957,21 @@ impl Run<'_> {
                     }
                     let outcome = if call.name() == context::READ_OUTPUT {
                         match self.fence.check() {
-                            Ok(()) => context::read_output(store.history(), call),
+                            Ok(()) => {
+                                let started = Instant::now();
+                                let outcome = context::read_output(store.history(), call);
+                                dispatch_ms = Some(elapsed_ms(started));
+                                outcome
+                            }
                             Err(error) => {
                                 failure = Some(error);
                                 ToolOutcome::Skipped
                             }
                         }
                     } else {
-                        self.dispatch(tools, call, &mut failure).await
+                        let (outcome, duration) = self.dispatch(tools, call, &mut failure).await;
+                        dispatch_ms = duration;
+                        outcome
                     };
                     (outcome, true)
                 }
@@ -929,6 +986,15 @@ impl Run<'_> {
                             context_omitted: false,
                         },
                     )
+                    .await?;
+            }
+            if let Some(duration_ms) = dispatch_ms {
+                store
+                    .record_tool_dispatch(ToolDispatch {
+                        position,
+                        duration_ms,
+                        outcome: outcome.category(),
+                    })
                     .await?;
             }
             only_rereads &= self.reads.is_reread(call, &outcome);
@@ -955,15 +1021,16 @@ impl Run<'_> {
         tools: &dyn ToolRegistry,
         call: &ValidatedCall,
         failure: &mut Option<RunError>,
-    ) -> ToolOutcome {
+    ) -> (ToolOutcome, Option<u64>) {
         if let Err(error) = self.fence.check() {
             *failure = Some(error);
-            return ToolOutcome::Skipped;
+            return (ToolOutcome::Skipped, None);
         }
+        let started = Instant::now();
         let cancellation = self.fence.cancellation.child_token();
         let execution = tools.execute(call, &cancellation);
         tokio::pin!(execution);
-        match self.fence.wait(&mut execution).await {
+        let outcome = match self.fence.wait(&mut execution).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 *failure = Some(error);
@@ -974,7 +1041,28 @@ impl Run<'_> {
                     ToolOutcome::Interrupted
                 }
             }
-        }
+        };
+        (outcome, Some(elapsed_ms(started)))
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn attempt_outcome(error: Option<&RunError>) -> ModelAttemptOutcome {
+    use ModelAttemptOutcome::*;
+    match error {
+        None => Finished,
+        Some(RunError::Model(ModelError::ContextOverflow)) => ContextOverflow,
+        Some(RunError::Model(ModelError::Http { .. })) => HttpError,
+        Some(RunError::Model(ModelError::Provider { .. })) => ProviderError,
+        Some(RunError::Model(ModelError::Transport)) => TransportError,
+        Some(RunError::Model(ModelError::Protocol(_))) => ProtocolError,
+        Some(RunError::Model(ModelError::Request(_))) => InvalidRequest,
+        Some(RunError::Cancelled | RunError::Model(ModelError::Cancelled)) => Cancelled,
+        Some(RunError::Limit(WALL_TIME)) => Deadline,
+        _ => Interrupted,
     }
 }
 

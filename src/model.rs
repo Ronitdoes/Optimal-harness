@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{future::Future, pin::Pin, time::Duration};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub(crate) const DEFAULT_CONTEXT_TOKENS: u64 = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,11 +78,87 @@ pub struct ModelCapabilities {
     pub id: String,
     pub supports_tools: bool,
     pub supports_reasoning: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningCapabilities>,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
     pub context_tokens: Option<u64>,
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
+}
+
+impl ModelCapabilities {
+    pub(crate) fn validate_reasoning(&self, setting: ReasoningSetting) -> Result<(), ModelError> {
+        if setting.is_auto()
+            || self
+                .reasoning
+                .as_ref()
+                .is_some_and(|capability| capability.allows(setting))
+        {
+            return Ok(());
+        }
+        Err(ModelError::Request(
+            "The reasoning setting is unavailable for this model. Refresh the model list or choose Auto.",
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Max,
+    Xhigh,
+    High,
+    Medium,
+    Low,
+    Minimal,
+}
+
+impl ReasoningEffort {
+    #[cfg(feature = "openrouter")]
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Max,
+        Self::Xhigh,
+        Self::High,
+        Self::Medium,
+        Self::Low,
+        Self::Minimal,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningSetting {
+    #[default]
+    Auto,
+    On,
+    Off,
+    Effort(ReasoningEffort),
+}
+
+impl ReasoningSetting {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningCapabilities {
+    pub mandatory: bool,
+    pub efforts: Vec<ReasoningEffort>,
+    pub default_effort: Option<ReasoningEffort>,
+    pub default_enabled: Option<bool>,
+}
+
+impl ReasoningCapabilities {
+    pub fn allows(&self, setting: ReasoningSetting) -> bool {
+        match setting {
+            ReasoningSetting::Auto => true,
+            ReasoningSetting::On => !self.mandatory && self.efforts.is_empty(),
+            ReasoningSetting::Off => !self.mandatory,
+            ReasoningSetting::Effort(effort) => self.efforts.contains(&effort),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +195,7 @@ pub struct ModelRequest<'a> {
     pub tools: &'a [ToolDefinition],
     pub tool_choice: Option<ToolChoice>,
     pub max_output_tokens: Option<u64>,
+    pub reasoning: ReasoningSetting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -145,12 +223,37 @@ pub struct ModelAttempt {
     pub output_limit_source: OutputLimitSource,
     #[serde(default)]
     pub estimated_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
     #[serde(default)]
     pub context_limit_fallback: bool,
     #[serde(default)]
     pub context_overflow: bool,
     pub usage: Option<TokenUsage>,
     pub finish_reason: Option<FinishReason>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub provider_requests: u32,
+    #[serde(default)]
+    pub provider_retries: u32,
+    #[serde(default)]
+    pub outcome: Option<ModelAttemptOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAttemptOutcome {
+    Finished,
+    ContextOverflow,
+    HttpError,
+    ProviderError,
+    TransportError,
+    Interrupted,
+    Cancelled,
+    Deadline,
+    ProtocolError,
+    InvalidRequest,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -175,6 +278,8 @@ pub enum FinishReason {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
+    /// Emitted immediately before a provider HTTP request, including retries.
+    RequestAttempted,
     Started {
         request_id: Option<String>,
     },

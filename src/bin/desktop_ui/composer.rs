@@ -1,5 +1,5 @@
 use super::{
-    Desktop, Permissions, Reply, Request, RightPane, SessionKey, motion::MotionFrame, theme::*,
+    Desktop, Permissions, Reply, Request, RightPane, SessionKey, theme::*,
 };
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
@@ -7,12 +7,83 @@ use gpui_kit::component::{
     input::{Input, Textarea},
     menu::{DropdownMenu, PopupMenuItem},
     popover::Popover,
+    tooltip::Tooltip,
 };
 use gpui_kit::{
-    Anchor, Context, Div, Focusable, IntoElement, Render, TextAlign, TextRun, Window, canvas, div,
-    font, point, prelude::*, px, rgb, rgba,
+    Anchor, AnyElement, Bounds, Context, Div, Focusable, IntoElement, PathBuilder, Render, Window,
+    canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
-use std::{f32::consts::TAU, path::Path, time::Instant};
+use optimal::model::{ReasoningCapabilities, ReasoningEffort, ReasoningSetting};
+use optimal::protocol::desktop::PromptContext;
+use std::{collections::BTreeMap, f32::consts::TAU, path::Path, time::Instant};
+
+struct RippleDot {
+    x: f32,
+    y: f32,
+    size: f32,
+    color: u32,
+}
+
+fn compact_tokens(tokens: u64) -> String {
+    let (unit, suffix) = match tokens {
+        1_000_000.. => (1_000_000., "M"),
+        1_000.. => (1_000., "k"),
+        _ => return tokens.to_string(),
+    };
+    let number = format!("{:.1}", tokens as f64 / unit);
+    format!("{}{suffix}", number.trim_end_matches(".0"))
+}
+
+fn context_limit(
+    context: &PromptContext,
+    selected_model: &str,
+    configured: Option<u64>,
+    catalog: &BTreeMap<String, u64>,
+) -> Option<u64> {
+    let model = context.model.as_deref().unwrap_or(selected_model);
+    context.window_tokens.filter(|&limit| limit > 0).or_else(|| {
+        catalog
+            .get(model)
+            .copied()
+            .into_iter()
+            .chain(configured.filter(|_| model == selected_model))
+            .min()
+    })
+}
+
+fn context_ring(ratio: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let center = bounds.center();
+            let radius = px(6.5);
+            let radii = point(radius, radius);
+            let top = center - point(px(0.), radius);
+            let at = |fraction: f32| {
+                let angle = TAU * fraction;
+                center + point(radius * angle.sin(), -radius * angle.cos())
+            };
+            let mut stroke = |fraction: f32, color| {
+                let mut arc = PathBuilder::stroke(px(2.));
+                arc.move_to(top);
+                if fraction > 0.5 {
+                    arc.arc_to(radii, px(0.), false, true, at(0.5));
+                }
+                let end = if fraction >= 1. { top } else { at(fraction) };
+                arc.arc_to(radii, px(0.), false, true, end);
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, rgb(color));
+                }
+            };
+            stroke(1., 0x444444);
+            if ratio > 0. {
+                // Keep the first bit of usage visible on the small ring.
+                stroke(ratio.max(0.025), MUTED);
+            }
+        },
+    )
+    .size(px(15.))
+}
 
 pub(super) struct PromptRipple(Instant);
 
@@ -35,68 +106,61 @@ impl Render for PromptRipple {
         canvas(
             move |bounds, window, _| {
                 let width = f32::from(bounds.size.width);
-                if width < 36. {
+                let height = f32::from(bounds.size.height);
+                if width < 24. || height < 12. {
                     return Vec::new();
                 }
                 if animate {
                     window.on_next_frame(move |_, cx| cx.notify(view));
                 }
 
-                let font_size = px(10.);
-                let mut run = TextRun {
-                    len: 1,
-                    font: font("Consolas"),
-                    color: rgba(0xffffff76).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let cell_width = f32::from(
-                    window
-                        .text_system()
-                        .shape_line(".".into(), font_size, &[run.clone()], None)
-                        .width(),
-                );
-                let columns = (width / cell_width).floor() as usize;
-                (0..5)
-                    .map(|row| {
-                        let y = (row as f32 - 2.) * 17.;
-                        let text: String = (0..columns)
-                            .map(|column| {
-                                let x = column as f32 * cell_width;
-                                let distance = (x - width * 0.72).hypot(y);
-                                let fade =
-                                    (x / width * 3.6).min((1. - x / width) * 5.).clamp(0., 1.);
-                                let wave = ((distance / 41. - phase * 0.85) * TAU).cos();
-                                let strength = (0.5 + 0.5 * wave).powi(3) * fade;
-                                if strength > 0.78 {
-                                    '*'
-                                } else if strength > 0.54 {
-                                    '+'
-                                } else if strength > 0.31 {
-                                    ':'
-                                } else if strength > 0.13 {
-                                    '.'
-                                } else {
-                                    ' '
-                                }
-                            })
-                            .collect();
-                        run.len = text.len();
-                        window.text_system().shape_line(
-                            text.into(),
-                            font_size,
-                            &[run.clone()],
-                            None,
-                        )
-                    })
-                    .collect::<Vec<_>>()
+                let step = 6.0_f32;
+                let rows = ((height - 4.) / step).floor().max(1.) as usize;
+                let columns = (width / step).floor() as usize;
+                let x_offset = (width - columns.saturating_sub(1) as f32 * step) * 0.5;
+                let y_offset = (height - (rows - 1) as f32 * step) * 0.5;
+                let mid_row = (rows as f32 - 1.) * 0.5;
+                let mut dots = Vec::with_capacity(rows * columns);
+
+                for row in 0..rows {
+                    let wave_y = (row as f32 - mid_row) * 12.;
+                    let cy = y_offset + row as f32 * step;
+                    for column in 0..columns {
+                        let x = column as f32 * step;
+                        let distance = (x - width * 0.5).hypot(wave_y);
+                        let fade = (x / 28.).min((width - x) / 28.).clamp(0., 1.);
+                        let wave = ((distance / 44. - phase * 0.65) * TAU).cos();
+                        let strength = (0.5 + 0.5 * wave).powi(4) * fade;
+                        let (dot_size, alpha) = if strength > 0.78 {
+                            (2.0, 0x32_u32)
+                        } else if strength > 0.54 {
+                            (1.75, 0x24)
+                        } else if strength > 0.31 {
+                            (1.5, 0x18)
+                        } else if strength > 0.13 {
+                            (1.0, 0x0e)
+                        } else {
+                            continue;
+                        };
+                        dots.push(RippleDot {
+                            x: x_offset + x - dot_size * 0.5,
+                            y: cy - dot_size * 0.5,
+                            size: dot_size,
+                            color: 0xffffff00 | alpha,
+                        });
+                    }
+                }
+                dots
             },
-            |bounds, lines, window, cx| {
-                let row_height = px(8.);
-                for (row, line) in lines.iter().enumerate() {
-                    let origin = bounds.origin + point(px(0.), row_height * row as f32);
-                    let _ = line.paint(origin, row_height, TextAlign::Left, None, window, cx);
+            |bounds, dots, window, _| {
+                for dot in dots {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            bounds.origin + point(px(dot.x), px(dot.y)),
+                            size(px(dot.size), px(dot.size)),
+                        ),
+                        rgba(dot.color),
+                    ));
                 }
             },
         )
@@ -141,17 +205,23 @@ const PERMISSION_MODES: [(Permissions, &str, &str); 3] = [
 ];
 
 impl Desktop {
+    pub(super) fn context_limit(&self, context: &PromptContext) -> Option<u64> {
+        let configured = self
+            .selected_config()
+            .map_or(&self.new_tokens, |config| &config.tokens)
+            .max_context_tokens;
+        context_limit(context, &self.model, configured, &self.context_windows)
+    }
+
     pub(super) fn composer(
         &self,
         compact: bool,
-        motion: &MotionFrame,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let active = self.transcript.activity.active;
-        let sending = self.pending_prompt.is_some();
         let locked = self.submitting
-            || sending
+            || self.pending_prompt.is_some()
             || self
                 .selected
                 .as_ref()
@@ -159,7 +229,6 @@ impl Desktop {
         let input = self.fields.prompt.read(cx);
         let focused = input.focus_handle(cx).is_focused(window);
         let has_draft = !input.value().trim().is_empty();
-        let show_ripple = !active && !locked && input.value().is_empty();
         let model = self
             .model
             .split_once('/')
@@ -192,7 +261,7 @@ impl Desktop {
             )
             .small()
             .dropdown_caret(true)
-            .max_w(px(if compact { 132. } else { 225. }))
+            .max_w(px(if compact { 104. } else { 225. }))
             .tooltip(self.model.clone()),
             cx,
         );
@@ -209,12 +278,16 @@ impl Desktop {
             .shadow_sm()
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_1()
                     .min_w_0()
                     .px_2()
                     .py_1()
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .child(div().absolute().inset_0().child(self.prompt_ripple.clone()))
                     .child(
                         muted(if compact { "Local" } else { "Local workspace" })
                             .flex_none()
@@ -224,13 +297,6 @@ impl Desktop {
                     .when_some(self.selected.as_ref(), |bar, key| {
                         bar.child(muted("/").text_color(rgb(DIM)))
                             .child(self.branch_context(key, locked, cx))
-                    })
-                    .when(sending || motion.send < 1., |bar| {
-                        bar.child(
-                            muted(if sending { "Sending…" } else { "Sent" })
-                                .ml_auto()
-                                .flex_none(),
-                        )
                     }),
             )
             .child(
@@ -251,18 +317,6 @@ impl Desktop {
                             .min_h(px(43.))
                             .px_3()
                             .pt_2()
-                            .when(show_ripple, |field| {
-                                field.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(244.))
-                                        .right(px(8.))
-                                        .top(px(3.))
-                                        .h(px(40.))
-                                        .overflow_hidden()
-                                        .child(self.prompt_ripple.clone()),
-                                )
-                            })
                             .child(
                                 Textarea::new(&self.fields.prompt)
                                     .appearance(false)
@@ -297,7 +351,9 @@ impl Desktop {
                                             }),
                                         ),
                                     )
-                                    .child(models),
+                                    .child(self.context_window())
+                                    .child(models)
+                                    .children(self.reasoning_picker(compact, locked || active, cx)),
                             )
                             .child(
                                 div()
@@ -318,7 +374,7 @@ impl Desktop {
                                         )
                                     })
                                     .child(
-                                        run_button(active, motion.send, cx)
+                                        run_button(active, cx)
                                             .disabled(!active && (!has_draft || locked))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if active {
@@ -332,6 +388,135 @@ impl Desktop {
                             ),
                     ),
             )
+    }
+
+    fn context_window(&self) -> impl IntoElement {
+        let configured = self
+            .selected_config()
+            .map_or(&self.new_tokens, |config| &config.tokens)
+            .max_context_tokens;
+        let (ratio, summary, detail) = match self.transcript.prompt_context.as_ref() {
+            Some(context) => {
+                let input = context.input_tokens;
+                let prefix = if context.estimated { "≈" } else { "" };
+                let used = compact_tokens(input);
+                match self.context_limit(context) {
+                    Some(window) => {
+                        let ratio = input as f64 / window as f64;
+                        let percent = ratio * 100.;
+                        let left = (100. - percent).max(0.);
+                        (
+                            ratio.clamp(0., 1.) as f32,
+                            format!("{prefix}{percent:.1}% used ({left:.1}% left)"),
+                            Some(format!(
+                                "{prefix}{used} / {} tokens used",
+                                compact_tokens(window)
+                            )),
+                        )
+                    }
+                    None => (0., format!("{prefix}{used} tokens used"), None),
+                }
+            }
+            None => match configured {
+                Some(window) => (0., format!("{} token cap", compact_tokens(window)), None),
+                None => (0., "Usage appears after a model request".into(), None),
+            },
+        };
+        div()
+            .id("prompt-context-window")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(24.))
+            .aria_label(format!("Context window, {summary}"))
+            .tooltip(move |window, cx| {
+                let summary = summary.clone();
+                let detail = detail.clone();
+                Tooltip::element(move |_, _| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .child(muted("Context window"))
+                        .child(div().child(summary.clone()))
+                        .children(detail.clone().map(|text| div().child(text)))
+                })
+                .build(window, cx)
+            })
+            .child(context_ring(ratio))
+    }
+
+    fn reasoning_picker(
+        &self,
+        compact: bool,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let capability = self.reasoning_models.get(&self.model)?;
+        let fixed = fixed_reasoning(capability);
+        let setting = self.reasoning();
+        let label = fixed.unwrap_or_else(|| {
+            if capability.allows(setting) {
+                reasoning_label(setting)
+            } else {
+                "Unavailable"
+            }
+        });
+        let trigger = button("composer-reasoning", reasoning_trigger_text(label, compact))
+            .ghost()
+            .small()
+            .accessibility_label(if fixed.is_some() {
+                format!("Reasoning: {label} (required)")
+            } else {
+                format!("Reasoning: {label}")
+            })
+            .disabled(locked || fixed.is_some());
+        if fixed.is_some() {
+            return Some(
+                trigger
+                    .tooltip("This model requires this reasoning setting")
+                    .into_any_element(),
+            );
+        }
+        let options = reasoning_options(capability);
+        let view = cx.weak_entity();
+        let model = self.model.clone();
+        let tooltip = match (capability.default_enabled, capability.default_effort) {
+            (Some(false), _) => "Model default: Off".to_owned(),
+            (_, Some(effort)) => format!(
+                "Model default: {}",
+                reasoning_label(ReasoningSetting::Effort(effort))
+            ),
+            (Some(true), None) => "Model default: On".to_owned(),
+            (None, None) => "Reasoning effort".to_owned(),
+        };
+        Some(
+            trigger
+                .tooltip(tooltip)
+                .dropdown_caret(true)
+                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                    options
+                        .iter()
+                        .fold(menu.label("Reasoning"), |menu, &option| {
+                            let view = view.clone();
+                            let model = model.clone();
+                            menu.item(
+                                PopupMenuItem::new(reasoning_label(option))
+                                    .checked(option == setting)
+                                    .on_click(move |_, _, app| {
+                                        let _ = view.update(app, |this, cx| {
+                                            this.choose_reasoning(&model, option, cx)
+                                        });
+                                    }),
+                            )
+                        })
+                })
+                .into_any_element(),
+        )
     }
 
     fn branch_context(&self, key: &SessionKey, locked: bool, cx: &mut Context<Self>) -> Div {
@@ -398,9 +583,11 @@ impl Desktop {
                 if *open {
                     open_search.update(app, |input, cx| input.set_value("", window, cx));
                     if matches!(picker, Picker::Model) {
-                        let _ = open_view.update(app, |this, _| {
-                            if this.models.is_empty() {
+                        let _ = open_view.update(app, |this, cx| {
+                            if this.models.is_empty() && !this.models_loading {
+                                this.models_loading = true;
                                 this.send(Request::Settings { load_models: true }, Reply::Settings);
+                                cx.notify();
                             }
                         });
                     }
@@ -434,9 +621,27 @@ impl Desktop {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .when(options.is_empty(), |list| {
-                                list.child(muted("No matches").p_2())
-                            })
+                            .when(
+                                matches!(picker, Picker::Model)
+                                    && desktop.models_loading
+                                    && options.is_empty()
+                                    && query.is_empty(),
+                                |list| {
+                                    list.children(skeleton_list_rows(
+                                        &[210., 175., 230., 190., 205.],
+                                        14.,
+                                        8.,
+                                        7.,
+                                    ))
+                                },
+                            )
+                            .when(
+                                options.is_empty()
+                                    && !(matches!(picker, Picker::Model)
+                                        && desktop.models_loading
+                                        && query.is_empty()),
+                                |list| list.child(muted("No matches").p_2()),
+                            )
                             .children(options.into_iter().enumerate().map(
                                 |(index, (name, value, selected))| {
                                     let view = view.clone();
@@ -598,5 +803,129 @@ impl Desktop {
                 },
             )
         })
+    }
+}
+
+fn fixed_reasoning(capability: &ReasoningCapabilities) -> Option<&'static str> {
+    match (capability.mandatory, capability.efforts.as_slice()) {
+        (true, []) => Some("On"),
+        (true, &[effort]) => Some(reasoning_label(ReasoningSetting::Effort(effort))),
+        _ => None,
+    }
+}
+
+fn reasoning_options(capability: &ReasoningCapabilities) -> Vec<ReasoningSetting> {
+    [
+        ReasoningSetting::Auto,
+        ReasoningSetting::On,
+        ReasoningSetting::Off,
+    ]
+    .into_iter()
+    .filter(|&option| capability.allows(option))
+    .chain(
+        capability
+            .efforts
+            .iter()
+            .copied()
+            .map(ReasoningSetting::Effort),
+    )
+    .collect()
+}
+
+fn reasoning_label(setting: ReasoningSetting) -> &'static str {
+    match setting {
+        ReasoningSetting::Auto => "Auto",
+        ReasoningSetting::On => "On",
+        ReasoningSetting::Off => "Off",
+        ReasoningSetting::Effort(ReasoningEffort::Max) => "Max",
+        ReasoningSetting::Effort(ReasoningEffort::Xhigh) => "Extra high",
+        ReasoningSetting::Effort(ReasoningEffort::High) => "High",
+        ReasoningSetting::Effort(ReasoningEffort::Medium) => "Medium",
+        ReasoningSetting::Effort(ReasoningEffort::Low) => "Low",
+        ReasoningSetting::Effort(ReasoningEffort::Minimal) => "Minimal",
+    }
+}
+
+fn reasoning_trigger_text(label: &str, compact: bool) -> String {
+    if compact {
+        label.to_owned()
+    } else {
+        format!("Reasoning · {label}")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn older_usage_uses_the_request_models_context_limit() {
+    let mut context = PromptContext {
+        input_tokens: 323_600,
+        window_tokens: None,
+        estimated: false,
+        model: Some("provider/large".into()),
+    };
+    let windows = BTreeMap::from([("provider/large".into(), 475_000)]);
+    assert_eq!(
+        context_limit(&context, "provider/other", Some(16_000), &windows),
+        Some(475_000)
+    );
+    assert_eq!(
+        context_limit(&context, "provider/large", Some(400_000), &windows),
+        Some(400_000)
+    );
+    assert_eq!(
+        context_limit(&context, "provider/other", None, &BTreeMap::new()),
+        None
+    );
+    context.window_tokens = Some(512_000);
+    assert_eq!(
+        context_limit(&context, "provider/other", None, &windows),
+        Some(512_000)
+    );
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    #[test]
+    fn menu_offers_advertised_levels_and_uses_short_labels_in_compact_layouts() {
+        let mut model = ReasoningCapabilities {
+            mandatory: true,
+            efforts: vec![ReasoningEffort::High],
+            default_effort: Some(ReasoningEffort::High),
+            default_enabled: Some(true),
+        };
+        let fixed = fixed_reasoning(&model).unwrap();
+        assert_eq!(reasoning_trigger_text(fixed, false), "Reasoning · High");
+        assert_eq!(reasoning_trigger_text(fixed, true), "High");
+        model.efforts.push(ReasoningEffort::Low);
+        assert_eq!(fixed_reasoning(&model), None);
+        assert_eq!(
+            reasoning_options(&model),
+            [
+                ReasoningSetting::Auto,
+                ReasoningSetting::Effort(ReasoningEffort::High),
+                ReasoningSetting::Effort(ReasoningEffort::Low)
+            ]
+        );
+        model.mandatory = false;
+        assert_eq!(
+            reasoning_options(&model),
+            [
+                ReasoningSetting::Auto,
+                ReasoningSetting::Off,
+                ReasoningSetting::Effort(ReasoningEffort::High),
+                ReasoningSetting::Effort(ReasoningEffort::Low)
+            ]
+        );
+        model.efforts.clear();
+        assert_eq!(
+            reasoning_options(&model),
+            [
+                ReasoningSetting::Auto,
+                ReasoningSetting::On,
+                ReasoningSetting::Off
+            ]
+        );
     }
 }

@@ -87,6 +87,14 @@ pub(super) fn model_attempt(db: &mut Connection, id: i64, attempt: &ModelAttempt
     Ok(())
 }
 
+pub(super) fn tool_dispatch(db: &mut Connection, id: i64, dispatch: &ToolDispatch) -> Result<()> {
+    let tx = immediate(db)?;
+    let run = active(&tx, id)?;
+    event(&tx, run, "tool_dispatch", dispatch)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn messages(db: &Connection, run: Run, messages: &[Message]) -> Result<()> {
     for message in messages {
         let id = event(db, run, "message", message)?;
@@ -116,29 +124,55 @@ const BRANCH_TRAIL: &str = "WITH RECURSIVE trail(id,parent_id,kind,payload) AS (
     SELECT e.id,e.parent_id,e.kind,e.payload FROM events e JOIN trail t ON e.id=t.parent_id
 )";
 
-type Projection = (Vec<Message>, Option<Checkpoint>);
+#[derive(Default)]
+pub(super) struct Projection {
+    pub(super) history: Vec<Message>,
+    pub(super) checkpoint: Option<Checkpoint>,
+    pub(super) task_start: Option<usize>,
+}
 
 pub(super) fn load_branch(db: &Connection, branch: i64) -> Result<Projection> {
     let mut statement = db.prepare(&format!(
         "{BRANCH_TRAIL} SELECT kind,payload FROM trail
-         WHERE kind IN ('message','compaction') ORDER BY id"
+         WHERE kind IN ('message','compaction','run_started') ORDER BY id"
     ))?;
     let mut rows = statement.query([branch])?;
-    let mut history = Vec::new();
-    let mut checkpoint: Option<Checkpoint> = None;
+    let mut projection = Projection::default();
+    let mut legacy_boundary = true;
     while let Some(row) = rows.next()? {
         let (kind, value): (String, String) = (row.get(0)?, row.get(1)?);
-        if kind == "message" {
-            history.push(serde_json::from_str(&value)?);
-        } else {
-            let saved: Checkpoint = serde_json::from_str(&value)?;
-            if saved.through > history.len() {
-                return Err(error("compaction boundary is outside its branch"));
+        match kind.as_str() {
+            "message" => {
+                let message: Message = serde_json::from_str(&value)?;
+                if legacy_boundary && message.role == Role::User {
+                    projection.task_start = Some(projection.history.len());
+                    legacy_boundary = false;
+                }
+                projection.history.push(message);
             }
-            checkpoint = Some(saved);
+            "compaction" => {
+                let saved: Checkpoint = serde_json::from_str(&value)?;
+                if saved.through > projection.history.len() {
+                    return Err(error("compaction boundary is outside its branch"));
+                }
+                projection.checkpoint = Some(saved);
+            }
+            "run_started" => {
+                let payload: Value = serde_json::from_str(&value)?;
+                legacy_boundary = payload.get("task_start").is_none();
+                if let Some(start) = payload["task_start"].as_u64() {
+                    let start =
+                        usize::try_from(start).map_err(|_| error("invalid task boundary"))?;
+                    if start > projection.history.len() {
+                        return Err(error("task boundary is outside its branch"));
+                    }
+                    projection.task_start = Some(start);
+                }
+            }
+            _ => unreachable!("branch projection filters event types"),
         }
     }
-    Ok((history, checkpoint))
+    Ok(projection)
 }
 
 pub(super) fn replay(db: &Connection, session: &str, after: i64) -> Result<Vec<Event>> {
@@ -168,7 +202,7 @@ pub(super) fn replay(db: &Connection, session: &str, after: i64) -> Result<Vec<E
     Ok(events)
 }
 
-type Beginning = (i64, Option<ToolBatch>, Vec<Message>, Option<Checkpoint>);
+type Beginning = (i64, Option<ToolBatch>, Projection);
 
 pub(super) fn begin(
     db: &mut Connection,
@@ -202,9 +236,9 @@ pub(super) fn begin(
                 event(&tx, run, "run_resumed", &json!({}))?;
                 let batch =
                     read_batch(&tx, run)?.ok_or_else(|| error("waiting run has no tool batch"))?;
-                let (history, checkpoint) = load_branch(&tx, branch)?;
+                let projection = load_branch(&tx, branch)?;
                 tx.commit()?;
-                return Ok((id, Some(batch), history, checkpoint));
+                return Ok((id, Some(batch), projection));
             }
             end(&tx, run, RunStatus::Cancelled, None)?;
             if resume {
@@ -225,10 +259,15 @@ pub(super) fn begin(
         params![branch, serde_json::to_string(&spec)?],
         |row| row.get(0),
     )?;
-    event(&tx, Run { id, branch }, "run_started", &spec)?;
-    let (history, checkpoint) = load_branch(&tx, branch)?;
+    let mut projection = load_branch(&tx, branch)?;
+    if !resume {
+        projection.task_start = Some(projection.history.len());
+    }
+    let mut payload = serde_json::to_value(&spec)?;
+    payload["task_start"] = json!(projection.task_start);
+    event(&tx, Run { id, branch }, "run_started", &payload)?;
     tx.commit()?;
-    Ok((id, None, history, checkpoint))
+    Ok((id, None, projection))
 }
 
 pub(super) fn append(db: &mut Connection, id: i64, batch: &[Message]) -> Result<()> {

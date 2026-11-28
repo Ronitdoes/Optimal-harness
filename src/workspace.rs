@@ -10,8 +10,8 @@ mod view;
 use crate::{
     model::BoxFuture,
     tools::{
-        Decision, Field, FieldType, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry,
-        ValidatedCall,
+        Decision, Field, FieldType, ToolDefinition, ToolFailureCode, ToolOutcome, ToolPolicy,
+        ToolRegistry, ValidatedCall,
     },
 };
 use paths::{Relative, Root};
@@ -22,6 +22,7 @@ use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
@@ -90,12 +91,44 @@ enum Error {
     AmbiguousEdit,
     #[error("The command exceeded its time limit.")]
     Timeout,
+    #[error("The workspace subprocess timed out while {0}.")]
+    SetupTimeout(&'static str),
     #[error("The requested workspace program is unavailable.")]
     ProgramUnavailable,
     #[error("Git could not inspect the scoped repository view.")]
     Git,
     #[error("The workspace operation was cancelled.")]
     Cancelled,
+}
+
+impl Error {
+    fn tool_failure(self) -> ToolOutcome {
+        use ToolFailureCode::*;
+        let (code, message) = match &self {
+            Self::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Some(NotFound), "Workspace path was not found.".into())
+            }
+            Self::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => (
+                Some(PermissionDenied),
+                "The filesystem denied access to the workspace path.".into(),
+            ),
+            Self::Invalid => (Some(InvalidArgument), self.to_string()),
+            Self::TreeLimit { .. }
+            | Self::AuditLimit { .. }
+            | Self::CopyFileLimit { .. }
+            | Self::CopyBytesLimit { .. }
+            | Self::ReadFileLimit { .. }
+            | Self::ReadLineLimit { .. }
+            | Self::EditSizeLimit { .. }
+            | Self::PatchLimit { .. }
+            | Self::OutputLimit { .. }
+            | Self::CommandLineLimit { .. }
+            | Self::ShellCommandLimit { .. }
+            | Self::RuntimeFileLimit { .. } => (Some(LimitExceeded), self.to_string()),
+            _ => (None, self.to_string()),
+        };
+        ToolOutcome::Failed { message, code }
+    }
 }
 
 /// The client establishes this grant independently of model-supplied arguments.
@@ -271,7 +304,10 @@ pub struct WorkspaceRun {
 impl ToolPolicy for WorkspaceRun {
     fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
         Box::pin(async move {
-            if Operation::parse(&self.workspace, call).is_ok() {
+            if matches!(
+                Operation::parse(&self.workspace, call),
+                Ok(_) | Err(Error::Invalid)
+            ) {
                 Decision::Allow
             } else {
                 Decision::Deny
@@ -350,11 +386,10 @@ impl ToolRegistry for WorkspaceRun {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(Error::Denied | Error::ScopeUnavailable)) => ToolOutcome::Denied,
                 Ok(Err(Error::Cancelled)) => ToolOutcome::Interrupted,
-                Ok(Err(error)) => ToolOutcome::Failed {
-                    message: error.to_string(),
-                },
+                Ok(Err(error)) => error.tool_failure(),
                 Err(_) => ToolOutcome::Failed {
                     message: "The workspace worker stopped.".into(),
+                    code: None,
                 },
             }
         })
@@ -416,13 +451,36 @@ fn check_cancel(cancellation: &CancellationToken) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SubprocessDeadline<'a> {
+    cancel: &'a CancellationToken,
+    until: Instant,
+}
+
+impl<'a> SubprocessDeadline<'a> {
+    fn new(cancel: &'a CancellationToken, timeout: Duration) -> Self {
+        Self {
+            cancel,
+            until: Instant::now() + timeout,
+        }
+    }
+
+    fn check(self, timeout: Error) -> Result<()> {
+        check_cancel(self.cancel)?;
+        if Instant::now() >= self.until {
+            return Err(timeout);
+        }
+        Ok(())
+    }
+}
+
 enum Operation<'a> {
     Read(Relative, usize, usize, usize),
     List(Relative),
     Search(Relative, &'a str, bool),
     Create(Relative, &'a str),
     Preview(Relative, &'a str, files::Change<'a>),
-    Shell(&'a str, bool),
+    Shell(&'a str, bool, bool),
     Git(bool),
 }
 
@@ -499,7 +557,9 @@ impl<'a> Operation<'a> {
                     .get("use_preview")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                Ok(Self::Shell(command, use_preview))
+                let unicode_output =
+                    call.arguments().get("unicode_output") == Some(&Value::Bool(true));
+                Ok(Self::Shell(command, use_preview, unicode_output))
             }
             "git_status" => Ok(Self::Git(false)),
             "git_diff" => Ok(Self::Git(true)),
@@ -534,7 +594,7 @@ impl<'a> Operation<'a> {
                     proposal.map(Arc::new);
                 Ok(result)
             }
-            Self::Shell(command, use_preview) => {
+            Self::Shell(command, use_preview, unicode_output) => {
                 const SHELL_LIMIT: usize = 4096;
                 if command.len() > SHELL_LIMIT {
                     return Err(Error::ShellCommandLimit { limit: SHELL_LIMIT });
@@ -551,7 +611,13 @@ impl<'a> Operation<'a> {
                 } else {
                     None
                 };
-                view::shell(workspace, command, preview.as_deref(), cancel)
+                view::shell(
+                    workspace,
+                    command,
+                    preview.as_deref(),
+                    unicode_output,
+                    cancel,
+                )
             }
             Self::Git(diff) => view::git(workspace, diff, cancel),
         }
@@ -564,7 +630,7 @@ fn definitions() -> Vec<ToolDefinition> {
     let definitions: [(&str, &str, Fields); 8] = [
         (
             "read_file",
-            "Read up to 400 lines of a UTF-8 workspace file with a revision for edits. Continue with next_line and, when present, next_byte_offset as byte_offset.",
+            "Read up to 400 lines of a UTF-8 workspace file with a revision for edits. byte_offset is a zero-based UTF-8 byte index on start_line after any BOM. Continue with next_line and, when present, next_byte_offset as byte_offset.",
             &[
                 ("path", Text, true),
                 ("start_line", Integer, false),
@@ -588,7 +654,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "write_file",
-            "Create a new UTF-8 file atomically. Supply a revision to propose a replacement of an existing file.",
+            "Create a new UTF-8 file atomically and create any missing parent directories. Supply a revision to propose a replacement of an existing file.",
             &[
                 ("path", Text, true),
                 ("content", Text, true),
@@ -607,8 +673,12 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "execute_command",
-            "Run an approved Windows command in an isolated copy. Set use_preview to test the latest unapplied edit from this run in the copy.",
-            &[("command", Text, true), ("use_preview", Boolean, false)],
+            "Run an approved cmd.exe command in an isolated copy. Group a FOR loop in parentheses before appending a separate command with &. Set unicode_output for UTF-16LE cmd built-in output or use_preview to test the latest unapplied edit in the copy.",
+            &[
+                ("command", Text, true),
+                ("use_preview", Boolean, false),
+                ("unicode_output", Boolean, false),
+            ],
         ),
         (
             "git_status",

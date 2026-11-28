@@ -2,8 +2,8 @@ mod codec;
 mod sse;
 
 use crate::model::{
-    AccessError, BoxFuture, FinishReason, ModelCapabilities, ModelError, ModelProvider,
-    ModelRequest, ModelSink,
+    AccessError, BoxFuture, FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelProvider,
+    ModelRequest, ModelSink, ReasoningCapabilities, ReasoningEffort,
 };
 use codec::StreamCodec;
 use reqwest::{
@@ -20,6 +20,39 @@ use std::{
 const BASE_URL: &str = "https://openrouter.ai/api/v1/";
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 16 * 1024;
+
+#[cfg(all(windows, feature = "desktop"))]
+pub async fn public_context_windows() -> Result<BTreeMap<String, u64>, ModelError> {
+    let client = Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|_| ModelError::Transport)?;
+    let response = client
+        .get(format!("{BASE_URL}models"))
+        .send()
+        .await
+        .and_then(Response::error_for_status)
+        .map_err(|_| ModelError::Transport)?;
+    Ok(read_catalog(response)
+        .await?
+        .data
+        .into_iter()
+        .filter_map(|entry| entry.context_window().map(|limit| (entry.id, limit)))
+        .collect())
+}
+
+async fn read_catalog(mut response: Response) -> Result<Catalog, ModelError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ModelError::Transport)? {
+        if body.len() + chunk.len() > MAX_CATALOG_BYTES {
+            return Err(ModelError::Protocol("model catalog exceeds the size limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| ModelError::Protocol("invalid model catalog"))
+}
 
 #[derive(Deserialize)]
 struct ErrorResponse {
@@ -100,16 +133,10 @@ impl OpenRouter {
             catalog: BTreeMap::new(),
             attempts,
         };
-        let mut response = provider.send(Method::GET, "models", None).await?;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ModelError::Transport)? {
-            if body.len() + chunk.len() > MAX_CATALOG_BYTES {
-                return Err(ModelError::Protocol("model catalog exceeds the size limit"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let catalog: Catalog = serde_json::from_slice(&body)
-            .map_err(|_| ModelError::Protocol("invalid model catalog"))?;
+        let response = provider
+            .send(Method::GET, "models", None, || Ok(()))
+            .await?;
+        let catalog = read_catalog(response).await?;
         for entry in catalog.data {
             if entry.endpoints.as_ref().is_some_and(|endpoints| {
                 !endpoints
@@ -135,6 +162,7 @@ impl OpenRouter {
         method: Method,
         path: &str,
         body: Option<&Value>,
+        mut attempted: impl FnMut() -> Result<(), ModelError> + Send,
     ) -> Result<Response, ModelError> {
         let url = self.base.join(path).expect("valid OpenRouter request path");
         for attempt in 1..=self.attempts {
@@ -145,6 +173,7 @@ impl OpenRouter {
             if let Some(body) = body {
                 request = request.header(ACCEPT, "text/event-stream").json(body);
             }
+            attempted()?;
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if error.is_connect() && attempt < self.attempts => {
@@ -157,11 +186,17 @@ impl OpenRouter {
                 return Ok(response);
             }
             let status = response.status().as_u16();
-            let header = response.headers().get(RETRY_AFTER);
-            let mut retry_after = header
+            let all_hints = response.headers().get_all(RETRY_AFTER);
+            let mut hints = all_hints.iter();
+            let hint = hints.next();
+            let mut retry_after = hint
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.trim().parse::<f64>().ok())
                 .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+            let valid_hint = hints.next().is_none() && (hint.is_none() || retry_after.is_some());
+            if !valid_hint {
+                retry_after = None;
+            }
             if status == 429
                 && let Some(reset) = response
                     .headers()
@@ -178,7 +213,7 @@ impl OpenRouter {
                 402 => AccessError::InsufficientCredits,
                 403 => AccessError::Forbidden,
                 429 => AccessError::RateLimited,
-                502..=504 => AccessError::Unavailable,
+                500 | 502..=504 => AccessError::Unavailable,
                 _ => AccessError::Other,
             };
             let error = ModelError::Http {
@@ -186,9 +221,8 @@ impl OpenRouter {
                 kind,
                 retry_after,
             };
-            let can_retry = attempt < self.attempts
-                && matches!(status, 429 | 503)
-                && (header.is_none() || retry_after.is_some());
+            let can_retry =
+                attempt < self.attempts && matches!(status, 429 | 500 | 502..=504) && valid_hint;
             let delay = retry_after.unwrap_or_else(|| {
                 if status == 429 {
                     backoff(attempt) * 10
@@ -245,20 +279,27 @@ impl ModelProvider for OpenRouter {
             let model = self
                 .capabilities(request.model)
                 .ok_or(ModelError::Request("unknown model"))?;
+            model.validate_reasoning(request.reasoning)?;
             if !request.tools.is_empty() && !model.supports_tools {
                 return Err(ModelError::Request("model does not support tools"));
             }
             let body = codec::encode(&request)?;
             let mut response = self
-                .send(Method::POST, "chat/completions", Some(&body))
+                .send(Method::POST, "chat/completions", Some(&body), || {
+                    emit(ModelEvent::RequestAttempted)
+                })
                 .await?;
-            let media_type = response
-                .headers()
-                .get(CONTENT_TYPE)
+            let content_types = response.headers().get_all(CONTENT_TYPE);
+            let mut content_types = content_types.iter();
+            let media_type = content_types
+                .next()
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.split(';').next())
                 .unwrap_or_default()
                 .trim();
+            if content_types.next().is_some() {
+                return Err(ModelError::Protocol("duplicate stream Content-Type"));
+            }
             if !media_type.eq_ignore_ascii_case("text/event-stream") {
                 return Err(ModelError::Protocol("expected an SSE response"));
             }
@@ -293,6 +334,47 @@ struct CatalogEntry {
     context_length: Option<u64>,
     max_input_tokens: Option<u64>,
     top_provider: Option<TopProvider>,
+    reasoning: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct CatalogReasoning {
+    mandatory: bool,
+    default_enabled: Option<bool>,
+    default_effort: Option<String>,
+    #[serde(flatten)]
+    additional: serde_json::Map<String, Value>,
+}
+
+impl CatalogReasoning {
+    fn into_capabilities(self) -> ReasoningCapabilities {
+        let efforts = match self.additional.get("supported_efforts") {
+            Some(Value::Null) => ReasoningEffort::ALL.to_vec(),
+            Some(Value::Array(advertised)) => {
+                let mut efforts = Vec::new();
+                for value in advertised {
+                    if let Ok(effort) = serde_json::from_value::<ReasoningEffort>(value.clone())
+                        && !efforts.contains(&effort)
+                    {
+                        efforts.push(effort);
+                    }
+                }
+                efforts
+            }
+            _ => Vec::new(),
+        };
+        let default_enabled = self
+            .default_enabled
+            .or_else(|| (self.default_effort.as_deref() == Some("none")).then_some(false));
+        ReasoningCapabilities {
+            mandatory: self.mandatory,
+            efforts,
+            default_effort: self
+                .default_effort
+                .and_then(|effort| serde_json::from_value(Value::String(effort)).ok()),
+            default_enabled,
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -309,27 +391,37 @@ struct TopProvider {
 }
 
 impl CatalogEntry {
-    fn into_capabilities(self) -> ModelCapabilities {
-        let modalities = self.architecture.unwrap_or_default();
-        let parameters = self.supported_parameters.unwrap_or_default();
+    fn context_window(&self) -> Option<u64> {
         let top_context = self
             .top_provider
             .as_ref()
             .and_then(|provider| provider.context_length);
+        self.context_length
+            .into_iter()
+            .chain(top_context)
+            .filter(|limit| *limit > 0)
+            .min()
+    }
+
+    fn into_capabilities(self) -> ModelCapabilities {
+        let context_tokens = self.context_window();
+        let modalities = self.architecture.unwrap_or_default();
+        let parameters = self.supported_parameters.unwrap_or_default();
+        let reasoning = self
+            .reasoning
+            .and_then(|value| serde_json::from_value::<CatalogReasoning>(value).ok())
+            .map(CatalogReasoning::into_capabilities);
         ModelCapabilities {
             id: self.id,
             supports_tools: parameters.iter().any(|param| param == "tools"),
-            supports_reasoning: parameters
-                .iter()
-                .any(|param| matches!(param.as_str(), "reasoning" | "include_reasoning")),
+            supports_reasoning: reasoning.is_some()
+                || parameters
+                    .iter()
+                    .any(|param| matches!(param.as_str(), "reasoning" | "include_reasoning")),
+            reasoning,
             input_modalities: modalities.input_modalities.unwrap_or_default(),
             output_modalities: modalities.output_modalities.unwrap_or_default(),
-            context_tokens: self
-                .context_length
-                .into_iter()
-                .chain(top_context)
-                .filter(|limit| *limit > 0)
-                .min(),
+            context_tokens,
             max_input_tokens: self
                 .max_input_tokens
                 .into_iter()

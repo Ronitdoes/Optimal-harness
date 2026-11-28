@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     agent::{Agent, ModelOutcome, RunEvent, RunLimits, RunQueue, RunState},
-    model::{Content, Role},
+    model::{Content, ReasoningSetting, Role},
     session::{MemorySessionStore, SessionStore},
     tools::{
         Decision, Field, FieldType, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry,
@@ -29,6 +29,18 @@ const RATE_LIMIT: &str = include_str!("../../tests/fixtures/openrouter/rate-limi
 const STOP: &str = include_str!("../../tests/fixtures/openrouter/stop.sse");
 const DONE: &str = "data: [DONE]\n\n";
 
+fn catalog_with_reasoning(reasoning: Value) -> Reply {
+    let mut catalog: Value = serde_json::from_str(CATALOG).unwrap();
+    let entry = catalog["data"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|model| model["id"] == TOOL_MODEL)
+        .unwrap();
+    entry["reasoning"] = reasoning;
+    Reply::new(200, "application/json", catalog.to_string())
+}
+
 fn finish(reason: &str) -> String {
     let frame =
         json!({"id":"fixture-call","choices":[{"index":0,"delta":{},"finish_reason":reason}]});
@@ -48,6 +60,8 @@ struct Reply {
     rate_limit_reset: Option<u128>,
     hold: Option<CancellationToken>,
     missing_bytes: usize,
+    headers: Vec<(&'static str, &'static str)>,
+    split_at: Option<usize>,
 }
 
 impl Reply {
@@ -68,6 +82,8 @@ impl Reply {
             rate_limit_reset: None,
             hold: None,
             missing_bytes: 0,
+            headers: Vec::new(),
+            split_at: None,
         }
     }
 }
@@ -132,9 +148,19 @@ async fn server(replies: Vec<Reply>) -> (Url, JoinHandle<Vec<Request>>) {
             if let Some(reset) = reply.rate_limit_reset {
                 headers.push_str(&format!("X-RateLimit-Reset: {reset}\r\n"));
             }
+            for (name, value) in reply.headers {
+                headers.push_str(&format!("{name}: {value}\r\n"));
+            }
             headers.push_str("\r\n");
             stream.write_all(headers.as_bytes()).await.unwrap();
-            stream.write_all(reply.body.as_bytes()).await.unwrap();
+            let body = reply.body.as_bytes();
+            if let Some(at) = reply.split_at {
+                stream.write_all(&body[..at]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                stream.write_all(&body[at..]).await.unwrap();
+            } else {
+                stream.write_all(body).await.unwrap();
+            }
             if let Some(token) = reply.hold {
                 token.cancelled().await;
             }
@@ -228,7 +254,14 @@ async fn clean_tool_finish_authorizes_and_dispatches_once() {
         "\"finish_reason\":\"tool_calls\"}],\"usage\":{\"total_tokens\":24}}\n\n"
     );
     let stream = with_arguments(&format!("{}{accounting_frame}{DONE}", finish("tool_calls")));
-    let (base, server) = server(vec![Reply::catalog(), Reply::sse(stream), Reply::sse(STOP)]).await;
+    let (base, server) = server(vec![
+        catalog_with_reasoning(
+            json!({"mandatory": true, "supported_efforts": ["high"], "default_effort": "high"}),
+        ),
+        Reply::sse(stream),
+        Reply::sse(STOP),
+    ])
+    .await;
     let provider = OpenRouter::load(KEY, base, false, 1).await.unwrap();
     assert_eq!(provider.models().count(), 2);
     let model = provider.capabilities(TOOL_MODEL).unwrap();
@@ -240,7 +273,9 @@ async fn clean_tool_finish_authorizes_and_dispatches_once() {
     let mut tool_finish_seen = false;
     let mut text = String::new();
     let mut reasoning = String::new();
-    let report = agent(&provider, &tools, TOOL_MODEL)
+    let mut configured = agent(&provider, &tools, TOOL_MODEL);
+    configured.limits.reasoning = ReasoningSetting::Effort(ReasoningEffort::High);
+    let report = configured
         .run(
             &mut store,
             &mut queue,
@@ -300,6 +335,8 @@ async fn clean_tool_finish_authorizes_and_dispatches_once() {
     }
     assert_eq!(requests[0].line, "GET /api/v1/models HTTP/1.1");
     let first = &requests[1];
+    assert_eq!(first.body["reasoning"], json!({"effort": "high"}));
+    assert_eq!(requests[2].body["reasoning"], first.body["reasoning"]);
     assert_eq!(first.line, "POST /api/v1/chat/completions HTTP/1.1");
     assert_eq!(first.headers["accept"], "text/event-stream");
     assert_eq!(first.body["model"], TOOL_MODEL);
@@ -323,6 +360,118 @@ async fn clean_tool_finish_authorizes_and_dispatches_once() {
         serde_json::from_str::<Value>(messages[2]["content"].as_str().unwrap()).unwrap()["result"],
         "found"
     );
+}
+
+#[tokio::test]
+async fn optional_reasoning_modes_encode_only_the_requested_overrides() {
+    let (base, server) = server(vec![
+        catalog_with_reasoning(json!({"mandatory": false, "default_enabled": true})),
+        Reply::sse(STOP),
+        Reply::sse(STOP),
+        Reply::sse(STOP),
+    ])
+    .await;
+    let provider = OpenRouter::load(KEY, base, false, 1).await.unwrap();
+    let capability = provider
+        .capabilities(TOOL_MODEL)
+        .unwrap()
+        .reasoning
+        .as_ref()
+        .unwrap();
+    assert!(capability.efforts.is_empty());
+    assert_eq!(capability.default_enabled, Some(true));
+    for reasoning in [
+        ReasoningSetting::Auto,
+        ReasoningSetting::On,
+        ReasoningSetting::Off,
+    ] {
+        let request = ModelRequest {
+            model: TOOL_MODEL,
+            messages: &[],
+            tools: &[],
+            tool_choice: None,
+            max_output_tokens: None,
+            reasoning,
+        };
+        provider.stream(request, &mut |_| Ok(())).await.unwrap();
+    }
+    let calls = requests(server).await;
+    assert!(calls[1].body.get("reasoning").is_none());
+    assert!(calls[1].body.get("provider").is_none());
+    assert_eq!(calls[2].body["reasoning"], json!({"enabled": true}));
+    assert_eq!(calls[3].body["reasoning"], json!({"enabled": false}));
+    assert_eq!(calls[2].body["provider"]["require_parameters"], true);
+    assert_eq!(calls[3].body["provider"]["require_parameters"], true);
+}
+
+#[tokio::test]
+async fn rejects_unavailable_reasoning_before_requesting_a_completion() {
+    let (base, server) = server(vec![catalog_with_reasoning(json!({
+        "mandatory": true, "supported_efforts": ["high"], "default_effort": "high",
+    }))])
+    .await;
+    let provider = OpenRouter::load(KEY, base, false, 1).await.unwrap();
+    for (model, reasoning) in [
+        (TOOL_MODEL, ReasoningSetting::Off),
+        (TOOL_MODEL, ReasoningSetting::Effort(ReasoningEffort::Low)),
+        (TEXT_MODEL, ReasoningSetting::On),
+    ] {
+        let request = ModelRequest {
+            model,
+            messages: &[],
+            tools: &[],
+            tool_choice: None,
+            max_output_tokens: None,
+            reasoning,
+        };
+        let error = provider
+            .stream(request, &mut |_| panic!("unexpected provider event"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ModelError::Request(message) if message.contains("choose Auto")));
+    }
+    assert_eq!(requests(server).await.len(), 1);
+}
+
+#[test]
+fn catalog_context_limit_uses_the_smaller_positive_limit() {
+    let parse = |context_length, provider_context| {
+        serde_json::from_value::<CatalogEntry>(json!({
+            "id": "baidu/ernie-5.5-flash-preview:free",
+            "context_length": context_length,
+            "top_provider": { "context_length": provider_context }
+        }))
+        .unwrap()
+    };
+    assert_eq!(parse(1_024_000, 0).context_window(), Some(1_024_000));
+    assert_eq!(
+        parse(1_024_000, 512_000).into_capabilities().context_tokens,
+        Some(512_000)
+    );
+    assert_eq!(parse(0, 0).context_window(), None);
+}
+
+#[test]
+fn reasoning_catalog_distinguishes_absent_null_and_explicit_effort_lists() {
+    let parse = |reasoning: Value| {
+        serde_json::from_value::<CatalogEntry>(json!({"id": TOOL_MODEL, "reasoning": reasoning}))
+            .unwrap()
+            .into_capabilities()
+            .reasoning
+    };
+    assert_eq!(parse(Value::Null), None);
+    assert_eq!(parse(json!({"mandatory": false})).unwrap().efforts, []);
+    assert_eq!(
+        parse(json!({"mandatory": false, "supported_efforts": null}))
+            .unwrap()
+            .efforts,
+        ReasoningEffort::ALL
+    );
+    let named = parse(json!({"mandatory": false, "supported_efforts": ["high", "low", "none", "future", "low"], "default_effort": "none"})).unwrap();
+    assert_eq!(named.efforts, [ReasoningEffort::High, ReasoningEffort::Low]);
+    assert_eq!(named.default_enabled, Some(false));
+    assert_eq!(named.default_effort, None);
+    assert!(named.allows(ReasoningSetting::Off));
 }
 
 #[tokio::test]
@@ -557,9 +706,13 @@ async fn classifies_access_quota_and_rate_limit_responses() {
             tools: &[],
             tool_choice: None,
             max_output_tokens: Some(100),
+            reasoning: Default::default(),
         };
         let error = provider
-            .stream(request, &mut |_| panic!("unexpected model event"))
+            .stream(request, &mut |event| {
+                assert_eq!(event, ModelEvent::RequestAttempted);
+                Ok(())
+            })
             .await
             .unwrap_err();
         assert!(!format!("{error:?} {error}").contains(KEY));
@@ -587,6 +740,7 @@ async fn retries_a_short_pre_stream_rate_limit() {
         tools: &[],
         tool_choice: None,
         max_output_tokens: Some(100),
+        reasoning: Default::default(),
     };
     assert_eq!(
         provider.stream(request, &mut |_| Ok(())).await.unwrap(),
@@ -612,6 +766,7 @@ async fn backs_off_when_rate_limit_has_no_retry_hint() {
         tools: &[],
         tool_choice: None,
         max_output_tokens: Some(100),
+        reasoning: Default::default(),
     };
     assert_eq!(
         provider.stream(request, &mut |_| Ok(())).await.unwrap(),
@@ -641,10 +796,12 @@ async fn a_long_rate_limit_reset_is_reported_even_with_a_short_retry_after() {
         tools: &[],
         tool_choice: None,
         max_output_tokens: Some(100),
+        reasoning: Default::default(),
     };
     let error = provider
-        .stream(request, &mut |_| {
-            panic!("rate-limited request emitted a stream event")
+        .stream(request, &mut |event| {
+            assert_eq!(event, ModelEvent::RequestAttempted);
+            Ok(())
         })
         .await
         .unwrap_err();
@@ -671,6 +828,177 @@ fn sse_decoder_handles_split_utf8_multiline_data_and_mixed_line_endings() {
     }
     assert_eq!(frames, ["α\nβ", "[DONE]"]);
     assert!(!decoder.has_partial_frame());
+}
+
+#[tokio::test]
+async fn retries_transient_server_errors_before_streaming_and_caps_attempts() {
+    for status in [500, 502, 503, 504] {
+        let mut failure = Reply::new(status, "application/json", "{}");
+        failure.retry_after = Some(0);
+        let (base, server) = server(vec![Reply::catalog(), failure, Reply::sse(STOP)]).await;
+        let provider = OpenRouter::load(KEY, base, false, 2).await.unwrap();
+        let request = ModelRequest {
+            model: TOOL_MODEL,
+            messages: &[],
+            tools: &[],
+            tool_choice: None,
+            max_output_tokens: Some(100),
+            reasoning: Default::default(),
+        };
+        assert_eq!(
+            provider.stream(request, &mut |_| Ok(())).await.unwrap(),
+            FinishReason::Stop
+        );
+        let calls = requests(server).await;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].body, calls[2].body);
+    }
+    let failure = || {
+        let mut reply = Reply::new(500, "application/json", "{}");
+        reply.retry_after = Some(0);
+        reply
+    };
+    let (base, server) = server(vec![Reply::catalog(), failure(), failure()]).await;
+    let provider = OpenRouter::load(KEY, base, false, 2).await.unwrap();
+    let request = ModelRequest {
+        model: TOOL_MODEL,
+        messages: &[],
+        tools: &[],
+        tool_choice: None,
+        max_output_tokens: Some(100),
+        reasoning: Default::default(),
+    };
+    let mut attempts = 0;
+    let result = provider
+        .stream(request, &mut |event| {
+            assert_eq!(event, ModelEvent::RequestAttempted);
+            attempts += 1;
+            Ok(())
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(ModelError::Http {
+            status: 500,
+            kind: AccessError::Unavailable,
+            ..
+        })
+    ));
+    assert_eq!(attempts, 2);
+    assert_eq!(requests(server).await.len(), 3);
+}
+
+#[tokio::test]
+async fn duplicate_headers_cannot_start_a_stream_or_trigger_an_ambiguous_retry() {
+    let mut limited = Reply::new(429, "application/json", RATE_LIMIT);
+    limited.retry_after = Some(0);
+    limited.headers.push(("Retry-After", "0"));
+    let mut stream = Reply::sse(with_arguments(&format!("{}{DONE}", finish("tool_calls"))));
+    stream.headers.push(("Content-Type", "text/event-stream"));
+    let (base, server) = server(vec![Reply::catalog(), limited, stream]).await;
+    let provider = OpenRouter::load(KEY, base, false, 3).await.unwrap();
+    let request = ModelRequest {
+        model: TOOL_MODEL,
+        messages: &[],
+        tools: &[],
+        tool_choice: None,
+        max_output_tokens: Some(100),
+        reasoning: Default::default(),
+    };
+    let mut notice = |event| {
+        assert_eq!(event, ModelEvent::RequestAttempted);
+        Ok(())
+    };
+    assert!(matches!(
+        provider.stream(request.clone(), &mut notice).await,
+        Err(ModelError::Http {
+            status: 429,
+            retry_after: None,
+            ..
+        })
+    ));
+    assert_eq!(
+        provider.stream(request, &mut notice).await,
+        Err(ModelError::Protocol("duplicate stream Content-Type"))
+    );
+    assert_eq!(requests(server).await.len(), 3);
+}
+
+#[cfg(feature = "persistence")]
+#[tokio::test]
+async fn replay_measures_provider_retries_and_tool_dispatch_without_payloads() {
+    use crate::session::sqlite::Database;
+
+    let scratch = crate::test_scratch();
+    let db = Database::open(scratch.path().join("metrics.sqlite"))
+        .await
+        .unwrap();
+    let mut store = db.attach("metrics", "main").await.unwrap();
+    let mut unavailable = Reply::new(500, "application/json", "{}");
+    unavailable.retry_after = Some(0);
+    let mut first = Reply::sse(with_arguments(&format!("{}{DONE}", finish("tool_calls"))));
+    first.split_at = Some(12);
+    let text = "Found café 東京 🧪.";
+    let body = STOP.replace("Found the sample.", text);
+    let mut answer = Reply::sse(body);
+    answer.split_at = Some(answer.body.find('🧪').unwrap() + 2);
+    let (base, server) = server(vec![Reply::catalog(), unavailable, first, answer]).await;
+    let provider = OpenRouter::load(KEY, base, false, 3).await.unwrap();
+    let tools = CountingTool::new();
+    let mut rendered = String::new();
+    let report = agent(&provider, &tools, TOOL_MODEL)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Private fixture prompt".into()),
+            &CancellationToken::new(),
+            |event| {
+                if let RunEvent::TextDelta(delta) = event {
+                    rendered.push_str(delta);
+                }
+            },
+        )
+        .await;
+    report.result.unwrap();
+    assert!(rendered.ends_with(text));
+    assert_eq!(tools.dispatches.load(Ordering::Relaxed), 1);
+    assert_eq!(requests(server).await.len(), 4);
+
+    let replay = db.replay("metrics", 0).await.unwrap();
+    let metrics: Vec<_> = replay
+        .iter()
+        .filter(|event| matches!(event.kind.as_str(), "model_attempt" | "tool_dispatch"))
+        .collect();
+    assert_eq!(
+        metrics
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["model_attempt", "tool_dispatch", "model_attempt"]
+    );
+    let first = &metrics[0].payload;
+    let tool = &metrics[1].payload;
+    let answer = &metrics[2].payload;
+    assert_eq!(first["provider_requests"], 2);
+    assert_eq!(first["provider_retries"], 1);
+    assert_eq!(first["outcome"], "finished");
+    assert_eq!(first["finish_reason"], "tool_calls");
+    assert_eq!(tool["position"], 0);
+    assert_eq!(tool["outcome"], "success");
+    assert_eq!(answer["provider_requests"], 1);
+    assert_eq!(answer["provider_retries"], 0);
+    assert_eq!(answer["usage"]["total_tokens"], 16);
+    for event in metrics {
+        let encoded = event.payload.to_string();
+        for sensitive in [KEY, "Private fixture prompt", "sample", "found"] {
+            assert!(
+                !encoded.contains(sensitive),
+                "diagnostics included {sensitive}"
+            );
+        }
+        assert!(event.payload["duration_ms"].is_u64());
+        println!("QA replay {} {}", event.kind, event.payload);
+    }
 }
 
 #[tokio::test]

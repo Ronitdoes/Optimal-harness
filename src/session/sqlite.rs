@@ -158,7 +158,7 @@ impl Database {
         let lease = Arc::new(self.take_owner().await?);
         let worker_lease = Arc::clone(&lease);
         let (session, name) = (session.to_owned(), branch.to_owned());
-        let (branch, history, checkpoint) = self
+        let (branch, projection) = self
             .work(move |db| {
                 let _lease = worker_lease;
                 journal::recover(db)?;
@@ -173,9 +173,9 @@ impl Database {
                     [&session],
                 )?;
                 let branch = branch_id(&tx, &session, &name)?;
-                let (history, checkpoint) = journal::load_branch(&tx, branch)?;
+                let projection = journal::load_branch(&tx, branch)?;
                 tx.commit()?;
-                Ok((branch, history, checkpoint))
+                Ok((branch, projection))
             })
             .await?;
         Ok(SqliteSessionStore {
@@ -183,8 +183,7 @@ impl Database {
             branch,
             run: None,
             previews: false,
-            history,
-            checkpoint,
+            projection,
             lease,
         })
     }
@@ -253,8 +252,7 @@ pub struct SqliteSessionStore {
     branch: i64,
     run: Option<i64>,
     previews: bool,
-    history: Vec<Message>,
-    checkpoint: Option<Checkpoint>,
+    projection: journal::Projection,
     lease: Arc<File>,
 }
 
@@ -284,10 +282,30 @@ impl SqliteSessionStore {
 
 impl SessionStore for SqliteSessionStore {
     fn history(&self) -> &[Message] {
-        &self.history
+        &self.projection.history
+    }
+    fn task_start(&self) -> Option<usize> {
+        self.projection.task_start
     }
     fn is_durable(&self) -> bool {
         true
+    }
+
+    fn suspended_spec(&mut self) -> BoxFuture<'_, Result<Option<RunSpec>>> {
+        Box::pin(async move {
+            let branch = self.branch;
+            self.work(move |db| {
+                let spec = db
+                    .query_row(
+                        "SELECT spec FROM runs WHERE branch_id=? AND status='waiting'",
+                        [branch],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                Ok(spec.as_deref().map(serde_json::from_str).transpose()?)
+            })
+            .await
+        })
     }
 
     fn begin_preview(&mut self) -> BoxFuture<'_, Result<Option<i64>>> {
@@ -310,7 +328,7 @@ impl SessionStore for SqliteSessionStore {
                     Ok(messages)
                 })
                 .await?;
-            self.history.extend(stored);
+            self.projection.history.extend(stored);
             Ok(())
         })
     }
@@ -321,12 +339,11 @@ impl SessionStore for SqliteSessionStore {
                 return Err(error("this branch already has an active run"));
             }
             let branch = self.branch;
-            let (run, batch, history, checkpoint) = self
+            let (run, batch, projection) = self
                 .work(move |db| journal::begin(db, branch, spec, resume))
                 .await?;
             self.run = Some(run);
-            self.history = history;
-            self.checkpoint = checkpoint;
+            self.projection = projection;
             Ok(batch)
         })
     }
@@ -360,7 +377,7 @@ impl SessionStore for SqliteSessionStore {
         Box::pin(async move {
             let run = self.run()?;
             let stored = self.work(move |db| journal::close(db, run)).await?;
-            self.history.extend(stored);
+            self.projection.history.extend(stored);
             Ok(())
         })
     }
@@ -372,24 +389,31 @@ impl SessionStore for SqliteSessionStore {
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let run = self.run()?;
-            let (history, checkpoint) = self
+            let projection = self
                 .work(move |db| journal::finish(db, run, status, final_message))
                 .await?;
             self.run = None;
-            self.history = history;
-            self.checkpoint = checkpoint;
+            self.projection = projection;
             Ok(())
         })
     }
 
     fn checkpoint(&self) -> Option<&Checkpoint> {
-        self.checkpoint.as_ref()
+        self.projection.checkpoint.as_ref()
     }
 
     fn record_model_attempt(&mut self, attempt: ModelAttempt) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let run = self.run()?;
             self.work(move |db| journal::model_attempt(db, run, &attempt))
+                .await
+        })
+    }
+
+    fn record_tool_dispatch(&mut self, dispatch: ToolDispatch) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::tool_dispatch(db, run, &dispatch))
                 .await
         })
     }
@@ -403,7 +427,7 @@ impl SessionStore for SqliteSessionStore {
                     Ok(checkpoint)
                 })
                 .await?;
-            self.checkpoint = Some(saved);
+            self.projection.checkpoint = Some(saved);
             Ok(())
         })
     }

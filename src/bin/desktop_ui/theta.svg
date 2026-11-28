@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <path
+    fill="currentColor"
+    fill-rule="evenodd"
+    d="M256 20A218 236 0 1 0 256 492A218 236 0 1 0 256 20ZM256 63A175 193 0 1 1 256 449A175 193 0 1 1 256 63Z"
+  />
+  <path
+    fill="currentColor"
+    d="M113 227.5Q256 242 399 227.5L399 284.5Q256 270 113 284.5Z"
+  />
+</svg>

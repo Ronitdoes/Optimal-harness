@@ -1,18 +1,27 @@
 use super::{
     ConversationRow, Desktop, Reply, RightPane, SmokeMode,
-    motion::{COMPACT_WIDTH, Dock, Entrances, Layout, MotionFrame, reveal},
+    motion::{
+        COMPACT_WIDTH, Dock, Entrances, Layout, MAX_RIGHT_WIDTH, MAX_SESSIONS_WIDTH,
+        MIN_CONVERSATION_WIDTH, MIN_PREVIEW_WIDTH, MIN_RIGHT_WIDTH, MIN_SESSIONS_WIDTH,
+        MotionFrame, SESSIONS_WIDTH, SPLIT_WIDTH, reveal,
+    },
     theme::*,
 };
-use gpui_kit::base::{Tab, Tabs};
+use gpui_kit::base::{
+    InteractiveElementExt, ResizeHandleContext, ResizeHandleState, SelectableText, Tab, Tabs,
+};
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
-    button::ButtonVariants,
+    button::{Button, ButtonVariants},
     input::Input,
     menu::{DropdownMenu, PopupMenuItem},
+    resizable::resize_handle,
+    text::TextView,
 };
 use gpui_kit::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    Render, SharedString, Window, WindowControlArea, div, list, prelude::*, px, rgb, rgba,
+    App, Axis, Bounds, BoxShadow, ClickEvent, Context, Div, DragMoveEvent, Entity, FocusHandle,
+    Focusable, FontWeight, IntoElement, KeyDownEvent, Render, SharedString, Window,
+    WindowControlArea, canvas, div, fill, list, point, prelude::*, px, rgb, rgba, size,
 };
 use optimal::{
     agent::RunState,
@@ -20,11 +29,191 @@ use optimal::{
     protocol::desktop::{Request, TranscriptItem},
     tools::Decision,
 };
-use std::path::Path;
+use std::{
+    cell::Cell,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 const CONVERSATION_WIDTH: f32 = 744.;
 const SESSIONS_INSET: f32 = 5.;
 const CAPTION_BUTTON_WIDTH: f32 = 46.;
+const LOADER_FRAME_MS: u64 = 33;
+
+pub(super) struct StatusLoader {
+    started: Instant,
+    tick_scheduled: Rc<Cell<bool>>,
+    reduced_motion: Option<(Instant, bool)>,
+}
+
+impl Default for StatusLoader {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            tick_scheduled: Rc::new(Cell::new(false)),
+            reduced_motion: None,
+        }
+    }
+}
+
+impl StatusLoader {
+    fn is_reduced_motion(&mut self, cx: &Context<Self>) -> bool {
+        if cx.reduce_motion() {
+            return true;
+        }
+        let now = Instant::now();
+        if let Some((checked_at, reduced)) = self.reduced_motion
+            && now.duration_since(checked_at) < Duration::from_secs(2)
+        {
+            return reduced;
+        }
+        let reduced = super::motion::reduced_motion();
+        self.reduced_motion = Some((now, reduced));
+        reduced
+    }
+}
+
+fn status_loader_alphas(phase: f32) -> [u32; 16] {
+    let angle = phase * 3.4;
+    let cx = 1.5 + angle.cos() * 1.15;
+    let cy = 1.5 + angle.sin() * 1.15;
+    let mut alphas = [0_u32; 16];
+    for row in 0..4 {
+        for col in 0..4 {
+            let dx = col as f32 - cx;
+            let dy = row as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let glow = (1.0 - dist / 2.35).clamp(0., 1.);
+            let intensity = glow * glow;
+            alphas[row * 4 + col] = (0x2a as f32 + intensity * (0xf0 - 0x2a) as f32).round() as u32;
+        }
+    }
+    alphas
+}
+
+impl Render for StatusLoader {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reduced = self.is_reduced_motion(cx);
+        let animate = !reduced && window.is_window_active();
+        let phase = if reduced {
+            0.
+        } else {
+            self.started.elapsed().as_secs_f32()
+        };
+        if animate && !self.tick_scheduled.get() {
+            self.tick_scheduled.set(true);
+            let scheduled = Rc::clone(&self.tick_scheduled);
+            let timer = cx
+                .background_executor()
+                .timer(Duration::from_millis(LOADER_FRAME_MS));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                scheduled.set(false);
+                let _ = this.update(cx, |_, cx| {
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let alphas = status_loader_alphas(phase);
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let origin = bounds.origin;
+                let dot_size = size(px(2.), px(2.));
+                for row in 0..4 {
+                    for col in 0..4 {
+                        let alpha = alphas[row * 4 + col];
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                origin + point(px(col as f32 * 4.), px(row as f32 * 4.)),
+                                dot_size,
+                            ),
+                            rgba(0xffffff00 | alpha),
+                        ));
+                    }
+                }
+            },
+        )
+        .size(px(14.))
+        .flex_none()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResizeTarget {
+    Sessions,
+    Split,
+    Right,
+}
+
+struct EmptyDrag;
+
+impl Render for EmptyDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn resize_divider(
+    id: &'static str,
+    target: ResizeTarget,
+    on_reset: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
+    cx: &mut Context<Desktop>,
+) -> Div {
+    div()
+        .w(px(4.))
+        .h_full()
+        .flex_none()
+        .flex()
+        .justify_center()
+        .child(
+            div().relative().w(px(1.)).h_full().child(
+                resize_handle(id, Axis::Horizontal)
+                    .with_appearance(std::rc::Rc::new(
+                        |handle: &ResizeHandleContext, _, _| {
+                            let (height, color, alpha) = match handle.state() {
+                                ResizeHandleState::Idle => {
+                                    return Some(div().w(px(1.)).h_full().into_any_element());
+                                }
+                                ResizeHandleState::Hovered => (36., 0x737373, 0.75),
+                                ResizeHandleState::Pressed | ResizeHandleState::Dragging => {
+                                    (64., ACCENT, 0.95)
+                                }
+                            };
+                            Some(
+                                div()
+                                    .flex_none()
+                                    .w(px(1.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(3.))
+                                            .h(px(height))
+                                            .ml(px(-1.))
+                                            .rounded_full()
+                                            .bg(rgb(color))
+                                            .opacity(alpha),
+                                    )
+                                    .into_any_element(),
+                            )
+                        },
+                    ))
+                    .on_drag(target, |_, _, _, cx| cx.new(|_| EmptyDrag))
+                    .on_double_click(cx.listener(move |this, _, window, cx| {
+                        on_reset(this, window, cx);
+                    })),
+            ),
+        )
+}
+
+fn pane_gap() -> Div {
+    div().w(px(4.)).h_full().flex_none()
+}
 
 fn dock_shell(width: f32, left: bool, panel: Option<Div>, focus: &FocusHandle) -> Option<Div> {
     (width > 0.01).then(|| {
@@ -49,6 +238,7 @@ impl Render for Desktop {
         let previous = self.layout.replace(layout);
         self.restore_focus(layout, previous, window, cx);
         let empty = self.transcript.items.is_empty()
+            && self.local_prompts.is_empty()
             && self.transcript.preview.is_none()
             && !self.transcript.activity.active;
         let motion = self.motion.frame(
@@ -57,8 +247,9 @@ impl Render for Desktop {
             Entrances {
                 preview: layout.preview,
                 empty: layout.show_conversation() && empty,
-                running: !empty && (self.transcript.activity.active || self.submitting),
+                running: !empty && self.visible_run_state().is_some(),
             },
+            cx.has_active_drag(),
         );
         if motion.animating {
             window.request_animation_frame();
@@ -70,19 +261,23 @@ impl Render for Desktop {
                 .flex_none()
                 .w(px(width))
                 .px(px(SESSIONS_INSET))
-                .child(self.session_sidebar(width - 2. * SESSIONS_INSET, cx))
+                .child(self.session_sidebar(width - 2. * SESSIONS_INSET, window, cx))
         });
         let pane = layout.right.map(|dock| {
             let panel = match dock {
-                Dock::Files => self.file_browser(cx),
-                Dock::Activity => self.inspector(cx),
-                Dock::Models => self.model_picker(cx),
+                Dock::Files => self.file_browser(layout.right_width, cx),
+                Dock::Activity => self.inspector(layout.right_width, cx),
+                Dock::Models => self.model_picker(layout.right_width, cx),
             };
             reveal(panel, motion.dock_body, 12., 0., 0.72)
         });
         let editor = self.file_preview(cx).map(|editor| {
             reveal(editor, motion.preview, 16., 0., 0.68).track_focus(&self.focus.preview)
         });
+        let show_sessions = motion.sessions_width > 0.01;
+        let show_conversation = layout.show_conversation();
+        let show_editor = editor.is_some();
+        let show_right = motion.right_width > 0.01;
         div()
             .size_full()
             .flex()
@@ -93,16 +288,16 @@ impl Render for Desktop {
             .text_size(px(UI_FONT_SIZE))
             .line_height(px(22.))
             .on_key_down(cx.listener(Self::shortcuts))
-            .child(self.titlebar(window, layout.sessions, cx))
+            .on_drag_move(cx.listener(Self::resize_pane))
+            .child(self.titlebar(window, layout.sessions, motion.sessions_width, cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .gap(px(4.))
                     .pr(px(7.))
                     .pb(px(7.))
-                    .when(motion.sessions_width <= 0.01, |body| body.pl(px(7.)))
+                    .when(!show_sessions, |body| body.pl(px(7.)))
                     .overflow_hidden()
                     .children(dock_shell(
                         motion.sessions_width,
@@ -110,10 +305,58 @@ impl Render for Desktop {
                         sessions,
                         &self.focus.sessions,
                     ))
-                    .when(layout.show_conversation(), |shell| {
+                    .when(
+                        show_sessions && (show_conversation || show_editor || show_right),
+                        |body| {
+                            body.child(if layout.sessions {
+                                resize_divider(
+                                    "resize-sessions",
+                                    ResizeTarget::Sessions,
+                                    |this, _, cx| {
+                                        this.pane_widths.sessions = SESSIONS_WIDTH;
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )
+                            } else {
+                                pane_gap()
+                            })
+                        },
+                    )
+                    .when(show_conversation, |shell| {
                         shell.child(self.conversation(layout, empty, &motion, window, cx))
                     })
+                    .when(show_conversation && show_editor, |body| {
+                        body.child(if layout.split {
+                            resize_divider(
+                                "resize-split",
+                                ResizeTarget::Split,
+                                |this, _, cx| {
+                                    this.pane_widths.conversation = None;
+                                    cx.notify();
+                                },
+                                cx,
+                            )
+                        } else {
+                            pane_gap()
+                        })
+                    })
                     .children(editor)
+                    .when(show_right && (show_conversation || show_editor), |body| {
+                        body.child(if let Some(dock) = layout.right {
+                            resize_divider(
+                                "resize-right",
+                                ResizeTarget::Right,
+                                move |this, _, cx| {
+                                    this.pane_widths.reset_right(dock);
+                                    cx.notify();
+                                },
+                                cx,
+                            )
+                        } else {
+                            pane_gap()
+                        })
+                    })
                     .children(dock_shell(
                         motion.right_width,
                         false,
@@ -135,12 +378,57 @@ impl Desktop {
                 RightPane::Files => Some(Dock::Files),
             }
         };
-        Layout::new(
+        Layout::with_widths(
             window.viewport_size().width.into(),
             self.sessions_open,
             right,
             self.files.is_preview_open(),
+            self.pane_widths,
         )
+    }
+
+    fn resize_pane(
+        &mut self,
+        event: &DragMoveEvent<ResizeTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = f32::from(window.viewport_size().width);
+        let x = f32::from(event.event.position.x);
+        let layout = self.layout_for(window);
+        match *event.drag(cx) {
+            ResizeTarget::Sessions => {
+                let min_center = if layout.split { SPLIT_WIDTH } else { 360. };
+                let max_w = (viewport - layout.right_width - min_center)
+                    .clamp(MIN_SESSIONS_WIDTH, MAX_SESSIONS_WIDTH);
+                self.pane_widths.sessions = (x - 2.).clamp(MIN_SESSIONS_WIDTH, max_w);
+            }
+            ResizeTarget::Split => {
+                let left_offset = if layout.sessions {
+                    layout.sessions_width + 4.
+                } else {
+                    7.
+                };
+                let right_offset = if layout.right.is_some() {
+                    layout.right_width + 4.
+                } else {
+                    0.
+                } + 7.;
+                let center = (viewport - left_offset - right_offset).max(0.);
+                let max_w = (center - MIN_PREVIEW_WIDTH - 4.).max(MIN_CONVERSATION_WIDTH);
+                self.pane_widths.conversation =
+                    Some((x - left_offset - 2.).clamp(MIN_CONVERSATION_WIDTH, max_w));
+            }
+            ResizeTarget::Right => {
+                let Some(dock) = layout.right else { return };
+                let min_center = if layout.split { SPLIT_WIDTH } else { 360. };
+                let max_w = (viewport - layout.sessions_width - min_center)
+                    .clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH);
+                self.pane_widths
+                    .set_right(dock, (viewport - 9. - x).clamp(MIN_RIGHT_WIDTH, max_w));
+            }
+        }
+        cx.notify();
     }
 
     fn restore_focus(
@@ -201,7 +489,21 @@ impl Desktop {
         match (event.keystroke.key.as_str(), control) {
             ("tab", false) if mods.shift => window.focus_prev(cx),
             ("tab", false) => window.focus_next(cx),
-            ("escape", _) => self.stop(),
+            ("escape", _) => {
+                if self.sidebar_search_open
+                    && self
+                        .fields
+                        .chat_search
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                {
+                    self.close_sidebar_search(window, cx);
+                } else {
+                    self.stop();
+                }
+            }
+            ("f", true) => self.open_sidebar_search(window, cx),
             ("l", true) => self.reveal_prompt(window, cx),
             ("k", true) => self.toggle_model_picker(window, cx),
             ("n", true) => self.new_session(window, cx),
@@ -211,7 +513,7 @@ impl Desktop {
         cx.stop_propagation();
     }
 
-    fn toggle_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
         let layout = self.layout_for(window);
         if layout.compact && layout.right.is_some() {
             self.model_picker_open = false;
@@ -240,7 +542,13 @@ impl Desktop {
             .unwrap_or_else(|| "No workspace".to_owned())
     }
 
-    fn titlebar(&self, window: &Window, show_sessions: bool, cx: &mut Context<Self>) -> Div {
+    fn titlebar(
+        &self,
+        window: &Window,
+        show_sessions: bool,
+        sessions_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let activity_selected = self.right_pane == RightPane::Activity && !self.model_picker_open;
         let files_selected = self.right_pane == RightPane::Files && !self.model_picker_open;
         let approvals = self.transcript.pending.len();
@@ -249,27 +557,49 @@ impl Desktop {
             .flex_none()
             .flex()
             .items_center()
-            .pl(px(10.))
-            .gap(px(6.))
-            .child(
-                icon_button("toggle-sessions", NAV, "Sessions · Ctrl+B")
-                    .size(px(30.))
-                    .selected(show_sessions)
-                    .toggled(show_sessions)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sessions(window, cx))),
-            )
             .child(
                 div()
-                    .id("titlebar-brand")
-                    .window_control_area(WindowControlArea::Drag)
                     .h_full()
-                    .w(px(90.))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(brand(24.))
-                    .child(title("Optimal")),
+                    .pl(px(12.))
+                    .gap(px(6.))
+                    .when(sessions_width > 0.01, |rail| {
+                        rail.min_w(px(sessions_width + 4.))
+                    })
+                    .when(sessions_width <= 0.01, |rail| rail.pr(px(6.)))
+                    .child(
+                        div()
+                            .id("titlebar-brand")
+                            .window_control_area(WindowControlArea::Drag)
+                            .h_full()
+                            .px(px(2.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(brand_mark(16.).text_color(rgb(TEXT)))
+                            .child(title("Optimal")),
+                    )
+                    .child(
+                        icon_button("toggle-sessions", NAV, "Sessions · Ctrl+B")
+                            .size(px(30.))
+                            .selected(show_sessions)
+                            .toggled(show_sessions)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_sessions(window, cx)),
+                            ),
+                    )
+                    .when(sessions_width > 0.01, |rail| {
+                        rail.child(
+                            div()
+                                .id("titlebar-left-drag")
+                                .window_control_area(WindowControlArea::Drag)
+                                .h_full()
+                                .flex_1(),
+                        )
+                    }),
             )
             .children(self.session_tabs(window, show_sessions, cx))
             .child(
@@ -358,12 +688,12 @@ impl Desktop {
         show_sidebar: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        const MIN_TAB: f32 = 122.;
-        const MAX_TAB: f32 = 202.;
+        const MIN_TAB: f32 = 144.;
+        const MAX_TAB: f32 = 256.;
         const GAP: f32 = 4.;
         const OVERFLOW: f32 = 30.;
         // Leave space for the brand, drag area, application actions and caption buttons.
-        let chrome = 258. + 3. * CAPTION_BUTTON_WIDTH + if show_sidebar { 0. } else { 104. };
+        let chrome = if show_sidebar { 416. } else { 354. } + 3. * CAPTION_BUTTON_WIDTH;
         let available = f32::from(window.viewport_size().width) - chrome;
         let tabs: Vec<_> = self.open_sessions.iter().filter(|tab| tab.shown).collect();
         if tabs.is_empty() {
@@ -403,15 +733,21 @@ impl Desktop {
                 continue;
             }
             let selected = self.selected == key;
+            let hovered = self.hovered_tab.as_ref() == Some(&key);
+            let show_close = selected || hovered;
             let id = key.as_ref().map_or_else(
                 || "draft-tab".to_owned(),
                 |key| format!("session-tab:{}:{}", key.session, key.branch),
             );
+            let hover_key = key.clone();
+            let switch_key = key.clone();
+            let close_key = key.clone();
             strip =
                 strip.child(
                     div()
+                        .id(SharedString::from(format!("{id}:pill")))
                         .w(px(tab_width))
-                        .h(px(29.))
+                        .h(px(34.))
                         .flex_none()
                         .flex()
                         .items_center()
@@ -420,8 +756,20 @@ impl Desktop {
                             pill.bg(rgba(NAV_SELECTED))
                                 .border_1()
                                 .border_color(rgba(TAB_OUTLINE))
-                                .pr(px(3.))
                         })
+                        .when(!selected && hovered, |pill| pill.bg(rgba(NAV_HOVER)))
+                        .when(show_close, |pill| pill.pr(px(4.)))
+                        .on_hover(cx.listener(move |this, &is_hovered, _, cx| {
+                            if is_hovered {
+                                if this.hovered_tab.as_ref() != Some(&hover_key) {
+                                    this.hovered_tab = Some(hover_key.clone());
+                                    cx.notify();
+                                }
+                            } else if this.hovered_tab.as_ref() == Some(&hover_key) {
+                                this.hovered_tab = None;
+                                cx.notify();
+                            }
+                        }))
                         .child(
                             Tab::new(SharedString::from(id.clone()))
                                 .accessibility_label(name.clone())
@@ -431,14 +779,11 @@ impl Desktop {
                                 .min_w_0()
                                 .h_full()
                                 .rounded_full()
-                                .px(px(9.))
-                                .when(selected, |tab| tab.pl(px(8.)).pr(px(3.)))
+                                .px(px(11.))
+                                .when(show_close, |tab| tab.pl(px(10.)).pr(px(4.)))
                                 .border_1()
                                 .border_color(rgba(0))
                                 .text_color(rgb(if selected { TEXT } else { MUTED }))
-                                .when(!selected, |tab| {
-                                    tab.hover(|style| style.bg(rgba(NAV_HOVER)))
-                                })
                                 .focus_visible(|style| style.border_color(rgba(FOCUS)))
                                 .child(
                                     div()
@@ -446,27 +791,31 @@ impl Desktop {
                                         .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.))
-                                        .child(icon(CHAT, 13.))
-                                        .child(div().min_w_0().truncate().child(name)),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .line_height(px(20.))
+                                                .child(name),
+                                        ),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.switch_session(key.clone(), window, cx)
+                                    this.switch_session(switch_key.clone(), window, cx)
                                 })),
                         )
-                        .when(selected, |pill| {
+                        .when(show_close, |pill| {
                             pill.child(
                                 icon_button(
                                     SharedString::from(format!("{id}:close")),
                                     CLOSE,
                                     "Close tab",
                                 )
-                                .size(px(23.))
+                                .size(px(25.))
                                 .rounded_full()
                                 .text_color(rgb(MUTED))
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| this.close_session_tab(window, cx),
-                                )),
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_session_tab(close_key.clone(), window, cx)
+                                })),
                             )
                         }),
                 );
@@ -611,39 +960,94 @@ impl Desktop {
                 },
             )
             .when(empty, |pane| {
-                pane.child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .max_w(px(620.))
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .pb_5()
-                        .gap_3()
-                        .child(reveal(brand(46.), motion.empty_mark, 0., 13., 0.15))
-                        .child(reveal(
-                            div()
-                                .pb_1()
-                                .text_size(px(32.))
-                                .line_height(px(40.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if self.selected.is_some() {
-                                    "Start a conversation"
-                                } else {
-                                    "What are you working on?"
-                                }),
-                            motion.empty_heading,
-                            0.,
-                            9.,
-                            0.12,
-                        ))
-                        .child(self.composer(layout.stacked, motion, window, cx)),
-                )
+                let syncing = self.selected.is_some()
+                    && !self.connected
+                    && self.prepared_draft.is_none()
+                    && self.feed_notice.is_none();
+                if syncing {
+                    pane.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .max_w(px(CONVERSATION_WIDTH))
+                            .py_6()
+                            .flex()
+                            .flex_col()
+                            .gap_6()
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .child(skeleton_bar(240., 36.).rounded(px(14.)).secondary()),
+                            )
+                            .child(skeleton_stack(&[540., 620., 460., 310.], 14., 10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .child(skeleton_bar(180., 34.).rounded(px(14.)).secondary()),
+                            )
+                            .child(skeleton_stack(&[490., 380.], 14., 10.)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(CONVERSATION_WIDTH))
+                            .flex_none()
+                            .pb_2()
+                            .child(self.composer(layout.stacked, window, cx)),
+                    )
+                } else {
+                    pane.child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .max_w(px(620.))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .pb_5()
+                            .gap_3()
+                            .child(reveal(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(brand_mark(36.).text_color(rgb(TEXT))),
+                                motion.empty_mark,
+                                0.,
+                                9.,
+                                0.12,
+                            ))
+                            .child(reveal(
+                                div()
+                                    .pb_1()
+                                    .text_size(px(32.))
+                                    .line_height(px(40.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if self.selected.is_some() {
+                                        "Start a conversation"
+                                    } else {
+                                        "What are you working on?"
+                                    }),
+                                motion.empty_heading,
+                                0.,
+                                9.,
+                                0.12,
+                            ))
+                            .child(self.composer(layout.stacked, window, cx)),
+                    )
+                }
             })
             .when(!empty, |pane| {
+                let end_state = self.list.is_scrolled_to_end();
+                let scrolled_up = !self.list.is_following_tail()
+                    && !matches!(end_state, Some(true))
+                    && (end_state == Some(false)
+                        || self.list.max_offset_for_scrollbar().y > px(1.));
                 pane.child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
@@ -651,7 +1055,46 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .child(self.transcript_list(cx)),
+                        .child(self.transcript_list(motion, cx))
+                        .when(scrolled_up, |pane| {
+                            pane.child(
+                                div()
+                                    .absolute()
+                                    .bottom_3()
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .rounded(px(19.))
+                                            .bg(rgb(CARD >> 8))
+                                            .shadow(vec![BoxShadow {
+                                                color: rgba(0x000000c8).into(),
+                                                offset: point(px(0.), px(6.)),
+                                                blur_radius: px(18.),
+                                                spread_radius: px(2.),
+                                                inset: false,
+                                            }])
+                                            .child(
+                                                icon_button(
+                                                    "scroll-to-bottom",
+                                                    DOWN,
+                                                    "Scroll to bottom",
+                                                )
+                                                .secondary()
+                                                .with_size(px(26.))
+                                                .size(px(38.))
+                                                .rounded(px(19.))
+                                                .border_1()
+                                                .border_color(rgba(LINE))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.scroll_to_bottom(cx)
+                                                })),
+                                            ),
+                                    ),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -659,9 +1102,9 @@ impl Desktop {
                         .max_w(px(CONVERSATION_WIDTH))
                         .flex_none()
                         .pb_2()
-                        .when(
-                            active || (self.submitting && self.pending_prompt.is_none()),
-                            |footer| footer.child(self.run_status(motion.run)),
+                        .when_some(
+                            self.visible_run_state(),
+                            |footer, state| footer.child(self.run_status(state, motion.run)),
                         )
                         .when_some(run_notice.map(str::to_owned), |footer, message| {
                             footer.child(
@@ -679,34 +1122,63 @@ impl Desktop {
                                     .child(muted(message).min_w_0()),
                             )
                         })
-                        .child(self.composer(layout.stacked, motion, window, cx)),
+                        .child(self.composer(layout.stacked, window, cx)),
                 )
             })
     }
 
-    fn run_status(&self, progress: f32) -> Div {
-        let label = self
+    fn visible_run_state(&self) -> Option<RunState> {
+        self
             .transcript
             .activity
             .state
-            .map_or("Starting", state_label);
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .pb_2()
-            .child(reveal(dot(GOLD), progress, -5., 0., 0.2))
-            .child(muted(label).text_color(rgb(GOLD)))
+            .filter(|state| self.transcript.activity.active && *state != RunState::Idle)
     }
 
-    fn transcript_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn run_status(&self, state: RunState, progress: f32) -> Div {
+        let pill = div()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .h(px(34.))
+            .px(px(12.))
+            .rounded(px(11.))
+            .bg(rgba(CARD))
+            .border_1()
+            .border_color(rgba(LINE))
+            .shadow_sm()
+            .child(self.status_loader.clone())
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(TEXT))
+                    .child(state_label(state)),
+            );
+        div()
+            .flex()
+            .items_start()
+            .pb_2()
+            .child(reveal(pill, progress, 0., 4., 0.2))
+    }
+
+    fn transcript_list(&self, motion: &MotionFrame, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        let entering_prompt = motion.prompt.filter(|_| !cx.reduce_motion());
         list(self.list.clone(), move |index, _, app| {
             let desktop = entity.read(app);
-            match desktop.conversation_rows.get(index).copied() {
-                Some(ConversationRow::Message(item)) => {
-                    let row = &desktop.transcript.items[item];
+            let committed = desktop.conversation_rows.get(index).copied();
+            let message = match committed {
+                Some(ConversationRow::Message(item)) => Some((item, &desktop.transcript.items[item])),
+                None => desktop
+                    .local_prompts
+                    .get(index - desktop.conversation_rows.len())
+                    .map(|row| (index, row)),
+                _ => None,
+            };
+            match (message, committed) {
+                (Some((item, row)), _) => {
                     let thinking = desktop.thinking(
                         &entity,
                         index,
@@ -716,30 +1188,57 @@ impl Desktop {
                             _ => None,
                         }),
                     );
-                    transcript_row(row, item, thinking, open_tool_detail(&entity, item))
+                    let prompt_expanded = desktop.expanded_prompts.contains(&row.id);
+                    let prompt_copied = desktop.copied_prompt == Some(row.id);
+                    transcript_row(
+                        row,
+                        item,
+                        thinking,
+                        prompt_expanded,
+                        prompt_copied,
+                        entering_prompt
+                            .filter(|(id, _)| *id == row.id)
+                            .map_or(1., |(_, progress)| progress),
+                        toggle_prompt(&entity, index, row.id),
+                        copy_prompt_handler(&entity, row.id),
+                        open_tool_detail(&entity, item),
+                    )
                 }
-                Some(ConversationRow::Activity {
+                (_, Some(ConversationRow::Activity {
                     first,
                     end,
                     expanded,
-                }) => desktop.activity_group(&entity, index, first, end, expanded),
-                None => div().w_full().py_3().when_some(
-                    desktop.transcript.preview.as_ref(),
-                    |row, preview| {
-                        row.when_some(
-                            desktop.thinking(
-                                &entity,
-                                index,
-                                preview.id,
-                                [preview.reasoning.as_str()],
-                            ),
-                            |row, thinking| row.child(thinking),
-                        )
-                        .when(!preview.text.is_empty(), |row| {
-                            row.child(markdown(&preview.text))
+                })) => desktop.activity_group(&entity, index, first, end, expanded),
+                _ => {
+                    let has_preview = desktop.transcript.preview.as_ref().is_some_and(|preview| {
+                        !preview.text.is_empty() || !preview.reasoning.trim().is_empty()
+                    });
+                    div()
+                        .w_full()
+                        .when(has_preview, |row| row.py_3())
+                        .when_some(desktop.transcript.preview.as_ref(), |row, preview| {
+                            row.when_some(
+                                desktop.thinking(
+                                    &entity,
+                                    index,
+                                    preview.id,
+                                    [preview.reasoning.as_str()],
+                                ),
+                                |row, thinking| row.child(thinking),
+                            )
+                            .when(!preview.text.is_empty(), |row| {
+                                row.child(
+                                    TextView::markdown(
+                                        SharedString::from(format!("preview-{}", preview.id)),
+                                        preview.text.clone(),
+                                    )
+                                    .selectable(true)
+                                    .text_size(px(15.))
+                                    .line_height(px(24.)),
+                                )
+                            })
                         })
-                    },
-                ),
+                }
             }
             .when(index == 0, |row| row.mt_4())
             .into_any_element()
@@ -762,16 +1261,15 @@ impl Desktop {
             .into_iter()
             .filter(|part| !part.trim().is_empty())
             .peekable();
-        let latest = text.peek()?.trim_end();
-        let start = latest.ceil_char_boundary(latest.len().saturating_sub(280));
-        let preview = latest[start..]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        text.peek()?;
         let expanded = self.expanded_thinking.contains(&id);
         let handle = entity.clone();
         Some(
             div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_start()
                 .pb_2()
                 .child(
                     action_icon(
@@ -789,9 +1287,6 @@ impl Desktop {
                         });
                     }),
                 )
-                .when(!expanded, |panel| {
-                    panel.child(muted(preview).ml_5().line_clamp(2).overflow_hidden())
-                })
                 .when(expanded, |panel| {
                     panel.child(
                         div()
@@ -801,7 +1296,19 @@ impl Desktop {
                             .bg(rgba(CARD))
                             .border_1()
                             .border_color(rgba(LINE))
-                            .children(text.map(|part| muted(part.to_owned()))),
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .text_color(rgb(MUTED))
+                            .children(text.enumerate().filter_map(|(part_ix, part)| {
+                                let part = part.trim();
+                                (!part.is_empty()).then(|| {
+                                    SelectableText::new(
+                                        SharedString::from(format!("think-{id}-{part_ix}")),
+                                        part.to_owned(),
+                                    )
+                                })
+                            })),
                     )
                 }),
         )
@@ -816,24 +1323,40 @@ impl Desktop {
         expanded: bool,
     ) -> Div {
         let items = &self.transcript.items[first..end];
-        let mut calls = 0;
-        let mut results = 0;
-        for part in items.iter().flat_map(|row| &row.message.content) {
-            match part {
-                Content::ToolCall(_) => calls += 1,
-                Content::ToolResult { .. } => results += 1,
-                _ => {}
+        let mut thoughts = 0usize;
+        let mut calls = 0usize;
+        let mut results = 0usize;
+        for row in items {
+            let has_text = row
+                .message
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()));
+            if !has_text
+                && row
+                    .message
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, Content::Reasoning { text } if !text.trim().is_empty()))
+            {
+                thoughts += 1;
+            }
+            for part in &row.message.content {
+                match part {
+                    Content::ToolCall(_) => calls += 1,
+                    Content::ToolResult { .. } => results += 1,
+                    _ => {}
+                }
             }
         }
-        let count = calls.max(results);
-        let label = match count {
-            0 => "Tool activity".to_owned(),
-            1 => "1 tool operation".to_owned(),
-            _ => format!("{count} tool operations"),
-        };
+        let tools = calls.max(results);
+        let label = activity_summary(thoughts, tools);
         let handle = entity.clone();
         div()
             .w_full()
+            .flex()
+            .flex_col()
+            .items_start()
             .py_1()
             .child(
                 action_icon(
@@ -856,21 +1379,73 @@ impl Desktop {
             .when(expanded, |group| {
                 group.child(
                     div()
+                        .w_full()
                         .ml_3()
                         .pl_2()
                         .border_l_1()
                         .border_color(rgba(LINE))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .children(items.iter().enumerate().map(|(offset, row)| {
                             let item = first + offset;
                             if row.message.role == Role::Tool {
-                                transcript_row(row, item, None, open_tool_detail(entity, item))
+                                transcript_row(
+                                    row,
+                                    item,
+                                    None,
+                                    false,
+                                    false,
+                                    1.,
+                                    |_, _, _| {},
+                                    |_, _, _| {},
+                                    open_tool_detail(entity, item),
+                                )
                             } else {
-                                div().children(row.message.content.iter().filter_map(|part| {
-                                    match part {
-                                        Content::ToolCall(call) => Some(tool_call_row(call)),
-                                        _ => None,
-                                    }
-                                }))
+                                let has_text = row.message.content.iter().any(|part| {
+                                    matches!(part, Content::Text { text } if !text.trim().is_empty())
+                                });
+                                let reasoning = (!has_text).then(|| {
+                                    row.message
+                                        .content
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(part_ix, part)| match part {
+                                            Content::Reasoning { text }
+                                                if !text.trim().is_empty() =>
+                                            {
+                                                Some(
+                                                    div()
+                                                        .p_2()
+                                                        .rounded(px(7.))
+                                                        .bg(rgba(CARD))
+                                                        .border_1()
+                                                        .border_color(rgba(LINE))
+                                                        .text_color(rgb(MUTED))
+                                                        .child(SelectableText::new(
+                                                            SharedString::from(format!(
+                                                                "activity-think-{}-{part_ix}",
+                                                                row.id
+                                                            )),
+                                                            text.trim().to_owned(),
+                                                        )),
+                                                )
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect::<Vec<_>>()
+                                });
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .when_some(reasoning, |block, parts| block.children(parts))
+                                    .children(row.message.content.iter().filter_map(|part| {
+                                        match part {
+                                            Content::ToolCall(call) => Some(tool_call_row(call)),
+                                            _ => None,
+                                        }
+                                    }))
                             }
                         })),
                 )
@@ -902,12 +1477,34 @@ fn caption_button(
         .child(icon(path, 18.))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transcript_row(
     row: &TranscriptItem,
     index: usize,
     thinking: Option<Div>,
+    prompt_expanded: bool,
+    prompt_copied: bool,
+    prompt_progress: f32,
+    toggle_prompt: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    copy_prompt: impl Fn(String, &mut Window, &mut App) + 'static,
     show: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let user_text = (row.message.role == Role::User).then(|| {
+        row.message
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                Content::Text { text } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    });
+    let prompt_preview = user_text
+        .as_deref()
+        .and_then(collapsed_prompt_preview);
+    let is_long_prompt = prompt_preview.is_some();
+
     let body = div()
         .flex()
         .flex_col()
@@ -917,33 +1514,112 @@ fn transcript_row(
         .when(row.message.is_incomplete(), |body| {
             body.child(muted("Incomplete response").text_color(rgb(GOLD)))
         })
-        .children(row.message.content.iter().filter_map(|part| match part {
-            Content::Text { text } if !text.is_empty() => Some(markdown(text).into_any_element()),
-            Content::ToolResult { result, .. } => {
-                let status = result["status"]
-                    .as_str()
-                    .unwrap_or("Tool result")
-                    .replace('_', " ");
-                let path = result
-                    .pointer("/result/path")
-                    .and_then(|path| path.as_str());
-                Some(
-                    muted(path.map_or(status.clone(), |path| format!("{status} · {path}")))
-                        .into_any_element(),
+        .when_some(user_text.as_ref(), |body, full_text| {
+            let shown = if !prompt_expanded {
+                prompt_preview.as_deref().unwrap_or(full_text)
+            } else {
+                full_text
+            };
+            body.when(!shown.is_empty(), |body| {
+                body.child(markdown(
+                    shown,
+                    format!("u-{}-{prompt_expanded}", row.id),
+                ))
+            })
+            .when(is_long_prompt, |body| {
+                body.child(
+                    div().pt_1().flex().justify_end().child(
+                        button(
+                            ("toggle-prompt", index),
+                            if prompt_expanded {
+                                "Show less"
+                            } else {
+                                "Show more"
+                            },
+                        )
+                        .ghost()
+                        .small()
+                        .text_color(rgb(MUTED))
+                        .aria_expanded(prompt_expanded)
+                        .on_click(toggle_prompt),
+                    ),
                 )
-            }
-            _ => None,
-        }));
+            })
+        })
+        .when(row.message.role != Role::User, |body| {
+            body.children(
+                row.message
+                    .content
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(part_ix, part)| match part {
+                        Content::Text { text } if !text.is_empty() => Some(
+                            TextView::markdown(
+                                SharedString::from(format!("msg-{}-{part_ix}", row.id)),
+                                text.clone(),
+                            )
+                            .selectable(true)
+                            .text_size(px(15.))
+                            .line_height(px(24.))
+                            .into_any_element(),
+                        ),
+                        Content::ToolResult { result, .. } => {
+                            let status = result["status"]
+                                .as_str()
+                                .unwrap_or("Tool result")
+                                .replace('_', " ");
+                            let path = result
+                                .pointer("/result/path")
+                                .and_then(|path| path.as_str());
+                            Some(
+                                muted(path.map_or(status.clone(), |path| {
+                                    format!("{status} · {path}")
+                                }))
+                                .into_any_element(),
+                            )
+                        }
+                        _ => None,
+                    }),
+            )
+        });
     match row.message.role {
-        Role::User => div().flex().justify_end().w_full().pt_4().pb_6().child(
-            body.max_w(gpui_kit::relative(0.84))
-                .px_4()
-                .py_3()
-                .rounded(px(14.))
-                .border_1()
-                .border_color(rgba(LINE))
-                .bg(rgba(BUBBLE)),
-        ),
+        Role::User => {
+            let copy_text = user_text.unwrap_or_default();
+            let prompt = div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .w_full()
+                .pt_4()
+                .pb_5()
+                .gap_1()
+                .child(
+                    body.max_w(gpui_kit::relative(0.84))
+                        .px_4()
+                        .py_3()
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(rgba(LINE))
+                        .bg(rgba(BUBBLE)),
+                )
+                .when(!copy_text.is_empty(), |wrap| {
+                    wrap.child(
+                        action_icon(
+                            Button::new(("copy-prompt", index))
+                                .ghost()
+                                .xsmall()
+                                .label(if prompt_copied { "Copied" } else { "Copy" })
+                                .tooltip("Copy prompt"),
+                            if prompt_copied { CHECK } else { COPY },
+                        )
+                        .text_color(rgb(if prompt_copied { SUCCESS } else { MUTED }))
+                        .on_click(move |_, window, app| {
+                            copy_prompt(copy_text.clone(), window, app);
+                        }),
+                    )
+                });
+            reveal(prompt, prompt_progress, -42., 16., 0.35)
+        }
         Role::Tool => div().w_full().child(
             row_button(("tool-output", index), "Open tool output")
                 .child(
@@ -958,6 +1634,19 @@ fn transcript_row(
                 .on_click(show),
         ),
         _ => div().w_full().py_3().child(body),
+    }
+}
+
+fn activity_summary(thoughts: usize, tools: usize) -> String {
+    match (thoughts, tools) {
+        (0, 0) => "Tool activity".to_owned(),
+        (t, 0) => format!("{t} {}", if t == 1 { "thought" } else { "thoughts" }),
+        (0, c) => format!("{c} {}", if c == 1 { "tool call" } else { "tool calls" }),
+        (t, c) => format!(
+            "{t} {}, {c} {}",
+            if t == 1 { "thought" } else { "thoughts" },
+            if c == 1 { "tool call" } else { "tool calls" }
+        ),
     }
 }
 
@@ -986,6 +1675,35 @@ fn tool_call_row(call: &ToolCall) -> Div {
         })
 }
 
+fn toggle_prompt(
+    entity: &Entity<Desktop>,
+    row_index: usize,
+    id: i64,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let handle = entity.clone();
+    move |_, _, app| {
+        handle.update(app, |this, cx| {
+            if !this.expanded_prompts.remove(&id) {
+                this.expanded_prompts.insert(id);
+            }
+            this.list.splice(row_index..row_index + 1, 1);
+            cx.notify();
+        });
+    }
+}
+
+fn copy_prompt_handler(
+    entity: &Entity<Desktop>,
+    id: i64,
+) -> impl Fn(String, &mut Window, &mut App) + 'static {
+    let handle = entity.clone();
+    move |text, _, app| {
+        handle.update(app, |this, cx| {
+            this.copy_prompt(id, text, cx);
+        });
+    }
+}
+
 fn open_tool_detail(
     entity: &Entity<Desktop>,
     item: usize,
@@ -995,6 +1713,7 @@ fn open_tool_detail(
         handle.update(app, |this, cx| {
             this.detail = Some(item);
             this.artifact = None;
+            this.artifact_loading = false;
             this.model_picker_open = false;
             this.right_pane = RightPane::Activity;
             cx.notify();
@@ -1027,7 +1746,7 @@ fn token_field(name: &'static str, state: &Entity<gpui_kit::component::input::In
 }
 
 impl Desktop {
-    fn model_picker(&self, cx: &mut Context<Self>) -> Div {
+    fn model_picker(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let filter = self
             .fields
             .model_search
@@ -1042,7 +1761,7 @@ impl Desktop {
             .peekable();
         let no_matches = models.peek().is_none() && !filter.is_empty();
         let locked = self.submitting || self.transcript.activity.active;
-        panel(Dock::Models.width())
+        panel(width)
             .child(panel_header("OpenRouter models").child(
                 icon_button("close-models", CLOSE, "Close model picker").on_click(
                     cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)),
@@ -1097,9 +1816,21 @@ impl Desktop {
                     .when(no_matches, |list| {
                         list.child(muted("No models match this search.").p_2())
                     })
-                    .when(self.models.is_empty() && filter.is_empty(), |list| {
-                        list.child(muted("The model catalog is currently empty.").p_2())
-                    })
+                    .when(
+                        self.models_loading && self.models.is_empty() && filter.is_empty(),
+                        |list| {
+                            list.children(skeleton_list_rows(
+                                &[220., 185., 245., 170., 210., 235., 165., 195.],
+                                14.,
+                                8.,
+                                7.,
+                            ))
+                        },
+                    )
+                    .when(
+                        !self.models_loading && self.models.is_empty() && filter.is_empty(),
+                        |list| list.child(muted("The model catalog is currently empty.").p_2()),
+                    )
                     .children(models.map(|model| {
                         let selected = *model == self.model;
                         let model = model.clone();
@@ -1166,7 +1897,7 @@ impl Desktop {
             )
     }
 
-    fn inspector(&self, cx: &mut Context<Self>) -> Div {
+    fn inspector(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let detail = self
             .detail
             .and_then(|index| self.transcript.items.get(index))
@@ -1175,7 +1906,7 @@ impl Desktop {
                     .latest_diff
                     .and_then(|id| self.transcript.items.iter().rev().find(|row| row.id == id))
             });
-        panel(Dock::Activity.width())
+        panel(width)
             .child(panel_header("Activity").child(
                 icon_button("close-activity", CLOSE, "Close activity").on_click(
                     cx.listener(|this, _, _, cx| this.toggle_pane(RightPane::Activity, cx)),
@@ -1229,7 +1960,7 @@ impl Desktop {
                                     .text_color(rgb(GOLD))
                                     .child(format!("Approve {}", approval.operation.name())),
                             )
-                            .child(code(&arguments))
+                            .child(code(&arguments, SharedString::from(format!("approval-{id}"))))
                             .child(
                                 div()
                                     .flex()
@@ -1252,28 +1983,36 @@ impl Desktop {
                         "Changes"
                     }))
                     .when_some(self.artifact.as_ref(), |pane, text| {
-                        pane.child(diff_text(text))
+                        pane.child(diff_text(text, "artifact-diff"))
                     })
-                    .when(self.artifact.is_none(), |pane| match detail {
-                        Some(row) => pane.child(detail_view(row)),
-                        None => pane.child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child("Open a tool result to inspect its output."),
-                        ),
+                    .when(self.artifact.is_none() && self.artifact_loading, |pane| {
+                        pane.child(skeleton_stack(&[260., 210., 290., 180., 240.], 12., 8.).py_2())
+                    })
+                    .when(self.artifact.is_none() && !self.artifact_loading, |pane| {
+                        match detail {
+                            Some(row) => pane.child(detail_view(row)),
+                            None => pane.child(
+                                div()
+                                    .text_color(rgb(MUTED))
+                                    .child("Open a tool result to inspect its output."),
+                            ),
+                        }
                     })
                     .when_some(
                         self.transcript.artifacts.get("diff").cloned(),
                         |pane, digest| {
                             pane.child(button("artifact", "Open latest saved patch").on_click(
-                                cx.listener(move |this, _, _, _| {
+                                cx.listener(move |this, _, _, cx| {
                                     if let Some(key) = this.selected.clone() {
+                                        this.artifact = None;
+                                        this.artifact_loading = true;
                                         this.send(
                                             Request::Artifact {
                                                 digest: digest.clone(),
                                             },
                                             Reply::Artifact(key),
                                         );
+                                        cx.notify();
                                     }
                                 }),
                             ))
@@ -1285,7 +2024,7 @@ impl Desktop {
 
 fn state_label(state: RunState) -> &'static str {
     match state {
-        RunState::Idle => "Starting",
+        RunState::Idle => "",
         RunState::PreparingContext => "Preparing context",
         RunState::WaitingForModel => "Waiting for model",
         RunState::StreamingResponse => "Responding",
@@ -1301,7 +2040,7 @@ fn state_label(state: RunState) -> &'static str {
     }
 }
 
-fn markdown(text: &str) -> Div {
+fn markdown(text: &str, scope: impl std::fmt::Display) -> Div {
     let mut out = div()
         .flex()
         .flex_col()
@@ -1313,7 +2052,10 @@ fn markdown(text: &str) -> Div {
     while let Some(line) = lines.next() {
         blocks += 1;
         if blocks == 256 {
-            return out.child(format!("{line}{}", lines.collect::<String>()));
+            return out.child(SelectableText::new(
+                SharedString::from(format!("{scope}-rest")),
+                format!("{line}{}", lines.collect::<String>()),
+            ));
         }
         if line.trim_start().starts_with("```") {
             let mut block = String::new();
@@ -1323,7 +2065,7 @@ fn markdown(text: &str) -> Div {
                 }
                 block.push_str(line);
             }
-            out = out.child(code(&block));
+            out = out.child(code(&block, SharedString::from(format!("{scope}-c-{blocks}"))));
             continue;
         }
         let text = line.trim();
@@ -1336,10 +2078,16 @@ fn markdown(text: &str) -> Div {
                 div()
                     .text_size(px(17.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(heading.to_owned()),
+                    .child(SelectableText::new(
+                        SharedString::from(format!("{scope}-h-{blocks}")),
+                        heading.to_owned(),
+                    )),
             );
         } else if let Some(item) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
-            out = out.child(div().pl_3().child(inline(&format!("• {item}"))));
+            out = out.child(div().pl_3().child(inline(
+                SharedString::from(format!("{scope}-b-{blocks}")),
+                &format!("• {item}"),
+            )));
         } else {
             let mut paragraph = line.to_owned();
             while lines.peek().is_some_and(|line| {
@@ -1349,13 +2097,16 @@ fn markdown(text: &str) -> Div {
             }) {
                 paragraph.push_str(lines.next().expect("next paragraph line"));
             }
-            out = out.child(inline(&paragraph));
+            out = out.child(inline(
+                SharedString::from(format!("{scope}-p-{blocks}")),
+                &paragraph,
+            ));
         }
     }
     out
 }
 
-fn inline(text: &str) -> gpui_kit::StyledText {
+fn inline(id: SharedString, text: &str) -> SelectableText {
     let mut display = String::new();
     let mut highlights = Vec::new();
     let mut remaining = text;
@@ -1390,10 +2141,11 @@ fn inline(text: &str) -> gpui_kit::StyledText {
         }
     }
     display.push_str(remaining);
-    gpui_kit::StyledText::new(display).with_highlights(highlights)
+    SelectableText::new(id, display).highlights(highlights)
 }
 
-fn code(text: &str) -> Div {
+fn code(text: &str, id: SharedString) -> Div {
+    let content = text.trim_end_matches(['\r', '\n']);
     div()
         .font_family("Consolas")
         .text_size(px(UI_FONT_SIZE))
@@ -1403,15 +2155,18 @@ fn code(text: &str) -> Div {
         .border_1()
         .border_color(rgba(LINE))
         .bg(rgba(CODE_BG))
-        .child(text.to_owned())
+        .when(!content.is_empty(), |box_| {
+            box_.child(SelectableText::new(id, content.to_owned()))
+        })
 }
 
-fn diff_text(text: &str) -> Div {
+fn diff_text(text: &str, scope: impl std::fmt::Display) -> Div {
     let mut lines = text.lines();
     let visible = lines
         .by_ref()
         .take(640)
-        .map(|line| {
+        .enumerate()
+        .map(|(line_ix, line)| {
             let color = if line.starts_with('+') {
                 SUCCESS
             } else if line.starts_with('-') {
@@ -1419,7 +2174,15 @@ fn diff_text(text: &str) -> Div {
             } else {
                 MUTED
             };
-            div().text_color(rgb(color)).child(line.to_owned())
+            let row = div().text_color(rgb(color));
+            if line.is_empty() {
+                row.h(px(20.))
+            } else {
+                row.child(SelectableText::new(
+                    SharedString::from(format!("{scope}-d-{line_ix}")),
+                    line.to_owned(),
+                ))
+            }
         })
         .collect::<Vec<_>>();
     let rest = lines.count();
@@ -1447,7 +2210,7 @@ fn diff_text(text: &str) -> Div {
 
 fn detail_view(row: &TranscriptItem) -> Div {
     let mut out = div().flex().flex_col().gap_2();
-    for part in &row.message.content {
+    for (part_ix, part) in row.message.content.iter().enumerate() {
         let Content::ToolResult { result, .. } = part else {
             continue;
         };
@@ -1470,11 +2233,12 @@ fn detail_view(row: &TranscriptItem) -> Div {
                 .as_str()
                 .filter(|text| !text.is_empty())
             {
+                let id = SharedString::from(format!("detail-{}-{part_ix}-{name}", row.id));
                 out = out.child(label(title)).child(
                     if matches!(name, "diff" | "staged" | "unstaged") {
-                        diff_text(text)
+                        diff_text(text, id)
                     } else {
-                        code(text)
+                        code(text, id)
                     },
                 );
             }
@@ -1487,4 +2251,100 @@ fn detail_view(row: &TranscriptItem) -> Div {
         }
     }
     out
+}
+
+const PROMPT_MAX_LINES: usize = 6;
+const PROMPT_MAX_CHARS: usize = 420;
+const PROMPT_WRAP_CHARS: usize = 74;
+
+fn collapsed_prompt_preview(text: &str) -> Option<String> {
+    let mut visual_lines = 0usize;
+    let mut total_chars = 0usize;
+    let mut cut_byte = None;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let content = raw_line.trim_end_matches(['\r', '\n']);
+        let content_chars = content.chars().count();
+        let line_visual = content_chars.max(1).div_ceil(PROMPT_WRAP_CHARS);
+        let raw_chars = raw_line.chars().count();
+
+        if cut_byte.is_none()
+            && (visual_lines + line_visual > PROMPT_MAX_LINES
+                || total_chars + raw_chars > PROMPT_MAX_CHARS)
+        {
+            let rem_lines = PROMPT_MAX_LINES.saturating_sub(visual_lines);
+            let rem_chars = PROMPT_MAX_CHARS.saturating_sub(total_chars);
+            let budget = (rem_lines * PROMPT_WRAP_CHARS).min(rem_chars);
+            if budget == 0 {
+                cut_byte = Some(offset);
+            } else {
+                let mut byte_in_line = content
+                    .char_indices()
+                    .nth(budget)
+                    .map_or(content.len(), |(idx, _)| idx);
+                if let Some(space) = content[..byte_in_line].rfind(char::is_whitespace)
+                    && space >= byte_in_line / 2
+                {
+                    byte_in_line = space;
+                }
+                cut_byte = Some(offset + byte_in_line);
+            }
+        }
+
+        visual_lines += line_visual;
+        total_chars += raw_chars;
+        offset += raw_line.len();
+    }
+
+    let cut = cut_byte?;
+    let trimmed = text[..cut].trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{trimmed}…"))
+}
+
+#[cfg(test)]
+mod prompt_preview_tests {
+    use super::*;
+
+    #[test]
+    fn short_prompts_are_not_capped() {
+        assert_eq!(collapsed_prompt_preview("Fix the build error."), None);
+        assert_eq!(
+            collapsed_prompt_preview("Line 1\nLine 2\nLine 3\nLine 4\nLine 5"),
+            None
+        );
+    }
+
+    #[test]
+    fn multiline_prompts_are_capped_with_ellipsis() {
+        let long = (1..=12)
+            .map(|i| format!("- Rule number {i} for testing"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let preview = collapsed_prompt_preview(&long).expect("expected capped preview");
+        assert!(preview.ends_with('…'));
+        assert!(preview.lines().count() <= PROMPT_MAX_LINES);
+        assert!(preview.contains("Rule number 1"));
+        assert!(!preview.contains("Rule number 12"));
+    }
+
+    #[test]
+    fn single_long_paragraph_breaks_cleanly_on_utf8_word_boundary() {
+        let long = "Inspect the workspace carefully and verify every detail — ".repeat(15);
+        let preview = collapsed_prompt_preview(&long).expect("expected capped preview");
+        assert!(preview.ends_with('…'));
+        assert!(preview.chars().count() <= PROMPT_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn status_loader_keeps_all_sixteen_dots_within_visible_alpha_bounds() {
+        for step in 0..8 {
+            let alphas = status_loader_alphas(step as f32 * 0.25);
+            assert!(alphas.iter().all(|&alpha| (0x2a..=0xf0).contains(&alpha)));
+            assert!(alphas.iter().max() > alphas.iter().min());
+        }
+    }
 }

@@ -22,6 +22,8 @@ Run the desktop command in a second terminal. An explicit instance uses that run
 
 Choose **New** to set a workspace directory, session name, model and any protected paths. OpenRouter settings can save a key to Windows Credential Manager and load the model catalog. Enable the workspace write or shell grant when the session needs it. Approve individual operations in the Activity pane. Click **Inspect output** on a tool result to view captured output, exit status and diffs.
 
+The composer shows **Reasoning** when the selected model advertises reasoning controls. **Auto** follows the model default. Choose an advertised effort, or choose **Off** when the model allows it. Models with a fixed setting show that setting beside the model picker. The chat remembers the selection, and changing models resets it to **Auto**. Continuing a suspended run uses the saved setting for that run. [OpenRouter reasoning guide](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
+
 Open another window with **New window**. Both windows can select the same session and see the durable approval decision. Use **Fork branch** in settings to create another conversation branch from the selected history. The service stores workspace and session settings in the SQLite database.
 
 | Shortcut | Action |

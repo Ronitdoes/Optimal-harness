@@ -306,11 +306,11 @@ impl Desktop {
         }
     }
 
-    pub(super) fn file_browser(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn file_browser(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let filter = self.files.filter.read(cx).value().trim().to_lowercase();
         let mut rows = Vec::new();
         self.directory_rows(".", 0, &filter, &mut rows, cx);
-        panel(super::motion::Dock::Files.width())
+        panel(width)
             .child(
                 panel_header("Workspace files").child(
                     div()
@@ -373,7 +373,22 @@ impl Desktop {
         let listing = match state {
             Load::Ready(listing) => listing,
             Load::Pending(_) => {
-                rows.push(muted("Loading files…").pl(indent).py_1().into_any_element());
+                let widths: &[f32] = if indent > px(10.) {
+                    &[118., 88., 136.]
+                } else {
+                    &[132., 96., 154., 112.]
+                };
+                for width in widths {
+                    rows.push(
+                        div()
+                            .w_full()
+                            .pl(indent)
+                            .pr_3()
+                            .py(px(6.))
+                            .child(skeleton_bar(*width, 12.))
+                            .into_any_element(),
+                    );
+                }
                 return;
             }
             Load::Failed(message) => {
@@ -543,7 +558,20 @@ impl Desktop {
 
     fn source_body(&self, tab: &Tab, cx: &mut Context<Self>) -> Div {
         let (lines, truncated, next_line) = match &tab.source {
-            Load::Pending(_) => return muted("Loading preview…").p_4(),
+            Load::Pending(_) => {
+                let widths = [240., 340., 180., 390., 290., 150., 360., 270., 320., 210.];
+                return div().p_4().flex().flex_col().gap(px(10.)).children(
+                    widths.into_iter().enumerate().map(|(index, width)| {
+                        let line = skeleton_bar(width, 12.);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(skeleton_bar(24., 12.).secondary())
+                            .child(if index % 2 == 1 { line.secondary() } else { line })
+                    }),
+                );
+            }
             Load::Failed(error) => return muted(error.clone()).text_color(rgb(DANGER)).p_4(),
             Load::Ready(source) => (&source.lines, source.truncated, source.next_line),
         };

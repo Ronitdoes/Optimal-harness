@@ -1,5 +1,5 @@
 use super::{
-    Error, Result,
+    Error, Result, SubprocessDeadline,
     paths::{Root, audit_acl, wide},
 };
 use std::{
@@ -10,6 +10,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -23,6 +24,7 @@ use windows_sys::Win32::{
         ERROR_BROKEN_PIPE, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
         WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
+    Globalization::{CP_OEMCP, MultiByteToWideChar},
     Security::{
         Authorization::ConvertSidToStringSidW,
         FreeSid,
@@ -51,6 +53,88 @@ use windows_sys::Win32::{
 
 pub(super) const OUTPUT_LIMIT: usize = 48 * 1024;
 
+#[cfg(test)]
+#[test]
+fn closing_the_runner_job_terminates_processes_without_normal_cleanup() {
+    use windows_sys::Win32::System::{
+        JobObjects::JobObjectBasicProcessIdList,
+        Threading::{GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE},
+    };
+
+    // The Windows job list has a variable-length array. Jobs can hold at most 32 processes.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessList {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; 32],
+    }
+
+    let sandbox = Sandbox::new(true).unwrap();
+    fs::write(
+        sandbox.work.join("hold.cmd"),
+        "@echo off\r\nstart \"\" /b cmd.exe /d /c child.cmd\r\n:hold\r\ngoto hold\r\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.work.join("child.cmd"),
+        "@echo off\r\necho ready>child.ready\r\n:hold\r\ngoto hold\r\n",
+    )
+    .unwrap();
+    let program = system32().unwrap().join("cmd.exe");
+    let environment = sandbox.environment(&[]).unwrap();
+    let mut line = command_line(&program, Arguments::Cmd("hold.cmd", false)).unwrap();
+    let (stdin, stdin_write) = pipe(true).unwrap();
+    let (_stdout, stdout) = pipe(false).unwrap();
+    let (_stderr, stderr) = pipe(false).unwrap();
+    drop(stdin_write);
+    let job = Job::new().unwrap();
+    let shell = sandbox
+        .launch(
+            &job,
+            &program,
+            &mut line,
+            &environment,
+            [&stdin, &stdout, &stderr],
+        )
+        .unwrap();
+    drop((stdin, stdout, stderr));
+    let ready = sandbox.work.join("child.ready");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.is_file() {
+        assert!(Instant::now() < deadline, "runner descendant did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut list = ProcessList::default();
+    check(unsafe {
+        QueryInformationJobObject(
+            job.handle.as_raw_handle(),
+            JobObjectBasicProcessIdList,
+            (&raw mut list).cast(),
+            size_of::<ProcessList>() as u32,
+            null_mut(),
+        )
+    })
+    .unwrap();
+    let shell_id = unsafe { GetProcessId(shell.as_raw_handle()) } as usize;
+    let children: Vec<_> = list.ids[..list.listed as usize]
+        .iter()
+        .filter(|&&id| id != shell_id)
+        .map(|&id| owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id as u32) }).unwrap())
+        .collect();
+    assert!(!children.is_empty());
+    drop(job);
+    for process in std::iter::once(shell).chain(children) {
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) },
+            WAIT_OBJECT_0
+        );
+    }
+    let copy = sandbox.work.parent().unwrap().to_owned();
+    drop(sandbox);
+    assert!(!copy.exists());
+}
+
 pub(super) struct Sandbox {
     profile: Profile,
     pub(super) work: PathBuf,
@@ -61,7 +145,17 @@ pub(super) struct Sandbox {
 }
 
 impl Sandbox {
+    #[cfg(test)]
     pub(super) fn new(writable: bool) -> Result<Self> {
+        Self::new_until(
+            writable,
+            SubprocessDeadline::new(&CancellationToken::new(), Duration::from_secs(45)),
+        )
+    }
+
+    pub(super) fn new_until(writable: bool, deadline: SubprocessDeadline<'_>) -> Result<Self> {
+        let check = || deadline.check(Error::SetupTimeout("creating the command sandbox"));
+        check()?;
         let directory = tempfile::Builder::new()
             .prefix("optimal-phase2-")
             .tempdir()?;
@@ -72,13 +166,15 @@ impl Sandbox {
         let bin = directory.path().join("bin");
         let temp = directory.path().join("temp");
         for path in [&work, &bin, &temp] {
+            check()?;
             fs::create_dir(path)?;
         }
+        check()?;
         let profile = Profile::new(directory.path())?;
-        profile.grant(directory.path(), "RX")?;
+        profile.grant(directory.path(), "RX", deadline)?;
         if writable {
-            profile.grant(&work, "M")?;
-            profile.grant(&temp, "M")?;
+            profile.grant(&work, "M", deadline)?;
+            profile.grant(&temp, "M", deadline)?;
         }
         Ok(Self {
             profile,
@@ -99,37 +195,47 @@ impl Sandbox {
         timeout: Duration,
         limit: usize,
     ) -> Result<Captured> {
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let mut command_line = Vec::from([b'"' as u16]);
-        command_line.extend(program.as_os_str().encode_wide());
-        command_line.push(b'"' as u16);
-        match arguments {
-            Arguments::Argv(args) => {
-                for arg in args {
-                    command_line.push(b' ' as u16);
-                    quote(arg, &mut command_line);
-                }
-            }
-            // cmd.exe has its own /C parsing rules. This tail goes only to cmd inside the job.
-            Arguments::Cmd(command) => {
-                command_line.extend(" /D /S /C \"".encode_utf16());
-                command_line.extend(command.encode_utf16());
-                command_line.push(b'"' as u16);
-            }
-        }
-        if command_line.contains(&0) {
-            return Err(Error::Invalid);
-        }
-        const MAX_COMMAND_LINE: usize = 29_999;
-        if command_line.len() > MAX_COMMAND_LINE {
-            return Err(Error::CommandLineLimit {
-                limit: MAX_COMMAND_LINE,
-            });
-        }
-        command_line.push(0);
+        self.run_until(
+            program,
+            arguments,
+            environment,
+            SubprocessDeadline::new(cancellation, timeout),
+            limit,
+        )
+    }
 
+    pub(super) fn run_until(
+        &self,
+        program: &Path,
+        arguments: Arguments<'_>,
+        environment: &[(&str, &str)],
+        deadline: SubprocessDeadline<'_>,
+        limit: usize,
+    ) -> Result<Captured> {
+        let check = || deadline.check(Error::SetupTimeout("starting the command"));
+        check()?;
+        let mut command_line = command_line(program, arguments)?;
+        let environment = self.environment(environment)?;
+        let mut job = Job::new()?;
+        let (stdout, stdout_write) = pipe(false)?;
+        let (stderr, stderr_write) = pipe(false)?;
+        let (stdin_read, stdin) = pipe(true)?;
+        drop(stdin);
+        check()?;
+        let process = self.launch(
+            &job,
+            program,
+            &mut command_line,
+            &environment,
+            [&stdin_read, &stdout_write, &stderr_write],
+        )?;
+        drop((stdin_read, stdout_write, stderr_write));
+        let result = capture(&process, &stdout, &stderr, deadline, limit);
+        job.finish()?;
+        result
+    }
+
+    fn environment(&self, extra: &[(&str, &str)]) -> Result<Vec<u16>> {
         let system = system32()?;
         let mut path = self.bin.as_os_str().to_owned();
         path.push(";");
@@ -150,7 +256,7 @@ impl Sandbox {
             ("TMP", self.temp.clone().into_os_string()),
         ]);
         vars.extend(
-            environment
+            extra
                 .iter()
                 .map(|(key, value)| (*key, OsString::from(value))),
         );
@@ -161,23 +267,7 @@ impl Sandbox {
             block.extend(wide(value));
         }
         block.push(0);
-
-        let mut job = Job::new()?;
-        let (stdout, stdout_write) = pipe(false)?;
-        let (stderr, stderr_write) = pipe(false)?;
-        let (stdin_read, stdin) = pipe(true)?;
-        drop(stdin);
-        let process = self.launch(
-            &job,
-            program,
-            &mut command_line,
-            &block,
-            [&stdin_read, &stdout_write, &stderr_write],
-        )?;
-        drop((stdin_read, stdout_write, stderr_write));
-        let result = capture(&process, &stdout, &stderr, cancellation, timeout, limit);
-        job.finish()?;
-        result
+        Ok(block)
     }
 
     fn launch(
@@ -239,7 +329,87 @@ pub(super) fn system32() -> Result<PathBuf> {
 
 pub(super) enum Arguments<'a> {
     Argv(&'a [OsString]),
-    Cmd(&'a str),
+    Cmd(&'a str, bool),
+}
+
+pub(super) fn command_line(program: &Path, arguments: Arguments<'_>) -> Result<Vec<u16>> {
+    let mut line = vec![b'"' as u16];
+    line.extend(program.as_os_str().encode_wide());
+    line.push(b'"' as u16);
+    match arguments {
+        Arguments::Argv(args) => {
+            for arg in args {
+                line.push(b' ' as u16);
+                quote(arg, &mut line);
+            }
+        }
+        // /S strips the single outer pair. Leave the command tail to cmd's parser.
+        Arguments::Cmd(command, unicode) => {
+            let flags = if unicode {
+                " /D /S /U /C \""
+            } else {
+                " /D /S /C \""
+            };
+            line.extend(flags.encode_utf16());
+            line.extend(command.encode_utf16());
+            line.push(b'"' as u16);
+        }
+    }
+    if line.contains(&0) {
+        return Err(Error::Invalid);
+    }
+    const MAX_COMMAND_LINE: usize = 29_999;
+    if line.len() > MAX_COMMAND_LINE {
+        return Err(Error::CommandLineLimit {
+            limit: MAX_COMMAND_LINE,
+        });
+    }
+    line.push(0);
+    Ok(line)
+}
+
+pub(super) fn decode_shell_output(bytes: &[u8], unicode: bool, truncated: bool) -> String {
+    if unicode {
+        let mut units: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        if truncated
+            && units
+                .last()
+                .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
+        {
+            units.pop();
+        }
+        let mut text = String::from_utf16_lossy(units.strip_prefix(&[0xfeff]).unwrap_or(&units));
+        if !truncated && !bytes.len().is_multiple_of(2) {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+        return text;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => return text.to_owned(),
+        Err(error) if truncated && error.error_len().is_none() => {
+            return String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned();
+        }
+        Err(_) => (),
+    }
+    // The runner bounds the byte count. OEM conversion cannot produce more UTF-16 units than bytes.
+    let mut units = vec![0; bytes.len()];
+    let count = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            units.as_mut_ptr(),
+            units.len() as i32,
+        )
+    };
+    if count == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&units[..count as usize])
 }
 
 fn quote(arg: &OsStr, line: &mut Vec<u16>) {
@@ -274,11 +444,9 @@ fn capture(
     process: &OwnedHandle,
     stdout: &OwnedHandle,
     stderr: &OwnedHandle,
-    cancellation: &CancellationToken,
-    timeout: Duration,
+    deadline: SubprocessDeadline<'_>,
     limit: usize,
 ) -> Result<Captured> {
-    let deadline = Instant::now() + timeout;
     let mut captured = Captured {
         stdout: Vec::new(),
         stderr: Vec::new(),
@@ -286,12 +454,7 @@ fn capture(
         truncated: false,
     };
     loop {
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Timeout);
-        }
+        deadline.check(Error::Timeout)?;
         let remaining = limit - captured.stdout.len() - captured.stderr.len();
         let read_stdout = drain(stdout, &mut captured.stdout, remaining)?;
         let read_stderr = drain(stderr, &mut captured.stderr, remaining - read_stdout)?;
@@ -454,7 +617,9 @@ impl Profile {
         Ok(Self { name, sid })
     }
 
-    fn grant(&self, path: &Path, rights: &str) -> Result<()> {
+    fn grant(&self, path: &Path, rights: &str, deadline: SubprocessDeadline<'_>) -> Result<()> {
+        let check_deadline = || deadline.check(Error::SetupTimeout("setting sandbox permissions"));
+        check_deadline()?;
         let mut text = null_mut();
         check(unsafe { ConvertSidToStringSidW(self.sid, &mut text) })?;
         let sid = unsafe {
@@ -465,19 +630,40 @@ impl Profile {
             LocalFree(text.cast());
             sid
         };
-        let status = Command::new(system32()?.join("icacls.exe"))
+        let mut child = Command::new(system32()?.join("icacls.exe"))
             .arg(path)
             .arg("/grant")
             .arg(format!("*{sid}:(OI)(CI)({rights})"))
             .env_clear()
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(Error::ScopeUnavailable);
+            .spawn()?;
+        loop {
+            if let Some(status) = child.try_wait().map_err(|_| Error::Cleanup)? {
+                check_deadline()?;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(Error::ScopeUnavailable)
+                };
+            }
+            if let Err(reason) = check_deadline() {
+                let _ = child.kill();
+                let cleanup = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if child.try_wait().map_err(|_| Error::Cleanup)?.is_some() {
+                        return Err(reason);
+                    }
+                    if Instant::now() >= cleanup {
+                        return Err(Error::Cleanup);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
     }
 }
 

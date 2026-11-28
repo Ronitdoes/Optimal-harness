@@ -1,10 +1,10 @@
 use super::{
     ConversationRow, Desktop, Permissions, Reply, ReplyError, RightPane, SessionConfig, SessionKey,
-    Transcript,
+    Transcript, TranscriptItem,
 };
-use gpui_kit::{Context, ListAlignment, ListState, Window, px};
+use gpui_kit::{Context, FollowMode, ListAlignment, ListState, Window, px};
 use optimal::{
-    model::TokenLimits,
+    model::{ReasoningSetting, TokenLimits},
     protocol::desktop::{Frame, Request, Start},
 };
 use std::{collections::BTreeSet, mem};
@@ -20,27 +20,35 @@ struct SessionView {
     transcript: Transcript,
     rows: Vec<ConversationRow>,
     expanded_thinking: BTreeSet<i64>,
+    expanded_prompts: BTreeSet<i64>,
     list: ListState,
     follow_tail: bool,
     submitting: bool,
-    pending_prompt: Option<String>,
+    pending_prompt: Option<(i64, String)>,
+    local_prompts: Vec<TranscriptItem>,
     prepared: Option<(SessionKey, SessionConfig)>,
     workspace: String,
     model: String,
     permissions: Permissions,
     tokens: TokenLimits,
+    reasoning: ReasoningSetting,
     detail: Option<usize>,
     artifact: Option<String>,
+    artifact_loading: bool,
     notice: Option<String>,
 }
 
 impl Desktop {
     pub(super) fn conversation_list(cx: &Context<Self>) -> ListState {
         let list = ListState::new(0, ListAlignment::Top, px(300.));
+        list.set_follow_mode(FollowMode::Tail);
         let view = cx.weak_entity();
         list.set_scroll_handler(move |event, _, app| {
-            let _ = view.update(app, |this, _| {
-                this.follow_tail = event.visible_range.end >= event.count;
+            let _ = view.update(app, |this, cx| {
+                if this.follow_tail != event.is_following_tail {
+                    this.follow_tail = event.is_following_tail;
+                    cx.notify();
+                }
             });
         });
         list
@@ -96,17 +104,21 @@ impl Desktop {
             transcript: mem::take(&mut self.transcript),
             rows: mem::take(&mut self.conversation_rows),
             expanded_thinking: mem::take(&mut self.expanded_thinking),
+            expanded_prompts: mem::take(&mut self.expanded_prompts),
             list: mem::replace(&mut self.list, Self::conversation_list(cx)),
             follow_tail: mem::replace(&mut self.follow_tail, true),
             submitting: mem::take(&mut self.submitting),
             pending_prompt: self.pending_prompt.take(),
+            local_prompts: mem::take(&mut self.local_prompts),
             prepared: self.prepared_draft.take(),
             workspace: self.workspace.clone(),
             model: self.model.clone(),
             permissions: mem::replace(&mut self.new_permissions, Permissions::ShellOff),
             tokens: mem::take(&mut self.new_tokens),
+            reasoning: mem::take(&mut self.new_reasoning),
             detail: self.detail.take(),
             artifact: self.artifact.take(),
+            artifact_loading: mem::take(&mut self.artifact_loading),
             notice: self.notice.take(),
         };
         if self.selected.is_none() && !outgoing.draft.is_empty() {
@@ -120,7 +132,8 @@ impl Desktop {
             tab.saved = Some(outgoing);
         }
         self.selected = key;
-        self.motion.cancel_send();
+        self.copied_prompt = None;
+        self.motion.cancel_prompt();
         self.model_picker_open = false;
         let mut draft = String::new();
         if let Some(saved) = self
@@ -133,47 +146,57 @@ impl Desktop {
             self.transcript = saved.transcript;
             self.conversation_rows = saved.rows;
             self.expanded_thinking = saved.expanded_thinking;
+            self.expanded_prompts = saved.expanded_prompts;
             self.list = saved.list;
             self.follow_tail = saved.follow_tail;
             self.submitting = saved.submitting;
             self.pending_prompt = saved.pending_prompt;
+            self.local_prompts = saved.local_prompts;
             self.prepared_draft = saved.prepared;
             self.workspace = saved.workspace;
             self.model = saved.model;
             self.new_permissions = saved.permissions;
             self.new_tokens = saved.tokens;
+            self.new_reasoning = saved.reasoning;
             self.detail = saved.detail;
             self.artifact = saved.artifact;
+            self.artifact_loading = saved.artifact_loading;
             self.notice = saved.notice;
         }
         self.set_draft(draft, window, cx);
         self.connect_session(window, cx);
     }
 
-    pub(super) fn close_session_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self
-            .open_sessions
-            .iter()
-            .position(|tab| tab.key == self.selected)
-        else {
+    pub(super) fn close_session_tab(
+        &mut self,
+        key: Option<SessionKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.open_sessions.iter().position(|tab| tab.key == key) else {
             return;
         };
         self.open_sessions[index].shown = false;
-        let next = self.open_sessions[..index]
-            .iter()
-            .rev()
-            .chain(&self.open_sessions[index + 1..])
-            .find(|tab| tab.shown)
-            .map(|tab| tab.key.clone());
-        if let Some(next) = next {
-            self.activate_session(next, window, cx);
-        } else if self.selected.is_some() {
-            if self.right_pane == RightPane::Files {
-                self.right_pane = RightPane::None;
-            }
-            self.activate_session(None, window, cx);
+        if self.hovered_tab.as_ref() == Some(&key) {
+            self.hovered_tab = None;
         }
-        self.reveal_prompt(window, cx);
+        if key == self.selected {
+            let next = self.open_sessions[..index]
+                .iter()
+                .rev()
+                .chain(&self.open_sessions[index + 1..])
+                .find(|tab| tab.shown)
+                .map(|tab| tab.key.clone());
+            if let Some(next) = next {
+                self.activate_session(next, window, cx);
+            } else if self.selected.is_some() {
+                if self.right_pane == RightPane::Files {
+                    self.right_pane = RightPane::None;
+                }
+                self.activate_session(None, window, cx);
+            }
+            self.reveal_prompt(window, cx);
+        }
         cx.notify();
     }
 
@@ -216,7 +239,7 @@ impl Desktop {
                 saved.prepared = Some((key.clone(), config.clone()));
                 saved.permissions = Permissions::ShellOff;
                 self.projects.reveal(&config.workspace);
-                if *send_draft && let Some(text) = saved.pending_prompt.clone() {
+                if *send_draft && let Some((_, text)) = saved.pending_prompt.clone() {
                     saved.submitting = true;
                     self.send(
                         Request::Start {
@@ -248,11 +271,16 @@ impl Desktop {
                 saved.transcript.latest_decision = Some((*id, *recorded));
             }
             (Reply::Artifact(_), Ok(Frame::Artifact { text })) => {
-                saved.artifact = Some(text.clone())
+                saved.artifact_loading = false;
+                saved.artifact = Some(text.clone());
             }
             (Reply::Prompt(_) | Reply::Configure(_, _, true), Err(error)) => {
                 saved.notice = Some(error.message.clone());
                 saved.restore_prompt();
+            }
+            (Reply::Artifact(_), Err(error)) => {
+                saved.artifact_loading = false;
+                saved.notice = Some(error.message.clone());
             }
             (_, Err(error)) => saved.notice = Some(error.message.clone()),
             (Reply::Prompt(_) | Reply::Configure(_, _, true), _) => {
@@ -267,7 +295,13 @@ impl Desktop {
 
 impl SessionView {
     fn restore_prompt(&mut self) {
-        if let Some(mut text) = self.pending_prompt.take() {
+        if let Some((id, mut text)) = self.pending_prompt.take()
+            && let Some(index) = self.local_prompts.iter().position(|prompt| prompt.id == id)
+        {
+            self.local_prompts.remove(index);
+            self.expanded_prompts.remove(&id);
+            let row = self.rows.len() + index;
+            self.list.splice(row..row + 1, 0);
             if !self.draft.is_empty() {
                 text.push_str("\n\n");
                 text.push_str(&self.draft);

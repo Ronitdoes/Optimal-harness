@@ -22,6 +22,7 @@ fn key() -> SessionKey {
 fn config() -> SessionConfig {
     SessionConfig {
         tokens: Default::default(),
+        reasoning: Default::default(),
         workspace: String::new(),
         model: backend::DEMO_MODEL.into(),
         allow_write: false,
@@ -29,6 +30,38 @@ fn config() -> SessionConfig {
         full_control: false,
         protected: Vec::new(),
     }
+}
+
+#[tokio::test]
+async fn reasoning_configuration_survives_reopen_and_old_frames_default_to_auto() {
+    use crate::model::{ReasoningEffort, ReasoningSetting};
+
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("reasoning-settings.sqlite");
+    let mut legacy = serde_json::to_value(config()).unwrap();
+    assert!(legacy.get("reasoning").is_none());
+    let decoded: SessionConfig = serde_json::from_value(legacy.take()).unwrap();
+    assert_eq!(decoded.reasoning, ReasoningSetting::Auto);
+    let frame: Frame = serde_json::from_value(json!({
+        "type":"settings", "saved_key":false, "environment_key":false, "models":["legacy"]
+    }))
+    .unwrap();
+    assert!(
+        matches!(frame, Frame::Settings { reasoning_models, .. } if reasoning_models.is_empty())
+    );
+
+    let database = Database::open(&path).await.unwrap();
+    let configuration = SessionConfig {
+        reasoning: ReasoningSetting::Effort(ReasoningEffort::High),
+        ..config()
+    };
+    database
+        .configure(&key().session, configuration.clone())
+        .await
+        .unwrap();
+    drop(database);
+    let reopened = Database::open(&path).await.unwrap();
+    assert_eq!(reopened.configuration(&key()).await.unwrap(), configuration);
 }
 
 struct Harness {
@@ -192,6 +225,7 @@ async fn automatic_session_title_uses_the_first_saved_prompt() {
                     provider: "offline".into(),
                     model: backend::DEMO_MODEL.into(),
                     scope: json!(null),
+                    reasoning: Default::default(),
                 },
                 false,
             )
@@ -237,6 +271,7 @@ async fn desktop_reopens_an_incomplete_response_and_continues_the_same_prompt() 
                 provider: "offline".into(),
                 model: backend::DEMO_MODEL.into(),
                 scope: json!(null),
+                reasoning: Default::default(),
             },
             false,
         )
@@ -289,7 +324,15 @@ async fn desktop_reopens_an_incomplete_response_and_continues_the_same_prompt() 
     assert_eq!(attempt.payload["requested_output_tokens"], 12_288);
     assert_eq!(attempt.payload["output_limit_source"], "explicit");
     assert!(attempt.payload["estimated_input_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(attempt.payload["context_window_tokens"], 200_000);
+    let context = view.prompt_context.expect("desktop projected prompt context");
+    assert_eq!(context.window_tokens, Some(200_000));
+    assert!(context.input_tokens > 0);
     assert_eq!(attempt.payload["finish_reason"], "stop");
+    assert_eq!(attempt.payload["outcome"], "finished");
+    assert_eq!(attempt.payload["provider_requests"], 0);
+    assert_eq!(attempt.payload["provider_retries"], 0);
+    assert!(attempt.payload["duration_ms"].is_u64());
     server.shutdown().await;
 }
 
@@ -372,7 +415,7 @@ async fn workspace_browser_lists_and_pages_only_granted_paths() {
 
 #[tokio::test]
 async fn named_endpoint_restores_partial_preview_and_replays_a_lost_final_delivery() {
-    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let scratch = crate::test_scratch();
     let server = Harness::start(
         &scratch.path().join("reconnect.sqlite"),
         &instance(&scratch),
@@ -474,7 +517,7 @@ async fn named_endpoint_restores_partial_preview_and_replays_a_lost_final_delive
 
 #[tokio::test]
 async fn a_commit_during_replay_handoff_arrives_once_with_the_exact_message_id() {
-    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let scratch = crate::test_scratch();
     let db = Database::open(scratch.path().join("handoff.sqlite"))
         .await
         .unwrap();
@@ -486,6 +529,7 @@ async fn a_commit_during_replay_handoff_arrives_once_with_the_exact_message_id()
                 provider: "offline".into(),
                 model: backend::DEMO_MODEL.into(),
                 scope: json!(null),
+                reasoning: Default::default(),
             },
             false,
         )
@@ -600,7 +644,7 @@ async fn a_commit_during_replay_handoff_arrives_once_with_the_exact_message_id()
 #[cfg(all(windows, feature = "workspace"))]
 #[tokio::test]
 async fn recreated_desktop_client_restores_pending_approval_and_both_clients_observe_the_winner() {
-    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let scratch = crate::test_scratch();
     let repo = scratch.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     let server = Harness::start(
@@ -620,6 +664,7 @@ async fn recreated_desktop_client_restores_pending_approval_and_both_clients_obs
     let mut initial = Transcript::default();
     server.prompt("Write the demo file").await;
     until(&mut first, &mut initial, |view| !view.pending.is_empty()).await;
+    assert!(!repo.join("optimal-demo.txt").exists());
     let id = *initial.pending.first_key_value().unwrap().0;
     command(
         &server.endpoint,
@@ -691,6 +736,91 @@ async fn recreated_desktop_client_restores_pending_approval_and_both_clients_obs
             .count(),
         1
     );
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|event| event.kind == "tool_dispatch")
+            .count(),
+        usize::from(recorded == Decision::Allow)
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_rejects_a_second_active_session_and_keeps_histories_isolated() {
+    let scratch = crate::test_scratch();
+    let server = Harness::start(&scratch.path().join("isolated.sqlite"), &instance(&scratch)).await;
+    server.configure(config()).await;
+    let other = SessionKey {
+        session: "other".into(),
+        branch: "main".into(),
+    };
+    command(
+        &server.endpoint,
+        Request::Configure {
+            session: other.session.clone(),
+            configuration: config(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut first_pipe = subscribe(&server.endpoint, key(), 0).await.unwrap();
+    let mut first_view = Transcript::default();
+    server.prompt("First session only").await;
+    until(&mut first_pipe, &mut first_view, |view| {
+        view.activity.active
+    })
+    .await;
+    let start_other = || {
+        command(
+            &server.endpoint,
+            Request::Start {
+                key: other.clone(),
+                input: Start::Prompt {
+                    text: "Other session only".into(),
+                },
+            },
+        )
+    };
+    let error = start_other().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("another session has an active run")
+    );
+    let mut second_pipe = subscribe(&server.endpoint, other.clone(), 0).await.unwrap();
+    let mut second_view = Transcript::default();
+    until(&mut second_pipe, &mut second_view, Transcript::synced).await;
+    assert!(second_view.items.is_empty());
+    until(&mut first_pipe, &mut first_view, |view| {
+        committed(view) && !view.activity.active
+    })
+    .await;
+    start_other().await.unwrap();
+    until(&mut second_pipe, &mut second_view, |view| {
+        committed(view) && !view.activity.active
+    })
+    .await;
+    for (session, expected, absent) in [
+        (key().session, "First session only", "Other session only"),
+        (other.session, "Other session only", "First session only"),
+    ] {
+        let replay = server.database.replay(&session, 0).await.unwrap();
+        let messages: Vec<_> = replay
+            .iter()
+            .filter(|event| event.kind == "message")
+            .map(|event| event.payload.to_string())
+            .collect();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.contains(expected))
+                .count(),
+            1
+        );
+        assert!(!messages.iter().any(|message| message.contains(absent)));
+    }
     server.shutdown().await;
 }
 
@@ -728,6 +858,7 @@ async fn native_history_fixture() {
                 provider: "offline".into(),
                 model: backend::DEMO_MODEL.into(),
                 scope: json!(null),
+                reasoning: Default::default(),
             },
             false,
         )
@@ -763,7 +894,7 @@ impl Drop for ChildGuard {
 
 #[tokio::test]
 async fn crashing_service_mid_stream_replay_clears_the_preview_and_marks_interrupted() {
-    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let scratch = crate::test_scratch();
     let path = scratch.path().join("crash.sqlite");
     let name = instance(&scratch);
     let endpoint = Endpoint::for_user(&name).unwrap();
@@ -913,7 +1044,7 @@ async fn the_client_rejects_wrong_versions_and_oversized_ipc_headers() {
 
 #[tokio::test]
 async fn steering_stop_and_retry_share_the_same_durable_service_session() {
-    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let scratch = crate::test_scratch();
     let server = Harness::start(&scratch.path().join("controls.sqlite"), &instance(&scratch)).await;
     server.configure(config()).await;
     let mut pipe = subscribe(&server.endpoint, key(), 0).await.unwrap();
@@ -985,7 +1116,7 @@ async fn steering_stop_and_retry_share_the_same_durable_service_session() {
 
 #[tokio::test]
 async fn version_one_journals_migrate_and_keep_their_conversation() {
-    let scratch = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let scratch = crate::test_scratch();
     let path = scratch.path().join("version1.sqlite");
     {
         let db = rusqlite::Connection::open(&path).unwrap();

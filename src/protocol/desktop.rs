@@ -1,7 +1,7 @@
 pub use crate::session::sqlite::{SessionConfig, SessionEntry, SessionKey};
 use crate::{
     agent::RunState,
-    model::{Content, Message},
+    model::{Content, Message, ReasoningCapabilities},
     session::{BoundCall, sqlite::Event},
     tools::{Decision, ValidatedCall},
 };
@@ -134,6 +134,10 @@ pub enum Frame {
         saved_key: bool,
         environment_key: bool,
         models: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        reasoning_models: BTreeMap<String, ReasoningCapabilities>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        context_windows: BTreeMap<String, u64>,
     },
     Decision {
         id: i64,
@@ -223,6 +227,14 @@ pub struct Approval {
     pub operation: ValidatedCall,
 }
 
+#[derive(Debug, Clone)]
+pub struct PromptContext {
+    pub input_tokens: u64,
+    pub window_tokens: Option<u64>,
+    pub estimated: bool,
+    pub model: Option<String>,
+}
+
 /// One branch's desktop projection, retained across pipe reconnects.
 #[derive(Debug, Default)]
 pub struct Transcript {
@@ -230,6 +242,8 @@ pub struct Transcript {
     pub items: Vec<TranscriptItem>,
     pub preview: Option<Preview>,
     pub activity: Activity,
+    pub prompt_context: Option<PromptContext>,
+    run_model: Option<String>,
     pub durable_status: Option<String>,
     pub pending: BTreeMap<i64, Approval>,
     pub latest_decision: Option<(i64, Decision)>,
@@ -331,7 +345,31 @@ impl Transcript {
                 let id = message.metadata.stream_id.unwrap_or(event.id);
                 self.add_item(id, message);
             }
-            "run_started" | "run_resumed" => self.durable_status = Some("running".into()),
+            "run_started" => {
+                self.run_model = event.payload["model"].as_str().map(str::to_owned);
+                self.durable_status = Some("running".into());
+            }
+            "run_resumed" => self.durable_status = Some("running".into()),
+            "model_attempt" => {
+                let reported = event.payload["usage"]["prompt_tokens"]
+                    .as_u64()
+                    .filter(|&tokens| tokens > 0);
+                let estimated = event.payload["estimated_input_tokens"].as_u64();
+                if let Some(input_tokens) = reported.or(estimated) {
+                    self.prompt_context = Some(PromptContext {
+                        input_tokens,
+                        window_tokens: event.payload["context_window_tokens"]
+                            .as_u64()
+                            .filter(|&limit| limit > 0)
+                            .or_else(|| {
+                                (event.payload["context_limit_fallback"].as_bool() == Some(true))
+                                    .then_some(crate::model::DEFAULT_CONTEXT_TOKENS)
+                            }),
+                        estimated: reported.is_none(),
+                        model: self.run_model.clone(),
+                    });
+                }
+            }
             "run_waiting_for_resume" => {
                 self.durable_status = Some("Waiting for approval or Continue".into());
                 self.retire(event.id);
@@ -425,5 +463,62 @@ fn preview_suffix<'a>(existing: &str, offset: usize, text: &'a str) -> io::Resul
         Ok("")
     } else {
         Err(invalid("preview delta has a gap"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn model_attempts_project_prompt_context_with_or_without_provider_usage() {
+        let mut transcript = Transcript::default();
+        let attempt = |sequence, payload| Frame::Durable {
+            event: Event {
+                id: sequence,
+                sequence,
+                run_id: Some(1),
+                branch: "main".into(),
+                kind: "model_attempt".into(),
+                payload,
+            },
+        };
+        transcript
+            .apply(attempt(1, json!({ "estimated_input_tokens": 80 })))
+            .unwrap();
+        let historical = transcript.prompt_context.as_ref().unwrap();
+        assert_eq!(historical.input_tokens, 80);
+        assert_eq!(historical.window_tokens, None);
+        assert!(historical.estimated);
+
+        transcript
+            .apply(attempt(
+                2,
+                json!({
+                    "context_limit_fallback": true,
+                    "usage": { "prompt_tokens": 996 }
+                }),
+            ))
+            .unwrap();
+        assert_eq!(
+            transcript.prompt_context.as_ref().unwrap().window_tokens,
+            Some(crate::model::DEFAULT_CONTEXT_TOKENS)
+        );
+
+        transcript
+            .apply(attempt(
+                3,
+                json!({
+                    "estimated_input_tokens": 110,
+                    "context_window_tokens": 200_000,
+                    "usage": { "prompt_tokens": 97, "total_tokens": 156 }
+                }),
+            ))
+            .unwrap();
+        let latest = transcript.prompt_context.unwrap();
+        assert_eq!(latest.input_tokens, 97);
+        assert_eq!(latest.window_tokens, Some(200_000));
+        assert!(!latest.estimated);
     }
 }

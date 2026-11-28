@@ -73,6 +73,11 @@ pub struct SessionConfig {
     pub model: String,
     #[serde(default)]
     pub tokens: crate::model::TokenLimits,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model::ReasoningSetting::is_auto"
+    )]
+    pub reasoning: crate::model::ReasoningSetting,
     pub allow_write: bool,
     pub allow_shell: bool,
     #[serde(default)]

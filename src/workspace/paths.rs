@@ -1,4 +1,4 @@
-use super::{Error, Result};
+use super::{Error, Result, check_cancel};
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
@@ -6,30 +6,47 @@ use std::{
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
-        io::AsRawHandle,
+        io::{AsRawHandle, FromRawHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
     ptr::null_mut,
 };
-use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, LocalFree},
-    Globalization::{CSTR_EQUAL, CompareStringOrdinal},
-    Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-        DACL_SECURITY_INFORMATION, GetAce, GetSidIdentifierAuthority, GetSidSubAuthority,
-        GetSidSubAuthorityCount, IsValidSid,
+use tokio_util::sync::CancellationToken;
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_LINK_INFORMATION, FILE_NON_DIRECTORY_FILE,
+            FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileLinkInformation,
+            NtCreateFile, NtSetInformationFile,
+        },
     },
-    Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileIdInfo, GetDriveTypeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-        READ_CONTROL,
-    },
-    System::{
-        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
-        WindowsProgramming::DRIVE_FIXED,
+    Win32::{
+        Foundation::{
+            GENERIC_READ, GENERIC_WRITE, LocalFree, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+            RtlNtStatusToDosError, UNICODE_STRING,
+        },
+        Globalization::{CSTR_EQUAL, CompareStringOrdinal},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, GetAce, GetSidIdentifierAuthority, GetSidSubAuthority,
+            GetSidSubAuthorityCount, IsValidSid,
+        },
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileDispositionInfo,
+            FileIdInfo, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE,
+            SetFileInformationByHandle,
+        },
+        System::{
+            IO::IO_STATUS_BLOCK,
+            SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
+            WindowsProgramming::DRIVE_FIXED,
+        },
     },
 };
 
@@ -245,9 +262,193 @@ impl Root {
         Ok((parent, target))
     }
 
+    pub(super) fn create_target(
+        &self,
+        path: &Relative,
+        cancel: &CancellationToken,
+    ) -> Result<(CreatedParents, PathBuf)> {
+        let mut parts = path.parts();
+        let name = parts.next_back().ok_or(Error::Denied)?;
+        let mut location = self.path.clone();
+        let mut parents = CreatedParents::default();
+        let root = open_directory(&location)?;
+        if identity(&root)? != self.identity {
+            return Err(Error::Conflict);
+        }
+        parents.guards.push((root, false));
+        for part in parts {
+            check_cancel(cancel)?;
+            let (parent, _) = parents.guards.last().expect("pinned parent");
+            let (child, created) = match open_child_directory(parent, part, false) {
+                Ok(child) => (child, false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match open_child_directory(parent, part, true) {
+                        Ok(child) => (child, true),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            (open_child_directory(parent, part, false)?, false)
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            };
+            parents.guards.push((child, created));
+            location.push(part);
+            validate_directory(&parents.guards.last().expect("pinned child").0, &location)?;
+        }
+        Ok((parents, location.join(name)))
+    }
+
     pub(super) fn file(&self, path: &Relative) -> Result<(Directory, File)> {
         let (parent, target) = self.target(path)?;
         Ok((parent, open_file(&target)?))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CreatedParents {
+    guards: Vec<(File, bool)>,
+    published: bool,
+}
+
+impl CreatedParents {
+    pub(super) fn stage(&self, name: &OsStr) -> io::Result<File> {
+        let (parent, _) = self.guards.last().expect("pinned destination directory");
+        open_child(
+            parent,
+            name,
+            GENERIC_READ | GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        )
+    }
+
+    pub(super) fn publish(&mut self, staged: &File, name: &OsStr) -> Result<()> {
+        let (parent, _) = self.guards.last().expect("pinned destination directory");
+        let name: Vec<_> = name.encode_wide().collect();
+        let length = name.len() * size_of::<u16>();
+        let header = std::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
+        let bytes = (header + length).max(size_of::<FILE_LINK_INFORMATION>());
+        // FILE_LINK_INFORMATION ends with a variable-length name. Keep the header aligned.
+        let mut buffer = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
+        let link = buffer.as_mut_ptr().cast::<FILE_LINK_INFORMATION>();
+        let mut status = IO_STATUS_BLOCK::default();
+        let result = unsafe {
+            (*link).RootDirectory = parent.as_raw_handle();
+            (*link).FileNameLength = length as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                (&raw mut (*link).FileName).cast(),
+                name.len(),
+            );
+            // The zeroed flags forbid replacing an existing name.
+            NtSetInformationFile(
+                staged.as_raw_handle(),
+                &mut status,
+                link.cast(),
+                bytes as u32,
+                FileLinkInformation,
+            )
+        };
+        if result < 0 {
+            let error =
+                io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(result) } as i32);
+            return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+                Error::Conflict
+            } else {
+                error.into()
+            });
+        }
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for CreatedParents {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        while let Some((directory, created)) = self.guards.pop() {
+            if created {
+                // NTFS rejects deletion if the directory has acquired entries.
+                remove_name_on_close(&directory);
+            }
+        }
+    }
+}
+
+fn open_child_directory(parent: &File, name: &str, create: bool) -> io::Result<File> {
+    open_child(
+        parent,
+        OsStr::new(name),
+        GENERIC_READ | READ_CONTROL | if create { DELETE } else { 0 },
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        if create { FILE_CREATE } else { FILE_OPEN },
+        FILE_DIRECTORY_FILE,
+        OBJ_CASE_INSENSITIVE,
+    )
+}
+
+fn open_child(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    kind: u32,
+    attributes: u32,
+) -> io::Result<File> {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    let length = (name.len() * size_of::<u16>()) as u16;
+    let mut name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &mut name,
+        Attributes: attributes,
+        ..Default::default()
+    };
+    let mut handle = null_mut();
+    let mut status = IO_STATUS_BLOCK::default();
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            std::ptr::null(),
+            0,
+            share,
+            disposition,
+            kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(result) } as i32,
+        ));
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+pub(super) fn remove_name_on_close(file: &File) {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        );
     }
 }
 
@@ -278,13 +479,17 @@ pub(super) fn open_directory(path: &Path) -> Result<File> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    let attributes = info(&file)?.dwFileAttributes;
+    validate_directory(&file, path)?;
+    Ok(file)
+}
+
+fn validate_directory(file: &File, path: &Path) -> Result<()> {
+    let attributes = info(file)?.dwFileAttributes;
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & FILE_ATTRIBUTE_DIRECTORY == 0
     {
         return Err(Error::Denied);
     }
-    check_name(&file, path)?;
-    Ok(file)
+    check_name(file, path)
 }
 
 fn check_name(file: &File, expected: &Path) -> Result<()> {
@@ -424,7 +629,19 @@ pub(super) fn audit_leaf(path: &Path) -> Result<()> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    if info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let mut attributes = FILE_ATTRIBUTE_TAG_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut attributes).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    if attributes.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
         return Err(Error::ScopeUnavailable);
     }
     audit_acl(&file)

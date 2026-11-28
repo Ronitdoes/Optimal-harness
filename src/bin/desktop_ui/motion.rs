@@ -9,8 +9,14 @@ const DOCK_DURATION: Duration = Duration::from_millis(240);
 const ENTER_DURATION: Duration = Duration::from_millis(200);
 
 pub(super) const COMPACT_WIDTH: f32 = 970.;
-const SESSIONS_WIDTH: f32 = 308.;
-const SPLIT_WIDTH: f32 = 720.;
+pub(super) const SESSIONS_WIDTH: f32 = 308.;
+pub(super) const MIN_SESSIONS_WIDTH: f32 = 200.;
+pub(super) const MAX_SESSIONS_WIDTH: f32 = 460.;
+pub(super) const SPLIT_WIDTH: f32 = 720.;
+pub(super) const MIN_CONVERSATION_WIDTH: f32 = 260.;
+pub(super) const MIN_PREVIEW_WIDTH: f32 = 260.;
+pub(super) const MIN_RIGHT_WIDTH: f32 = 180.;
+pub(super) const MAX_RIGHT_WIDTH: f32 = 480.;
 const STACKED_COMPOSER_WIDTH: f32 = 520.;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +36,49 @@ impl Dock {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PaneWidths {
+    pub(super) sessions: f32,
+    pub(super) conversation: Option<f32>,
+    pub(super) files: f32,
+    pub(super) activity: f32,
+    pub(super) models: f32,
+}
+
+impl Default for PaneWidths {
+    fn default() -> Self {
+        Self {
+            sessions: SESSIONS_WIDTH,
+            conversation: None,
+            files: Dock::Files.width(),
+            activity: Dock::Activity.width(),
+            models: Dock::Models.width(),
+        }
+    }
+}
+
+impl PaneWidths {
+    pub(super) fn right(self, dock: Dock) -> f32 {
+        match dock {
+            Dock::Files => self.files,
+            Dock::Activity => self.activity,
+            Dock::Models => self.models,
+        }
+    }
+
+    pub(super) fn set_right(&mut self, dock: Dock, width: f32) {
+        match dock {
+            Dock::Files => self.files = width,
+            Dock::Activity => self.activity = width,
+            Dock::Models => self.models = width,
+        }
+    }
+
+    pub(super) fn reset_right(&mut self, dock: Dock) {
+        self.set_right(dock, dock.width());
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub(super) compact: bool,
@@ -38,24 +87,54 @@ pub(super) struct Layout {
     pub(super) sessions: bool,
     pub(super) right: Option<Dock>,
     pub(super) stacked: bool,
+    pub(super) sessions_width: f32,
+    pub(super) right_width: f32,
     pub(super) conversation_width: f32,
 }
 
 impl Layout {
+    #[cfg(test)]
     pub(super) fn new(
         viewport: f32,
         sessions_open: bool,
         right: Option<Dock>,
         preview: bool,
     ) -> Self {
+        Self::with_widths(
+            viewport,
+            sessions_open,
+            right,
+            preview,
+            PaneWidths::default(),
+        )
+    }
+
+    pub(super) fn with_widths(
+        viewport: f32,
+        sessions_open: bool,
+        right: Option<Dock>,
+        preview: bool,
+        widths: PaneWidths,
+    ) -> Self {
         let compact = viewport < COMPACT_WIDTH;
         let right = right.filter(|dock| !(compact && preview && *dock == Dock::Files));
         let sessions = sessions_open && (!compact || right.is_none());
-        let center =
-            viewport - if sessions { SESSIONS_WIDTH } else { 0. } - right.map_or(0., Dock::width);
+        let sessions_width = if sessions {
+            widths.sessions.clamp(MIN_SESSIONS_WIDTH, MAX_SESSIONS_WIDTH)
+        } else {
+            0.
+        };
+        let right_width = right.map_or(0., |dock| {
+            widths.right(dock).clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
+        });
+        let center = (viewport - sessions_width - right_width).max(0.);
         let split = preview && !compact && center >= SPLIT_WIDTH;
         let conversation_width = if split {
-            (center * 0.46).clamp(330., 500.)
+            let max_conv = (center - MIN_PREVIEW_WIDTH - 4.).max(MIN_CONVERSATION_WIDTH);
+            widths
+                .conversation
+                .unwrap_or_else(|| (center * 0.46).clamp(330., 500.))
+                .clamp(MIN_CONVERSATION_WIDTH, max_conv)
         } else {
             center
         };
@@ -66,6 +145,8 @@ impl Layout {
             sessions,
             right,
             stacked: conversation_width < STACKED_COMPOSER_WIDTH,
+            sessions_width,
+            right_width,
             conversation_width,
         }
     }
@@ -75,7 +156,7 @@ impl Layout {
     }
 
     pub(super) fn sessions_width(self) -> f32 {
-        if self.sessions { SESSIONS_WIDTH } else { 0. }
+        self.sessions_width
     }
 }
 
@@ -88,7 +169,7 @@ pub(super) struct DesktopMotion {
     empty_mark: Entrance,
     empty_heading: Entrance,
     run: Entrance,
-    send: Option<Entrance>,
+    prompt: Option<(i64, Entrance)>,
 }
 
 impl Default for DesktopMotion {
@@ -102,7 +183,7 @@ impl Default for DesktopMotion {
             empty_mark: Entrance::default(),
             empty_heading: Entrance::default(),
             run: Entrance::default(),
-            send: None,
+            prompt: None,
         }
     }
 }
@@ -115,7 +196,7 @@ pub(super) struct MotionFrame {
     pub(super) empty_mark: f32,
     pub(super) empty_heading: f32,
     pub(super) run: f32,
-    pub(super) send: f32,
+    pub(super) prompt: Option<(i64, f32)>,
     pub(super) animating: bool,
 }
 
@@ -132,6 +213,7 @@ impl DesktopMotion {
         layout: Layout,
         previous: Option<Layout>,
         entrances: Entrances,
+        resizing: bool,
     ) -> MotionFrame {
         self.sample(
             layout,
@@ -139,6 +221,7 @@ impl DesktopMotion {
             entrances,
             self.clock.elapsed(),
             reduced_motion(),
+            resizing,
         )
     }
 
@@ -149,28 +232,27 @@ impl DesktopMotion {
         entrances: Entrances,
         now: Duration,
         reduced: bool,
+        resizing: bool,
     ) -> MotionFrame {
-        let snap_docks = reduced || previous.is_some_and(|old| old.compact != layout.compact);
+        let snap_docks =
+            reduced || resizing || previous.is_some_and(|old| old.compact != layout.compact);
         let mut frame = Sampler {
             now,
             reduced,
             animating: false,
         };
-        let sessions_width = frame.dock(&mut self.sessions, layout.sessions_width(), snap_docks);
-        let right_width = frame.dock(
-            &mut self.right,
-            layout.right.map_or(0., Dock::width),
-            snap_docks,
-        );
+        let sessions_width = frame.dock(&mut self.sessions, layout.sessions_width, snap_docks);
+        let right_width = frame.dock(&mut self.right, layout.right_width, snap_docks);
         if previous.and_then(|old| old.right) != layout.right {
             self.dock_body = Entrance::default();
         }
-        let send = self
-            .send
+        let prompt = self
+            .prompt
             .as_mut()
-            .map_or(1., |entrance| frame.enter(entrance, true, 0));
-        if send >= 1. {
-            self.send = None;
+            .map(|(id, entrance)| (*id, frame.enter(entrance, true, 0)))
+            .filter(|(_, progress)| *progress < 1.);
+        if prompt.is_none() {
+            self.prompt = None;
         }
         MotionFrame {
             sessions_width,
@@ -180,7 +262,7 @@ impl DesktopMotion {
             empty_mark: frame.enter(&mut self.empty_mark, entrances.empty, 0),
             empty_heading: frame.enter(&mut self.empty_heading, entrances.empty, 60),
             run: frame.enter(&mut self.run, entrances.running, 0),
-            send,
+            prompt,
             animating: frame.animating,
         }
     }
@@ -189,12 +271,20 @@ impl DesktopMotion {
         self.preview = Entrance::default();
     }
 
-    pub(super) fn send_prompt(&mut self) {
-        self.send = Some(Entrance::default());
+    pub(super) fn cancel_prompt(&mut self) {
+        self.prompt = None;
     }
 
-    pub(super) fn cancel_send(&mut self) {
-        self.send = None;
+    pub(super) fn show_prompt(&mut self, id: i64) {
+        self.prompt = Some((id, Entrance::default()));
+    }
+
+    pub(super) fn confirm_prompt(&mut self, local_id: i64, id: i64) {
+        if let Some((current, _)) = &mut self.prompt
+            && *current == local_id
+        {
+            *current = id;
+        }
     }
 }
 
@@ -283,6 +373,7 @@ mod tests {
                 Entrances::default(),
                 Duration::from_millis(ms),
                 false,
+                false,
             )
         };
         assert!(sample(&mut motion, open, None, 0).animating);
@@ -307,6 +398,7 @@ mod tests {
             },
             Duration::ZERO,
             true,
+            false,
         );
         assert_eq!(frame.sessions_width, layout.sessions_width());
         assert_eq!(frame.right_width, Dock::Models.width());
@@ -328,6 +420,7 @@ mod tests {
                     ..Entrances::default()
                 },
                 Duration::from_millis(ms),
+                false,
                 false,
             )
         };
@@ -356,23 +449,26 @@ mod tests {
                 Entrances::default(),
                 Duration::from_millis(ms),
                 reduced,
+                false,
             )
         };
-        assert_eq!(sample(&mut motion, 0, false).send, 1.);
-        motion.send_prompt();
-        assert_eq!(sample(&mut motion, 1, false).send, 0.);
+        assert!(sample(&mut motion, 0, false).prompt.is_none());
+        motion.show_prompt(-1);
+        assert_eq!(sample(&mut motion, 1, false).prompt, Some((-1, 0.)));
+        motion.confirm_prompt(-1, 7);
         let entering = sample(&mut motion, 70, false);
-        assert!(entering.animating && (0. ..1.).contains(&entering.send));
+        assert!(entering.animating);
+        assert!(matches!(entering.prompt, Some((7, progress)) if (0. ..1.).contains(&progress)));
         let settled = sample(&mut motion, 201, false);
-        assert_eq!(settled.send, 1.);
+        assert!(settled.prompt.is_none());
         assert!(!settled.animating);
-        motion.send_prompt();
-        assert_eq!(sample(&mut motion, 202, false).send, 0.);
-        motion.cancel_send();
+        motion.show_prompt(-2);
+        assert_eq!(sample(&mut motion, 202, false).prompt, Some((-2, 0.)));
+        motion.cancel_prompt();
         assert!(!sample(&mut motion, 203, false).animating);
-        motion.send_prompt();
+        motion.show_prompt(8);
         let reduced = sample(&mut motion, 204, true);
-        assert_eq!(reduced.send, 1.);
+        assert!(reduced.prompt.is_none());
         assert!(!reduced.animating);
     }
 
@@ -393,5 +489,52 @@ mod tests {
                 .right
                 .is_none()
         );
+    }
+
+    #[test]
+    fn custom_pane_widths_resize_all_four_panels_and_snap_during_drag() {
+        let widths = PaneWidths {
+            sessions: 240.,
+            conversation: Some(540.),
+            files: 320.,
+            ..PaneWidths::default()
+        };
+        let layout = Layout::with_widths(1500., true, Some(Dock::Files), true, widths);
+        assert!(layout.split);
+        assert_eq!(layout.sessions_width, 240.);
+        assert_eq!(layout.right_width, 320.);
+        assert_eq!(layout.conversation_width, 540.);
+
+        let mut motion = DesktopMotion::default();
+        let default_layout = Layout::new(1500., true, Some(Dock::Files), true);
+        motion.sample(
+            default_layout,
+            None,
+            Entrances::default(),
+            Duration::ZERO,
+            false,
+            false,
+        );
+        let settled = motion.sample(
+            default_layout,
+            Some(default_layout),
+            Entrances::default(),
+            Duration::from_millis(300),
+            false,
+            false,
+        );
+        assert_eq!(settled.sessions_width, SESSIONS_WIDTH);
+
+        let dragged = motion.sample(
+            layout,
+            Some(default_layout),
+            Entrances::default(),
+            Duration::from_millis(305),
+            false,
+            true,
+        );
+        assert_eq!(dragged.sessions_width, 240.);
+        assert_eq!(dragged.right_width, 320.);
+        assert!(!dragged.animating);
     }
 }

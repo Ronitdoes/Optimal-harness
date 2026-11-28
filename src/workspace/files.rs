@@ -1,21 +1,17 @@
 use super::{
     Error, Result, check_cancel,
-    paths::{self, MAX_FILE, Relative, Root},
+    paths::{self, CreatedParents, MAX_FILE, Relative, Root},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Write},
-    os::windows::fs::OpenOptionsExt,
     path::Path,
 };
 use tokio_util::sync::CancellationToken;
-use windows_sys::Win32::{
-    Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
-    Storage::FileSystem::FILE_SHARE_READ,
-};
+use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 
 const READ_OUTPUT: usize = 8192;
 const READ_MAX_LINES: usize = 400;
@@ -130,47 +126,44 @@ pub(super) fn create(
     contents: &str,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    let (_parent, target) = root.target(path)?;
     let proposed = diff(path.text(), None, contents)?;
     check_cancel(cancel)?;
-    let stage = StagedFile::new(target.parent().ok_or(Error::Denied)?, contents)?;
+    let (mut parents, target) = root.create_target(path, cancel)?;
+    let stage = StagedFile::new(&parents, target.parent().ok_or(Error::Denied)?, contents)?;
     check_cancel(cancel)?;
-    stage.publish(&target)?;
+    stage.publish(&target, &mut parents)?;
     Ok(json!({ "path": path.text(), "edit": "applied", "diff": proposed }))
 }
 
 pub(super) struct StagedFile {
-    // Windows must close this handle before TempPath can remove the stage name.
-    _file: File,
-    path: tempfile::TempPath,
+    file: File,
 }
 
 impl StagedFile {
-    pub(super) fn new(parent: &Path, content: &str) -> Result<Self> {
-        // Hold the stage open without write or delete sharing until publication.
+    pub(super) fn new(parents: &CreatedParents, parent: &Path, content: &str) -> Result<Self> {
+        // Use the builder for unique names, and use only the held directory handle for I/O.
         let stage = tempfile::Builder::new()
             .prefix(".optimal-stage-")
-            .make_in(parent, |name| {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .share_mode(FILE_SHARE_READ)
-                    .open(name)
+            .disable_cleanup(true)
+            .make_in(parent, |path| {
+                parents.stage(path.file_name().expect("stage name"))
             })?;
-        let (file, path) = stage.into_parts();
-        let mut stage = Self { _file: file, path };
-        stage._file.write_all(content.as_bytes())?;
-        stage._file.sync_all()?;
+        let mut stage = Self {
+            file: stage.into_parts().0,
+        };
+        stage.file.write_all(content.as_bytes())?;
+        stage.file.sync_all()?;
         Ok(stage)
     }
 
-    pub(super) fn publish(self, target: &Path) -> Result<()> {
-        match fs::hard_link(&self.path, target) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Error::Conflict),
-            Err(error) => Err(error.into()),
-        }
+    pub(super) fn publish(self, target: &Path, parents: &mut CreatedParents) -> Result<()> {
+        parents.publish(&self.file, target.file_name().ok_or(Error::Denied)?)
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        paths::remove_name_on_close(&self.file);
     }
 }
 

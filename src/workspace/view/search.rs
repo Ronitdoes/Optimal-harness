@@ -32,18 +32,23 @@ pub(super) fn internal(
     };
     let mut entries = 0;
     let result = match workspace.root.directory(path) {
-        Ok(_guard) => walk(workspace, path, cancel, &mut |child, entry| {
-            if matches!(entry, ViewEntry::OmittedDirectory)
-                || rules.ignored(child, matches!(entry, ViewEntry::Directory))?
-            {
-                return Ok(false);
-            }
-            charge_entry(&mut entries, child)?;
-            if matches!(entry, ViewEntry::File(_)) {
-                search.file(child)?;
-            }
-            Ok(true)
-        }),
+        Ok(_guard) => walk(
+            workspace,
+            path,
+            &|| check_cancel(cancel),
+            &mut |child, entry| {
+                if matches!(entry, ViewEntry::OmittedDirectory)
+                    || rules.ignored(child, matches!(entry, ViewEntry::Directory))?
+                {
+                    return Ok(false);
+                }
+                charge_entry(&mut entries, child)?;
+                if matches!(entry, ViewEntry::File(_)) {
+                    search.file(child)?;
+                }
+                Ok(true)
+            },
+        ),
         // An explicit file is searched even if it matches an ignore rule, as in rg.
         Err(Error::Denied) => search.file(path),
         Err(error) => Err(error),

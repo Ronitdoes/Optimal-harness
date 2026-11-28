@@ -2,10 +2,11 @@ use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, Theme, ThemeMode,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     label::Label,
+    skeleton::Skeleton,
 };
 use gpui_kit::{App, Div, ElementId, FontWeight, SharedString, div, prelude::*, px, rgb, rgba};
 
-pub const SHELL: u32 = 0x121213cf;
+pub const SHELL: u32 = 0x00000000;
 pub const WORKSPACE: u32 = 0x161617;
 pub const NAV_HOVER: u32 = 0xffffff0c;
 pub const NAV_SELECTED: u32 = 0xffffff18;
@@ -49,10 +50,12 @@ pub const DOWN: &str = "icons/chevron-down.svg";
 pub const UP: &str = "icons/arrow-up.svg";
 pub const SEARCH: &str = "icons/search.svg";
 pub const CLOSE: &str = "icons/close.svg";
+pub const COPY: &str = "icons/copy.svg";
+pub const CHECK: &str = "icons/check.svg";
 pub const STOP: &str = "icons/square.svg";
 pub const LINK: &str = "icons/external-link.svg";
 pub const MODEL: &str = "icons/cpu.svg";
-pub const CHAT: &str = "icons/frame.svg";
+pub const BRAND_SVG: &[u8] = include_bytes!("theta.svg");
 
 pub fn init(app: &mut App) {
     Theme::change(ThemeMode::Dark, None, app);
@@ -97,7 +100,44 @@ pub fn init(app: &mut App) {
         theme.danger_foreground = rgb(0x351c24).into();
         theme.danger_hover = rgb(0xffc0c0).into();
         theme.danger_active = rgb(0xe8959a).into();
+        theme.overlay = rgba(0x0000009e).into();
+        theme.skeleton = rgba(0xffffff16).into();
     });
+}
+
+pub fn skeleton_bar(width: f32, height: f32) -> Skeleton {
+    Skeleton::new()
+        .w(px(width))
+        .max_w_full()
+        .h(px(height))
+        .rounded(px(5.))
+}
+
+pub fn skeleton_stack(widths: &[f32], height: f32, gap: f32) -> Div {
+    div().w_full().flex().flex_col().gap(px(gap)).children(
+        widths.iter().enumerate().map(|(index, width)| {
+            let bar = skeleton_bar(*width, height);
+            if index % 2 == 1 {
+                bar.secondary()
+            } else {
+                bar
+            }
+        }),
+    )
+}
+
+pub fn skeleton_list_rows(widths: &[f32], height: f32, pad_x: f32, pad_y: f32) -> Vec<Div> {
+    widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| {
+            let bar = skeleton_bar(*width, height);
+            div()
+                .px(px(pad_x))
+                .py(px(pad_y))
+                .child(if index % 2 == 1 { bar.secondary() } else { bar })
+        })
+        .collect()
 }
 
 fn kit_icon(path: &'static str) -> Icon {
@@ -112,20 +152,8 @@ pub fn icon(path: &'static str, size: f32) -> Div {
         .child(kit_icon(path).with_size(px(size)))
 }
 
-pub fn brand(size: f32) -> Div {
-    div()
-        .size(px(size))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(size * 0.28))
-        .bg(rgba(SELECTED))
-        .child(
-            kit_icon("icons/asterisk.svg")
-                .with_size(px(size * 0.64))
-                .text_color(rgb(ACCENT)),
-        )
+pub fn brand_mark(size: f32) -> Icon {
+    Icon::default().data(BRAND_SVG).with_size(px(size))
 }
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
@@ -169,7 +197,7 @@ pub fn row_button(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Bu
         .accessibility_label(name)
 }
 
-pub fn run_button(active: bool, send_progress: f32, cx: &App) -> Button {
+pub fn run_button(active: bool, cx: &App) -> Button {
     let (glyph, label, hint) = if active {
         (STOP, "Stop", "Stop run · Esc")
     } else {
@@ -193,7 +221,7 @@ pub fn run_button(active: bool, send_progress: f32, cx: &App) -> Button {
                 .shadow(false),
         )
     } else {
-        button.primary().opacity(0.76 + 0.24 * send_progress)
+        button.primary()
     }
 }
 
