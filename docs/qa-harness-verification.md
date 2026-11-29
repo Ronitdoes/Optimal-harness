@@ -1,8 +1,47 @@
 # QA harness stress-test verification
 
+## November 29, 2026 clean baseline
+
+The baseline tag `harness-audit-baseline-2026-11-29` identifies commit `d34433c2d3dbe02ce21292e6989098c86c32b162`. Its Git tree is `3cb5d43591957160c4c98b3fc3eedaaad2d4dc17` and the tar exported by `git archive` has SHA-256 `eff2db44fcbd769df10c55baad8e74abcbbd45893194ba43f669f7b7859d3264`. The run used Windows x64, NTFS, Rust and Cargo 1.100.0 for Windows GNU, WinLibs GCC 16.2.0, and Git for Windows 2.52.0.
+
+| Locked offline suite | Library | CLI | Desktop | Agent integration | Total passed |
+|---|---:|---:|---:|---:|---:|
+| Service | 86 passed, 1 benchmark ignored | 1 | | 16 | 103 |
+| Desktop | 86 passed, 1 benchmark ignored | 1 | 22 | 16 | 125 |
+
+Both suites had zero failures and passed the stalled-leaf, full audit queue, scoped shell and Git, existing-file proposal, and AppContainer loopback regressions. The full test and benchmark logs are under the local `target/harness-audit-baseline-2026-11-29/` directory.
+
+### Root and scoped startup
+
+Both scopes passed on the same fixture. Each sample records three setup phases and a separate end-to-end command. The audit checked the same original workspace in both scopes.
+
+| Copy scope | Sample | Source audit | Sandbox creation | Snapshot copy | End-to-end command |
+|---|---:|---:|---:|---:|---:|
+| `.` | 1 | 108.201 ms | 202.598 ms | 1,501.766 ms | 1.07 s |
+| `.` | 2 | 179.168 ms | 214.590 ms | 888.617 ms | 1.42 s |
+| `src` | 1 | 68.855 ms | 237.334 ms | 16.740 ms | 0.42 s |
+| `src` | 2 | 70.880 ms | 177.604 ms | 15.799 ms | 0.35 s |
+
+### Reproduction
+
+With the [Windows GNU build setup](phase-0.md#reproduce-on-windows-x64) and populated Cargo cache, run the suites from a fresh NTFS extraction of the baseline. The fixtures require native Windows access to AppContainer profiles, Credential Manager, named pipes, and loopback listeners. If you set `OPTIMAL_TEST_SCRATCH_ROOT`, point it to an existing directory using an absolute path with backslashes for the junction fixtures.
+
+```powershell
+cargo test --locked --offline --features service --all-targets -- --test-threads=1
+cargo test --locked --offline --features desktop --all-targets -- --test-threads=1
+```
+
+For the startup benchmark, set `OPTIMAL_SHELL_BENCHMARK_ROOT` to an absolute path to an NTFS workspace with 16 small files under `src` and 512 under a separate directory. Run the command once with `OPTIMAL_SHELL_BENCHMARK_PATH` set to `.` and once with it set to `src`. It measures startup and checks the shell result without imposing a performance threshold.
+
+```powershell
+cargo test --locked --offline --features service --lib workspace::tests::measure_shell_startup_on_windows_workspace -- --ignored --exact --nocapture
+```
+
+## Earlier November 29, 2026 overlay runs
+
 The November 29 overlay totals below describe separate builds. The ACL and edit follow-up ran first. The subsequent bounded source audit added the stalled-leaf regression, bringing the totals from 102 to 103 service passes and from 119 to 120 desktop passes. The opt-in benchmark is excluded from those counts. [Current harness assessment](harness-audit-recheck-2026-11-29.md)
 
-## November 29, 2026 bounded source audit
+### November 29, 2026 bounded source audit
 
 The Windows x64 run used Rust and Cargo 1.100.0 for Windows GNU, w64devkit 2.11.0, and an NTFS source archive of `261a40e6d23c96bfee3457c680866647c5de6800` with the harness overlay. The changed-source file hash manifest has SHA-256 `3efbf525cf6bc34ec9b497085b5c04f28a2683c15d3967bf0078aa28a14ef816`.
 
@@ -13,7 +52,7 @@ The Windows x64 run used Rust and Cargo 1.100.0 for Windows GNU, w64devkit 2.11.
 
 The stalled-leaf fixture verified that cancellation and deadline expiry released the caller while the blocked read held its slot. It also verified that a waiting audit could use the slot after release. The full-queue and scoped shell and Git regressions passed in both suites.
 
-### Root and scoped startup
+#### Root and scoped startup
 
 The opt-in benchmark passed for both copy scopes on the same synthetic workspace with 16 files under `src` and 512 elsewhere. Each sample measures the three setup phases together and a separate end-to-end command. The raw measurements describe this run.
 
@@ -24,11 +63,11 @@ The opt-in benchmark passed for both copy scopes on the same synthetic workspace
 | `.` | 1 | 73.479 ms | 200.773 ms | 7,102.201 ms | 1.48 s |
 | `.` | 2 | 110.696 ms | 206.065 ms | 887.905 ms | 1.43 s |
 
-### AppContainer loopback
+#### AppContainer loopback
 
 Both suites passed the loopback fixture. The host control connection succeeded, and the AppContainer connection did not reach the listener.
 
-## November 29, 2026 ACL and edit follow-up
+### November 29, 2026 ACL and edit follow-up
 
 Native Windows x64 verification used Rust and Cargo 1.100.0 for Windows GNU, w64devkit 2.11.0, and an isolated NTFS source archive at `261a40e6d23c96bfee3457c680866647c5de6800` with the harness changes applied. The SHA-256 of the changed-source file hash manifest was `6147c4f490bbc7fbc5b7b7520572eaa74d9ff83ba83574212e5b4b7ac2926264`.
 
@@ -39,7 +78,7 @@ Native Windows x64 verification used Rust and Cargo 1.100.0 for Windows GNU, w64
 
 The regressions covered a full ACL queue under worker failure, cancellation, deadline expiry and receiver disconnection. The scoped shell and Git fixture confirmed that an unsafe ACL outside the copied directory blocks both tools. The edit fixture verified guidance, untouched source bytes, stale revisions, no-op edits and atomic creation of a new file.
 
-### Scoped shell startup
+#### Scoped shell startup
 
 The opt-in benchmark passed for a synthetic NTFS workspace with 16 files in the selected `src` directory and 512 outside it. Each row contains phase measurements from one setup and a separate end-to-end command run. The fixture checks command success and records timings without a performance threshold.
 
@@ -48,7 +87,7 @@ The opt-in benchmark passed for a synthetic NTFS workspace with 16 files in the 
 | 1 | 78.565 ms | 267.155 ms | 349.455 ms | 0.48 s |
 | 2 | 79.035 ms | 234.968 ms | 33.122 ms | 1.18 s |
 
-### AppContainer loopback
+#### AppContainer loopback
 
 Both suites passed the loopback fixture. It verified that the host control connection succeeded and the AppContainer connection did not reach the listener.
 
