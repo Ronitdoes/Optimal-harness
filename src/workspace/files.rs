@@ -248,11 +248,16 @@ impl Proposal {
         // Recheck the observed base, but never use that check as permission to replace.
         check_base(root, &self.path, &self.base.revision)?;
         let changed = !self.diff.is_empty();
-        let result = json!({
+        let mut result = json!({
             "path": self.path.text(),
             "edit": if changed { "unapplied" } else { "unchanged" },
             "diff": self.diff,
         });
+        if changed {
+            result["apply_guidance"] = json!(
+                "Review the diff and apply it with your editor. With shell access, first test the latest proposal in this run using execute_command with use_preview set to true."
+            );
+        }
         Ok((result, changed.then_some(self)))
     }
 

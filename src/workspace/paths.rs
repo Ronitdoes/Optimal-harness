@@ -161,7 +161,6 @@ impl Root {
     pub(super) fn display_name(&self) -> String {
         self.path.to_string_lossy().into_owned()
     }
-    #[cfg(feature = "persistence")]
     pub(super) fn relative_name(&self, path: &Path) -> Result<Option<String>> {
         if !self.contains(path) {
             return Ok(None);

@@ -1,6 +1,11 @@
 [workspace]
 members = ["."]
+exclude = ["vendor/gpui-pre-windows"]
 resolver = "3"
+
+[patch.crates-io]
+# Defer Windows power-mode callbacks that can re-enter GPUI during startup.
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 
 [package]
 name = "optimal"

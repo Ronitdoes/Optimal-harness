@@ -456,13 +456,18 @@ fn capture(
     loop {
         deadline.check(Error::Timeout)?;
         let remaining = limit - captured.stdout.len() - captured.stderr.len();
-        let read_stdout = drain(stdout, &mut captured.stdout, remaining)?;
-        let read_stderr = drain(stderr, &mut captured.stderr, remaining - read_stdout)?;
-        if captured.stdout.len() + captured.stderr.len() == limit {
-            captured.truncated = true;
-            return Ok(captured);
-        }
-        let progress = read_stdout + read_stderr > 0;
+        let progress = if remaining == 0 {
+            let mut overflow = Vec::new();
+            if drain(stdout, &mut overflow, 1)? > 0 || drain(stderr, &mut overflow, 1)? > 0 {
+                captured.truncated = true;
+                return Ok(captured);
+            }
+            false
+        } else {
+            let read_stdout = drain(stdout, &mut captured.stdout, remaining)?;
+            let read_stderr = drain(stderr, &mut captured.stderr, remaining - read_stdout)?;
+            read_stdout + read_stderr > 0
+        };
         let wait = if progress { 0 } else { 10 };
         match unsafe { WaitForSingleObject(process.as_raw_handle(), wait) } {
             WAIT_OBJECT_0 if !progress && captured.code.is_some() => return Ok(captured),

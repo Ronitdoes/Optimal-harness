@@ -2,14 +2,14 @@ mod audit;
 mod search;
 
 use super::{
-    Error, Result, SubprocessDeadline, WorkspaceInner, check_cancel,
+    AUDIT_STAGE, Error, Result, SubprocessDeadline, WorkspaceInner, check_cancel, output,
     paths::{self, Relative},
     runner::{self, Arguments, Captured, Sandbox},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
     os::windows::fs::MetadataExt,
@@ -207,20 +207,49 @@ fn audited_sandbox(
     writable: bool,
     deadline: SubprocessDeadline<'_>,
 ) -> Result<Sandbox> {
-    deadline.check(Error::SetupTimeout("auditing workspace permissions"))?;
-    let root = workspace.root.directory(&Relative::parse(".")?)?;
+    audit_source(workspace, deadline)?;
+    create_sandbox(workspace, writable, deadline)
+}
+
+fn audit_source(workspace: &WorkspaceInner, deadline: SubprocessDeadline<'_>) -> Result<()> {
     // Exclusions affect the snapshot. The package must still be unable to
     // access the original workspace, including excluded directories.
-    paths::audit_acl(workspace.root.root_handle())?;
-    audit::source(&root.path, deadline).map_err(|error| match error {
+    audit::source(workspace.root.clone(), deadline).map_err(|error| match error {
         Error::Cancelled | Error::AuditLimit { .. } | Error::SetupTimeout(_) => error,
         _ => Error::ScopeUnavailable,
-    })?;
+    })
+}
+
+fn create_sandbox(
+    workspace: &WorkspaceInner,
+    writable: bool,
+    deadline: SubprocessDeadline<'_>,
+) -> Result<Sandbox> {
     let sandbox = Sandbox::new_until(writable, deadline)?;
     if workspace.root.contains(&fs::canonicalize(&sandbox.work)?) {
         return Err(Error::ScopeUnavailable);
     }
     Ok(sandbox)
+}
+
+#[cfg(test)]
+pub(super) fn measure_shell_setup(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    cancel: &CancellationToken,
+) -> Result<[Duration; 3]> {
+    use std::time::Instant;
+
+    let deadline = SubprocessDeadline::new(cancel, SHELL_TIMEOUT);
+    let path = snapshot_scope(workspace, path)?;
+    let start = Instant::now();
+    audit_source(workspace, deadline)?;
+    let audited = Instant::now();
+    let sandbox = create_sandbox(workspace, true, deadline)?;
+    let created = Instant::now();
+    let mut remaining = MAX_COPY;
+    snapshot(workspace, &path, &sandbox, deadline, &mut remaining)?;
+    Ok([audited - start, created - audited, created.elapsed()])
 }
 
 fn snapshot(
@@ -250,6 +279,29 @@ fn snapshot(
         Ok(true)
     })?;
     Ok(omitted)
+}
+
+fn snapshot_scope(workspace: &WorkspaceInner, requested: &Relative) -> Result<Relative> {
+    if requested.text() == "." {
+        return Ok(requested.clone());
+    }
+    let directory = workspace.root.directory(requested)?;
+    let actual = fs::canonicalize(&directory.path)?;
+    let name = workspace
+        .root
+        .relative_name(&actual)?
+        .ok_or(Error::Denied)?;
+    let scope = workspace.scoped(&name)?;
+
+    let mut ancestor = Relative::parse(".")?;
+    let root = workspace.root.directory(&ancestor)?;
+    for part in scope.parts() {
+        ancestor = ancestor.child(OsStr::new(part))?;
+        if omitted_directory(&ancestor, &ancestor.join(&root.path))? {
+            return Err(Error::Denied);
+        }
+    }
+    Ok(scope)
 }
 
 fn copy_source(
@@ -318,11 +370,15 @@ pub(super) fn search(
         Err(
             Error::ProgramUnavailable
             | Error::AuditLimit { .. }
-            | Error::SetupTimeout(_)
             | Error::TreeLimit { .. }
             | Error::CopyFileLimit { .. }
             | Error::CopyBytesLimit { .. },
         ) => search::internal(workspace, path, pattern, false, cancel),
+        // If the source audit stalled, another synchronous traversal of the
+        // same tree cannot provide a bounded fallback.
+        Err(Error::SetupTimeout(stage)) if stage != AUDIT_STAGE => {
+            search::internal(workspace, path, pattern, false, cancel)
+        }
         result => result,
     }
 }
@@ -390,13 +446,15 @@ fn search_with_ripgrep(
 
 pub(super) fn shell(
     workspace: &WorkspaceInner,
+    path: &Relative,
     command: &str,
     preview: Option<&super::files::Proposal>,
     unicode_output: bool,
     cancel: &CancellationToken,
-) -> Result<Value> {
+) -> Result<output::Command> {
     shell_until(
         workspace,
+        path,
         command,
         preview,
         unicode_output,
@@ -406,20 +464,16 @@ pub(super) fn shell(
 
 pub(super) fn shell_until(
     workspace: &WorkspaceInner,
+    path: &Relative,
     command: &str,
     preview: Option<&super::files::Proposal>,
     unicode_output: bool,
     deadline: SubprocessDeadline<'_>,
-) -> Result<Value> {
-    let sandbox = audited_sandbox(workspace, true, deadline)?;
+) -> Result<output::Command> {
+    let path = snapshot_scope(workspace, path)?;
+    let mut sandbox = audited_sandbox(workspace, true, deadline)?;
     let mut remaining = MAX_COPY;
-    snapshot(
-        workspace,
-        &Relative::parse(".")?,
-        &sandbox,
-        deadline,
-        &mut remaining,
-    )?;
+    snapshot(workspace, &path, &sandbox, deadline, &mut remaining)?;
     if let Some(preview) = preview {
         deadline.check(Error::SetupTimeout("applying the workspace preview"))?;
         preview.apply_in_copy(&workspace.root, &sandbox.work)?;
@@ -431,25 +485,20 @@ pub(super) fn shell_until(
         deadline.check(Error::SetupTimeout("copying command tools"))?;
         program(file, &sandbox.bin)?;
     }
+    sandbox.work = path.join(&sandbox.work);
     let output = sandbox.run_until(
         &runner::system32()?.join("cmd.exe"),
         Arguments::Cmd(command, unicode_output),
         &[],
         deadline,
-        runner::OUTPUT_LIMIT,
+        output::CAPTURE_LIMIT,
     )?;
-    Ok(json!({
-        "exit_code": output.code,
-        "stdout": runner::decode_shell_output(&output.stdout, unicode_output, output.truncated),
-        "stderr": runner::decode_shell_output(&output.stderr, unicode_output, output.truncated),
-        "truncated": output.truncated,
-        "output_limit_bytes": runner::OUTPUT_LIMIT,
-        "preview": preview.map(|proposal| proposal.path.text()),
-    }))
+    Ok(output::Command::new(output, unicode_output))
 }
 
 pub(super) fn git(
     workspace: &WorkspaceInner,
+    path: &Relative,
     diff: bool,
     cancel: &CancellationToken,
 ) -> Result<Value> {
@@ -459,6 +508,7 @@ pub(super) fn git(
         .as_ref()
         .ok_or(Error::ProgramUnavailable)?;
     let deadline = SubprocessDeadline::new(cancel, SHELL_TIMEOUT);
+    let path = snapshot_scope(workspace, path)?;
     let sandbox = audited_sandbox(workspace, false, deadline)?;
     let git = program(binary, &sandbox.bin)?;
     let installed = binary.parent().ok_or(Error::ProgramUnavailable)?;
@@ -476,13 +526,8 @@ pub(super) fn git(
         }
     }
     let mut remaining = MAX_COPY;
-    let omitted = snapshot(
-        workspace,
-        &Relative::parse(".")?,
-        &sandbox,
-        deadline,
-        &mut remaining,
-    )?;
+    let omitted = snapshot(workspace, &path, &sandbox, deadline, &mut remaining)?;
+    copy_git_ancestors(workspace, &path, &sandbox.work, deadline, &mut remaining)?;
     let has_head = git_metadata(workspace, &sandbox.work, cancel, &mut remaining)?;
     let config_copy = sandbox.bin.join("source.config");
     let mut view = Git {
@@ -501,10 +546,10 @@ pub(super) fn git(
         view.config = view.scoped_config(&config_copy)?;
     }
     let mut excluded = omitted.clone();
-    let index = view.inspect(&["ls-files", "--stage", "-z"])?;
+    let index = view.inspect(&["ls-files", "--stage", "-z"], &path)?;
     exclude(workspace, &index.stdout, &mut excluded)?;
     if has_head {
-        let head = view.inspect(&["ls-tree", "--full-tree", "-r", "-z", "HEAD"])?;
+        let head = view.inspect(&["ls-tree", "--full-tree", "-r", "-z", "HEAD"], &path)?;
         exclude(workspace, &head.stdout, &mut excluded)?;
     }
     let excludes: Vec<_> = excluded
@@ -519,6 +564,7 @@ pub(super) fn git(
             "--no-renames",
             "--ignore-submodules=all",
         ],
+        &path,
         &excludes,
     )?;
     let mut result = json!({
@@ -535,15 +581,41 @@ pub(super) fn git(
             "--ignore-submodules=all",
             "--color=never",
         ];
-        let unstaged = view.scoped(&flags, &excludes)?;
+        let unstaged = view.scoped(&flags, &path, &excludes)?;
         let mut flags = flags.to_vec();
         flags.push("--cached");
-        let staged = view.scoped(&flags, &excludes)?;
+        let staged = view.scoped(&flags, &path, &excludes)?;
         result["staged"] = json!(String::from_utf8_lossy(&staged.stdout));
         result["unstaged"] = json!(String::from_utf8_lossy(&unstaged.stdout));
         result["truncated"] = json!(status.truncated || staged.truncated || unstaged.truncated);
     }
     Ok(result)
+}
+
+fn copy_git_ancestors(
+    workspace: &WorkspaceInner,
+    scope: &Relative,
+    work: &Path,
+    deadline: SubprocessDeadline<'_>,
+    remaining: &mut u64,
+) -> Result<()> {
+    let mut ancestor = Relative::parse(".")?;
+    let check = || deadline.check(Error::SetupTimeout("copying the workspace"));
+    for part in scope.parts() {
+        for name in [".gitignore", ".gitattributes"] {
+            check()?;
+            let source = ancestor.child(OsStr::new(name))?;
+            if workspace.allows(&source) {
+                match copy_source(workspace, &source, &source.join(work), remaining, &check) {
+                    Ok(()) => (),
+                    Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        ancestor = ancestor.child(OsStr::new(part))?;
+    }
+    Ok(())
 }
 
 struct Git<'a> {
@@ -624,9 +696,14 @@ impl Git<'_> {
         }
     }
 
-    fn inspect(&self, args: &[&str]) -> Result<Captured> {
+    fn inspect(&self, args: &[&str], path: &Relative) -> Result<Captured> {
         const LIMIT: usize = 1024 * 1024;
-        let output = self.run(&arguments(args), LIMIT)?;
+        let mut command = arguments(&["--literal-pathspecs"]);
+        command.extend(arguments(args));
+        if path.text() != "." {
+            command.extend(arguments(&["--", path.text()]));
+        }
+        let output = self.run(&command, LIMIT)?;
         if output.truncated {
             Err(Error::OutputLimit {
                 operation: "Git path inspection",
@@ -637,9 +714,12 @@ impl Git<'_> {
         }
     }
 
-    fn scoped(&self, args: &[&str], excludes: &[String]) -> Result<Captured> {
+    fn scoped(&self, args: &[&str], path: &Relative, excludes: &[String]) -> Result<Captured> {
         let mut command = arguments(args);
         command.push("--".into());
+        if path.text() != "." {
+            command.push(format!(":(top,literal){}", path.text()).into());
+        }
         command.extend(excludes.iter().map(OsString::from));
         self.run(&command, 16 * 1024)
     }

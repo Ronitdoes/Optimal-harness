@@ -4,15 +4,16 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
 };
 use gpui_kit::{
-    Context, Div, Entity, HighlightStyle, SharedString, StyledText, Window, div, prelude::*, px,
-    rgb, rgba,
+    Context, Div, Entity, HighlightStyle, ListHorizontalSizingBehavior, SharedString, StyledText,
+    TextRun, UniformListScrollHandle, Window, WindowTextSystem, div, font, prelude::*, px, rgb,
+    rgba, uniform_list,
 };
 use optimal::protocol::desktop::{DirectoryEntry, EntryKind, Frame, Request, SourceLine};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::Path,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
@@ -33,7 +34,8 @@ struct Directory {
 }
 
 struct Source {
-    lines: Vec<PreviewLine>,
+    lines: Arc<[PreviewLine]>,
+    widest_line: Option<usize>,
     truncated: bool,
     next_line: Option<usize>,
 }
@@ -143,6 +145,8 @@ struct Tab {
     start_line: usize,
     history: Vec<usize>,
     source: Load<Source>,
+    scroll: UniformListScrollHandle,
+    wheel: super::scroll::Wheel,
 }
 
 pub struct Files {
@@ -174,7 +178,7 @@ impl Files {
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         self.folders.clear();
         self.expanded.clear();
-        self.tab = None;
+        self.close_preview();
         self.filter
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
@@ -184,10 +188,17 @@ impl Files {
     }
 
     pub fn close_preview(&mut self) {
-        self.tab = None;
+        if let Some(tab) = self.tab.take() {
+            tab.wheel.cancel();
+        }
     }
 
-    pub fn apply(&mut self, pending: Pending, result: Result<Frame, String>) {
+    pub fn apply(
+        &mut self,
+        pending: Pending,
+        result: Result<Frame, String>,
+        cx: &mut Context<Desktop>,
+    ) {
         match pending {
             Pending::Directory(path, id) => {
                 let Some(state @ Load::Pending(_)) = self.folders.get_mut(&path) else {
@@ -219,19 +230,83 @@ impl Files {
                 if !matches!(tab.source, Load::Pending(sequence) if sequence == id) {
                     return;
                 }
-                tab.source = match result {
+                match result {
                     Ok(Frame::WorkspaceFile {
                         lines,
                         truncated,
                         next_line,
-                    }) => Load::Ready(Source {
-                        lines: highlight_source(&tab.path, lines),
-                        truncated,
-                        next_line,
-                    }),
-                    Err(message) => Load::Failed(message),
-                    _ => Load::Failed("The service returned an unexpected file response.".into()),
-                };
+                    }) => {
+                        let path = tab.path.clone();
+                        let fonts = cx.text_system().clone();
+                        let prepare = cx.background_executor().spawn(async move {
+                            let lines = highlight_source(&path, lines);
+                            // Measure with the same font and highlight runs used to paint
+                            // the preview, including Unicode fallback fonts.
+                            let text_system = WindowTextSystem::new(fonts);
+                            let font = font("Consolas");
+                            let widest_line = lines
+                                .iter()
+                                .map(|line| {
+                                    let run = TextRun {
+                                        len: line.text.len(),
+                                        font: font.clone(),
+                                        color: rgb(TEXT).into(),
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    // Highlight runs can affect shaping boundaries.
+                                    let runs = line
+                                        .highlights
+                                        .iter()
+                                        .map(|(range, highlight)| TextRun {
+                                            len: range.len(),
+                                            color: highlight.color.unwrap_or(run.color),
+                                            ..run.clone()
+                                        })
+                                        .collect::<Vec<_>>();
+                                    let runs = if runs.is_empty() {
+                                        std::slice::from_ref(&run)
+                                    } else {
+                                        &runs
+                                    };
+                                    text_system
+                                        .layout_line(
+                                            line.text.clone(),
+                                            px(UI_FONT_SIZE),
+                                            runs,
+                                            None,
+                                        )
+                                        .width
+                                })
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| f32::from(*a).total_cmp(&f32::from(*b)))
+                                .map(|(index, _)| index);
+                            Source {
+                                lines: lines.into(),
+                                widest_line,
+                                truncated,
+                                next_line,
+                            }
+                        });
+                        cx.spawn(async move |desktop, cx| {
+                            let source = prepare.await;
+                            let _ = desktop.update(cx, |this, cx| {
+                                if let Some(tab) = &mut this.files.tab
+                                    && matches!(tab.source, Load::Pending(sequence) if sequence == id)
+                                {
+                                    tab.source = Load::Ready(source);
+                                    cx.notify();
+                                }
+                            });
+                        }).detach();
+                    }
+                    Err(message) => tab.source = Load::Failed(message),
+                    _ => {
+                        tab.source =
+                            Load::Failed("The service returned an unexpected file response.".into())
+                    }
+                }
             }
         }
     }
@@ -281,11 +356,14 @@ impl Desktop {
             }
             self.files.sequence += 1;
             let id = self.files.sequence;
+            self.files.close_preview();
             self.files.tab = Some(Tab {
                 path: path.to_owned(),
                 start_line,
                 history,
                 source: Load::Pending(id),
+                scroll: UniformListScrollHandle::new(),
+                wheel: Default::default(),
             });
             self.send(
                 Request::WorkspaceFile {
@@ -340,21 +418,22 @@ impl Desktop {
                 ),
             )
             .child(
-                div()
-                    .id("workspace-tree")
-                    .overflow_y_scroll()
-                    .min_h_0()
-                    .flex_1()
-                    .px_2()
-                    .pb_3()
-                    .when(self.selected.is_none(), |tree| {
-                        tree.child(muted("Open a session to browse its workspace.").p_2())
-                    })
-                    .when(
-                        rows.is_empty() && !filter.is_empty() && self.selected.is_some(),
-                        |tree| tree.child(muted("No visible files match.").p_2()),
-                    )
-                    .children(rows),
+                self.tree_scroll.vertical(
+                    div()
+                        .id("workspace-tree")
+                        .min_h_0()
+                        .flex_1()
+                        .px_2()
+                        .pb_3()
+                        .when(self.selected.is_none(), |tree| {
+                            tree.child(muted("Open a session to browse its workspace.").p_2())
+                        })
+                        .when(
+                            rows.is_empty() && !filter.is_empty() && self.selected.is_some(),
+                            |tree| tree.child(muted("No visible files match.").p_2()),
+                        )
+                        .children(rows),
+                ),
             )
     }
 
@@ -551,82 +630,110 @@ impl Desktop {
             };
             input.replace(format!("{prefix}`{path}` "), window, cx);
         });
-        self.files.tab = None;
+        self.files.close_preview();
         self.reveal_prompt(window, cx);
         cx.notify();
     }
 
     fn source_body(&self, tab: &Tab, cx: &mut Context<Self>) -> Div {
-        let (lines, truncated, next_line) = match &tab.source {
+        let source = match &tab.source {
             Load::Pending(_) => {
-                let widths = [240., 340., 180., 390., 290., 150., 360., 270., 320., 210.];
-                return div().p_4().flex().flex_col().gap(px(10.)).children(
-                    widths.into_iter().enumerate().map(|(index, width)| {
-                        let line = skeleton_bar(width, 12.);
+                const WIDTHS: [f32; 12] = [
+                    220., 320., 180., 360., 270., 140., 340., 245., 300., 195., 285., 160.,
+                ];
+                let rows = (0..48).map(|index| (index, WIDTHS[index % WIDTHS.len()]));
+                return div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(
                         div()
+                            .w(px(52.))
+                            .h_full()
+                            .flex_none()
+                            .py_2()
+                            .border_r_1()
+                            .border_color(rgba(LINE))
                             .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(skeleton_bar(24., 12.).secondary())
-                            .child(if index % 2 == 1 { line.secondary() } else { line })
-                    }),
-                );
+                            .flex_col()
+                            .children((0..48).map(|_| {
+                                div()
+                                    .h(px(22.))
+                                    .flex_none()
+                                    .pr_2()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(skeleton_bar(18., 10.).flex_none().secondary())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .py_2()
+                            .pl_3()
+                            .pr_3()
+                            .flex()
+                            .flex_col()
+                            .children(rows.map(|(index, width)| {
+                                let bar = skeleton_bar(width, 11.);
+                                div()
+                                    .h(px(22.))
+                                    .flex_none()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .child(if index % 2 == 1 { bar.secondary() } else { bar })
+                            })),
+                    );
             }
             Load::Failed(error) => return muted(error.clone()).text_color(rgb(DANGER)).p_4(),
-            Load::Ready(source) => (&source.lines, source.truncated, source.next_line),
+            Load::Ready(source) => source,
         };
+        let next_line = source.next_line;
+        let lines = source.lines.clone();
         div()
             .flex()
             .flex_col()
             .min_h_0()
             .flex_1()
-            .child(
-                div()
-                    .id(gpui_kit::SharedString::from(format!(
-                        "source:{}:{}",
-                        tab.path, tab.start_line
-                    )))
-                    .overflow_scroll()
-                    .min_h_0()
-                    .flex_1()
-                    .py_2()
-                    .font_family("Consolas")
-                    .text_size(px(UI_FONT_SIZE))
-                    .line_height(px(22.))
-                    .when(lines.is_empty(), |editor| {
-                        editor.child(
-                            muted(if truncated {
-                                "This line exceeds the preview limit."
-                            } else {
-                                "No lines to display."
-                            })
-                            .p_3(),
-                        )
-                    })
-                    .children(lines.iter().map(|line| {
-                        div()
-                            .flex()
-                            .items_start()
-                            .text_color(rgb(TEXT))
-                            .child(
-                                div()
-                                    .w(px(52.))
-                                    .flex_none()
-                                    .pr_2()
-                                    .border_r_1()
-                                    .border_color(rgba(LINE))
-                                    .text_right()
-                                    .text_color(rgb(DIM))
-                                    .child(line.number.to_string()),
-                            )
-                            .child(
-                                div().flex_none().whitespace_nowrap().pl_3().pr_3().child(
-                                    StyledText::new(line.text.clone())
-                                        .with_highlights(line.highlights.clone()),
-                                ),
-                            )
-                    })),
-            )
+            .when(lines.is_empty(), |editor| {
+                editor.child(
+                    div().flex_1().py_2().font_family("Consolas").child(
+                        muted(if source.truncated {
+                            "This line exceeds the preview limit."
+                        } else {
+                            "No lines to display."
+                        })
+                        .p_3(),
+                    ),
+                )
+            })
+            .when(!lines.is_empty(), |editor| {
+                let list = uniform_list(
+                    gpui_kit::SharedString::from(format!("source:{}:{}", tab.path, tab.start_line)),
+                    lines.len(),
+                    move |visible, _, _| {
+                        lines[visible].iter().map(preview_line).collect::<Vec<_>>()
+                    },
+                )
+                .with_width_from_item(source.widest_line)
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .track_scroll(&tab.scroll)
+                .min_h_0()
+                .flex_1()
+                .py_2()
+                .font_family("Consolas")
+                .text_size(px(UI_FONT_SIZE))
+                .line_height(px(22.));
+                editor.child(
+                    tab.wheel
+                        .pane(list, tab.scroll.0.borrow().base_handle.clone(), true),
+                )
+            })
             .when(!tab.history.is_empty() || next_line.is_some(), |editor| {
                 editor.child(
                     div()
@@ -665,6 +772,33 @@ impl Desktop {
                 )
             })
     }
+}
+
+fn preview_line(line: &PreviewLine) -> Div {
+    div()
+        .h(px(22.))
+        .flex()
+        .items_start()
+        .text_color(rgb(TEXT))
+        .child(
+            div()
+                .w(px(52.))
+                .flex_none()
+                .pr_2()
+                .border_r_1()
+                .border_color(rgba(LINE))
+                .text_right()
+                .text_color(rgb(DIM))
+                .child(line.number.to_string()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .pl_3()
+                .pr_3()
+                .child(StyledText::new(line.text.clone()).with_highlights(line.highlights.clone())),
+        )
 }
 
 fn file_name(path: &str) -> &str {

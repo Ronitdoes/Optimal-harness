@@ -100,6 +100,7 @@ fn print_usage() {
         println!(
             "  optimal workspace-chat [token options] [--allow-write] [--allow-shell] [--protect <path>] <workspace> <model-id> <prompt> [follow-up ...]"
         );
+        println!("  Without --db, manual approvals require an interactive terminal.");
         #[cfg(all(windows, feature = "workspace", feature = "persistence"))]
         println!(
             "  With workspace-chat use --db <database> [--session <name>] [--branch <name>] and --resume to continue an interrupted run without a prompt."

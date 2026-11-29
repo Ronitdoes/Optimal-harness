@@ -1,6 +1,9 @@
 use gpui_ce_motion::{Easing, Motion, MotionState, Target, Transition};
 use gpui_kit::{Div, prelude::*, px};
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
@@ -214,13 +217,14 @@ impl DesktopMotion {
         previous: Option<Layout>,
         entrances: Entrances,
         resizing: bool,
+        reduced: bool,
     ) -> MotionFrame {
         self.sample(
             layout,
             previous,
             entrances,
             self.clock.elapsed(),
-            reduced_motion(),
+            reduced,
             resizing,
         )
     }
@@ -344,6 +348,23 @@ pub(super) fn reveal(element: Div, progress: f32, x: f32, y: f32, initial_opacit
 }
 
 pub(super) fn reduced_motion() -> bool {
+    thread_local! {
+        static PREFERENCE: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
+    }
+    PREFERENCE.with(|preference| {
+        let now = Instant::now();
+        if let Some((checked, reduced)) = preference.get()
+            && now.duration_since(checked) < Duration::from_millis(500)
+        {
+            return reduced;
+        }
+        let reduced = read_reduced_motion();
+        preference.set(Some((now, reduced)));
+        reduced
+    })
+}
+
+fn read_reduced_motion() -> bool {
     let mut enabled = 0;
     // SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to the supplied pointer.
     let success = unsafe {

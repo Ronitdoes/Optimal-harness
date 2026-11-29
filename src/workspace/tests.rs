@@ -600,15 +600,31 @@ impl Script {
         }
     }
 
-    fn agent<'a>(&'a self, run: &'a WorkspaceRun) -> Agent<'a> {
+    fn agent<'a>(&'a self, run: &'a WorkspaceRun, policy: &'a dyn ToolPolicy) -> Agent<'a> {
         Agent {
             provider: self,
             model: &self.model.id,
             tools: run,
-            policy: run,
+            policy,
             instructions: &[],
             limits: RunLimits::default(),
         }
+    }
+}
+
+struct ApproveFixture<'a>(&'a WorkspaceRun);
+
+impl ToolPolicy for ApproveFixture<'_> {
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        self.0.authorize(call)
+    }
+
+    fn requires_approval(&self, call: &ValidatedCall) -> bool {
+        self.0.requires_approval(call)
+    }
+
+    fn approve_ephemeral<'a>(&'a self, _: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(async { Decision::Allow })
     }
 }
 
@@ -691,7 +707,7 @@ async fn protected_file_and_git_history_never_reach_client_store_or_model() {
     let mut store = MemorySessionStore::default();
     let (_, mut queue) = RunQueue::new();
     let report = script
-        .agent(&run)
+        .agent(&run, &ApproveFixture(&run))
         .run(
             &mut store,
             &mut queue,
@@ -954,6 +970,75 @@ async fn competing_in_place_and_rename_saves_win_and_preview_preserves_bom_and_c
     assert_eq!(fs::read(&target).unwrap(), b"user saved in place\n");
 }
 
+#[tokio::test]
+async fn existing_file_tools_explain_how_to_apply_their_proposals() {
+    let scratch = scratch();
+    let target = scratch.path().join("document.txt");
+    fs::write(&target, "original\n").unwrap();
+    let run = workspace(scratch.path()).start_run();
+    let read = result(tool(&run, "read_file", json!({"path":"document.txt"})).await);
+    let revision = &read["revision"];
+    let proposals = [
+        (
+            "edit_file",
+            json!({
+                "path":"document.txt", "revision":revision, "old_text":"original", "new_text":"proposed"
+            }),
+        ),
+        (
+            "write_file",
+            json!({
+                "path":"document.txt", "revision":revision, "content":"proposed\n"
+            }),
+        ),
+    ];
+    for (name, args) in &proposals {
+        let proposal = result(tool(&run, name, args.clone()).await);
+        assert_eq!(proposal["edit"], "unapplied");
+        assert!(proposal["diff"].as_str().unwrap().contains("+proposed"));
+        let guidance = proposal["apply_guidance"].as_str().unwrap();
+        assert!(guidance.contains("apply it with your editor"));
+        assert!(guidance.contains("use_preview"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
+
+        let mut no_op = args.clone();
+        if *name == "edit_file" {
+            no_op["new_text"] = "original".into();
+        } else {
+            no_op["content"] = "original\n".into();
+        }
+        let unchanged = result(tool(&run, name, no_op).await);
+        assert_eq!(unchanged["edit"], "unchanged");
+        assert!(unchanged.get("apply_guidance").is_none());
+    }
+
+    fs::write(&target, "saved separately\n").unwrap();
+    for (name, args) in proposals {
+        assert!(matches!(
+            tool(&run, name, args).await,
+            ToolOutcome::Failed { message, .. } if message == Error::Conflict.to_string()
+        ));
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "saved separately\n");
+
+    let created = result(
+        tool(
+            &run,
+            "write_file",
+            json!({
+                "path":"new.txt", "content":"new\n"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(created["edit"], "applied");
+    assert!(created.get("apply_guidance").is_none());
+    assert_eq!(
+        fs::read_to_string(scratch.path().join("new.txt")).unwrap(),
+        "new\n"
+    );
+}
+
 #[test]
 fn competing_creators_publish_exactly_one_complete_version() {
     let scratch = scratch();
@@ -1057,7 +1142,7 @@ async fn aliases_share_the_mutation_lock_through_cancelled_runner_cleanup() {
         let script = Script::new(vec![("execute_command", json!({"command":"hold.cmd"}))]);
         let (_, mut queue) = RunQueue::new();
         script
-            .agent(&first)
+            .agent(&first, &ApproveFixture(&first))
             .run(
                 &mut MemorySessionStore::default(),
                 &mut queue,
@@ -1200,7 +1285,9 @@ fn appcontainer_cannot_reach_the_hosts_loopback_listener() {
             ]),
             &[("OPTIMAL_PHASE2_TEST_LOOPBACK", &address.to_string())],
             &CancellationToken::new(),
-            Duration::from_secs(5),
+            // Starting a cold copy of the test executable can take several
+            // seconds on Windows. The child still limits its connection attempt.
+            Duration::from_secs(20),
             runner::OUTPUT_LIMIT,
         )
         .unwrap();
@@ -1373,14 +1460,216 @@ fn shell_deadline_covers_the_workspace_audit() {
     let cancel = CancellationToken::new();
     let outcome = view::shell_until(
         &workspace.0,
+        &Relative::parse(".").unwrap(),
         "echo should not run",
         None,
         false,
         SubprocessDeadline::new(&cancel, Duration::ZERO),
     );
+    let Err(error) = outcome else {
+        panic!("the audit should exceed its deadline");
+    };
+    assert!(matches!(error, Error::SetupTimeout(AUDIT_STAGE)));
     assert!(matches!(
-        outcome,
-        Err(Error::SetupTimeout("auditing workspace permissions"))
+        error.tool_failure(),
+        ToolOutcome::Failed { message, .. } if message.contains("entire workspace root")
+    ));
+}
+
+#[tokio::test]
+async fn shell_and_git_scope_copy_to_one_directory_and_still_audit_the_source() {
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::create_dir_all(root.join("project/child")).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+    fs::write(root.join("project/.gitattributes"), "*.txt text\n").unwrap();
+    fs::write(root.join("project/child/file.txt"), "base\n").unwrap();
+    fs::write(root.join("other.txt"), "outside\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "fixture baseline"]);
+    fs::write(root.join("project/child/file.txt"), "staged\n").unwrap();
+    git(root, &["add", "project/child/file.txt"]);
+    fs::write(root.join("project/child/file.txt"), "unstaged\n").unwrap();
+    fs::write(root.join("other.txt"), "outside changed\n").unwrap();
+    fs::write(root.join("project/child/skip.ignored"), "ignored\n").unwrap();
+    let large = root.join("oversized.bin");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    let run = workspace(root).start_run();
+    let command = "type file.txt & if exist ..\\..\\other.txt echo unexpected";
+    let shell = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "path": "PROJECT/child", "command": command
+            }),
+        )
+        .await,
+    );
+    assert_eq!(shell["stdout"].as_str().unwrap().trim(), "unstaged");
+    let diff = result(tool(&run, "git_diff", json!({"path":"project/child"})).await);
+    assert!(
+        diff["porcelain"]
+            .as_str()
+            .unwrap()
+            .contains("MM project/child/file.txt")
+    );
+    assert!(diff["staged"].as_str().unwrap().contains("+staged"));
+    assert!(diff["unstaged"].as_str().unwrap().contains("+unstaged"));
+    assert!(!diff.to_string().contains("other.txt"));
+    assert!(!diff.to_string().contains("skip.ignored"));
+    let inside = result(tool(&run, "read_file", json!({"path":"project/child/file.txt"})).await);
+    result(tool(&run, "edit_file", json!({
+        "path":"project/child/file.txt", "revision":inside["revision"], "old_text":"unstaged", "new_text":"preview"
+    })).await);
+    let preview = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "path":"project/child", "command":"type file.txt", "use_preview":true
+            }),
+        )
+        .await,
+    );
+    assert_eq!(preview["stdout"].as_str().unwrap().trim(), "preview");
+    assert_eq!(
+        fs::read_to_string(root.join("project/child/file.txt")).unwrap(),
+        "unstaged\n"
+    );
+    for name in ["git_status", "execute_command"] {
+        let args = if name == "execute_command" {
+            json!({"path":".","command":"echo full"})
+        } else {
+            json!({"path":"."})
+        };
+        assert!(matches!(
+            tool(&run, name, args).await,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::LimitExceeded),
+                ..
+            }
+        ));
+    }
+    let read = result(tool(&run, "read_file", json!({"path":"other.txt"})).await);
+    assert_eq!(result(tool(&run, "edit_file", json!({
+        "path":"other.txt", "revision":read["revision"], "old_text":"changed", "new_text":"preview"
+    })).await)["edit"], "unapplied");
+    assert_eq!(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "path":"project/child", "command":"echo preview", "use_preview":true
+            })
+        )
+        .await,
+        ToolOutcome::Denied
+    );
+
+    let status = Command::new(runner::system32().unwrap().join("icacls.exe"))
+        .arg(large)
+        .args(["/grant", "*S-1-15-2-2:(R)"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "path":"project/child", "command":"echo blocked"
+            })
+        )
+        .await,
+        ToolOutcome::Denied
+    );
+    assert_eq!(
+        tool(&run, "git_status", json!({"path":"project/child"})).await,
+        ToolOutcome::Denied
+    );
+}
+
+#[tokio::test]
+async fn shell_output_pages_reconstruct_both_streams_and_expire_with_the_run() {
+    let scratch = scratch();
+    let run = workspace(scratch.path()).start_run();
+    let outcome = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "command":"for /L %i in (1,1,1800) do @(echo Aé東京🧪& 1>&2 echo Bé東京🧪)",
+                "unicode_output":true
+            }),
+        )
+        .await,
+    );
+    assert_eq!(outcome["exit_code"], 0);
+    assert_eq!(outcome["truncated"], true);
+    assert_eq!(outcome["capture_truncated"], false);
+    let reference = outcome["command_output_ref"].as_str().unwrap();
+    for (stream, line) in [("stdout", "Aé東京🧪\r\n"), ("stderr", "Bé東京🧪\r\n")] {
+        let mut text = outcome[stream].as_str().unwrap().to_owned();
+        let mut next = outcome[format!("{stream}_next_offset")].as_u64();
+        assert_eq!(next, Some(text.len() as u64));
+        while let Some(offset) = next {
+            let page = result(
+                tool(
+                    &run,
+                    "read_command_output",
+                    json!({
+                        "output_ref":reference, "stream":stream, "offset":offset, "max_bytes":2047
+                    }),
+                )
+                .await,
+            );
+            text.push_str(page["text"].as_str().unwrap());
+            next = page["next_offset"].as_u64();
+        }
+        assert_eq!(text, line.repeat(1800));
+    }
+    let capped = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "command": "for /L %i in (1,1,20000) do @echo 012345678901234567890123456789"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(capped["capture_truncated"], true);
+    let page = result(
+        tool(
+            &run,
+            "read_command_output",
+            json!({
+                "output_ref":capped["command_output_ref"], "stream":"stdout", "offset":258048
+            }),
+        )
+        .await,
+    );
+    assert_eq!(page["text"].as_str().unwrap().len(), 2048);
+    assert_eq!(page["capture_truncated"], true);
+    run.finish_run().await;
+    assert!(matches!(
+        tool(
+            &run,
+            "read_command_output",
+            json!({
+                "output_ref":reference, "stream":"stdout"
+            })
+        )
+        .await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::NotFound),
+            ..
+        }
     ));
 }
 
@@ -1422,13 +1711,27 @@ async fn measure_shell_startup_on_windows_workspace() {
         std::env::var_os("OPTIMAL_SHELL_BENCHMARK_ROOT").expect("set OPTIMAL_SHELL_BENCHMARK_ROOT"),
     );
     let workspace = workspace(&root);
+    let scope = std::env::var("OPTIMAL_SHELL_BENCHMARK_PATH").unwrap_or_else(|_| ".".into());
+    let path = workspace
+        .0
+        .scoped(&scope)
+        .expect("valid workspace directory");
     let run = workspace.start_run();
     for _ in 0..2 {
+        let [audit, sandbox, snapshot] =
+            view::measure_shell_setup(&workspace.0, &path, &CancellationToken::new()).unwrap();
+        println!(
+            "setup path={} source_audit={:.3}ms sandbox_creation={:.3}ms snapshot_copy={:.3}ms",
+            path.text(),
+            audit.as_secs_f64() * 1000.0,
+            sandbox.as_secs_f64() * 1000.0,
+            snapshot.as_secs_f64() * 1000.0,
+        );
         let start = Instant::now();
         let outcome = tool(
             &run,
             "execute_command",
-            json!({"command":"echo RETEST_ALIVE"}),
+            json!({"command":"echo RETEST_ALIVE", "path":path.text()}),
         )
         .await;
         println!(

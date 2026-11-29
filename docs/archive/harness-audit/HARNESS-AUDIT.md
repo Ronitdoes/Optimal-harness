@@ -1,5 +1,7 @@
 # Harness Deep Audit Report
 
+Historical snapshot. See the [current harness audit assessment](../../harness-audit-recheck-2026-11-29.md) and [native verification record](../../qa-harness-verification.md).
+
 **Date:** 2026-11-27  
 **Scope:** Current working tree of the `optimal` harness  
 **Method:** Source inspection and limited tool probing. Runtime test execution was blocked because `cargo`, `rustc`, `git`, and `rg` were unavailable on the sandbox `PATH`.

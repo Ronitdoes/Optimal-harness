@@ -1,5 +1,7 @@
 # Comprehensive Harness Stress-Test Report
 
+This report records observations from the original QA session. See the dated [verification record](../../../qa-harness-verification.md) for subsequent test evidence.
+
 **Session:** `QA-7F3A9C`  
 **Final classification:** `ZEBRA-42`
 

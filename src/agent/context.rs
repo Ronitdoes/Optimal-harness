@@ -342,6 +342,17 @@ fn preview_batch(
             if let Some(code) = result.get("code") {
                 preview["code"] = code.clone();
             }
+            if let Some(result) = result.get("result")
+                && result.get("command_output_ref").is_some()
+            {
+                for key in [
+                    "command_output_ref",
+                    "stdout_next_offset",
+                    "stderr_next_offset",
+                ] {
+                    preview[key] = result[key].clone();
+                }
+            }
             if preview.to_string().len() >= encoded.len() {
                 continue;
             }
@@ -446,11 +457,11 @@ pub(super) fn read_output(history: &[Message], call: &ValidatedCall) -> ToolOutc
 }
 
 fn capture_truncated(result: &Value) -> bool {
-    result.pointer("/result/truncated").and_then(Value::as_bool) == Some(true)
-        || result
-            .pointer("/result/capture_truncated")
-            .and_then(Value::as_bool)
-            == Some(true)
+    result
+        .pointer("/result/capture_truncated")
+        .and_then(Value::as_bool)
+        .or_else(|| result.pointer("/result/truncated").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 fn output_reference(index: usize, text: &str) -> String {
@@ -668,12 +679,27 @@ fn summarize(history: &[Message], task_start: usize, budget_tokens: u64) -> Stri
             continue;
         }
         for item in &message.content {
+            let command_output = match item {
+                Content::ToolResult { result, .. } => {
+                    let result = result.get("result").unwrap_or(result);
+                    result["command_output_ref"].as_str().map(|reference| {
+                        format!(
+                            "{reference} stdout offset {} stderr offset {}",
+                            result["stdout_next_offset"], result["stderr_next_offset"]
+                        )
+                    })
+                }
+                _ => None,
+            };
             let (label, contents) = match item {
                 Content::Text { text } if message.role == Role::User => ("User", text.as_str()),
                 Content::Text { text } if message.role == Role::Assistant => {
                     ("Assistant", text.as_str())
                 }
                 Content::ToolCall(call) => ("Tool", call.name.as_str()),
+                Content::ToolResult { .. } if command_output.is_some() => {
+                    ("Command output", command_output.as_deref().unwrap())
+                }
                 Content::ToolResult { result, .. } => {
                     let status = result
                         .get("status")
@@ -947,10 +973,20 @@ mod tests {
         let result = ToolOutcome::Success {
             result: json!({ "stdout": "x".repeat(5_000), "truncated": true }),
         };
+        let pageable = ToolOutcome::Success {
+            result: json!({
+                "stdout": "x".repeat(5_000),
+                "truncated": true,
+                "capture_truncated": false,
+                "command_output_ref": "command-fixture",
+                "stdout_next_offset": 5000,
+                "stderr_next_offset": null,
+            }),
+        };
         let history = vec![
             Message::text(Role::User, "Check the logs"),
             calls,
-            tool_message("one", &result),
+            tool_message("one", &pageable),
             tool_message("two", &result),
         ];
         store.append(history.clone()).await.unwrap();
@@ -966,7 +1002,12 @@ mod tests {
             };
             assert_eq!(call_id, id);
             assert_eq!(result["status"], "success");
-            assert_eq!(result["capture_truncated"], true);
+            assert_eq!(result["capture_truncated"], id == "two");
+            if id == "one" {
+                assert_eq!(result["command_output_ref"], "command-fixture");
+                assert_eq!(result["stdout_next_offset"], 5000);
+                assert!(result["stderr_next_offset"].is_null());
+            }
             let arguments = json!({"output_ref": result["output_ref"]});
             let call = prepared.tools[0]
                 .validate(&ToolCall {
@@ -981,7 +1022,7 @@ mod tests {
             assert!(result["text"].as_str().unwrap().contains("xxxx"));
             assert_eq!(result["call_id"], id);
             assert_eq!(result["next_offset"], ARTIFACT_PAGE_BYTES);
-            assert_eq!(result["capture_truncated"], true);
+            assert_eq!(result["capture_truncated"], id == "two");
         }
     }
 

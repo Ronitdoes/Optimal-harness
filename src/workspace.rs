@@ -1,6 +1,7 @@
 //! Workspace tools for the qualified Windows filesystem and command runner.
 
 mod files;
+mod output;
 mod paths;
 mod runner;
 #[cfg(test)]
@@ -31,6 +32,7 @@ use windows_sys::Win32::{
 };
 
 type Result<T> = std::result::Result<T, Error>;
+const AUDIT_STAGE: &str = "auditing workspace permissions";
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -85,6 +87,8 @@ enum Error {
     RuntimeFileLimit { limit: usize },
     #[error("The workspace operation received an invalid argument.")]
     Invalid,
+    #[error("The command output is no longer available in this run.")]
+    OutputUnavailable,
     #[error("The file is not UTF-8 text.")]
     Text,
     #[error("The old text occurs more than once.")]
@@ -113,6 +117,13 @@ impl Error {
                 "The filesystem denied access to the workspace path.".into(),
             ),
             Self::Invalid => (Some(InvalidArgument), self.to_string()),
+            Self::OutputUnavailable => (Some(NotFound), self.to_string()),
+            Self::SetupTimeout(AUDIT_STAGE) => (
+                None,
+                format!(
+                    "{self} The permission audit checks the entire workspace root, including paths outside the copy."
+                ),
+            ),
             Self::TreeLimit { .. }
             | Self::AuditLimit { .. }
             | Self::CopyFileLimit { .. }
@@ -188,7 +199,7 @@ impl WorkspacePrograms {
 pub struct Workspace(Arc<WorkspaceInner>);
 
 struct WorkspaceInner {
-    root: Root,
+    root: Arc<Root>,
     grant: WorkspaceGrant,
     protected: Vec<Relative>,
     programs: WorkspacePrograms,
@@ -227,7 +238,7 @@ impl Workspace {
                 .collect::<Result<_>>()?,
         };
         Ok(Self(Arc::new(WorkspaceInner {
-            root,
+            root: Arc::new(root),
             grant,
             protected,
             programs,
@@ -240,7 +251,7 @@ impl Workspace {
         WorkspaceRun {
             workspace: self.0.clone(),
             mutation: Arc::new(Mutex::new(Mutation::default())),
-            worker: Arc::new(tokio::sync::Mutex::new(())),
+            worker: Arc::new(tokio::sync::Semaphore::new(PARALLEL_READS as usize)),
         }
     }
 }
@@ -298,8 +309,10 @@ impl WorkspaceInner {
 pub struct WorkspaceRun {
     workspace: Arc<WorkspaceInner>,
     mutation: Arc<Mutex<Mutation>>,
-    worker: Arc<tokio::sync::Mutex<()>>,
+    worker: Arc<tokio::sync::Semaphore>,
 }
+
+const PARALLEL_READS: u32 = 4;
 
 impl ToolPolicy for WorkspaceRun {
     fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
@@ -346,13 +359,31 @@ impl ToolRegistry for WorkspaceRun {
         &self.workspace.definitions
     }
 
+    fn supports_parallel(&self, call: &ValidatedCall) -> bool {
+        matches!(
+            call.name(),
+            "read_file" | "list_files" | "search" | "git_status" | "git_diff"
+        )
+    }
+
     fn execute<'a>(
         &'a self,
         call: &'a ValidatedCall,
         cancellation: &'a CancellationToken,
     ) -> BoxFuture<'a, ToolOutcome> {
         Box::pin(async move {
-            let worker = self.worker.clone().lock_owned().await;
+            let permits = if self.supports_parallel(call) {
+                1
+            } else {
+                PARALLEL_READS
+            };
+            let worker = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return ToolOutcome::Interrupted,
+                worker = self.worker.clone().acquire_many_owned(permits) => {
+                    worker.expect("workspace semaphore is never closed")
+                }
+            };
             let cancel = cancellation.child_token();
             let _cancel_on_drop = cancel.clone().drop_guard();
             let workspace = self.workspace.clone();
@@ -401,7 +432,11 @@ impl ToolRegistry for WorkspaceRun {
 
     fn finish_run(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
-            let _worker = self.worker.lock().await;
+            let _worker = self
+                .worker
+                .acquire_many(PARALLEL_READS)
+                .await
+                .expect("workspace semaphore is never closed");
             *self.mutation.lock().expect("workspace mutation state") = Mutation::default();
         })
     }
@@ -411,6 +446,7 @@ impl ToolRegistry for WorkspaceRun {
 struct Mutation {
     lease: Option<OwnedHandle>,
     proposal: Option<Arc<files::Proposal>>,
+    command_output: output::History,
 }
 
 impl Mutation {
@@ -480,8 +516,9 @@ enum Operation<'a> {
     Search(Relative, &'a str, bool),
     Create(Relative, &'a str),
     Preview(Relative, &'a str, files::Change<'a>),
-    Shell(&'a str, bool, bool),
-    Git(bool),
+    Shell(Relative, &'a str, bool, bool),
+    Git(Relative, bool),
+    CommandOutput(&'a str, output::Stream, usize, usize),
 }
 
 impl<'a> Operation<'a> {
@@ -559,10 +596,16 @@ impl<'a> Operation<'a> {
                     .unwrap_or(false);
                 let unicode_output =
                     call.arguments().get("unicode_output") == Some(&Value::Bool(true));
-                Ok(Self::Shell(command, use_preview, unicode_output))
+                Ok(Self::Shell(folder()?, command, use_preview, unicode_output))
             }
-            "git_status" => Ok(Self::Git(false)),
-            "git_diff" => Ok(Self::Git(true)),
+            "git_status" => Ok(Self::Git(folder()?, false)),
+            "git_diff" => Ok(Self::Git(folder()?, true)),
+            "read_command_output" if workspace.grant.allow_shell => Ok(Self::CommandOutput(
+                required("output_ref")?,
+                output::Stream::parse(required("stream")?)?,
+                number("offset", 0)?,
+                number("max_bytes", output::MAX_PAGE)?,
+            )),
             _ => Err(Error::Denied),
         }
     }
@@ -594,7 +637,7 @@ impl<'a> Operation<'a> {
                     proposal.map(Arc::new);
                 Ok(result)
             }
-            Self::Shell(command, use_preview, unicode_output) => {
+            Self::Shell(path, command, use_preview, unicode_output) => {
                 const SHELL_LIMIT: usize = 4096;
                 if command.len() > SHELL_LIMIT {
                     return Err(Error::ShellCommandLimit { limit: SHELL_LIMIT });
@@ -611,15 +654,32 @@ impl<'a> Operation<'a> {
                 } else {
                     None
                 };
-                view::shell(
+                if preview
+                    .as_ref()
+                    .is_some_and(|preview| !paths::is_prefix(&path, &preview.path))
+                {
+                    return Err(Error::Denied);
+                }
+                let captured = view::shell(
                     workspace,
+                    &path,
                     command,
                     preview.as_deref(),
                     unicode_output,
                     cancel,
-                )
+                )?;
+                Ok(mutation
+                    .lock()
+                    .expect("workspace mutation state")
+                    .command_output
+                    .result(captured, preview.as_deref()))
             }
-            Self::Git(diff) => view::git(workspace, diff, cancel),
+            Self::Git(path, diff) => view::git(workspace, &path, diff, cancel),
+            Self::CommandOutput(reference, stream, offset, max_bytes) => mutation
+                .lock()
+                .expect("workspace mutation state")
+                .command_output
+                .page(reference, stream, offset, max_bytes),
         }
     }
 }
@@ -627,7 +687,7 @@ impl<'a> Operation<'a> {
 fn definitions() -> Vec<ToolDefinition> {
     use FieldType::{Boolean, Integer, String as Text};
     type Fields = &'static [(&'static str, FieldType, bool)];
-    let definitions: [(&str, &str, Fields); 8] = [
+    let definitions: [(&str, &str, Fields); 9] = [
         (
             "read_file",
             "Read up to 400 lines of a UTF-8 workspace file with a revision for edits. byte_offset is a zero-based UTF-8 byte index on start_line after any BOM. Continue with next_line and, when present, next_byte_offset as byte_offset.",
@@ -654,7 +714,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "write_file",
-            "Create a new UTF-8 file atomically and create any missing parent directories. Supply a revision to propose a replacement of an existing file.",
+            "Create a new UTF-8 file atomically and create missing parent directories. With a revision from read_file, return an unapplied replacement patch for the user to review and apply.",
             &[
                 ("path", Text, true),
                 ("content", Text, true),
@@ -663,7 +723,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "edit_file",
-            "Propose a precise edit against a read revision. Existing-file changes are returned as unapplied patches.",
+            "Use a revision from read_file to propose a precise edit. Return an unapplied patch for the user to review and apply.",
             &[
                 ("path", Text, true),
                 ("revision", Text, true),
@@ -673,22 +733,33 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "execute_command",
-            "Run an approved cmd.exe command in an isolated copy. Group a FOR loop in parentheses before appending a separate command with &. Set unicode_output for UTF-16LE cmd built-in output or use_preview to test the latest unapplied edit in the copy.",
+            "Run an approved cmd.exe command in an isolated workspace copy. Use path to copy and run from a subdirectory. Group a FOR loop in parentheses before appending a separate command with &. Set unicode_output for UTF-16LE cmd built-in output or use_preview to test an unapplied edit within the copy. Continue with read_command_output if command_output_ref is present.",
             &[
                 ("command", Text, true),
+                ("path", Text, false),
                 ("use_preview", Boolean, false),
                 ("unicode_output", Boolean, false),
             ],
         ),
         (
             "git_status",
-            "Show staged, unstaged and untracked changes in the scoped workspace.",
-            &[],
+            "Show staged, unstaged and untracked changes. Set path to limit the view to a workspace directory.",
+            &[("path", Text, false)],
         ),
         (
             "git_diff",
-            "Show scoped staged and unstaged patches along with status for untracked files.",
-            &[],
+            "Show staged and unstaged patches and untracked status. Set path to limit the view to a workspace directory.",
+            &[("path", Text, false)],
+        ),
+        (
+            "read_command_output",
+            "Read stdout or stderr from a command in the current run. Use command_output_ref as output_ref and continue at the stream's next UTF-8 byte offset. A page is at most 2048 bytes.",
+            &[
+                ("output_ref", Text, true),
+                ("stream", Text, true),
+                ("offset", Integer, false),
+                ("max_bytes", Integer, false),
+            ],
         ),
     ];
     definitions

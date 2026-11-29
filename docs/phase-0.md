@@ -7,6 +7,9 @@ The workspace has one package with a GPUI-independent protocol library, a CLI, a
 Install Rustup and put the 64-bit compiler before any older MinGW installations on `PATH`. The Windows reference build uses w64devkit 2.11.0 for the C dependencies and native build tools. The Rust toolchain is selected by [rust-toolchain.toml](../rust-toolchain.toml). [Cargo.lock](../Cargo.lock) pins the GPUI 0.2.2 registry artifact by checksum. The published package records Zed commit `69e2130295c2649963eb639fc70b4f2ee8ea1624` and a dirty source tree, so the registry artifact is the reproducible pin. [w64devkit 2.11.0](https://github.com/skeeto/w64devkit/releases/tag/v2.11.0)
 
 ```powershell
+rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
+$env:RUSTUP_TOOLCHAIN = '1.100.0-x86_64-pc-windows-gnu'
+
 # Select the runtime libraries shipped with Rust for the GNU linker.
 $env:RUSTFLAGS = '-C link-self-contained=yes'
 $env:CARGO_PROFILE_DEV_DEBUG = '0'

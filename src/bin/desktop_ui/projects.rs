@@ -1,4 +1,4 @@
-use super::{Desktop, Reply, Request, SessionEntry, theme::*};
+use super::{Desktop, Reply, Request, SessionEntry, SessionKey, theme::*};
 use gpui_kit::component::{
     Disableable, Sizable, WindowExt,
     button::ButtonVariants,
@@ -42,31 +42,41 @@ pub(super) struct Projects {
     collapsed: BTreeSet<String>,
     transitions: BTreeMap<String, ProjectTransition>,
     show_all: BTreeSet<String>,
+    groups: Vec<Project>,
+    matches: Vec<Project>,
+    query: String,
+    session_indices: BTreeMap<String, BTreeMap<String, usize>>,
+    search_text: Vec<[String; 3]>,
 }
 
-struct Project<'a> {
-    workspace: &'a str,
-    chats: Vec<&'a SessionEntry>,
+struct Project {
+    workspace: String,
+    search_workspace: String,
+    chats: Vec<usize>,
 }
 
 impl Projects {
-    pub(super) fn workspaces<'a>(
-        &'a self,
-        chats: &'a [SessionEntry],
-    ) -> impl Iterator<Item = &'a str> {
-        self.groups(chats)
-            .into_iter()
-            .map(|group| group.workspace)
+    pub(super) fn workspaces(&self) -> impl Iterator<Item = &str> {
+        self.groups
+            .iter()
+            .map(|group| group.workspace.as_str())
             .filter(|path| !path.is_empty())
     }
 
     pub(super) fn new(startup_workspace: String) -> Self {
-        Self {
+        let mut projects = Self {
             startup_workspace,
             collapsed: BTreeSet::new(),
             transitions: BTreeMap::new(),
             show_all: BTreeSet::new(),
-        }
+            groups: Vec::new(),
+            matches: Vec::new(),
+            query: String::new(),
+            session_indices: BTreeMap::new(),
+            search_text: Vec::new(),
+        };
+        projects.reindex(&[]);
+        projects
     }
 
     pub(super) fn reveal(&mut self, workspace: &str) {
@@ -93,31 +103,106 @@ impl Projects {
         );
     }
 
-    fn groups<'a>(&'a self, chats: &'a [SessionEntry]) -> Vec<Project<'a>> {
-        let mut groups = Vec::new();
+    pub(super) fn reindex(&mut self, chats: &[SessionEntry]) {
+        self.groups.clear();
+        self.session_indices.clear();
+        self.search_text.clear();
         let mut positions = BTreeMap::new();
         if !self.startup_workspace.is_empty() {
             positions.insert(self.startup_workspace.as_str(), 0);
-            groups.push(Project {
-                workspace: &self.startup_workspace,
+            self.groups.push(Project {
+                workspace: self.startup_workspace.clone(),
+                search_workspace: self.startup_workspace.to_lowercase(),
                 chats: Vec::new(),
             });
         }
-        for chat in chats {
+        for (index, chat) in chats.iter().enumerate() {
             let workspace = chat
                 .config
                 .as_ref()
                 .map_or("", |config| config.workspace.as_str());
             let position = *positions.entry(workspace).or_insert_with(|| {
-                groups.push(Project {
-                    workspace,
+                self.groups.push(Project {
+                    workspace: workspace.to_owned(),
+                    search_workspace: workspace.to_lowercase(),
                     chats: Vec::new(),
                 });
-                groups.len() - 1
+                self.groups.len() - 1
             });
-            groups[position].chats.push(chat);
+            self.groups[position].chats.push(index);
+            self.session_indices
+                .entry(chat.key.session.clone())
+                .or_default()
+                .entry(chat.key.branch.clone())
+                .or_insert(index);
+            self.search_text.push([
+                chat.title
+                    .as_deref()
+                    .unwrap_or_else(|| fallback_title(&chat.key))
+                    .to_lowercase(),
+                chat.key.session.to_lowercase(),
+                chat.key.branch.to_lowercase(),
+            ]);
         }
-        groups
+        self.filter();
+    }
+
+    pub(super) fn session_index(&self, key: &SessionKey) -> Option<usize> {
+        self.session_indices
+            .get(&key.session)?
+            .get(&key.branch)
+            .copied()
+    }
+
+    pub(super) fn branch_indices(&self, session: &str) -> impl Iterator<Item = usize> + '_ {
+        self.session_indices
+            .get(session)
+            .into_iter()
+            .flat_map(|branches| branches.values().copied())
+    }
+
+    pub(super) fn set_query(&mut self, query: &str) {
+        let query = query.trim().to_lowercase();
+        if query != self.query {
+            self.query = query;
+            self.filter();
+        }
+    }
+
+    fn filter(&mut self) {
+        self.matches.clear();
+        if self.query.is_empty() {
+            return;
+        }
+        for project in &self.groups {
+            let workspace_matches = project.search_workspace.contains(&self.query);
+            let chats: Vec<_> = project
+                .chats
+                .iter()
+                .copied()
+                .filter(|index| {
+                    workspace_matches
+                        || self.search_text[*index]
+                            .iter()
+                            .any(|text| text.contains(&self.query))
+                })
+                .collect();
+            if !chats.is_empty() {
+                self.matches.push(Project {
+                    workspace: project.workspace.clone(),
+                    search_workspace: project.search_workspace.clone(),
+                    chats,
+                });
+            }
+        }
+    }
+}
+
+pub(super) fn fallback_title(key: &SessionKey) -> &str {
+    if key.session.starts_with("chat-auto-") {
+        "New chat"
+    } else {
+        &key.session
     }
 }
 
@@ -145,7 +230,7 @@ mod tests {
             }),
             title: None,
         };
-        let projects = Projects::new("C:/startup".into());
+        let mut projects = Projects::new("C:/startup".into());
         let chats = [
             chat("recent", Some("C:/one/code")),
             chat("separate", Some("C:/two/code")),
@@ -153,16 +238,17 @@ mod tests {
             chat("legacy", None),
             chat("standalone", Some("")),
         ];
-        let groups = projects.groups(&chats);
-        let summary: Vec<_> = groups
+        projects.reindex(&chats);
+        let summary: Vec<_> = projects
+            .groups
             .iter()
             .map(|group| {
                 (
-                    group.workspace,
+                    group.workspace.as_str(),
                     group
                         .chats
                         .iter()
-                        .map(|chat| chat.key.session.as_str())
+                        .map(|&index| chats[index].key.session.as_str())
                         .collect::<Vec<_>>(),
                 )
             })
@@ -186,19 +272,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let filter = if self.sidebar_search_open {
-            self.fields
-                .chat_search
-                .read(cx)
-                .value()
-                .trim()
-                .to_lowercase()
-        } else {
-            String::new()
-        };
+        let searching = self.sidebar_search_open && !self.projects.query.is_empty();
         let now = Instant::now();
         let animate = !self.projects.transitions.is_empty()
-            && filter.is_empty()
+            && !searching
             && !cx.reduce_motion()
             && !super::motion::reduced_motion();
         self.projects.transitions.retain(|_, transition| {
@@ -207,27 +284,11 @@ impl Desktop {
         if !self.projects.transitions.is_empty() {
             window.request_animation_frame();
         }
-        let groups: Vec<_> = self
-            .projects
-            .groups(&self.sessions)
-            .into_iter()
-            .filter_map(|mut project| {
-                if filter.is_empty() {
-                    return Some(project);
-                }
-                let workspace_matches = project.workspace.to_lowercase().contains(&filter);
-                if !workspace_matches {
-                    project.chats.retain(|entry| {
-                        self.session_title(&entry.key)
-                            .to_lowercase()
-                            .contains(&filter)
-                            || entry.key.session.to_lowercase().contains(&filter)
-                            || entry.key.branch.to_lowercase().contains(&filter)
-                    });
-                }
-                (!project.chats.is_empty()).then_some(project)
-            })
-            .collect();
+        let groups = if searching {
+            &self.projects.matches
+        } else {
+            &self.projects.groups
+        };
         div()
             .w(px(width))
             .flex_none()
@@ -313,7 +374,7 @@ impl Desktop {
                                                     .text_size(px(15.5)),
                                             ),
                                         )
-                                        .when(filter.is_empty(), |row| {
+                                        .when(!searching, |row| {
                                             row.child(
                                                 div()
                                                     .px_1p5()
@@ -328,7 +389,7 @@ impl Desktop {
                                                     .child("Ctrl+F"),
                                             )
                                         })
-                                        .when(!filter.is_empty(), |row| {
+                                        .when(searching, |row| {
                                             row.child(
                                                 icon_button(
                                                     "close-sidebar-search",
@@ -411,70 +472,72 @@ impl Desktop {
                     .child("Projects"),
             )
             .child(
-                div()
-                    .id("project-list")
-                    .overflow_y_scroll()
-                    .min_h_0()
-                    .flex_1()
-                    .px_2()
-                    .pb_3()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(
-                        !self.sessions_loaded && self.sessions.is_empty() && filter.is_empty(),
-                        |list| {
-                            let groups: [&[f32]; 2] = [&[176., 144., 162.], &[156., 184., 132.]];
-                            list.children(groups.into_iter().map(|rows| {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .px_2()
-                                            .py(px(6.))
-                                            .child(skeleton_bar(16., 16.))
-                                            .child(skeleton_bar(108., 14.)),
-                                    )
-                                    .children(rows.iter().map(|width| {
-                                        div()
-                                            .pl_6()
-                                            .pr_2()
-                                            .py(px(7.))
-                                            .child(skeleton_bar(*width, 14.).secondary())
-                                    }))
-                            }))
-                        },
-                    )
-                    .when(!filter.is_empty() && groups.is_empty(), |list| {
-                        list.child(
-                            muted("No chats match this search.")
-                                .text_size(px(14.))
-                                .px_2()
-                                .py_1(),
+                self.project_scroll.vertical(
+                    div()
+                        .id("project-list")
+                        .min_h_0()
+                        .flex_1()
+                        .px_2()
+                        .pb_3()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(
+                            !self.sessions_loaded && self.sessions.is_empty() && !searching,
+                            |list| {
+                                let groups: [&[f32]; 2] =
+                                    [&[176., 144., 162.], &[156., 184., 132.]];
+                                list.children(groups.into_iter().map(|rows| {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_2()
+                                                .py(px(6.))
+                                                .child(skeleton_bar(16., 16.))
+                                                .child(skeleton_bar(108., 14.)),
+                                        )
+                                        .children(rows.iter().map(|width| {
+                                            div()
+                                                .pl_6()
+                                                .pr_2()
+                                                .py(px(7.))
+                                                .child(skeleton_bar(*width, 14.).secondary())
+                                        }))
+                                }))
+                            },
                         )
-                    })
-                    .children(
-                        groups.into_iter().map(|project| {
-                            self.project_group(project, !filter.is_empty(), now, cx)
-                        }),
-                    ),
+                        .when(searching && groups.is_empty(), |list| {
+                            list.child(
+                                muted("No chats match this search.")
+                                    .text_size(px(14.))
+                                    .px_2()
+                                    .py_1(),
+                            )
+                        })
+                        .children(
+                            groups
+                                .iter()
+                                .map(|project| self.project_group(project, searching, now, cx)),
+                        ),
+                ),
             )
     }
 
     fn project_group(
         &self,
-        project: Project<'_>,
+        project: &Project,
         searching: bool,
         now: Instant,
         cx: &mut Context<Self>,
     ) -> Div {
-        let workspace = project.workspace;
+        let workspace = project.workspace.as_str();
         let open = searching || !self.projects.collapsed.contains(workspace);
         let show_all = searching || self.projects.show_all.contains(workspace);
         let name = if workspace.is_empty() {
@@ -600,9 +663,9 @@ impl Desktop {
                                 .children(
                                     project
                                         .chats
-                                        .into_iter()
+                                        .iter()
                                         .take(limit)
-                                        .map(|entry| self.chat_row(entry, cx)),
+                                        .map(|&index| self.chat_row(&self.sessions[index], cx)),
                                 )
                                 .when(has_more, |list| {
                                     let workspace = workspace.to_owned();

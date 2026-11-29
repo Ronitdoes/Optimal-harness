@@ -850,6 +850,11 @@ impl Run<'_> {
                 } else {
                     self.fence.wait(policy.authorize(call)).await?
                 };
+                let decision = if decision == Decision::Allow && entry.bound.manual {
+                    self.fence.wait(policy.approve_ephemeral(call)).await?
+                } else {
+                    decision
+                };
                 decisions.push((decision == Decision::Deny).then_some(ToolOutcome::Denied));
                 continue;
             };
@@ -923,82 +928,97 @@ impl Run<'_> {
         self.transition(RunState::ExecutingTools);
         let mut batch = vec![proposal.assistant];
         let mut only_rereads = !proposal.calls.is_empty();
-        for (position, (entry, existing)) in proposal.calls.iter().zip(decisions).enumerate() {
-            let call = &entry.bound.call;
-            let mut dispatch_ms = None;
-            let (outcome, claimed) = if let Some(outcome) = existing {
-                (outcome, false)
-            } else {
-                if failure.is_none() {
-                    failure = self.fence.check().err();
+        let mut calls = proposal.calls.iter().zip(decisions).enumerate().peekable();
+        while let Some((position, (entry, existing))) = calls.next() {
+            let mut group = vec![(position, entry, existing)];
+            let parallel = failure.is_none()
+                && group[0].2.is_none()
+                && !entry.bound.manual
+                && tools.supports_parallel(&entry.bound.call)
+                && entry.bound.call.name() != context::READ_OUTPUT;
+            if parallel {
+                while group.len() < 4
+                    && calls.peek().is_some_and(|(_, (entry, existing))| {
+                        existing.is_none()
+                            && !entry.bound.manual
+                            && entry.bound.call.name() != context::READ_OUTPUT
+                            && tools.supports_parallel(&entry.bound.call)
+                    })
+                {
+                    let (position, (entry, existing)) = calls.next().expect("peeked call");
+                    group.push((position, entry, existing));
                 }
-                if failure.is_some() {
-                    let outcome = if let Some(id) = entry.approval_id {
-                        match store
-                            .call(id, entry.bound.clone(), CallUpdate::Invalidate)
-                            .await?
-                        {
-                            CallState::Denied => ToolOutcome::Denied,
-                            CallState::Recorded(outcome) => outcome,
-                            _ => ToolOutcome::Skipped,
-                        }
-                    } else {
-                        ToolOutcome::Skipped
-                    };
-                    (outcome, false)
-                } else {
-                    if let Some(id) = entry.approval_id {
-                        store
-                            .call(id, entry.bound.clone(), CallUpdate::Claim)
-                            .await?;
-                        store
-                            .call(id, entry.bound.clone(), CallUpdate::Start)
-                            .await?;
+            }
+
+            for (_, entry, existing) in &mut group {
+                if existing.is_none() {
+                    if failure.is_none() {
+                        failure = self.fence.check().err();
                     }
-                    let outcome = if call.name() == context::READ_OUTPUT {
-                        match self.fence.check() {
+                    *existing = prepare_dispatch(store, entry, failure.is_some()).await?;
+                }
+            }
+
+            let fence = &self.fence;
+            let history = store.history();
+            let run_call = |index: usize| {
+                let pending = group.get(index).and_then(|(_, entry, existing)| {
+                    existing.is_none().then_some(&entry.bound.call)
+                });
+                async move {
+                    match pending {
+                        Some(call) if call.name() == context::READ_OUTPUT => match fence.check() {
                             Ok(()) => {
                                 let started = Instant::now();
-                                let outcome = context::read_output(store.history(), call);
-                                dispatch_ms = Some(elapsed_ms(started));
-                                outcome
+                                let outcome = context::read_output(history, call);
+                                Some((outcome, Some(elapsed_ms(started)), None))
                             }
-                            Err(error) => {
-                                failure = Some(error);
-                                ToolOutcome::Skipped
-                            }
-                        }
-                    } else {
-                        let (outcome, duration) = self.dispatch(tools, call, &mut failure).await;
-                        dispatch_ms = duration;
-                        outcome
-                    };
-                    (outcome, true)
+                            Err(error) => Some((ToolOutcome::Skipped, None, Some(error))),
+                        },
+                        Some(call) => Some(dispatch(fence, tools, call).await),
+                        None => None,
+                    }
                 }
             };
-            if claimed && let Some(id) = entry.approval_id {
-                store
-                    .call(
-                        id,
-                        entry.bound.clone(),
-                        CallUpdate::Record {
-                            outcome: outcome.clone(),
-                            context_omitted: false,
-                        },
-                    )
-                    .await?;
+            let outcomes = if group.len() == 1 {
+                [run_call(0).await, None, None, None]
+            } else {
+                let (first, second, third, fourth) =
+                    tokio::join!(run_call(0), run_call(1), run_call(2), run_call(3));
+                [first, second, third, fourth]
+            };
+            for ((position, entry, existing), dispatched) in group.into_iter().zip(outcomes) {
+                let outcome = if let Some((outcome, duration, stopped)) = dispatched {
+                    failure = failure.or(stopped);
+                    if let Some(id) = entry.approval_id {
+                        store
+                            .call(
+                                id,
+                                entry.bound.clone(),
+                                CallUpdate::Record {
+                                    outcome: outcome.clone(),
+                                    context_omitted: false,
+                                },
+                            )
+                            .await?;
+                    }
+                    if let Some(duration_ms) = duration {
+                        store
+                            .record_tool_dispatch(ToolDispatch {
+                                position,
+                                duration_ms,
+                                outcome: outcome.category(),
+                            })
+                            .await?;
+                    }
+                    outcome
+                } else {
+                    existing.expect("prepared call outcome")
+                };
+                let call = &entry.bound.call;
+                only_rereads &= self.reads.is_reread(call, &outcome);
+                batch.push(tool_message(call.id(), &outcome));
             }
-            if let Some(duration_ms) = dispatch_ms {
-                store
-                    .record_tool_dispatch(ToolDispatch {
-                        position,
-                        duration_ms,
-                        outcome: outcome.category(),
-                    })
-                    .await?;
-            }
-            only_rereads &= self.reads.is_reread(call, &outcome);
-            batch.push(tool_message(call.id(), &outcome));
         }
         self.transition(RunState::RecordingResults);
         let recorded_from = store.history().len();
@@ -1015,35 +1035,59 @@ impl Run<'_> {
         }
         failure.map_or_else(|| self.fence.check(), Err)
     }
+}
 
-    async fn dispatch(
-        &mut self,
-        tools: &dyn ToolRegistry,
-        call: &ValidatedCall,
-        failure: &mut Option<RunError>,
-    ) -> (ToolOutcome, Option<u64>) {
-        if let Err(error) = self.fence.check() {
-            *failure = Some(error);
-            return (ToolOutcome::Skipped, None);
+async fn prepare_dispatch(
+    store: &mut dyn SessionStore,
+    entry: &BatchCall,
+    stopped: bool,
+) -> Result<Option<ToolOutcome>, RunError> {
+    if let Some(id) = entry.approval_id {
+        if stopped {
+            let state = store
+                .call(id, entry.bound.clone(), CallUpdate::Invalidate)
+                .await?;
+            return Ok(Some(match state {
+                CallState::Denied => ToolOutcome::Denied,
+                CallState::Recorded(outcome) => outcome,
+                _ => ToolOutcome::Skipped,
+            }));
         }
-        let started = Instant::now();
-        let cancellation = self.fence.cancellation.child_token();
-        let execution = tools.execute(call, &cancellation);
-        tokio::pin!(execution);
-        let outcome = match self.fence.wait(&mut execution).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                *failure = Some(error);
-                cancellation.cancel();
-                if tools.awaits_cancellation() {
-                    execution.await
-                } else {
-                    ToolOutcome::Interrupted
-                }
-            }
-        };
-        (outcome, Some(elapsed_ms(started)))
+        store
+            .call(id, entry.bound.clone(), CallUpdate::Claim)
+            .await?;
+        store
+            .call(id, entry.bound.clone(), CallUpdate::Start)
+            .await?;
     }
+    Ok(stopped.then_some(ToolOutcome::Skipped))
+}
+
+async fn dispatch(
+    fence: &RunFence,
+    tools: &dyn ToolRegistry,
+    call: &ValidatedCall,
+) -> (ToolOutcome, Option<u64>, Option<RunError>) {
+    if let Err(error) = fence.check() {
+        return (ToolOutcome::Skipped, None, Some(error));
+    }
+    let started = Instant::now();
+    let cancellation = fence.cancellation.child_token();
+    let execution = tools.execute(call, &cancellation);
+    tokio::pin!(execution);
+    let (outcome, stopped) = match fence.wait(&mut execution).await {
+        Ok(outcome) => (outcome, None),
+        Err(error) => {
+            cancellation.cancel();
+            let outcome = if tools.awaits_cancellation() {
+                execution.await
+            } else {
+                ToolOutcome::Interrupted
+            };
+            (outcome, Some(error))
+        }
+    };
+    (outcome, Some(elapsed_ms(started)), stopped)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

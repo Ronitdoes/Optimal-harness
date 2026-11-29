@@ -15,13 +15,16 @@ use gpui_kit::{
 };
 use optimal::model::{ReasoningCapabilities, ReasoningEffort, ReasoningSetting};
 use optimal::protocol::desktop::PromptContext;
-use std::{collections::BTreeMap, f32::consts::TAU, path::Path, time::Instant};
+use std::{
+    cell::RefCell, collections::BTreeMap, f32::consts::TAU, path::Path, rc::Rc, time::Instant,
+};
 
-struct RippleDot {
+struct RipplePoint {
     x: f32,
     y: f32,
-    size: f32,
-    color: u32,
+    sin: f32,
+    cos: f32,
+    fade: f32,
 }
 
 fn compact_tokens(tokens: u64) -> String {
@@ -85,11 +88,58 @@ fn context_ring(ratio: f32) -> impl IntoElement {
     .size(px(15.))
 }
 
-pub(super) struct PromptRipple(Instant);
+pub(super) struct PromptRipple {
+    started: Instant,
+    geometry: Rc<RefCell<RippleGeometry>>,
+}
+
+#[derive(Default)]
+struct RippleGeometry {
+    size: (f32, f32),
+    points: Vec<RipplePoint>,
+}
+
+impl RippleGeometry {
+    fn resize(&mut self, width: f32, height: f32) {
+        if self.size == (width, height) {
+            return;
+        }
+        self.size = (width, height);
+        self.points.clear();
+        if width < 24. || height < 12. {
+            return;
+        }
+        let step = 6.;
+        let rows = ((height - 4.) / step).floor().max(1.) as usize;
+        let columns = (width / step).floor() as usize;
+        let x_offset = (width - columns.saturating_sub(1) as f32 * step) * 0.5;
+        let y_offset = (height - (rows - 1) as f32 * step) * 0.5;
+        let mid_row = (rows as f32 - 1.) * 0.5;
+        self.points.reserve(rows * columns);
+        for row in 0..rows {
+            let wave_y = (row as f32 - mid_row) * 12.;
+            for column in 0..columns {
+                let x = column as f32 * step;
+                let distance = (x - width * 0.5).hypot(wave_y);
+                let (sin, cos) = (distance / 44. * TAU).sin_cos();
+                self.points.push(RipplePoint {
+                    x: x_offset + x,
+                    y: y_offset + row as f32 * step,
+                    sin,
+                    cos,
+                    fade: (x / 28.).min((width - x) / 28.).clamp(0., 1.),
+                });
+            }
+        }
+    }
+}
 
 impl Default for PromptRipple {
     fn default() -> Self {
-        Self(Instant::now())
+        Self {
+            started: Instant::now(),
+            geometry: Rc::default(),
+        }
     }
 }
 
@@ -100,66 +150,46 @@ impl Render for PromptRipple {
         let phase = if reduced {
             0.
         } else {
-            self.0.elapsed().as_secs_f32()
+            self.started.elapsed().as_secs_f32()
         };
         let view = cx.entity_id();
+        let geometry = self.geometry.clone();
         canvas(
             move |bounds, window, _| {
-                let width = f32::from(bounds.size.width);
-                let height = f32::from(bounds.size.height);
-                if width < 24. || height < 12. {
-                    return Vec::new();
-                }
-                if animate {
+                let mut points = geometry.borrow_mut();
+                points.resize(bounds.size.width.into(), bounds.size.height.into());
+                if animate
+                    && !points.points.is_empty()
+                    && bounds.intersects(&window.content_mask().bounds)
+                {
                     window.on_next_frame(move |_, cx| cx.notify(view));
                 }
-
-                let step = 6.0_f32;
-                let rows = ((height - 4.) / step).floor().max(1.) as usize;
-                let columns = (width / step).floor() as usize;
-                let x_offset = (width - columns.saturating_sub(1) as f32 * step) * 0.5;
-                let y_offset = (height - (rows - 1) as f32 * step) * 0.5;
-                let mid_row = (rows as f32 - 1.) * 0.5;
-                let mut dots = Vec::with_capacity(rows * columns);
-
-                for row in 0..rows {
-                    let wave_y = (row as f32 - mid_row) * 12.;
-                    let cy = y_offset + row as f32 * step;
-                    for column in 0..columns {
-                        let x = column as f32 * step;
-                        let distance = (x - width * 0.5).hypot(wave_y);
-                        let fade = (x / 28.).min((width - x) / 28.).clamp(0., 1.);
-                        let wave = ((distance / 44. - phase * 0.65) * TAU).cos();
-                        let strength = (0.5 + 0.5 * wave).powi(4) * fade;
-                        let (dot_size, alpha) = if strength > 0.78 {
-                            (2.0, 0x32_u32)
-                        } else if strength > 0.54 {
-                            (1.75, 0x24)
-                        } else if strength > 0.31 {
-                            (1.5, 0x18)
-                        } else if strength > 0.13 {
-                            (1.0, 0x0e)
-                        } else {
-                            continue;
-                        };
-                        dots.push(RippleDot {
-                            x: x_offset + x - dot_size * 0.5,
-                            y: cy - dot_size * 0.5,
-                            size: dot_size,
-                            color: 0xffffff00 | alpha,
-                        });
-                    }
-                }
-                dots
+                drop(points);
+                geometry
             },
-            |bounds, dots, window, _| {
-                for dot in dots {
+            move |bounds, geometry, window, _| {
+                let (sin, cos) = (phase * 0.65 * TAU).sin_cos();
+                for dot in &geometry.borrow().points {
+                    let wave = dot.cos * cos + dot.sin * sin;
+                    let strength = (0.5 + 0.5 * wave).powi(4) * dot.fade;
+                    let (dot_size, alpha) = if strength > 0.78 {
+                        (2.0, 0x32)
+                    } else if strength > 0.54 {
+                        (1.75, 0x24)
+                    } else if strength > 0.31 {
+                        (1.5, 0x18)
+                    } else if strength > 0.13 {
+                        (1.0, 0x0e)
+                    } else {
+                        continue;
+                    };
                     window.paint_quad(fill(
                         Bounds::new(
-                            bounds.origin + point(px(dot.x), px(dot.y)),
-                            size(px(dot.size), px(dot.size)),
+                            bounds.origin
+                                + point(px(dot.x - dot_size * 0.5), px(dot.y - dot_size * 0.5)),
+                            size(px(dot_size), px(dot_size)),
                         ),
-                        rgba(dot.color),
+                        rgba(0xffffff00 | alpha),
                     ));
                 }
             },
@@ -228,7 +258,7 @@ impl Desktop {
                 .is_some_and(|key| self.deleting_sessions.contains(&key.session));
         let input = self.fields.prompt.read(cx);
         let focused = input.focus_handle(cx).is_focused(window);
-        let has_draft = !input.value().trim().is_empty();
+        let has_draft = self.draft_has_text;
         let model = self
             .model
             .split_once('/')
@@ -287,7 +317,13 @@ impl Desktop {
                     .py_1()
                     .rounded(px(12.))
                     .overflow_hidden()
-                    .child(div().absolute().inset_0().child(self.prompt_ripple.clone()))
+                    .child(
+                        div().absolute().inset_0().child(
+                            self.prompt_ripple
+                                .clone()
+                                .cached(div().size_full().style().clone()),
+                        ),
+                    )
                     .child(
                         muted(if compact { "Local" } else { "Local workspace" })
                             .flex_none()
@@ -520,16 +556,16 @@ impl Desktop {
     }
 
     fn branch_context(&self, key: &SessionKey, locked: bool, cx: &mut Context<Self>) -> Div {
-        let branches = self
-            .sessions
-            .iter()
-            .filter(|entry| entry.key.session == key.session)
-            .map(|entry| entry.key.clone())
-            .collect::<Vec<_>>();
+        let mut indices: Vec<_> = self.projects.branch_indices(&key.session).collect();
         let branch = key.branch.clone();
-        if branches.len() < 2 {
+        if indices.len() < 2 {
             return muted(branch).max_w(px(92.)).min_w_0().truncate();
         }
+        indices.sort_unstable();
+        let branches: Vec<_> = indices
+            .into_iter()
+            .map(|index| self.sessions[index].key.clone())
+            .collect();
         let selected = key.clone();
         let view = cx.weak_entity();
         div().min_w_0().child(
@@ -575,11 +611,16 @@ impl Desktop {
         let view = cx.weak_entity();
         let open_view = view.clone();
         let open_search = search.clone();
+        let wheel = match picker {
+            Picker::Model => self.composer_models_scroll.wheel.clone(),
+            Picker::Project => self.composer_projects_scroll.wheel.clone(),
+        };
         Popover::new(picker.id())
             .anchor(Anchor::BottomLeft)
             .track_focus(&focus)
             .trigger(trigger)
             .on_open_change(move |open, window, app| {
+                wheel.cancel();
                 if *open {
                     open_search.update(app, |input, cx| input.set_value("", window, cx));
                     if matches!(picker, Picker::Model) {
@@ -598,6 +639,10 @@ impl Desktop {
                     return div();
                 };
                 let desktop = desktop.read(cx);
+                let scroll = match picker {
+                    Picker::Model => &desktop.composer_models_scroll,
+                    Picker::Project => &desktop.composer_projects_scroll,
+                };
                 let query = search.read(cx).value().trim().to_lowercase();
                 let options = desktop.picker_options(picker, &query);
                 let locked = desktop.submitting
@@ -615,69 +660,76 @@ impl Desktop {
                             .aria_label(picker.search_label()),
                     )
                     .child(
-                        div()
-                            .id(picker.id())
-                            .max_h(px(192.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .when(
-                                matches!(picker, Picker::Model)
-                                    && desktop.models_loading
-                                    && options.is_empty()
-                                    && query.is_empty(),
-                                |list| {
-                                    list.children(skeleton_list_rows(
-                                        &[210., 175., 230., 190., 205.],
-                                        14.,
-                                        8.,
-                                        7.,
-                                    ))
-                                },
-                            )
-                            .when(
-                                options.is_empty()
-                                    && !(matches!(picker, Picker::Model)
+                        scroll.vertical(
+                            div()
+                                .id(picker.id())
+                                .max_h(px(192.))
+                                .flex()
+                                .flex_col()
+                                .when(
+                                    matches!(picker, Picker::Model)
                                         && desktop.models_loading
-                                        && query.is_empty()),
-                                |list| list.child(muted("No matches").p_2()),
-                            )
-                            .children(options.into_iter().enumerate().map(
-                                |(index, (name, value, selected))| {
-                                    let view = view.clone();
-                                    row_button(("composer-choice", index), name.clone())
-                                        .h(px(29.))
-                                        .selected(selected)
-                                        .disabled(locked)
-                                        .tooltip(value.clone())
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div().flex_1().min_w_0().truncate().child(name),
-                                                )
-                                                .when(selected, |row| {
-                                                    row.child(icon("icons/check.svg", 13.))
-                                                }),
-                                        )
-                                        .on_click(cx.listener(move |popover, _, window, cx| {
-                                            popover.dismiss(window, cx);
-                                            let _ = view.update(cx, |this, cx| match picker {
-                                                Picker::Model if this.model != value => {
-                                                    this.choose_model(value.clone(), cx)
-                                                }
-                                                Picker::Model => (),
-                                                Picker::Project => {
-                                                    this.use_workspace(value.clone(), window, cx)
-                                                }
-                                            });
-                                        }))
-                                },
-                            )),
+                                        && options.is_empty()
+                                        && query.is_empty(),
+                                    |list| {
+                                        list.children(skeleton_list_rows(
+                                            &[210., 175., 230., 190., 205.],
+                                            14.,
+                                            8.,
+                                            7.,
+                                        ))
+                                    },
+                                )
+                                .when(
+                                    options.is_empty()
+                                        && !(matches!(picker, Picker::Model)
+                                            && desktop.models_loading
+                                            && query.is_empty()),
+                                    |list| list.child(muted("No matches").p_2()),
+                                )
+                                .children(options.into_iter().enumerate().map(
+                                    |(index, (name, value, selected))| {
+                                        let view = view.clone();
+                                        row_button(("composer-choice", index), name.clone())
+                                            .h(px(29.))
+                                            .selected(selected)
+                                            .disabled(locked)
+                                            .tooltip(value.clone())
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(name),
+                                                    )
+                                                    .when(selected, |row| {
+                                                        row.child(icon("icons/check.svg", 13.))
+                                                    }),
+                                            )
+                                            .on_click(cx.listener(move |popover, _, window, cx| {
+                                                popover.dismiss(window, cx);
+                                                let _ = view.update(cx, |this, cx| match picker {
+                                                    Picker::Model if this.model != value => {
+                                                        this.choose_model(value.clone(), cx)
+                                                    }
+                                                    Picker::Model => (),
+                                                    Picker::Project => this.use_workspace(
+                                                        value.clone(),
+                                                        window,
+                                                        cx,
+                                                    ),
+                                                });
+                                            }))
+                                    },
+                                )),
+                        ),
                     )
                     .child(
                         div()
@@ -739,7 +791,7 @@ impl Desktop {
                 .collect(),
             Picker::Project => self
                 .projects
-                .workspaces(&self.sessions)
+                .workspaces()
                 .filter(|path| path.to_lowercase().contains(query))
                 .map(|path| {
                     let name = Path::new(path).file_name().map_or_else(

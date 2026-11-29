@@ -7,7 +7,7 @@ use optimal::{
     model::{ReasoningSetting, TokenLimits},
     protocol::desktop::{Frame, Request, Start},
 };
-use std::{collections::BTreeSet, mem};
+use std::{collections::BTreeSet, mem, sync::Arc};
 
 pub(super) struct SessionTab {
     pub(super) key: Option<SessionKey>,
@@ -22,7 +22,6 @@ struct SessionView {
     expanded_thinking: BTreeSet<i64>,
     expanded_prompts: BTreeSet<i64>,
     list: ListState,
-    follow_tail: bool,
     submitting: bool,
     pending_prompt: Option<(i64, String)>,
     local_prompts: Vec<TranscriptItem>,
@@ -33,24 +32,15 @@ struct SessionView {
     tokens: TokenLimits,
     reasoning: ReasoningSetting,
     detail: Option<usize>,
-    artifact: Option<String>,
+    artifact: Option<Arc<str>>,
     artifact_loading: bool,
     notice: Option<String>,
 }
 
 impl Desktop {
-    pub(super) fn conversation_list(cx: &Context<Self>) -> ListState {
+    pub(super) fn conversation_list() -> ListState {
         let list = ListState::new(0, ListAlignment::Top, px(300.));
         list.set_follow_mode(FollowMode::Tail);
-        let view = cx.weak_entity();
-        list.set_scroll_handler(move |event, _, app| {
-            let _ = view.update(app, |this, cx| {
-                if this.follow_tail != event.is_following_tail {
-                    this.follow_tail = event.is_following_tail;
-                    cx.notify();
-                }
-            });
-        });
         list
     }
 
@@ -98,6 +88,11 @@ impl Desktop {
         if key == self.selected {
             return;
         }
+        self.transcript_wheel.cancel();
+        self.tree_scroll.wheel.cancel();
+        self.inspector_scroll.wheel.cancel();
+        self.transcript_wheel = Default::default();
+        self.flush_transcript_list();
         self.auto_select_session = false;
         let outgoing = SessionView {
             draft: self.fields.prompt.read(cx).value().to_string(),
@@ -105,8 +100,7 @@ impl Desktop {
             rows: mem::take(&mut self.conversation_rows),
             expanded_thinking: mem::take(&mut self.expanded_thinking),
             expanded_prompts: mem::take(&mut self.expanded_prompts),
-            list: mem::replace(&mut self.list, Self::conversation_list(cx)),
-            follow_tail: mem::replace(&mut self.follow_tail, true),
+            list: mem::replace(&mut self.list, Self::conversation_list()),
             submitting: mem::take(&mut self.submitting),
             pending_prompt: self.pending_prompt.take(),
             local_prompts: mem::take(&mut self.local_prompts),
@@ -148,7 +142,6 @@ impl Desktop {
             self.expanded_thinking = saved.expanded_thinking;
             self.expanded_prompts = saved.expanded_prompts;
             self.list = saved.list;
-            self.follow_tail = saved.follow_tail;
             self.submitting = saved.submitting;
             self.pending_prompt = saved.pending_prompt;
             self.local_prompts = saved.local_prompts;
@@ -259,6 +252,7 @@ impl Desktop {
                         entry.config = Some(config.clone());
                     }
                 }
+                self.projects.reindex(&self.sessions);
             }
             (Reply::Prompt(key), Ok(Frame::Accepted)) => {
                 saved.pending_prompt = None;
@@ -272,7 +266,7 @@ impl Desktop {
             }
             (Reply::Artifact(_), Ok(Frame::Artifact { text })) => {
                 saved.artifact_loading = false;
-                saved.artifact = Some(text.clone());
+                saved.artifact = Some(text.as_str().into());
             }
             (Reply::Prompt(_) | Reply::Configure(_, _, true), Err(error)) => {
                 saved.notice = Some(error.message.clone());
@@ -308,5 +302,30 @@ impl SessionView {
             }
             self.draft = text;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::ListOffset;
+
+    #[test]
+    fn streaming_remeasurement_preserves_a_reader_inside_the_tail_row() {
+        let list = Desktop::conversation_list();
+        super::super::refresh_transcript_rows(&list, 0, 5);
+        list.pause_following_tail();
+        list.scroll_to(ListOffset {
+            item_ix: 4,
+            offset_in_item: px(37.),
+        });
+        super::super::refresh_transcript_rows(&list, 4, 5);
+        assert_eq!(list.logical_scroll_top().item_ix, 4);
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(37.));
+        assert!(!list.is_following_tail());
+        super::super::refresh_transcript_rows(&list, 4, 7);
+        assert_eq!(list.item_count(), 7);
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(37.));
+        assert!(!list.is_following_tail());
     }
 }

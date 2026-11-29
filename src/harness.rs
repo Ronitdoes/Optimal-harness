@@ -14,7 +14,13 @@ use optimal::{
     },
 };
 use serde_json::json;
-use std::io::{self, Write};
+use std::{
+    io::{self, IsTerminal, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio_util::sync::CancellationToken;
 
 const DEMO_MODEL: &str = "demo/arithmetic";
@@ -280,6 +286,7 @@ async fn run<T: ToolRegistry + ToolPolicy>(
     store: &mut dyn SessionStore,
 ) -> Result<()> {
     let durable = store.is_durable();
+    let terminal_approval = TerminalApproval::default();
     let (input, mut queue) = RunQueue::new();
     let mut follow_ups = follow_ups.into_iter();
     let cancellation = CancellationToken::new();
@@ -299,11 +306,15 @@ async fn run<T: ToolRegistry + ToolPolicy>(
             let mut wrote_text = false;
             let mut separate_text = false;
             let tools = start_tools();
+            let policy = CliPolicy {
+                inner: &tools,
+                terminal_approval: &terminal_approval,
+            };
             let agent = Agent {
                 provider,
                 model,
                 tools: &tools,
-                policy: &tools,
+                policy: &policy,
                 instructions: &[],
                 limits: RunLimits {
                     tokens: tokens.clone(),
@@ -372,6 +383,106 @@ async fn run<T: ToolRegistry + ToolPolicy>(
     .await;
     interrupt.abort();
     result
+}
+
+struct CliPolicy<'a> {
+    inner: &'a dyn ToolPolicy,
+    terminal_approval: &'a TerminalApproval,
+}
+
+impl ToolPolicy for CliPolicy<'_> {
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        self.inner.authorize(call)
+    }
+
+    fn requires_approval(&self, call: &ValidatedCall) -> bool {
+        self.inner.requires_approval(call)
+    }
+
+    fn approval_scope(&self) -> serde_json::Value {
+        self.inner.approval_scope()
+    }
+
+    fn approve_ephemeral<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(self.terminal_approval.ask(
+            call,
+            io::stdin().is_terminal() && io::stderr().is_terminal(),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct TerminalApproval {
+    reading: Arc<AtomicBool>,
+}
+
+impl TerminalApproval {
+    async fn ask(&self, call: &ValidatedCall, interactive: bool) -> Decision {
+        if !interactive {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Manual approval requires an interactive terminal or --db."
+            );
+            return Decision::Deny;
+        }
+        if self.reading.swap(true, Ordering::AcqRel) {
+            return Decision::Deny;
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let reading = Arc::clone(&self.reading);
+        let operation = json!({ "operation": call });
+        // A cancelled console read can stay blocked in Windows. A dedicated
+        // thread lets the runtime shut down and binds the reply to this call.
+        let worker = std::thread::Builder::new().spawn(move || {
+            let decision = (|| {
+                {
+                    let mut stderr = io::stderr().lock();
+                    write_json(&mut stderr, operation)?;
+                    writeln!(stderr, "Type yes to approve this operation.")?;
+                    stderr.flush()?;
+                }
+                let mut line = String::new();
+                let count = io::stdin().read_line(&mut line)?;
+                Ok::<_, io::Error>(terminal_decision(count, &line))
+            })()
+            .unwrap_or(Decision::Deny);
+            reading.store(false, Ordering::Release);
+            let _ = reply.send(decision);
+        });
+        if worker.is_err() {
+            self.reading.store(false, Ordering::Release);
+            return Decision::Deny;
+        }
+        answer.await.unwrap_or(Decision::Deny)
+    }
+}
+
+fn terminal_decision(count: usize, line: &str) -> Decision {
+    if count > 0 && line.trim().eq_ignore_ascii_case("yes") {
+        Decision::Allow
+    } else {
+        Decision::Deny
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn approval_requires_a_terminal_and_an_explicit_answer() {
+        let call: ValidatedCall =
+            serde_json::from_value(json!({"id":"fixture","name":"write_file","arguments":{}}))
+                .unwrap();
+        assert_eq!(
+            TerminalApproval::default().ask(&call, false).await,
+            Decision::Deny
+        );
+        assert_eq!(terminal_decision(0, ""), Decision::Deny);
+        assert_eq!(terminal_decision(3, "no\n"), Decision::Deny);
+        assert_eq!(terminal_decision(2, "y\n"), Decision::Deny);
+        assert_eq!(terminal_decision(5, "YES\r\n"), Decision::Allow);
+    }
 }
 
 fn write_json(mut output: impl Write, value: impl serde::Serialize) -> io::Result<()> {

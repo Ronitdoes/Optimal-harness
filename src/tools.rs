@@ -204,6 +204,11 @@ pub enum Decision {
 pub trait ToolPolicy: Send + Sync {
     fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision>;
 
+    /// Decide a manual approval when the session has no approval journal.
+    fn approve_ephemeral<'a>(&'a self, _call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(async { Decision::Deny })
+    }
+
     fn approval_scope(&self) -> Value {
         Value::Null
     }
@@ -215,6 +220,11 @@ pub trait ToolPolicy: Send + Sync {
 
 pub trait ToolRegistry: Send + Sync {
     fn definitions(&self) -> &[ToolDefinition];
+
+    /// Mark a validated call as independent of other read-only calls in the batch.
+    fn supports_parallel(&self, _call: &ValidatedCall) -> bool {
+        false
+    }
 
     fn execute<'a>(
         &'a self,

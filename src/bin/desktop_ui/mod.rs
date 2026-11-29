@@ -4,6 +4,7 @@ mod files;
 mod input;
 mod motion;
 mod projects;
+mod scroll;
 mod sessions;
 mod theme;
 mod view;
@@ -223,6 +224,7 @@ struct Desktop {
     runtime: Handle,
     channel: mpsc::Sender<Update>,
     fields: Fields,
+    draft_has_text: bool,
     sessions: Vec<SessionEntry>,
     sessions_loaded: bool,
     prepared_draft: Option<(SessionKey, SessionConfig)>,
@@ -238,7 +240,15 @@ struct Desktop {
     expanded_prompts: BTreeSet<i64>,
     copied_prompt: Option<i64>,
     list: ListState,
-    follow_tail: bool,
+    transcript_dirty_from: Option<usize>,
+    transcript_wheel: scroll::Wheel,
+    project_scroll: scroll::PaneScroll,
+    tree_scroll: scroll::PaneScroll,
+    inspector_scroll: scroll::PaneScroll,
+    inspector_body: Entity<view::InspectorBody>,
+    models_scroll: scroll::PaneScroll,
+    composer_models_scroll: scroll::PaneScroll,
+    composer_projects_scroll: scroll::PaneScroll,
     generation: u64,
     feed: CancellationToken,
     cursor: Arc<AtomicI64>,
@@ -273,7 +283,7 @@ struct Desktop {
     models_loading: bool,
     credential: String,
     detail: Option<usize>,
-    artifact: Option<String>,
+    artifact: Option<Arc<str>>,
     artifact_loading: bool,
     notice: Option<String>,
     smoke: Option<Smoke>,
@@ -320,9 +330,16 @@ impl Desktop {
         cx.subscribe_in(
             &fields.prompt,
             window,
-            |this, _, event, window, cx| match event {
+            |this, input, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                InputEvent::Change => {
+                    let has_text = input.read(cx).text().chars().any(|ch| !ch.is_whitespace());
+                    if this.draft_has_text != has_text {
+                        this.draft_has_text = has_text;
+                        cx.notify();
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 InputEvent::PressEnter { shift: true, .. } => {}
             },
         )
@@ -335,7 +352,9 @@ impl Desktop {
         .detach();
         cx.subscribe(&fields.chat_search, |this, input, event, cx| match event {
             InputEvent::Change => {
-                if !input.read(cx).value().trim().is_empty() {
+                let value = input.read(cx).value();
+                this.projects.set_query(&value);
+                if !value.trim().is_empty() {
                     this.sidebar_search_open = true;
                 }
                 cx.notify();
@@ -349,11 +368,20 @@ impl Desktop {
         .detach();
         cx.subscribe(&fields.key, |this, _, _: &Submitted, cx| this.store_key(cx))
             .detach();
+        cx.observe_window_activation(window, |this, _, cx| {
+            this.prompt_ripple.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        let inspector_scroll = scroll::PaneScroll::default();
+        let desktop = cx.weak_entity();
+        let inspector_body =
+            cx.new(|_| view::InspectorBody::new(desktop, inspector_scroll.clone()));
         let this = Self {
             connection,
             runtime,
             channel,
             fields,
+            draft_has_text: false,
             sessions: Vec::new(),
             sessions_loaded: false,
             prepared_draft: None,
@@ -368,8 +396,16 @@ impl Desktop {
             expanded_thinking: BTreeSet::new(),
             expanded_prompts: BTreeSet::new(),
             copied_prompt: None,
-            list: Self::conversation_list(cx),
-            follow_tail: true,
+            list: Self::conversation_list(),
+            transcript_dirty_from: None,
+            transcript_wheel: Default::default(),
+            project_scroll: Default::default(),
+            tree_scroll: Default::default(),
+            inspector_scroll,
+            inspector_body,
+            models_scroll: Default::default(),
+            composer_models_scroll: Default::default(),
+            composer_projects_scroll: Default::default(),
             generation: 0,
             feed: CancellationToken::new(),
             cursor: Arc::default(),
@@ -455,7 +491,8 @@ impl Desktop {
         });
     }
 
-    fn set_draft(&self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_draft(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft_has_text = !value.trim().is_empty();
         self.fields.prompt.update(cx, |input, cx| {
             let end = value.len();
             input.set_value(value, window, cx);
@@ -472,6 +509,7 @@ impl Desktop {
         self.cursor = Arc::new(AtomicI64::new(self.transcript.cursor));
         self.generation += 1;
         self.transcript.disconnected();
+        self.sync_transcript_list(self.conversation_rows.len(), false);
         self.files.reset(window, cx);
         self.feed_notice = None;
         self.connected = false;
@@ -488,6 +526,7 @@ impl Desktop {
 
     fn forget_session(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.sessions.retain(|entry| entry.key.session != session);
+        self.projects.reindex(&self.sessions);
         self.open_sessions
             .retain(|tab| tab.key.as_ref().is_none_or(|key| key.session != session));
         if self
@@ -702,23 +741,18 @@ impl Desktop {
     }
 
     fn session_title<'a>(&'a self, key: &'a SessionKey) -> &'a str {
-        self.sessions
-            .iter()
-            .find(|entry| &entry.key == key)
+        self.projects
+            .session_index(key)
+            .map(|index| &self.sessions[index])
             .and_then(|entry| entry.title.as_deref())
-            .unwrap_or_else(|| {
-                if key.session.starts_with("chat-auto-") {
-                    "New chat"
-                } else {
-                    &key.session
-                }
-            })
+            .unwrap_or_else(|| projects::fallback_title(key))
     }
 
     fn selected_config(&self) -> Option<&SessionConfig> {
-        self.sessions
-            .iter()
-            .find(|entry| Some(&entry.key) == self.selected.as_ref())
+        self.selected
+            .as_ref()
+            .and_then(|key| self.projects.session_index(key))
+            .map(|index| &self.sessions[index])
             .and_then(|entry| entry.config.as_ref())
             .or_else(|| {
                 self.prepared_draft
@@ -832,7 +866,7 @@ impl Desktop {
     }
 
     pub(super) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.follow_tail = true;
+        self.transcript_wheel.cancel();
         self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
     }
@@ -1075,11 +1109,23 @@ impl Desktop {
                                         row.message.role == Role::Assistant
                                             && row.message.content.iter().any(|part| matches!(part, Content::Text { text } if text == ANSWER))
                                     }) {
-                                    smoke.done.set(self.preview_renders >= 2
-                                        && self.transcript.items.len() >= if long { 2203 } else { 2 }
-                                        && self.local_prompts.is_empty()
-                                        && (!long || self.detail.is_some())
-                                        && self.fields.prompt.read(cx).value().as_str() == SMOKE_DRAFT);
+                                    let rows = self.transcript.items.len();
+                                    let local_prompts = self.local_prompts.len();
+                                    let detail_open = self.detail.is_some();
+                                    let draft_retained = self.fields.prompt.read(cx).value().as_str()
+                                        == SMOKE_DRAFT;
+                                    let passed = self.preview_renders >= 2
+                                        && rows >= if long { 2203 } else { 2 }
+                                        && local_prompts == 0
+                                        && (!long || detail_open)
+                                        && draft_retained;
+                                    smoke.done.set(passed);
+                                    if !passed {
+                                        eprintln!(
+                                            "Smoke checks: preview renders={}, rows={rows}, local prompts={local_prompts}, tool output open={detail_open}, draft retained={draft_retained}",
+                                            self.preview_renders,
+                                        );
+                                    }
                                     cx.quit();
                                 }
                         }
@@ -1100,7 +1146,7 @@ impl Desktop {
             },
             Update::Reply(Reply::Workspace(pending), result) => {
                 self.files
-                    .apply(pending, result.map_err(|error| error.message));
+                    .apply(pending, result.map_err(|error| error.message), cx);
             }
             Update::Reply(reply, result) => {
                 if self.handle_background_reply(&reply, &result) {
@@ -1163,6 +1209,7 @@ impl Desktop {
                             !entry.key.session.starts_with("chat-auto-") || entry.title.is_some()
                         });
                         self.sessions = entries;
+                        self.projects.reindex(&self.sessions);
                         if self.prepared_draft.as_ref().is_some_and(|(draft, _)| {
                             self.sessions.iter().any(|entry| &entry.key == draft)
                         }) {
@@ -1233,6 +1280,7 @@ impl Desktop {
                                 entry.config = Some(configuration.clone());
                             }
                         }
+                        self.projects.reindex(&self.sessions);
                         self.populate_token_limits(window, cx);
                     }
                     (Reply::Prompt(key), Frame::Accepted) => {
@@ -1269,7 +1317,9 @@ impl Desktop {
                         }
                         self.context_windows.extend(context_windows);
                     }
-                    (Reply::Artifact(_), Frame::Artifact { text }) => self.artifact = Some(text),
+                    (Reply::Artifact(_), Frame::Artifact { text }) => {
+                        self.artifact = Some(text.into())
+                    }
                     _ => (),
                 }
             }
@@ -1331,20 +1381,26 @@ impl Desktop {
     fn sync_transcript_list(&mut self, rows_before: usize, committed: bool) {
         let previous_count = self.list.item_count();
         let tail_count = self.local_prompts.len() + usize::from(self.has_response_tail());
-        let after = self.conversation_rows.len() + tail_count;
         if committed || previous_count > rows_before || tail_count > 0 {
             // The latest activity row can grow while replaying results.
             let tail = if committed {
                 rows_before.saturating_sub(1)
             } else {
                 rows_before
-            }
-            .min(previous_count)
-            .min(after);
-            self.list.splice(tail..previous_count, after - tail);
-            if self.follow_tail {
-                self.list.set_follow_mode(FollowMode::Tail);
-            }
+            };
+            self.transcript_dirty_from = Some(
+                self.transcript_dirty_from
+                    .map_or(tail, |start| start.min(tail)),
+            );
+        }
+    }
+
+    fn flush_transcript_list(&mut self) {
+        if let Some(start) = self.transcript_dirty_from.take() {
+            let after = self.conversation_rows.len()
+                + self.local_prompts.len()
+                + usize::from(self.has_response_tail());
+            refresh_transcript_rows(&self.list, start, after);
         }
     }
 
@@ -1357,6 +1413,7 @@ impl Desktop {
     ) {
         self.set_draft(text.into(), window, cx);
         self.submit(window, cx);
+        self.flush_transcript_list();
         if !self.fields.prompt.read(cx).value().is_empty()
             || self.pending_prompt.as_ref().is_none_or(|(id, pending)| {
                 pending != text
@@ -1392,6 +1449,17 @@ impl Desktop {
             },
             Reply::Configure(key, configuration, false),
         );
+    }
+}
+
+fn refresh_transcript_rows(list: &ListState, start: usize, after: usize) {
+    let before = list.item_count();
+    let retained = before.min(after);
+    if start < retained {
+        list.remeasure_items(start..retained);
+    }
+    if before != after {
+        list.splice(retained..before, after - retained);
     }
 }
 
@@ -1482,10 +1550,13 @@ fn open_window(
         },
     )?;
     let view = entity.downgrade();
+    let executor = app.background_executor().clone();
     app.spawn(async move |cx| {
+        let mut next_frame = None;
         while let Some(update) = incoming.recv().await {
-            let mut batch = vec![update];
-            while batch.len() < 32 {
+            let mut batch = Vec::with_capacity(128);
+            batch.push(update);
+            while batch.len() < 128 {
                 match incoming.try_recv() {
                     Ok(update) => batch.push(update),
                     Err(_) => break,
@@ -1498,10 +1569,29 @@ fn open_window(
                     }
                     this.load_missing_context_limit();
                     cx.notify();
-                })
+                })?;
+                if next_frame.is_none() {
+                    let (ready, frame) = tokio::sync::oneshot::channel();
+                    window.on_next_frame(move |_, _| {
+                        let _ = ready.send(());
+                    });
+                    next_frame = Some(frame);
+                }
+                Ok::<_, anyhow::Error>(())
             });
             if !matches!(result, Ok(Ok(()))) {
                 break;
+            }
+            // Occluded windows may stop receiving display callbacks. Keep
+            // processing their service events without stacking frame callbacks.
+            if let Some(frame) = &mut next_frame {
+                tokio::select! {
+                    ready = frame => {
+                        next_frame = None;
+                        if ready.is_err() { break; }
+                    }
+                    _ = executor.timer(Duration::from_millis(32)) => {}
+                }
             }
         }
     })

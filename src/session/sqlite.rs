@@ -18,6 +18,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(feature = "service")]
+use std::sync::Weak;
+
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 type Result<T> = StoreResult<T>;
 
@@ -156,12 +159,50 @@ impl Database {
         validate_name(session)?;
         validate_name(branch)?;
         let lease = Arc::new(self.take_owner().await?);
+        self.attach_with_lease(session, branch, lease, true).await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn share_execution(&self, shared: &mut Weak<File>) -> Result<Arc<File>> {
+        if let Some(lease) = shared.upgrade() {
+            return Ok(lease);
+        }
+        let lease = Arc::new(self.take_owner().await?);
+        let worker_lease = Arc::clone(&lease);
+        self.work(move |db| {
+            let _lease = worker_lease;
+            journal::recover(db)
+        })
+        .await?;
+        *shared = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn attach_service(
+        &self,
+        session: &str,
+        branch: &str,
+        lease: Arc<File>,
+    ) -> Result<SqliteSessionStore> {
+        self.attach_with_lease(session, branch, lease, false).await
+    }
+
+    async fn attach_with_lease(
+        &self,
+        session: &str,
+        branch: &str,
+        lease: Arc<File>,
+        recover_all: bool,
+    ) -> Result<SqliteSessionStore> {
         let worker_lease = Arc::clone(&lease);
         let (session, name) = (session.to_owned(), branch.to_owned());
         let (branch, projection) = self
             .work(move |db| {
                 let _lease = worker_lease;
-                journal::recover(db)?;
+                if recover_all {
+                    journal::recover(db)?;
+                }
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO sessions(name) VALUES (?)",
@@ -173,6 +214,10 @@ impl Database {
                     [&session],
                 )?;
                 let branch = branch_id(&tx, &session, &name)?;
+                if !recover_all {
+                    // The service has reserved this branch. Other branches may be running.
+                    journal::recover_branch(&tx, Some(branch))?;
+                }
                 let projection = journal::load_branch(&tx, branch)?;
                 tx.commit()?;
                 Ok((branch, projection))

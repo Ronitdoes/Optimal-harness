@@ -325,7 +325,9 @@ async fn desktop_reopens_an_incomplete_response_and_continues_the_same_prompt() 
     assert_eq!(attempt.payload["output_limit_source"], "explicit");
     assert!(attempt.payload["estimated_input_tokens"].as_u64().unwrap() > 0);
     assert_eq!(attempt.payload["context_window_tokens"], 200_000);
-    let context = view.prompt_context.expect("desktop projected prompt context");
+    let context = view
+        .prompt_context
+        .expect("desktop projected prompt context");
     assert_eq!(context.window_tokens, Some(200_000));
     assert!(context.input_tokens > 0);
     assert_eq!(attempt.payload["finish_reason"], "stop");
@@ -747,81 +749,148 @@ async fn recreated_desktop_client_restores_pending_approval_and_both_clients_obs
 }
 
 #[tokio::test]
-async fn service_rejects_a_second_active_session_and_keeps_histories_isolated() {
+async fn service_isolates_overlapping_branch_runs_and_controls() {
     let scratch = crate::test_scratch();
     let server = Harness::start(&scratch.path().join("isolated.sqlite"), &instance(&scratch)).await;
     server.configure(config()).await;
-    let other = SessionKey {
-        session: "other".into(),
-        branch: "main".into(),
+    let primary = key();
+    let sibling = SessionKey {
+        branch: "sibling".into(),
+        ..primary.clone()
     };
     command(
         &server.endpoint,
-        Request::Configure {
-            session: other.session.clone(),
-            configuration: config(),
+        Request::Fork {
+            key: primary.clone(),
+            branch: sibling.branch.clone(),
         },
     )
     .await
     .unwrap();
 
-    let mut first_pipe = subscribe(&server.endpoint, key(), 0).await.unwrap();
+    let mut first_pipe = subscribe(&server.endpoint, primary.clone(), 0)
+        .await
+        .unwrap();
+    let mut second_pipe = subscribe(&server.endpoint, sibling.clone(), 0)
+        .await
+        .unwrap();
     let mut first_view = Transcript::default();
-    server.prompt("First session only").await;
-    until(&mut first_pipe, &mut first_view, |view| {
-        view.activity.active
-    })
-    .await;
-    let start_other = || {
+    let mut second_view = Transcript::default();
+    let start = |key, text: &str| {
         command(
             &server.endpoint,
             Request::Start {
-                key: other.clone(),
-                input: Start::Prompt {
-                    text: "Other session only".into(),
-                },
+                key,
+                input: Start::Prompt { text: text.into() },
             },
         )
     };
-    let error = start_other().await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("another session has an active run")
+    let (first, second) = tokio::join!(
+        start(primary.clone(), "First branch only"),
+        start(sibling.clone(), "Sibling branch only")
     );
-    let mut second_pipe = subscribe(&server.endpoint, other.clone(), 0).await.unwrap();
-    let mut second_view = Transcript::default();
-    until(&mut second_pipe, &mut second_view, Transcript::synced).await;
-    assert!(second_view.items.is_empty());
-    until(&mut first_pipe, &mut first_view, |view| {
-        committed(view) && !view.activity.active
-    })
-    .await;
-    start_other().await.unwrap();
-    until(&mut second_pipe, &mut second_view, |view| {
-        committed(view) && !view.activity.active
-    })
-    .await;
-    for (session, expected, absent) in [
-        (key().session, "First session only", "Other session only"),
-        (other.session, "Other session only", "First session only"),
+    first.unwrap();
+    second.unwrap();
+    let ((), ()) = tokio::join!(
+        until(&mut first_pipe, &mut first_view, |view| view
+            .activity
+            .active
+            && view.preview.is_some()),
+        until(&mut second_pipe, &mut second_view, |view| view
+            .activity
+            .active
+            && view.preview.is_some())
+    );
+    assert_ne!(
+        first_view.preview.as_ref().unwrap().id,
+        second_view.preview.as_ref().unwrap().id
+    );
+    assert!(server.database.recover().await.is_err());
+
+    let duplicate = start(primary.clone(), "Duplicate").await.unwrap_err();
+    assert!(
+        duplicate
+            .to_string()
+            .contains("this branch already has an active run")
+    );
+    command(
+        &server.endpoint,
+        Request::Stop {
+            key: primary.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let delete = command(
+        &server.endpoint,
+        Request::DeleteSession {
+            session: primary.session.clone(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(delete.to_string().contains("Stop this chat's run"));
+    command(
+        &server.endpoint,
+        Request::Steer {
+            key: sibling.clone(),
+            text: "Sibling steering only".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let ((), ()) = tokio::join!(
+        until(&mut first_pipe, &mut first_view, |view| view
+            .durable_status
+            .as_deref()
+            == Some("cancelled")
+            && !view.activity.active),
+        until(&mut second_pipe, &mut second_view, |view| committed(view)
+            && !view.activity.active),
+    );
+    for (view, expected, absent) in [
+        (&first_view, "First branch only", "Sibling branch only"),
+        (&second_view, "Sibling branch only", "First branch only"),
     ] {
-        let replay = server.database.replay(&session, 0).await.unwrap();
-        let messages: Vec<_> = replay
-            .iter()
-            .filter(|event| event.kind == "message")
-            .map(|event| event.payload.to_string())
-            .collect();
-        assert_eq!(
-            messages
+        assert!(
+            view.items
                 .iter()
-                .filter(|message| message.contains(expected))
-                .count(),
-            1
+                .any(|row| row.message == Message::text(Role::User, expected))
         );
-        assert!(!messages.iter().any(|message| message.contains(absent)));
+        assert!(
+            !view
+                .items
+                .iter()
+                .any(|row| row.message == Message::text(Role::User, absent))
+        );
     }
+    assert!(first_view.preview.is_none());
+    assert!(
+        second_view
+            .items
+            .iter()
+            .any(|row| row.message == Message::text(Role::User, "Sibling steering only"))
+    );
+
+    let (first, second) = tokio::join!(
+        start(primary.clone(), "Shutdown first"),
+        start(sibling, "Shutdown second")
+    );
+    first.unwrap();
+    second.unwrap();
+    let database = server.database.clone();
     server.shutdown().await;
+    let journal = database.replay(&primary.session, 0).await.unwrap();
+    for branch in ["main", "sibling"] {
+        assert!(
+            journal
+                .iter()
+                .rev()
+                .find(|event| event.branch == branch && event.kind == "run_finished")
+                .is_some_and(|event| event.payload == "cancelled")
+        );
+    }
 }
 
 #[tokio::test]

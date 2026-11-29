@@ -747,11 +747,19 @@ pub(super) fn finish(
 
 pub(super) fn recover(db: &mut Connection) -> Result<()> {
     let tx = immediate(db)?;
+    recover_branch(&tx, None)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn recover_branch(db: &Transaction<'_>, branch: Option<i64>) -> Result<()> {
     let active_runs = {
-        let mut select =
-            tx.prepare("SELECT id,branch_id FROM runs WHERE status='active' ORDER BY id")?;
+        let mut select = db.prepare(
+            "SELECT id,branch_id FROM runs
+             WHERE status='active' AND (?1 IS NULL OR branch_id=?1) ORDER BY id",
+        )?;
         select
-            .query_map([], |row| {
+            .query_map([branch], |row| {
                 Ok(Run {
                     id: row.get(0)?,
                     branch: row.get(1)?,
@@ -760,8 +768,8 @@ pub(super) fn recover(db: &mut Connection) -> Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for run in active_runs {
-        let stored = match open_batch(&tx, run)? {
-            Some((batch, _)) => calls(&tx, batch)?,
+        let stored = match open_batch(db, run)? {
+            Some((batch, _)) => calls(db, batch)?,
             None => Vec::new(),
         };
         let uncertain = stored
@@ -771,13 +779,12 @@ pub(super) fn recover(db: &mut Connection) -> Result<()> {
             .iter()
             .any(|call| matches!(call.state, CallState::Pending | CallState::Approved));
         if can_resume && !uncertain {
-            tx.execute("UPDATE runs SET status='waiting' WHERE id=?", [run.id])?;
-            event(&tx, run, "run_waiting_for_resume", &json!({}))?;
+            db.execute("UPDATE runs SET status='waiting' WHERE id=?", [run.id])?;
+            event(db, run, "run_waiting_for_resume", &json!({}))?;
         } else {
-            end(&tx, run, RunStatus::Interrupted, None)?;
+            end(db, run, RunStatus::Interrupted, None)?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

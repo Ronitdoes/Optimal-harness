@@ -61,7 +61,7 @@ mod deletion_tests {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionKey {
     pub session: String,
     pub branch: String,
@@ -102,8 +102,17 @@ pub struct FeedHead {
 impl Database {
     pub async fn delete_session(&self, session: &str) -> Result<()> {
         validate_name(session)?;
+        let lease = Arc::new(self.take_owner().await?);
+        self.delete_session_with_lease(session, lease).await
+    }
+
+    pub(crate) async fn delete_session_with_lease(
+        &self,
+        session: &str,
+        lease: Arc<File>,
+    ) -> Result<()> {
+        validate_name(session)?;
         let session = session.to_owned();
-        let lease = self.take_owner().await?;
         self.work(move |db| {
             let _lease = lease;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

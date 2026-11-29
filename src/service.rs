@@ -15,8 +15,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::HashMap,
+    fs::File,
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
@@ -36,13 +38,18 @@ pub struct Service {
     database: Database,
     demo: bool,
     live: Arc<Mutex<Live>>,
-    session_changes: Arc<tokio::sync::Mutex<()>>,
+    // The lifecycle lock also lets overlapping branches share the process lease.
+    session_changes: Arc<tokio::sync::Mutex<Weak<File>>>,
     runs: TaskTracker,
 }
 
 #[derive(Default)]
 struct Live {
-    key: Option<SessionKey>,
+    branches: HashMap<SessionKey, LiveBranch>,
+}
+
+#[derive(Default)]
+struct LiveBranch {
     activity: Activity,
     preview: Option<Preview>,
     controls: Option<Controls>,
@@ -55,6 +62,7 @@ struct Controls {
 
 struct RunJob {
     key: SessionKey,
+    lease: Arc<File>,
     configuration: SessionConfig,
     input: Start,
     queue: RunQueue,
@@ -97,8 +105,13 @@ impl Service {
             }
         };
         peers.shutdown().await;
-        if let Some(controls) = &self.live.lock().expect("service live state").controls {
-            controls.cancellation.cancel();
+        {
+            let live = self.live.lock().expect("service live state");
+            for branch in live.branches.values() {
+                if let Some(controls) = &branch.controls {
+                    controls.cancellation.cancel();
+                }
+            }
         }
         self.runs.close();
         self.runs.wait().await;
@@ -152,16 +165,25 @@ impl Service {
                 self.database.configure(&session, configuration).await?;
             }
             Request::DeleteSession { session } => {
-                let _change = self.session_changes.lock().await;
+                let mut change = self.session_changes.lock().await;
                 {
                     let live = self.live.lock().expect("service live state");
                     ensure!(
-                        live.controls.is_none()
-                            || live.key.as_ref().is_none_or(|key| key.session != session),
+                        !live.branches.iter().any(|(key, branch)| {
+                            key.session == session && branch.controls.is_some()
+                        }),
                         "Stop this chat's run before deleting it."
                     );
                 }
-                self.database.delete_session(&session).await?;
+                let lease = self.database.share_execution(&mut change).await?;
+                self.database
+                    .delete_session_with_lease(&session, lease)
+                    .await?;
+                self.live
+                    .lock()
+                    .expect("service live state")
+                    .branches
+                    .retain(|key, _| key.session != session);
             }
             Request::Start { key, input } => self.start(key, input).await?,
             Request::Stop { key } => {
@@ -236,15 +258,19 @@ impl Service {
         if let Start::Prompt { text } = &input {
             check_prompt(text)?;
         }
-        let change = self.session_changes.lock().await;
+        let mut change = self.session_changes.lock().await;
         let configuration = self.database.configuration(&key).await?;
+        let lease = self.database.share_execution(&mut change).await?;
         let cancellation = CancellationToken::new();
         let (controls, queue) = RunQueue::new();
         {
             let mut live = self.live.lock().expect("service live state");
-            ensure!(live.controls.is_none(), "another session has an active run");
-            *live = Live {
-                key: Some(key.clone()),
+            let branch = live.branches.entry(key.clone()).or_default();
+            ensure!(
+                branch.controls.is_none(),
+                "this branch already has an active run"
+            );
+            *branch = LiveBranch {
                 activity: Activity {
                     active: true,
                     state: Some(RunState::Idle),
@@ -262,6 +288,7 @@ impl Service {
         let service = self.clone();
         let mut job = RunJob {
             key,
+            lease,
             configuration,
             input,
             queue,
@@ -270,7 +297,9 @@ impl Service {
         };
         self.runs.spawn(async move {
             let result = service.run(&mut job).await;
+            let _change = service.session_changes.lock().await;
             let mut live = service.live.lock().expect("service live state");
+            let live = live.branches.get_mut(&job.key).expect("active branch");
             live.controls = None;
             live.preview = None;
             live.activity.active = false;
@@ -287,6 +316,7 @@ impl Service {
                 }
                 live.activity.status = Some(error.to_string());
             }
+            drop(job);
         });
         response
             .await
@@ -297,6 +327,7 @@ impl Service {
     async fn run(&self, job: &mut RunJob) -> Result<()> {
         let RunJob {
             key,
+            lease,
             configuration: config,
             input,
             queue,
@@ -314,7 +345,7 @@ impl Service {
         let tools = backend::tools(config, self.database.path()).await?;
         let mut store = self
             .database
-            .attach(&key.session, &key.branch)
+            .attach_service(&key.session, &key.branch, Arc::clone(lease))
             .await?
             .with_previews();
         let prompt = match input {
@@ -371,6 +402,7 @@ impl Service {
         let result = agent
             .run(&mut store, queue, prompt, cancellation, |event| {
                 let mut live = self.live.lock().expect("service live state");
+                let live = live.branches.get_mut(key).expect("active branch");
                 match event {
                     RunEvent::State(state) => {
                         live.activity.state = Some(state);
@@ -429,7 +461,7 @@ impl Service {
 
     fn snapshot(&self, key: &SessionKey) -> (Activity, Option<Preview>) {
         let live = self.live.lock().expect("service live state");
-        if live.key.as_ref() == Some(key) {
+        if let Some(live) = live.branches.get(key) {
             (live.activity.clone(), live.preview.clone())
         } else {
             (Activity::default(), None)
@@ -554,12 +586,10 @@ impl Service {
 
 impl Live {
     fn controls(&self, key: &SessionKey) -> Result<&Controls> {
-        if self.key.as_ref() == Some(key)
-            && let Some(controls) = &self.controls
-        {
-            return Ok(controls);
-        }
-        bail!("this session has no active run")
+        self.branches
+            .get(key)
+            .and_then(|branch| branch.controls.as_ref())
+            .context("this branch has no active run")
     }
 }
 

@@ -44,7 +44,6 @@ const LOADER_FRAME_MS: u64 = 33;
 pub(super) struct StatusLoader {
     started: Instant,
     tick_scheduled: Rc<Cell<bool>>,
-    reduced_motion: Option<(Instant, bool)>,
 }
 
 impl Default for StatusLoader {
@@ -52,25 +51,7 @@ impl Default for StatusLoader {
         Self {
             started: Instant::now(),
             tick_scheduled: Rc::new(Cell::new(false)),
-            reduced_motion: None,
         }
-    }
-}
-
-impl StatusLoader {
-    fn is_reduced_motion(&mut self, cx: &Context<Self>) -> bool {
-        if cx.reduce_motion() {
-            return true;
-        }
-        let now = Instant::now();
-        if let Some((checked_at, reduced)) = self.reduced_motion
-            && now.duration_since(checked_at) < Duration::from_secs(2)
-        {
-            return reduced;
-        }
-        let reduced = super::motion::reduced_motion();
-        self.reduced_motion = Some((now, reduced));
-        reduced
     }
 }
 
@@ -94,7 +75,7 @@ fn status_loader_alphas(phase: f32) -> [u32; 16] {
 
 impl Render for StatusLoader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reduced = self.is_reduced_motion(cx);
+        let reduced = cx.reduce_motion() || super::motion::reduced_motion();
         let animate = !reduced && window.is_window_active();
         let phase = if reduced {
             0.
@@ -233,9 +214,28 @@ fn dock_shell(width: f32, left: bool, panel: Option<Div>, focus: &FocusHandle) -
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_transcript_list();
         self.record_smoke_render();
         let layout = self.layout_for(window);
         let previous = self.layout.replace(layout);
+        if let Some(previous) = previous {
+            if previous.right != layout.right {
+                match previous.right {
+                    Some(Dock::Files) => self.tree_scroll.wheel.cancel(),
+                    Some(Dock::Activity) => self.inspector_scroll.wheel.cancel(),
+                    Some(Dock::Models) => self.models_scroll.wheel.cancel(),
+                    None => {}
+                }
+            }
+            if !layout.sessions && previous.sessions {
+                self.project_scroll.wheel.cancel();
+            }
+            if !layout.show_conversation() && previous.show_conversation() {
+                self.transcript_wheel.cancel();
+                self.composer_models_scroll.wheel.cancel();
+                self.composer_projects_scroll.wheel.cancel();
+            }
+        }
         self.restore_focus(layout, previous, window, cx);
         let empty = self.transcript.items.is_empty()
             && self.local_prompts.is_empty()
@@ -250,6 +250,7 @@ impl Render for Desktop {
                 running: !empty && self.visible_run_state().is_some(),
             },
             cx.has_active_drag(),
+            cx.reduce_motion() || super::motion::reduced_motion(),
         );
         if motion.animating {
             window.request_animation_frame();
@@ -1088,8 +1089,13 @@ impl Desktop {
                                                 .rounded(px(19.))
                                                 .border_1()
                                                 .border_color(rgba(LINE))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.scroll_to_bottom(cx)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.transcript_wheel.to_bottom(
+                                                        this.list.clone(),
+                                                        cx.entity_id(),
+                                                        window,
+                                                        cx,
+                                                    );
                                                 })),
                                             ),
                                     ),
@@ -1166,7 +1172,7 @@ impl Desktop {
     fn transcript_list(&self, motion: &MotionFrame, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let entering_prompt = motion.prompt.filter(|_| !cx.reduce_motion());
-        list(self.list.clone(), move |index, _, app| {
+        let list_element = list(self.list.clone(), move |index, _, app| {
             let desktop = entity.read(app);
             let committed = desktop.conversation_rows.get(index).copied();
             let message = match committed {
@@ -1247,7 +1253,9 @@ impl Desktop {
         .min_h_0()
         .w_full()
         .max_w(px(CONVERSATION_WIDTH))
-        .pb_3()
+        .pb_3();
+        self.transcript_wheel
+            .transcript(list_element, self.list.clone())
     }
 
     fn thinking<'a>(
@@ -1803,46 +1811,47 @@ impl Desktop {
                     ),
             )
             .child(
-                div()
-                    .id("model-list")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .px_3()
-                    .pb_3()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(no_matches, |list| {
-                        list.child(muted("No models match this search.").p_2())
-                    })
-                    .when(
-                        self.models_loading && self.models.is_empty() && filter.is_empty(),
-                        |list| {
-                            list.children(skeleton_list_rows(
-                                &[220., 185., 245., 170., 210., 235., 165., 195.],
-                                14.,
-                                8.,
-                                7.,
-                            ))
-                        },
-                    )
-                    .when(
-                        !self.models_loading && self.models.is_empty() && filter.is_empty(),
-                        |list| list.child(muted("The model catalog is currently empty.").p_2()),
-                    )
-                    .children(models.map(|model| {
-                        let selected = *model == self.model;
-                        let model = model.clone();
-                        let id = gpui_kit::SharedString::from(format!("model:{model}"));
-                        row_button(id, model.clone())
-                            .selected(selected)
-                            .disabled(locked)
-                            .child(div().w_full().min_w_0().truncate().child(model.clone()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.choose_model(model.clone(), cx)
-                            }))
-                    })),
+                self.models_scroll.vertical(
+                    div()
+                        .id("model-list")
+                        .min_h_0()
+                        .flex_1()
+                        .px_3()
+                        .pb_3()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(no_matches, |list| {
+                            list.child(muted("No models match this search.").p_2())
+                        })
+                        .when(
+                            self.models_loading && self.models.is_empty() && filter.is_empty(),
+                            |list| {
+                                list.children(skeleton_list_rows(
+                                    &[220., 185., 245., 170., 210., 235., 165., 195.],
+                                    14.,
+                                    8.,
+                                    7.,
+                                ))
+                            },
+                        )
+                        .when(
+                            !self.models_loading && self.models.is_empty() && filter.is_empty(),
+                            |list| list.child(muted("The model catalog is currently empty.").p_2()),
+                        )
+                        .children(models.map(|model| {
+                            let selected = *model == self.model;
+                            let model = model.clone();
+                            let id = gpui_kit::SharedString::from(format!("model:{model}"));
+                            row_button(id, model.clone())
+                                .selected(selected)
+                                .disabled(locked)
+                                .child(div().w_full().min_w_0().truncate().child(model.clone()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choose_model(model.clone(), cx)
+                                }))
+                        })),
+                ),
             )
             .child(
                 div()
@@ -1906,6 +1915,57 @@ impl Desktop {
                     .latest_diff
                     .and_then(|id| self.transcript.items.iter().rev().find(|row| row.id == id))
             });
+        let current = &self.inspector_body.read(cx).key;
+        let detail_key = detail.map(|row| {
+            (row.id, row.message.content.iter().any(|part| {
+            matches!(part, Content::ToolResult { result, .. } if result["details_archived"] == true)
+        }))
+        });
+        let digest = self.transcript.artifacts.get("diff");
+        let artifact_matches = match (&self.artifact, &current.artifact) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if current.generation != self.generation
+            || current.detail != detail_key
+            || current.explicit_detail != self.detail.is_some()
+            || current.decision != self.transcript.latest_decision
+            || !current
+                .approvals
+                .iter()
+                .copied()
+                .eq(self.transcript.pending.keys().copied())
+            || !artifact_matches
+            || current.artifact_loading != self.artifact_loading
+            || current.digest.as_ref() != digest
+        {
+            self.inspector_body.update(cx, |body, cx| {
+                if body.key.generation != self.generation || body.key.detail != detail_key {
+                    body.detail = detail.cloned();
+                }
+                if body.key.generation != self.generation
+                    || !body.key.approvals.iter().copied().eq(self
+                        .transcript
+                        .pending
+                        .keys()
+                        .copied())
+                {
+                    body.approvals = self.transcript.pending.values().cloned().collect();
+                }
+                body.key = InspectorKey {
+                    generation: self.generation,
+                    detail: detail_key,
+                    explicit_detail: self.detail.is_some(),
+                    decision: self.transcript.latest_decision,
+                    approvals: self.transcript.pending.keys().copied().collect(),
+                    artifact: self.artifact.clone(),
+                    artifact_loading: self.artifact_loading,
+                    digest: digest.cloned(),
+                };
+                cx.notify();
+            });
+        }
         panel(width)
             .child(panel_header("Activity").child(
                 icon_button("close-activity", CLOSE, "Close activity").on_click(
@@ -1913,112 +1973,167 @@ impl Desktop {
                 ),
             ))
             .child(
-                div()
-                    .id("inspector")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when_some(self.transcript.latest_decision, |pane, (id, decision)| {
-                        pane.child(
-                            div()
-                                .text_color(rgb(if decision == Decision::Allow {
-                                    ACCENT
+                self.inspector_body
+                    .clone()
+                    .cached(div().flex_1().min_h_0().w_full().style().clone()),
+            )
+    }
+}
+
+#[derive(Default)]
+struct InspectorKey {
+    generation: u64,
+    detail: Option<(i64, bool)>,
+    explicit_detail: bool,
+    decision: Option<(i64, Decision)>,
+    approvals: Vec<i64>,
+    artifact: Option<std::sync::Arc<str>>,
+    artifact_loading: bool,
+    digest: Option<String>,
+}
+
+pub(super) struct InspectorBody {
+    desktop: gpui_kit::WeakEntity<Desktop>,
+    scroll: super::scroll::PaneScroll,
+    key: InspectorKey,
+    approvals: Vec<optimal::protocol::desktop::Approval>,
+    detail: Option<TranscriptItem>,
+}
+
+impl InspectorBody {
+    pub(super) fn new(
+        desktop: gpui_kit::WeakEntity<Desktop>,
+        scroll: super::scroll::PaneScroll,
+    ) -> Self {
+        Self {
+            desktop,
+            scroll,
+            key: InspectorKey::default(),
+            approvals: Vec::new(),
+            detail: None,
+        }
+    }
+}
+
+impl Render for InspectorBody {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.scroll.vertical(
+            div()
+                .id("inspector")
+                .size_full()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .when_some(self.key.decision, |pane, (id, decision)| {
+                    pane.child(
+                        div()
+                            .text_color(rgb(if decision == Decision::Allow {
+                                ACCENT
+                            } else {
+                                DANGER
+                            }))
+                            .child(format!(
+                                "Approval {id} · {}",
+                                if decision == Decision::Allow {
+                                    "Allowed"
                                 } else {
-                                    DANGER
-                                }))
-                                .child(format!(
-                                    "Approval {id} · {}",
-                                    if decision == Decision::Allow {
-                                        "Allowed"
-                                    } else {
-                                        "Denied"
-                                    }
+                                    "Denied"
+                                }
+                            )),
+                    )
+                })
+                .children(self.approvals.iter().map(|approval| {
+                    let id = approval.id;
+                    let arguments = serde_json::to_string_pretty(approval.operation.arguments())
+                        .unwrap_or_default();
+                    div()
+                        .p_3()
+                        .rounded(px(9.))
+                        .bg(rgba(WARNING_SURFACE))
+                        .border_1()
+                        .border_color(rgba(WARNING_BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(rgb(GOLD))
+                                .child(format!("Approve {}", approval.operation.name())),
+                        )
+                        .child(code(
+                            &arguments,
+                            SharedString::from(format!("approval-{id}")),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(button(("allow", id as usize), "Allow").on_click(
+                                    resolve_approval(self.desktop.clone(), id, Decision::Allow),
+                                ))
+                                .child(button(("deny", id as usize), "Deny").on_click(
+                                    resolve_approval(self.desktop.clone(), id, Decision::Deny),
                                 )),
                         )
-                    })
-                    .children(self.transcript.pending.values().map(|approval| {
-                        let id = approval.id;
-                        let arguments =
-                            serde_json::to_string_pretty(approval.operation.arguments())
-                                .unwrap_or_default();
-                        div()
-                            .p_3()
-                            .rounded(px(9.))
-                            .bg(rgba(WARNING_SURFACE))
-                            .border_1()
-                            .border_color(rgba(WARNING_BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(GOLD))
-                                    .child(format!("Approve {}", approval.operation.name())),
-                            )
-                            .child(code(&arguments, SharedString::from(format!("approval-{id}"))))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(button(("allow", id as usize), "Allow").on_click(
-                                        cx.listener(move |this, _, _, _| {
-                                            this.resolve(id, Decision::Allow);
-                                        }),
-                                    ))
-                                    .child(button(("deny", id as usize), "Deny").on_click(
-                                        cx.listener(move |this, _, _, _| {
-                                            this.resolve(id, Decision::Deny);
-                                        }),
-                                    )),
-                            )
-                    }))
-                    .child(title(if self.detail.is_some() {
-                        "Tool output"
-                    } else {
-                        "Changes"
-                    }))
-                    .when_some(self.artifact.as_ref(), |pane, text| {
-                        pane.child(diff_text(text, "artifact-diff"))
-                    })
-                    .when(self.artifact.is_none() && self.artifact_loading, |pane| {
+                }))
+                .child(title(if self.key.explicit_detail {
+                    "Tool output"
+                } else {
+                    "Changes"
+                }))
+                .when_some(self.key.artifact.as_ref(), |pane, text| {
+                    pane.child(diff_text(text, "artifact-diff"))
+                })
+                .when(
+                    self.key.artifact.is_none() && self.key.artifact_loading,
+                    |pane| {
                         pane.child(skeleton_stack(&[260., 210., 290., 180., 240.], 12., 8.).py_2())
-                    })
-                    .when(self.artifact.is_none() && !self.artifact_loading, |pane| {
-                        match detail {
-                            Some(row) => pane.child(detail_view(row)),
-                            None => pane.child(
-                                div()
-                                    .text_color(rgb(MUTED))
-                                    .child("Open a tool result to inspect its output."),
-                            ),
-                        }
-                    })
-                    .when_some(
-                        self.transcript.artifacts.get("diff").cloned(),
-                        |pane, digest| {
-                            pane.child(button("artifact", "Open latest saved patch").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(key) = this.selected.clone() {
-                                        this.artifact = None;
-                                        this.artifact_loading = true;
-                                        this.send(
-                                            Request::Artifact {
-                                                digest: digest.clone(),
-                                            },
-                                            Reply::Artifact(key),
-                                        );
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
+                    },
+                )
+                .when(
+                    self.key.artifact.is_none() && !self.key.artifact_loading,
+                    |pane| match &self.detail {
+                        Some(row) => pane.child(detail_view(row)),
+                        None => pane.child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child("Open a tool result to inspect its output."),
+                        ),
+                    },
+                )
+                .when_some(self.key.digest.clone(), |pane, digest| {
+                    let desktop = self.desktop.clone();
+                    pane.child(button("artifact", "Open latest saved patch").on_click(
+                        move |_, _, app| {
+                            let _ = desktop.update(app, |this, cx| {
+                                if let Some(key) = this.selected.clone() {
+                                    this.artifact = None;
+                                    this.artifact_loading = true;
+                                    this.send(
+                                        Request::Artifact {
+                                            digest: digest.clone(),
+                                        },
+                                        Reply::Artifact(key),
+                                    );
+                                    cx.notify();
+                                }
+                            });
                         },
-                    ),
-            )
+                    ))
+                }),
+        )
+    }
+}
+
+fn resolve_approval(
+    desktop: gpui_kit::WeakEntity<Desktop>,
+    id: i64,
+    decision: Decision,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
+    move |_, _, app| {
+        let _ = desktop.update(app, |this, _| this.resolve(id, decision));
     }
 }
 
