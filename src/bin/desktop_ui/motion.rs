@@ -20,6 +20,9 @@ pub(super) const MIN_CONVERSATION_WIDTH: f32 = 260.;
 pub(super) const MIN_PREVIEW_WIDTH: f32 = 260.;
 pub(super) const MIN_RIGHT_WIDTH: f32 = 180.;
 pub(super) const MAX_RIGHT_WIDTH: f32 = 480.;
+pub(super) const TERMINAL_DEFAULT_HEIGHT: f32 = 240.;
+pub(super) const MIN_TERMINAL_HEIGHT: f32 = 140.;
+pub(super) const MAX_TERMINAL_HEIGHT: f32 = 520.;
 const STACKED_COMPOSER_WIDTH: f32 = 520.;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

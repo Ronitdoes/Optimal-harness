@@ -4,8 +4,9 @@ use super::{
     markdown::Markdown,
     motion::{
         COMPACT_WIDTH, Dock, Entrances, Layout, MAX_RIGHT_WIDTH, MAX_SESSIONS_WIDTH,
-        MIN_CONVERSATION_WIDTH, MIN_PREVIEW_WIDTH, MIN_RIGHT_WIDTH, MIN_SESSIONS_WIDTH,
-        MotionFrame, SESSIONS_WIDTH, SPLIT_WIDTH, reveal,
+        MAX_TERMINAL_HEIGHT, MIN_CONVERSATION_WIDTH, MIN_PREVIEW_WIDTH, MIN_RIGHT_WIDTH,
+        MIN_SESSIONS_WIDTH, MIN_TERMINAL_HEIGHT, MotionFrame, SESSIONS_WIDTH, SPLIT_WIDTH,
+        TERMINAL_DEFAULT_HEIGHT, reveal,
     },
     theme::*,
 };
@@ -355,6 +356,7 @@ enum ResizeTarget {
     Sessions,
     Split,
     Right,
+    Terminal,
 }
 
 struct EmptyDrag;
@@ -363,6 +365,65 @@ impl Render for EmptyDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
+}
+
+fn terminal_resize_divider(cx: &mut Context<Desktop>) -> Div {
+    div()
+        .h(px(4.))
+        .w_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .child(
+            div().relative().h(px(1.)).w_full().child(
+                resize_handle("resize-terminal", Axis::Vertical)
+                    .with_appearance(std::rc::Rc::new(|handle: &ResizeHandleContext, _, _| {
+                        let (width, color, alpha) = match handle.state() {
+                            ResizeHandleState::Idle => {
+                                return Some(div().h(px(1.)).w_full().into_any_element());
+                            }
+                            ResizeHandleState::Hovered => (36., 0x737373, 0.75),
+                            ResizeHandleState::Pressed | ResizeHandleState::Dragging => {
+                                (64., ACCENT, 0.95)
+                            }
+                        };
+                        Some(
+                            div()
+                                .flex_none()
+                                .h(px(1.))
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .h(px(3.))
+                                        .w(px(width))
+                                        .rounded_full()
+                                        .bg(rgb(color))
+                                        .opacity(alpha),
+                                )
+                                .into_any_element(),
+                        )
+                    }))
+                    .on_drag(
+                        ResizeTarget::Terminal,
+                        |_, _, _, cx| cx.new(|_| EmptyDrag),
+                    )
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |event, _, cx| {
+                        if event.click_count >= 2 {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() >= 2 {
+                            this.terminal_height = TERMINAL_DEFAULT_HEIGHT;
+                            cx.notify();
+                        }
+                    })),
+            ),
+        )
 }
 
 fn resize_divider(
@@ -450,7 +511,6 @@ impl Render for Desktop {
             if previous.right != layout.right {
                 match previous.right {
                     Some(Dock::Files) => self.tree_scroll.wheel.cancel(),
-                    Some(Dock::Activity) => self.inspector_scroll.wheel.cancel(),
                     Some(Dock::Models) => self.models_scroll.wheel.cancel(),
                     None => {}
                 }
@@ -500,7 +560,6 @@ impl Render for Desktop {
         let pane = layout.right.map(|dock| {
             let panel = match dock {
                 Dock::Files => self.file_browser(layout.right_width, cx),
-                Dock::Activity => self.inspector(layout.right_width, cx),
                 Dock::Models => self.model_picker(layout.right_width, cx),
             };
             reveal(panel, motion.dock_body, 12., 0., 0.72)
@@ -566,25 +625,56 @@ impl Render for Desktop {
                             })
                         },
                     )
-                    .when(show_conversation, |shell| {
-                        shell.child(self.conversation(layout, empty, &motion, window, cx))
-                    })
-                    .when(show_conversation && show_editor, |body| {
-                        body.child(if layout.split {
-                            resize_divider(
-                                "resize-split",
-                                ResizeTarget::Split,
-                                |this, _, cx| {
-                                    this.pane_widths.conversation = None;
-                                    cx.notify();
-                                },
-                                cx,
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .flex()
+                                    .overflow_hidden()
+                                    .when(show_conversation, |shell| {
+                                        shell.child(
+                                            self.conversation(layout, empty, &motion, window, cx),
+                                        )
+                                    })
+                                    .when(show_conversation && show_editor, |body| {
+                                        body.child(if layout.split {
+                                            resize_divider(
+                                                "resize-split",
+                                                ResizeTarget::Split,
+                                                |this, _, cx| {
+                                                    this.pane_widths.conversation = None;
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            )
+                                        } else {
+                                            pane_gap()
+                                        })
+                                    })
+                                    .children(editor),
                             )
-                        } else {
-                            pane_gap()
-                        })
-                    })
-                    .children(editor)
+                            .when_some(
+                                self.terminal.as_ref().filter(|_| self.terminal_open),
+                                |col, terminal| {
+                                    col.child(terminal_resize_divider(cx)).child(
+                                        div()
+                                            .h(px(self.terminal_height))
+                                            .w_full()
+                                            .flex_none()
+                                            .child(terminal.clone()),
+                                    )
+                                },
+                            ),
+                    )
                     .when(show_right && (show_conversation || show_editor), |body| {
                         body.child(if let Some(dock) = layout.right {
                             resize_divider(
@@ -617,7 +707,6 @@ impl Desktop {
         } else {
             match self.right_pane {
                 RightPane::None => None,
-                RightPane::Activity => Some(Dock::Activity),
                 RightPane::Files => Some(Dock::Files),
             }
         };
@@ -669,6 +758,12 @@ impl Desktop {
                     .clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH);
                 self.pane_widths
                     .set_right(dock, (viewport - 9. - x).clamp(MIN_RIGHT_WIDTH, max_w));
+            }
+            ResizeTarget::Terminal => {
+                let vh = f32::from(window.viewport_size().height);
+                let y = f32::from(event.event.position.y);
+                let max_h = (vh - 180.).clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT);
+                self.terminal_height = (vh - 7. - y).clamp(MIN_TERMINAL_HEIGHT, max_h);
             }
         }
         cx.notify();
@@ -751,9 +846,39 @@ impl Desktop {
             ("k", true) => self.toggle_model_picker(window, cx),
             ("n", true) => self.new_session(window, cx),
             ("b", true) => self.toggle_sessions(window, cx),
+            ("`" | "quoteleft", true) => self.toggle_terminal(window, cx),
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_open = !self.terminal_open;
+        if self.terminal_open {
+            let cwd = if self.workspace.is_empty() {
+                std::env::current_dir().unwrap_or_default()
+            } else {
+                std::path::PathBuf::from(&self.workspace)
+            };
+            let terminal = if let Some(existing) = &self.terminal {
+                let entity = existing.clone();
+                entity.update(cx, |pane, _| pane.sync_workspace(&cwd));
+                entity
+            } else {
+                let created = cx.new(|cx| super::terminal::TerminalPane::new(cwd, window, cx));
+                cx.subscribe(&created, |this, _, _: &super::terminal::CloseTerminal, cx| {
+                    this.terminal_open = false;
+                    cx.notify();
+                })
+                .detach();
+                self.terminal = Some(created.clone());
+                created
+            };
+            terminal.update(cx, |pane, cx| pane.focus(window, cx));
+        } else {
+            self.focus_prompt(window, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn toggle_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -794,9 +919,7 @@ impl Desktop {
         sessions_width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let activity_selected = self.right_pane == RightPane::Activity && !self.model_picker_open;
         let files_selected = self.right_pane == RightPane::Files && !self.model_picker_open;
-        let approvals = self.transcript.pending.len();
         div()
             .h(px(44.))
             .flex_none()
@@ -873,16 +996,6 @@ impl Desktop {
                         )
                     })
                     .child(
-                        icon_button("toggle-activity", ACTIVITY, "Activity and approvals")
-                            .size(px(30.))
-                            .selected(activity_selected)
-                            .toggled(activity_selected)
-                            .when(approvals > 0, |button| button.text_color(rgb(GOLD)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_pane(RightPane::Activity, cx)
-                            })),
-                    )
-                    .child(
                         icon_button("toggle-files", FOLDER, "Workspace files")
                             .size(px(30.))
                             .selected(files_selected)
@@ -898,6 +1011,15 @@ impl Desktop {
                                 } else {
                                     this.toggle_pane(RightPane::Files, cx);
                                 }
+                            })),
+                    )
+                    .child(
+                        icon_button("toggle-terminal", TERMINAL, "Toggle terminal (Ctrl+`)")
+                            .size(px(30.))
+                            .selected(self.terminal_open)
+                            .toggled(self.terminal_open)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_terminal(window, cx);
                             })),
                     ),
             )
@@ -1170,31 +1292,6 @@ impl Desktop {
                     )
                 },
             )
-            .when(
-                !self.transcript.pending.is_empty()
-                    && (self.right_pane != RightPane::Activity || self.model_picker_open),
-                |pane| {
-                    pane.child(
-                        div()
-                            .w_full()
-                            .max_w(px(CONVERSATION_WIDTH))
-                            .mt_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .p_2()
-                            .rounded(px(9.))
-                            .bg(rgba(WARNING_SURFACE))
-                            .border_1()
-                            .border_color(rgba(WARNING_BORDER))
-                            .child(dot(GOLD))
-                            .child(muted("Approval needed").text_color(rgb(GOLD)))
-                            .child(button("review-approvals", "Review").on_click(cx.listener(
-                                |this, _, _, cx| this.toggle_pane(RightPane::Activity, cx),
-                            ))),
-                    )
-                },
-            )
             .when(empty, |pane| {
                 let syncing = self.selected.is_some()
                     && !self.connected
@@ -1369,6 +1466,9 @@ impl Desktop {
                         .pb_2()
                         .when_some(self.visible_run_state(), |footer, state| {
                             footer.child(self.run_status(state, motion.run))
+                        })
+                        .when_some(self.pending_approvals_panel(cx), |footer, approvals| {
+                            footer.child(approvals)
                         })
                         .when_some(run_notice.map(str::to_owned), |footer, message| {
                             footer.child(
@@ -2197,7 +2297,6 @@ fn open_tool_detail(
             this.artifact = None;
             this.artifact_loading = false;
             this.model_picker_open = false;
-            this.right_pane = RightPane::Activity;
             cx.notify();
         });
     }
@@ -2437,153 +2536,19 @@ impl Desktop {
             )
     }
 
-    fn inspector(&mut self, width: f32, cx: &mut Context<Self>) -> Div {
-        let target = self.detail.or(self.transcript.latest_diff_event);
-        if let Some((sequence, id)) = target
-            && self.detail_requested != Some(id)
-            && self
-                .transcript
-                .items
-                .iter()
-                .find(|row| row.event_id == id)
-                .is_none_or(archived_output)
-        {
-            self.request_detail(sequence, id);
+    fn pending_approvals_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.transcript.pending.is_empty() {
+            return None;
         }
-        let cached = self
-            .detail_item
-            .as_ref()
-            .filter(|row| target.is_some_and(|(_, id)| row.event_id == id));
-        let detail = cached.map(|row| row.as_ref()).or_else(|| {
-            target.and_then(|(_, id)| self.transcript.items.iter().find(|row| row.event_id == id))
-        });
-        let current = &self.inspector_body.read(cx).key;
-        let detail_key = detail.map(|row| (row.id, archived_output(row)));
-        let digest = self.transcript.artifacts.get("diff");
-        let artifact_matches = match (&self.artifact, &current.artifact) {
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if current.generation != self.generation
-            || current.detail != detail_key
-            || current.explicit_detail != self.detail.is_some()
-            || current.decision != self.transcript.latest_decision
-            || !current
-                .approvals
-                .iter()
-                .copied()
-                .eq(self.transcript.pending.keys().copied())
-            || !artifact_matches
-            || current.artifact_loading != (self.artifact_loading || self.detail_loading)
-            || current.digest.as_ref() != digest
-        {
-            self.inspector_body.update(cx, |body, cx| {
-                if body.key.generation != self.generation || body.key.detail != detail_key {
-                    body.detail = cached
-                        .cloned()
-                        .or_else(|| detail.cloned().map(std::sync::Arc::new));
-                }
-                if body.key.generation != self.generation
-                    || !body.key.approvals.iter().copied().eq(self
-                        .transcript
-                        .pending
-                        .keys()
-                        .copied())
-                {
-                    body.approvals = self.transcript.pending.values().cloned().collect();
-                }
-                body.key = InspectorKey {
-                    generation: self.generation,
-                    detail: detail_key,
-                    explicit_detail: self.detail.is_some(),
-                    decision: self.transcript.latest_decision,
-                    approvals: self.transcript.pending.keys().copied().collect(),
-                    artifact: self.artifact.clone(),
-                    artifact_loading: self.artifact_loading || self.detail_loading,
-                    digest: digest.cloned(),
-                };
-                cx.notify();
-            });
-        }
-        panel(width)
-            .child(panel_header("Activity").child(
-                icon_button("close-activity", CLOSE, "Close activity").on_click(
-                    cx.listener(|this, _, _, cx| this.toggle_pane(RightPane::Activity, cx)),
-                ),
-            ))
-            .child(
-                self.inspector_body
-                    .clone()
-                    .cached(div().flex_1().min_h_0().w_full().style().clone()),
-            )
-    }
-}
-
-#[derive(Default)]
-struct InspectorKey {
-    generation: u64,
-    detail: Option<(i64, bool)>,
-    explicit_detail: bool,
-    decision: Option<(i64, Decision)>,
-    approvals: Vec<i64>,
-    artifact: Option<std::sync::Arc<str>>,
-    artifact_loading: bool,
-    digest: Option<String>,
-}
-
-pub(super) struct InspectorBody {
-    desktop: gpui_kit::WeakEntity<Desktop>,
-    scroll: super::scroll::PaneScroll,
-    key: InspectorKey,
-    approvals: Vec<optimal::protocol::desktop::Approval>,
-    detail: Option<std::sync::Arc<TranscriptItem>>,
-}
-
-impl InspectorBody {
-    pub(super) fn new(
-        desktop: gpui_kit::WeakEntity<Desktop>,
-        scroll: super::scroll::PaneScroll,
-    ) -> Self {
-        Self {
-            desktop,
-            scroll,
-            key: InspectorKey::default(),
-            approvals: Vec::new(),
-            detail: None,
-        }
-    }
-}
-
-impl Render for InspectorBody {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.scroll.vertical(
+        let desktop = cx.entity().downgrade();
+        Some(
             div()
-                .id("inspector")
-                .size_full()
-                .p_4()
+                .w_full()
+                .pb_2()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .when_some(self.key.decision, |pane, (id, decision)| {
-                    pane.child(
-                        div()
-                            .text_color(rgb(if decision == Decision::Allow {
-                                ACCENT
-                            } else {
-                                DANGER
-                            }))
-                            .child(format!(
-                                "Approval {id} · {}",
-                                if decision == Decision::Allow {
-                                    "Allowed"
-                                } else {
-                                    "Denied"
-                                }
-                            )),
-                    )
-                })
-                .children(self.approvals.iter().map(|approval| {
+                .gap_2()
+                .children(self.transcript.pending.values().map(|approval| {
                     let id = approval.id;
                     let operation = &approval.operation;
                     let execution = match operation.name() {
@@ -2622,69 +2587,25 @@ impl Render for InspectorBody {
                                 .child(format!("Approve {}", approval.operation.name())),
                         )
                         .when_some(execution, |card, label| card.child(muted(label)))
-                        .child(code_view::output(
-                            SharedString::from(format!("approval-{id}")),
-                            "Arguments",
-                            &arguments,
-                        ))
+                        .child(
+                            div().max_h(px(160.)).overflow_hidden().child(code_view::output(
+                                SharedString::from(format!("approval-{id}")),
+                                "Arguments",
+                                &arguments,
+                            )),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .gap_2()
                                 .child(button(("allow", id as usize), "Allow").on_click(
-                                    resolve_approval(self.desktop.clone(), id, Decision::Allow),
+                                    resolve_approval(desktop.clone(), id, Decision::Allow),
                                 ))
                                 .child(button(("deny", id as usize), "Deny").on_click(
-                                    resolve_approval(self.desktop.clone(), id, Decision::Deny),
+                                    resolve_approval(desktop.clone(), id, Decision::Deny),
                                 )),
                         )
-                }))
-                .child(title(if self.key.explicit_detail {
-                    "Tool output"
-                } else {
-                    "Changes"
-                }))
-                .when_some(self.key.artifact.as_ref(), |pane, text| {
-                    let result = serde_json::json!({ "result": { "diff": text } });
-                    pane.child(diff_view::activity("artifact-diff".into(), &result))
-                })
-                .when(
-                    self.key.artifact.is_none() && self.key.artifact_loading,
-                    |pane| {
-                        pane.child(skeleton_stack(&[260., 210., 290., 180., 240.], 12., 8.).py_2())
-                    },
-                )
-                .when(
-                    self.key.artifact.is_none() && !self.key.artifact_loading,
-                    |pane| match &self.detail {
-                        Some(row) => pane.child(detail_view(row)),
-                        None => pane.child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child("Open a tool result to inspect its output."),
-                        ),
-                    },
-                )
-                .when_some(self.key.digest.clone(), |pane, digest| {
-                    let desktop = self.desktop.clone();
-                    pane.child(button("artifact", "Open latest saved patch").on_click(
-                        move |_, _, app| {
-                            let _ = desktop.update(app, |this, cx| {
-                                if let Some(key) = this.selected.clone() {
-                                    this.artifact = None;
-                                    this.artifact_loading = true;
-                                    this.send(
-                                        Request::Artifact {
-                                            digest: digest.clone(),
-                                        },
-                                        Reply::Artifact(key),
-                                    );
-                                    cx.notify();
-                                }
-                            });
-                        },
-                    ))
-                }),
+                })),
         )
     }
 }

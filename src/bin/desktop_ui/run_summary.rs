@@ -1,4 +1,5 @@
 use super::{Desktop, Reply, ReplyError, diff_view, files::Load, scroll, theme::*};
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Sizable, WindowExt, button::ButtonVariants};
 use gpui_kit::{
     BoxShadow, ClipboardItem, Context, Div, Entity, FontWeight, SharedString, Stateful, Window,
@@ -628,17 +629,26 @@ impl Desktop {
             .collect();
 
         let file_list = if expanded && visible_count > 6 {
-            self.run_summary_scroll
-                .vertical(
-                    div()
-                        .id(SharedString::from(format!("run-summary-files-scroll-{run_id}")))
-                        .max_h(px(220.))
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .children(rows),
-                )
-                .into_any_element()
+            let scrollable = self.run_summary_scroll.vertical(
+                div()
+                    .id(SharedString::from(format!("run-summary-files-scroll-{run_id}")))
+                    .max_h(px(238.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            );
+            scroll::isolate(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(scrollable)
+                    .child(
+                        Scrollbar::new(&self.run_summary_scroll.handle)
+                            .id(SharedString::from(format!("run-summary-scrollbar-{run_id}")))
+                            .mode(ScrollbarMode::Always),
+                    ),
+            )
         } else {
             div()
                 .w_full()
@@ -885,6 +895,7 @@ impl Desktop {
                 "run-summary-file-{run_id}-{index}"
             )))
             .h(px(34.))
+            .flex_none()
             .w_full()
             .px(px(14.))
             .flex()
@@ -1114,12 +1125,16 @@ impl Desktop {
             let nav_rows = div()
                 .id("run-diff-nav-scroll")
                 .w_full()
+                .flex_1()
+                .min_h_0()
                 .p_2()
+                .pr(px(12.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(
                     muted("Changed files")
+                        .flex_none()
                         .px_2()
                         .pb_1(),
                 )
@@ -1131,6 +1146,7 @@ impl Desktop {
                     let (_, filename) = split_dir_and_name(&file.path);
                     div()
                         .id(("run-diff-nav-file", ix))
+                        .flex_none()
                         .w_full()
                         .px(px(8.))
                         .py(px(6.))
@@ -1183,13 +1199,22 @@ impl Desktop {
                         .child(diff_counts(file.added, file.removed))
                 }));
             div()
+                .relative()
                 .w(px(210.))
                 .flex_none()
                 .h_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
                 .border_r_1()
                 .border_color(rgba(LINE))
                 .bg(rgba(PANEL))
                 .child(preview.nav_scroll.vertical(nav_rows))
+                .child(
+                    Scrollbar::new(&preview.nav_scroll.handle)
+                        .id("run-diff-nav-scrollbar")
+                        .mode(ScrollbarMode::Always),
+                )
         });
 
         Some(

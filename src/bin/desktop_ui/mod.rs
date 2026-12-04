@@ -14,6 +14,7 @@ mod questions;
 mod run_summary;
 mod scroll;
 mod sessions;
+mod terminal;
 mod theme;
 mod view;
 
@@ -433,6 +434,9 @@ struct Desktop {
     revising_plan: Option<String>,
     plan_revision_input: Entity<InputState>,
     resolving_plan: Option<String>,
+    terminal_open: bool,
+    terminal_height: f32,
+    terminal: Option<Entity<terminal::TerminalPane>>,
     notice: Option<String>,
     smoke: Option<Smoke>,
     smoke_started: bool,
@@ -686,6 +690,9 @@ impl Desktop {
             revising_plan: None,
             plan_revision_input,
             resolving_plan: None,
+            terminal_open: false,
+            terminal_height: motion::TERMINAL_DEFAULT_HEIGHT,
+            terminal: None,
             notice: None,
             smoke,
             smoke_started: false,
