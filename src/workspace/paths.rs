@@ -23,8 +23,9 @@ use windows_sys::{
     },
     Win32::{
         Foundation::{
-            GENERIC_READ, GENERIC_WRITE, LocalFree, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
-            RtlNtStatusToDosError, UNICODE_STRING,
+            ERROR_DELETE_PENDING, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ,
+            GENERIC_WRITE, LocalFree, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+            RtlNtStatusToDosError, STATUS_DELETE_PENDING, UNICODE_STRING,
         },
         Globalization::{CSTR_EQUAL, CompareStringOrdinal},
         Security::{
@@ -34,13 +35,13 @@ use windows_sys::{
             GetSidSubAuthorityCount, IsValidSid,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileDispositionInfo,
-            FileIdInfo, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-            GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE,
-            SetFileInformationByHandle,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FileAttributeTagInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
+            GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+            GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
         },
         System::{
             IO::IO_STATUS_BLOCK,
@@ -51,6 +52,7 @@ use windows_sys::{
 };
 
 pub(super) const MAX_FILE: usize = 1024 * 1024;
+pub(super) const RECOVERY_PREFIX: &str = ".optimal-recovery-";
 
 #[derive(Clone, Debug)]
 pub(super) struct Relative(String);
@@ -187,7 +189,10 @@ impl Root {
     }
 
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let path = fs::canonicalize(path)?;
+        Self::open_verbatim(fs::canonicalize(path)?)
+    }
+
+    fn open_verbatim(path: PathBuf) -> Result<Self> {
         let mut components = path.components();
         let Some(Component::Prefix(prefix)) = components.next() else {
             return Err(Error::ScopeUnavailable);
@@ -301,6 +306,138 @@ impl Root {
     pub(super) fn file(&self, path: &Relative) -> Result<(Directory, File)> {
         let (parent, target) = self.target(path)?;
         Ok((parent, open_file(&target)?))
+    }
+
+    pub(super) fn editable_file(&self, path: &Relative) -> Result<(Directory, File)> {
+        let (parent, target) = self.target(path)?;
+        let file = open_child(
+            parent.handle(self),
+            target.file_name().ok_or(Error::Denied)?,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        )
+        .map_err(|error| match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DELETE_PENDING) => {
+                Error::FileInUse
+            }
+            _ => error.into(),
+        })?;
+        validate_file(&file, &target)?;
+        if info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        Ok((parent, file))
+    }
+
+    pub(super) fn verify_edit_target(
+        &self,
+        parent: &Directory,
+        path: &Relative,
+        file: &File,
+    ) -> Result<()> {
+        let name = path.parts().next_back().ok_or(Error::Denied)?;
+        let current = open_child(
+            parent.handle(self),
+            OsStr::new(name),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        )?;
+        if identity(&current)? != identity(file)? || info(&current)?.nNumberOfLinks != 1 {
+            return Err(Error::RevisionMismatch);
+        }
+        Ok(())
+    }
+
+    pub(super) fn recovery_name(file: &File) -> Result<String> {
+        use std::fmt::Write as _;
+        let mut name = RECOVERY_PREFIX.to_owned();
+        for byte in identity(file)?.bytes() {
+            write!(name, "{byte:02x}").expect("write to string");
+        }
+        name.push_str(".json");
+        Ok(name)
+    }
+
+    pub(super) fn check_recovery(&self, name: &str) -> Result<()> {
+        match open_child(
+            self.root_handle(),
+            OsStr::new(name),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            0,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(Error::RecoveryRequired(name.to_owned())),
+        }
+    }
+
+    pub(super) fn create_recovery(&self, name: &str) -> Result<File> {
+        open_child(
+            self.root_handle(),
+            OsStr::new(name),
+            GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        )
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Error::RecoveryRequired(name.to_owned())
+            } else {
+                error.into()
+            }
+        })
+    }
+
+    pub(super) fn delete_empty_directory(
+        &self,
+        path: &Relative,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let (parent, target) = self.target(path)?;
+        let directory = open_directory_with_access(&target, GENERIC_READ | DELETE)?;
+        check_cancel(cancel)?;
+        // NTFS checks emptiness when setting disposition on the pinned directory.
+        match self.finish_delete(&parent, &target, directory) {
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                Err(Error::DirectoryNotEmpty)
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn finish_delete(
+        &self,
+        parent: &Directory,
+        target: &Path,
+        file: File,
+    ) -> Result<bool> {
+        let name = target.file_name().ok_or(Error::Denied)?;
+        let parent = parent._guards.last().unwrap_or_else(|| self.root_handle());
+        set_delete_on_close(&file)?;
+        drop(file);
+        // After disposition succeeds the operation has committed. A remaining
+        // reader can keep this name in NTFS's delete-pending state.
+        let pending = open_child(
+            parent,
+            name,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            0,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        )
+        .is_err_and(|error| error.raw_os_error() == Some(ERROR_DELETE_PENDING as i32));
+        Ok(pending)
     }
 }
 
@@ -432,22 +569,34 @@ fn open_child(
         )
     };
     if result < 0 {
-        return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(result) } as i32,
-        ));
+        let code = if result == STATUS_DELETE_PENDING {
+            ERROR_DELETE_PENDING
+        } else {
+            unsafe { RtlNtStatusToDosError(result) }
+        };
+        return Err(io::Error::from_raw_os_error(code as i32));
     }
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 pub(super) fn remove_name_on_close(file: &File) {
+    let _ = set_delete_on_close(file);
+}
+
+pub(super) fn set_delete_on_close(file: &File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    unsafe {
+    let result = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileDispositionInfo,
             (&raw const disposition).cast(),
             size_of::<FILE_DISPOSITION_INFO>() as u32,
-        );
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -456,25 +605,65 @@ pub(super) struct Directory {
     _guards: Vec<File>,
 }
 
+impl Directory {
+    pub(super) fn command_path(&self) -> PathBuf {
+        // Root guarantees a verbatim drive path. cmd.exe needs ordinary drive syntax.
+        PathBuf::from(std::ffi::OsString::from_wide(
+            &self
+                .path
+                .as_os_str()
+                .encode_wide()
+                .skip(4)
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    fn handle<'a>(&'a self, root: &'a Root) -> &'a File {
+        self._guards.last().unwrap_or_else(|| root.root_handle())
+    }
+}
+
 pub(super) fn open_file(path: &Path) -> Result<File> {
+    open_file_with_access(path, GENERIC_READ)
+}
+
+pub(super) fn open_deletable_file(path: &Path) -> Result<File> {
+    // Withhold write and delete sharing through revision validation and disposition.
+    let file = open_file_with_access(path, GENERIC_READ | DELETE)?;
+    if info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+    }
+    Ok(file)
+}
+
+fn open_file_with_access(path: &Path, access: u32) -> Result<File> {
     let file = OpenOptions::new()
-        .read(true)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    let info = info(&file)?;
+    validate_file(&file, path)?;
+    Ok(file)
+}
+
+fn validate_file(file: &File, path: &Path) -> Result<()> {
+    let info = info(file)?;
+    // Enforce the path policy on an unaliased file, including protected paths elsewhere on the volume.
     if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
         || info.nNumberOfLinks != 1
     {
         return Err(Error::Denied);
     }
-    check_name(&file, path)?;
-    Ok(file)
+    check_name(file, path)
 }
 
 pub(super) fn open_directory(path: &Path) -> Result<File> {
+    open_directory_with_access(path, GENERIC_READ | READ_CONTROL)
+}
+
+fn open_directory_with_access(path: &Path, access: u32) -> Result<File> {
     let file = OpenOptions::new()
-        .access_mode(GENERIC_READ | READ_CONTROL)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
@@ -484,9 +673,11 @@ pub(super) fn open_directory(path: &Path) -> Result<File> {
 
 fn validate_directory(file: &File, path: &Path) -> Result<()> {
     let attributes = info(file)?.dwFileAttributes;
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & FILE_ATTRIBUTE_DIRECTORY == 0
-    {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(Error::Denied);
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(Error::NotADirectory);
     }
     check_name(file, path)
 }

@@ -71,6 +71,11 @@ pub struct SessionKey {
 pub struct SessionConfig {
     pub workspace: String,
     pub model: String,
+    #[serde(
+        default = "default_provider",
+        skip_serializing_if = "is_default_provider"
+    )]
+    pub provider: String,
     #[serde(default)]
     pub tokens: crate::model::TokenLimits,
     #[serde(
@@ -85,12 +90,22 @@ pub struct SessionConfig {
     pub protected: Vec<String>,
 }
 
+fn default_provider() -> String {
+    "openrouter".into()
+}
+
+fn is_default_provider(provider: &String) -> bool {
+    provider == "openrouter"
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub key: SessionKey,
     pub config: Option<SessionConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -123,12 +138,33 @@ impl Database {
             // A session's events, branch heads and runs can reference each other.
             tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
             for statement in [
-                "DELETE FROM artifacts WHERE digest IN (
+                "DELETE FROM desktop_history_events WHERE branch_id IN (SELECT id FROM branches WHERE session_id=?1)",
+                "DELETE FROM task_items WHERE branch_id IN (SELECT id FROM branches WHERE session_id=?1)",
+                "DELETE FROM task_lists WHERE session_id=?1",
+                "DELETE FROM run_plans WHERE run_id IN (SELECT runs.id FROM runs JOIN branches ON branches.id=runs.branch_id WHERE session_id=?1)",
+                "DELETE FROM run_checkpoints WHERE session_id=?1",
+                "DELETE FROM artifacts WHERE (digest IN (
                     SELECT digest FROM artifact_refs JOIN events ON events.id=artifact_refs.event_id
                     WHERE session_id=?1
-                ) AND NOT EXISTS (
+                ) OR digest IN (
+                    SELECT digest FROM run_baselines JOIN runs ON runs.id=run_baselines.run_id
+                    JOIN branches ON branches.id=runs.branch_id WHERE session_id=?1 AND digest IS NOT NULL
+                ) OR digest IN (
+                    SELECT content_artifact FROM implementation_plans WHERE session_id=?1
+                )) AND NOT EXISTS (
                     SELECT 1 FROM artifact_refs JOIN events ON events.id=artifact_refs.event_id
                     WHERE artifact_refs.digest=artifacts.digest AND session_id<>?1
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM run_baselines JOIN runs ON runs.id=run_baselines.run_id
+                    JOIN branches ON branches.id=runs.branch_id
+                    WHERE run_baselines.digest=artifacts.digest AND session_id<>?1
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM implementation_plans
+                    WHERE implementation_plans.content_artifact=artifacts.digest AND session_id<>?1
+                )",
+                "DELETE FROM implementation_plans WHERE session_id=?1",
+                "DELETE FROM run_baselines WHERE run_id IN (
+                    SELECT runs.id FROM runs JOIN branches ON branches.id=runs.branch_id WHERE session_id=?1
                 )",
                 "DELETE FROM artifact_refs WHERE event_id IN (SELECT id FROM events WHERE session_id=?1)",
                 "DELETE FROM compactions WHERE event_id IN (SELECT id FROM events WHERE session_id=?1)",
@@ -188,6 +224,14 @@ impl Database {
                 if saved.workspace != config.workspace {
                     return Err(error("this session already belongs to another workspace"));
                 }
+                if saved != config && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM user_questions q JOIN runs r ON r.id=q.run_id
+                     JOIN branches b ON b.id=q.branch_id JOIN tool_calls c ON c.id=q.id
+                     JOIN batches a ON a.id=c.batch_id WHERE b.session_id=? AND a.closed=0
+                     AND r.status IN ('active','waiting'))", [id], |row| row.get::<_,bool>(0),
+                )? {
+                    return Err(error("Finish or cancel the pending questions before changing chat settings."));
+                }
             }
             tx.execute(
                 "INSERT OR IGNORE INTO branches(session_id,name) VALUES (?,'main')",
@@ -211,7 +255,9 @@ impl Database {
                     SELECT substr(json_extract(e.payload,'$.content[0].text'),1,160) FROM events e
                     WHERE e.session_id=s.id AND e.kind='message' AND json_extract(e.payload,'$.role')='user'
                     ORDER BY e.sequence LIMIT 1
-                ) END FROM sessions s
+                ) END,
+                EXISTS(SELECT 1 FROM runs r WHERE r.branch_id=b.id AND r.status IN ('active','waiting'))
+                FROM sessions s
                 JOIN branches b ON b.session_id=s.id LEFT JOIN desktop_sessions d ON d.session_id=s.id
                 WHERE s.name NOT LIKE 'chat-auto-%' OR EXISTS (
                     SELECT 1 FROM events e WHERE e.session_id=s.id AND e.kind='message'
@@ -229,6 +275,7 @@ impl Database {
                     title: prompt.map(|text| {
                         text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
                     }).filter(|title: &String| !title.is_empty()),
+                    active: row.get(4)?,
                 });
             }
             Ok(entries)

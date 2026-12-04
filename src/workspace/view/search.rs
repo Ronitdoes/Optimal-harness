@@ -1,6 +1,6 @@
 use super::{
-    Error, MAX_COPY, MAX_COPY_FILE, Relative, Result, ViewEntry, WorkspaceInner, charge_copy,
-    charge_entry, check_cancel, paths, runner, walk,
+    Error, MAX_COPY, MAX_COPY_FILE, Relative, ReparsePolicy, Result, ViewEntry, WorkspaceInner,
+    charge_copy, charge_entry, check_cancel, paths, runner, walk,
 };
 use globset::{GlobBuilder, GlobMatcher};
 use regex::Regex;
@@ -15,7 +15,7 @@ pub(super) fn internal(
     filenames: bool,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    let pattern = Regex::new(pattern).map_err(|_| Error::Invalid)?;
+    let pattern = Regex::new(pattern).map_err(|_| Error::InvalidSearchPattern)?;
     let mut search = Search {
         workspace,
         pattern,
@@ -31,12 +31,19 @@ pub(super) fn internal(
         directories: BTreeMap::new(),
     };
     let mut entries = 0;
+    let mut skipped_reparse_entries = 0;
     let result = match workspace.root.directory(path) {
         Ok(_guard) => walk(
             workspace,
             path,
+            ReparsePolicy::Skip,
             &|| check_cancel(cancel),
             &mut |child, entry| {
+                if matches!(entry, ViewEntry::OmittedReparse) {
+                    skipped_reparse_entries += 1;
+                    charge_entry(&mut entries, child)?;
+                    return Ok(false);
+                }
                 if matches!(entry, ViewEntry::OmittedDirectory)
                     || rules.ignored(child, matches!(entry, ViewEntry::Directory))?
                 {
@@ -50,11 +57,12 @@ pub(super) fn internal(
             },
         ),
         // An explicit file is searched even if it matches an ignore rule, as in rg.
-        Err(Error::Denied) => search.file(path),
+        Err(Error::NotADirectory) => search.file(path),
         Err(error) => Err(error),
     };
     let (reason, path) = match result {
         Ok(()) if search.skipped_large_file => (Some("file_size_limit"), None),
+        Ok(()) if skipped_reparse_entries > 0 => (Some("reparse_points"), None),
         Ok(()) => (None, None),
         Err(Error::TreeLimit { path, .. }) => (Some("entry_limit"), Some(path)),
         Err(Error::CopyBytesLimit { path, .. }) => (Some("scan_byte_limit"), Some(path)),
@@ -67,6 +75,9 @@ pub(super) fn internal(
     }
     if let Some(path) = path {
         result["limit_path"] = json!(path);
+    }
+    if skipped_reparse_entries > 0 {
+        result["skipped_reparse_entries"] = json!(skipped_reparse_entries);
     }
     Ok(result)
 }

@@ -107,6 +107,7 @@ fn scan_source(
     let receive = Arc::new(Mutex::new(receive));
     let failure = Mutex::new(None);
     let failed = AtomicBool::new(false);
+    let producer = thread::current();
 
     let traversal = thread::scope(|scope| {
         // Own the sender inside the scope. Dropping it also wakes idle workers on failure.
@@ -114,6 +115,7 @@ fn scan_source(
             send,
             batch: Vec::with_capacity(BATCH_SIZE),
             entries: 0,
+            saw_reparse: false,
             deadline,
             failed: &failed,
         };
@@ -122,10 +124,12 @@ fn scan_source(
             let failure = &failure;
             let failed = &failed;
             let audit_leaf = &audit_leaf;
+            let producer = &producer;
             scope.spawn(move || {
                 loop {
                     let batch = receive.lock().expect("audit queue").recv();
                     let Ok(batch) = batch else { break };
+                    producer.unpark();
                     for leaf in batch {
                         if failed.load(Ordering::Acquire) {
                             break;
@@ -136,6 +140,7 @@ fn scan_source(
                         {
                             failure.lock().expect("audit failure").get_or_insert(error);
                             failed.store(true, Ordering::Release);
+                            producer.unpark();
                             break;
                         }
                     }
@@ -143,11 +148,15 @@ fn scan_source(
             });
         }
         drop(receive);
-        let result = scan.walk(&root.path, None, 0).and_then(|()| scan.flush());
+        let result = scan
+            .walk(&root.path, &root.path, None, 0)
+            .and_then(|()| scan.flush());
         if result.is_err() {
             failed.store(true, Ordering::Release);
         }
-        result
+        result.and_then(|()| {
+            if scan.saw_reparse { Err(Error::ReparseInSnapshot) } else { Ok(()) }
+        })
     });
     if let Some(error) = failure.into_inner().expect("audit failure") {
         return Err(error);
@@ -160,6 +169,7 @@ struct Scan<'a> {
     send: SyncSender<Vec<Leaf>>,
     batch: Vec<Leaf>,
     entries: usize,
+    saw_reparse: bool,
     deadline: SubprocessDeadline<'a>,
     failed: &'a AtomicBool,
 }
@@ -167,6 +177,7 @@ struct Scan<'a> {
 impl Scan<'_> {
     fn walk(
         &mut self,
+        root: &Path,
         directory: &Path,
         parent: Option<&Arc<PinnedDirectory>>,
         depth: usize,
@@ -179,15 +190,25 @@ impl Scan<'_> {
             if self.failed.load(Ordering::Acquire) {
                 return Ok(());
             }
+            let entry = entry?;
+            let path = entry.path();
             self.entries += 1;
             if self.entries > MAX_AUDIT_ENTRIES {
                 return Err(Error::AuditLimit {
-                    path: ".".into(),
+                    path: path
+                        .strip_prefix(root)
+                        .unwrap_or(Path::new("."))
+                        .to_string_lossy()
+                        .into_owned(),
                     limit: MAX_AUDIT_ENTRIES,
                 });
             }
-            let entry = entry?;
-            let path = entry.path();
+            if super::is_reparse(&entry)? {
+                // Complete the ordinary ACL audit so a reparse point cannot hide
+                // an unsafe grant elsewhere. This tree will never be copied.
+                self.saw_reparse = true;
+                continue;
+            }
             if entry.file_type()?.is_dir() {
                 let handle = paths::open_directory(&path)?;
                 paths::audit_acl(&handle)?;
@@ -195,7 +216,7 @@ impl Scan<'_> {
                     _handle: handle,
                     _parent: parent.cloned(),
                 });
-                self.walk(&path, Some(&guard), depth + 1)?;
+                self.walk(root, &path, Some(&guard), depth + 1)?;
             } else {
                 self.batch.push(Leaf {
                     path,
@@ -225,7 +246,7 @@ impl Scan<'_> {
                 Err(TrySendError::Disconnected(_)) => return Err(Error::ScopeUnavailable),
                 Err(TrySendError::Full(pending)) => batch = pending,
             }
-            thread::sleep(recheck_interval(self.deadline));
+            thread::park_timeout(recheck_interval(self.deadline));
         }
     }
 }
@@ -269,6 +290,7 @@ mod tests {
                             _parent: None,
                         }],
                         entries: 1,
+                        saw_reparse: false,
                         deadline,
                         failed,
                     };

@@ -7,13 +7,14 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     path::Path,
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 
-const READ_OUTPUT: usize = 8192;
+// Budget the serialized line entries, including JSON escaping and separators.
+const READ_LINES_JSON_BYTES: usize = 8192;
 const READ_MAX_LINES: usize = 400;
 const PATCH_OUTPUT: usize = 32 * 1024;
 
@@ -25,10 +26,14 @@ struct Base {
 impl Base {
     fn read(root: &Root, path: &Relative) -> Result<Self> {
         let (_parent, file) = root.file(path)?;
-        let bytes = paths::read(&file, MAX_FILE)?;
-        let stamp = paths::info(&file)?.ftLastWriteTime;
+        Self::from_file(&file)
+    }
+
+    fn from_file(file: &File) -> Result<Self> {
+        let bytes = paths::read(file, MAX_FILE)?;
+        let stamp = paths::info(file)?.ftLastWriteTime;
         let mut hash = Sha256::new();
-        hash.update(paths::identity(&file)?.bytes());
+        hash.update(paths::identity(file)?.bytes());
         hash.update(stamp.dwHighDateTime.to_le_bytes());
         hash.update(stamp.dwLowDateTime.to_le_bytes());
         hash.update(&bytes);
@@ -54,7 +59,10 @@ pub(super) fn read(
     count: usize,
     offset: usize,
 ) -> Result<Value> {
-    if start == 0 || count == 0 {
+    if start == 0 {
+        return Err(Error::InvalidStartLine);
+    }
+    if count == 0 {
         return Err(Error::Invalid);
     }
     if count > READ_MAX_LINES {
@@ -70,7 +78,7 @@ pub(super) fn read(
     let mut next_byte_offset = None;
     for (index, line) in text.lines().enumerate().skip(start - 1) {
         let byte_offset = if index == start - 1 { offset } else { 0 };
-        let remaining = line.get(byte_offset..).ok_or(Error::Invalid)?;
+        let remaining = line.get(byte_offset..).ok_or(Error::InvalidByteOffset)?;
         let entry = |text: &str| {
             let mut value = json!({ "number": index + 1, "text": text });
             if byte_offset > 0 {
@@ -82,10 +90,10 @@ pub(super) fn read(
             next_line = Some(index + 1);
             break;
         }
-        if remaining.len() < READ_OUTPUT - size {
+        if remaining.len() < READ_LINES_JSON_BYTES - size {
             let whole = entry(remaining);
             let bytes = whole.to_string().len() + 1;
-            if size + bytes <= READ_OUTPUT {
+            if size + bytes <= READ_LINES_JSON_BYTES {
                 size += bytes;
                 lines.push(whole);
                 continue;
@@ -94,8 +102,8 @@ pub(super) fn read(
         next_line = Some(index + 1);
         if lines.is_empty() {
             // JSON escaping can increase the page size, so size the actual result entry.
-            let mut end = remaining.floor_char_boundary(remaining.len().min(READ_OUTPUT));
-            while entry(&remaining[..end]).to_string().len() + 1 > READ_OUTPUT {
+            let mut end = remaining.floor_char_boundary(remaining.len().min(READ_LINES_JSON_BYTES));
+            while entry(&remaining[..end]).to_string().len() + 1 > READ_LINES_JSON_BYTES {
                 end = remaining.floor_char_boundary(end / 2);
             }
             lines.push(entry(&remaining[..end]));
@@ -103,8 +111,13 @@ pub(super) fn read(
         }
         break;
     }
-    if offset > 0 && lines.is_empty() {
-        return Err(Error::Invalid);
+    if lines.is_empty() {
+        if start > 1 {
+            return Err(Error::StartLineOutOfRange(start));
+        }
+        if offset > 0 {
+            return Err(Error::InvalidByteOffset);
+        }
     }
     let mut result = json!({
         "path": path.text(),
@@ -127,12 +140,89 @@ pub(super) fn create(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let proposed = diff(path.text(), None, contents)?;
+    publish_new(root, path, contents, cancel)?;
+    Ok(json!({ "path": path.text(), "edit": "applied", "diff": proposed, "bytes": contents.len() }))
+}
+
+fn publish_new(
+    root: &Root,
+    path: &Relative,
+    contents: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
     check_cancel(cancel)?;
     let (mut parents, target) = root.create_target(path, cancel)?;
     let stage = StagedFile::new(&parents, target.parent().ok_or(Error::Denied)?, contents)?;
     check_cancel(cancel)?;
-    stage.publish(&target, &mut parents)?;
-    Ok(json!({ "path": path.text(), "edit": "applied", "diff": proposed }))
+    stage.publish(&target, &mut parents)
+}
+
+pub(super) struct DeletedFile {
+    path: Relative,
+    contents: String,
+}
+
+impl DeletedFile {
+    pub(super) fn restore(
+        &self,
+        root: &Root,
+        path: &Relative,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        if self.path.text() != path.text() {
+            return Err(Error::Invalid);
+        }
+        publish_new(root, path, &self.contents, cancel)?;
+        Ok(json!({ "path": path.text(), "edit": "applied", "restored": true }))
+    }
+}
+
+pub(super) fn delete(
+    root: &Root,
+    path: &Relative,
+    revision: &str,
+    preview: bool,
+    cancel: &CancellationToken,
+) -> Result<(Value, Option<DeletedFile>)> {
+    check_cancel(cancel)?;
+    let (parent, target) = root.target(path)?;
+    let file = if preview {
+        paths::open_file(&target)?
+    } else {
+        paths::open_deletable_file(&target)?
+    };
+    if !preview {
+        root.check_recovery(&Root::recovery_name(&file)?)?;
+    }
+    let base = Base::from_file(&file)?;
+    if base.revision != revision {
+        return Err(Error::RevisionMismatch);
+    }
+    let mut result = json!({
+        "path": path.text(),
+        "revision": base.revision,
+        "bytes": base.text.len(),
+        "sha256": format!("{:x}", Sha256::digest(base.text.as_bytes())),
+        "deleted": false,
+    });
+    if preview {
+        return Ok((result, None));
+    }
+    check_cancel(cancel)?;
+    let pending = root.finish_delete(&parent, &target, file)?;
+    result["deleted"] = json!(true);
+    result["pending_handles"] = json!(pending);
+    result["content"] = json!(&base.text);
+    result["restore_guidance"] = json!(
+        "To restore the latest deletion in this run, call write_file with the same path and restore_deleted set to true once the name is absent."
+    );
+    Ok((
+        result,
+        Some(DeletedFile {
+            path: path.clone(),
+            contents: base.text,
+        }),
+    ))
 }
 
 pub(super) struct StagedFile {
@@ -141,6 +231,14 @@ pub(super) struct StagedFile {
 
 impl StagedFile {
     pub(super) fn new(parents: &CreatedParents, parent: &Path, content: &str) -> Result<Self> {
+        Self::new_bytes(parents, parent, content.as_bytes())
+    }
+
+    pub(super) fn new_bytes(
+        parents: &CreatedParents,
+        parent: &Path,
+        content: &[u8],
+    ) -> Result<Self> {
         // Use the builder for unique names, and use only the held directory handle for I/O.
         let stage = tempfile::Builder::new()
             .prefix(".optimal-stage-")
@@ -151,7 +249,7 @@ impl StagedFile {
         let mut stage = Self {
             file: stage.into_parts().0,
         };
-        stage.file.write_all(content.as_bytes())?;
+        stage.file.write_all(content)?;
         stage.file.sync_all()?;
         Ok(stage)
     }
@@ -189,8 +287,12 @@ pub(super) fn prepare_preview(
     change: Change<'_>,
 ) -> Result<Proposal> {
     let base = Base::read(root, path).map_err(conflict_if_changed)?;
+    prepare(path, revision, change, base)
+}
+
+fn prepare(path: &Relative, revision: &str, change: Change<'_>, base: Base) -> Result<Proposal> {
     if base.revision != revision {
-        return Err(Error::Conflict);
+        return Err(Error::RevisionMismatch);
     }
     let (bom, source) = match base.text.strip_prefix('\u{feff}') {
         Some(source) => ("\u{feff}", source),
@@ -209,7 +311,7 @@ pub(super) fn prepare_preview(
             if old.is_empty() {
                 return Err(Error::Invalid);
             }
-            let start = source.find(&old).ok_or(Error::Conflict)?;
+            let start = source.find(&old).ok_or(Error::EditTextNotFound)?;
             let after_first = start + old.chars().next().expect("old text is nonempty").len_utf8();
             if source[after_first..].contains(&old) {
                 return Err(Error::AmbiguousEdit);
@@ -230,6 +332,137 @@ pub(super) fn prepare_preview(
     })
 }
 
+pub(super) fn apply(
+    root: &Root,
+    path: &Relative,
+    revision: &str,
+    change: Change<'_>,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    apply_with(root, path, revision, change, cancel, write_contents)
+}
+
+pub(super) fn apply_with(
+    root: &Root,
+    path: &Relative,
+    revision: &str,
+    change: Change<'_>,
+    cancel: &CancellationToken,
+    mut write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+) -> Result<Value> {
+    check_cancel(cancel)?;
+    let (parent, mut target) = root.editable_file(path)?;
+    let name = Root::recovery_name(&target)?;
+    root.check_recovery(&name)?;
+    let edit = prepare(
+        path,
+        revision,
+        change,
+        Base::from_file(&target).map_err(conflict_if_changed)?,
+    )?;
+    check_cancel(cancel)?;
+    if edit.diff.is_empty() {
+        return Ok(
+            json!({ "path": path.text(), "edit": "unchanged", "diff": "", "bytes": edit.content.len() }),
+        );
+    }
+
+    let record = json!({
+        "version": 1,
+        "path": path.text(),
+        "identity": paths::identity(&target)?.bytes(),
+        "revision": edit.base.revision,
+        "original_sha256": format!("{:x}", Sha256::digest(edit.base.text.as_bytes())),
+        "proposed_sha256": format!("{:x}", Sha256::digest(edit.content.as_bytes())),
+        "original": &edit.base.text,
+    });
+    let mut backup = root.create_recovery(&name)?;
+    let prepare_write = (|| -> Result<()> {
+        serde_json::to_writer(&mut backup, &record).map_err(io::Error::other)?;
+        backup.sync_all()?;
+        check_cancel(cancel)?;
+        root.verify_edit_target(&parent, path, &target)
+    })();
+    if let Err(error) = prepare_write {
+        paths::set_delete_on_close(&backup).map_err(|_| Error::RecoveryRequired(name))?;
+        return Err(error);
+    }
+
+    // Once the first write begins, finish the commit or rollback even if cancelled.
+    if let Err(error) = write(&mut target, edit.content.as_bytes()) {
+        if write(&mut target, edit.base.text.as_bytes()).is_err()
+            || root.verify_edit_target(&parent, path, &target).is_err()
+        {
+            return Err(Error::RecoveryRequired(name));
+        }
+        paths::set_delete_on_close(&backup).map_err(|_| Error::RecoveryRequired(name))?;
+        return Err(error.into());
+    }
+    if root.verify_edit_target(&parent, path, &target).is_err() {
+        let _ = write(&mut target, edit.base.text.as_bytes());
+        return Err(Error::RecoveryRequired(name));
+    }
+    paths::set_delete_on_close(&backup).map_err(|_| Error::RecoveryRequired(name))?;
+    Ok(
+        json!({ "path": path.text(), "edit": "applied", "diff": edit.diff, "bytes": edit.content.len() }),
+    )
+}
+
+pub(super) fn restore_bytes(
+    root: &Root,
+    path: &Relative,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    check_cancel(cancel)?;
+    match root.editable_file(path) {
+        Ok((parent, mut target)) => {
+            let name = Root::recovery_name(&target)?;
+            root.check_recovery(&name)?;
+            root.verify_edit_target(&parent, path, &target)?;
+            write_contents(&mut target, bytes)?;
+            root.verify_edit_target(&parent, path, &target)?;
+            Ok(())
+        }
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            let (mut parents, target) = root.create_target(path, cancel)?;
+            let stage = StagedFile::new_bytes(
+                &parents,
+                target.parent().ok_or(Error::Denied)?,
+                bytes,
+            )?;
+            check_cancel(cancel)?;
+            stage.publish(&target, &mut parents)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn remove_file(
+    root: &Root,
+    path: &Relative,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    check_cancel(cancel)?;
+    let (parent, target) = root.target(path)?;
+    match paths::open_deletable_file(&target) {
+        Ok(file) => {
+            root.check_recovery(&Root::recovery_name(&file)?)?;
+            root.finish_delete(&parent, &target, file)?;
+            Ok(())
+        }
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_contents(file: &mut File, contents: &[u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(contents)?;
+    file.set_len(contents.len() as u64)?;
+    file.sync_all()
+}
+
 pub(super) struct Proposal {
     pub(super) path: Relative,
     base: Base,
@@ -244,8 +477,6 @@ impl Proposal {
         cancel: &CancellationToken,
     ) -> Result<(Value, Option<Self>)> {
         check_cancel(cancel)?;
-        // Phase 0 could not replace a file while denying other writers and renames.
-        // Recheck the observed base, but never use that check as permission to replace.
         check_base(root, &self.path, &self.base.revision)?;
         let changed = !self.diff.is_empty();
         let mut result = json!({
@@ -255,18 +486,27 @@ impl Proposal {
         });
         if changed {
             result["apply_guidance"] = json!(
-                "Review the diff and apply it with your editor. With shell access, first test the latest proposal in this run using execute_command with use_preview set to true."
+                "Review the diff, then use edit_file or write_file with the current revision to apply it. If shell access and an isolated copy are available, test first using execute_command with use_preview set to true and path set to the smallest directory containing the proposal and its test inputs."
             );
         }
         Ok((result, changed.then_some(self)))
     }
 
+    pub(super) fn validate_source(&self, root: &Root) -> Result<()> {
+        check_base(root, &self.path, &self.base.revision)
+    }
+
     pub(super) fn apply_in_copy(&self, root: &Root, copy: &Path) -> Result<()> {
-        check_base(root, &self.path, &self.base.revision)?;
+        self.validate_source(root)?;
         let target = self.path.join(copy);
-        let observed = File::open(&target).map_err(|error| conflict_if_changed(error.into()))?;
-        if paths::read(&observed, MAX_FILE)? != self.base.text.as_bytes() {
-            return Err(Error::Conflict);
+        let observed = File::open(&target).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => Error::PreviewPathOutsideCopy,
+            _ => conflict_if_changed(error.into()),
+        })?;
+        if paths::read(&observed, MAX_FILE).map_err(conflict_if_changed)?
+            != self.base.text.as_bytes()
+        {
+            return Err(Error::RevisionMismatch);
         }
         drop(observed);
         fs::write(target, &self.content)?;
@@ -279,7 +519,7 @@ pub(super) fn check_base(root: &Root, path: &Relative, revision: &str) -> Result
     if current.revision == revision {
         Ok(())
     } else {
-        Err(Error::Conflict)
+        Err(Error::RevisionMismatch)
     }
 }
 
@@ -302,34 +542,55 @@ fn line_endings(input: &str, style: &str) -> String {
 
 fn conflict_if_changed(error: Error) -> Error {
     match error {
+        Error::Io(ref io) if io.kind() == io::ErrorKind::NotFound => Error::RevisionMismatch,
         Error::Io(ref io)
-            if io.kind() == io::ErrorKind::NotFound
-                || io.raw_os_error().is_some_and(|code| {
-                    matches!(code as u32, ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
-                }) =>
+            if io.raw_os_error().is_some_and(|code| {
+                matches!(code as u32, ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+            }) =>
         {
             Error::Conflict
         }
-        Error::Text | Error::ReadFileLimit { .. } => Error::Conflict,
+        Error::Text | Error::ReadFileLimit { .. } => Error::RevisionMismatch,
         error => error,
     }
 }
 
 fn diff(path: &str, base: Option<&str>, proposed: &str) -> Result<String> {
-    if proposed.contains('\0') {
-        return Err(Error::Text);
+    diff_optional(path, base, Some(proposed))
+}
+
+pub(super) fn diff_optional(
+    path: &str,
+    base: Option<&str>,
+    proposed: Option<&str>,
+) -> Result<String> {
+    if let Some(proposed) = proposed {
+        if proposed.contains('\0') {
+            return Err(Error::Text);
+        }
+        if proposed.len() > MAX_FILE {
+            return Err(Error::EditSizeLimit {
+                path: path.into(),
+                limit: MAX_FILE,
+            });
+        }
     }
-    if proposed.len() > MAX_FILE {
-        return Err(Error::EditSizeLimit {
-            path: path.into(),
-            limit: MAX_FILE,
-        });
-    }
-    if base == Some(proposed) {
+    if base == proposed {
         return Ok(String::new());
     }
     let old: Vec<_> = base.unwrap_or_default().split_inclusive('\n').collect();
-    let new: Vec<_> = proposed.split_inclusive('\n').collect();
+    let new: Vec<_> = proposed.unwrap_or_default().split_inclusive('\n').collect();
+    if base.is_none() && old.is_empty() && new.is_empty() {
+        // Git represents empty-file creation with an index entry and no hunk.
+        return Ok(format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..e69de29\n"
+        ));
+    }
+    if proposed.is_none() && old.is_empty() && new.is_empty() {
+        return Ok(format!(
+            "diff --git a/{path} b/{path}\ndeleted file mode 100644\nindex e69de29..0000000\n"
+        ));
+    }
     let prefix = old
         .iter()
         .zip(&new)
@@ -348,13 +609,10 @@ fn diff(path: &str, base: Option<&str>, proposed: &str) -> Result<String> {
     let before_path = base
         .map(|_| format!("a/{path}\t"))
         .unwrap_or_else(|| "/dev/null".into());
-    let mut patch = format!("--- {before_path}\n+++ b/{path}\t\n");
-    if old.is_empty() && new.is_empty() {
-        // A header-only diff would not describe the creation of an empty file.
-        return Ok(format!(
-            "diff --git a/{path} b/{path}\nnew file mode 100644\n"
-        ));
-    }
+    let after_path = proposed
+        .map(|_| format!("b/{path}\t"))
+        .unwrap_or_else(|| "/dev/null".into());
+    let mut patch = format!("--- {before_path}\n+++ {after_path}\n");
     let old_count = old_end + context - start;
     let new_count = new_end + context - start;
     let old_line = start + usize::from(old_count != 0);

@@ -1,4 +1,4 @@
-use super::theme::{ACCENT, DIM, FOCUS, INPUT, LINE, TEXT, UI_FONT_SIZE};
+use super::theme::{ACCENT, DIM, FOCUS, INPUT, LINE, TEXT, TEXT_SELECTION, UI_FONT_SIZE};
 use gpui_kit::{
     Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, IndentAdjustment, IntoElement, KeyDownEvent,
@@ -16,6 +16,7 @@ pub struct Input {
     focus: FocusHandle,
     anchor: usize,
     cursor: usize,
+    selecting: bool,
     marked: Option<Range<usize>>,
     lines: Vec<Line>,
     wrapped_height: usize,
@@ -46,6 +47,7 @@ impl Input {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             anchor: cursor,
             cursor,
+            selecting: false,
             marked: None,
             lines: Vec::new(),
             wrapped_height: 1,
@@ -61,6 +63,7 @@ impl Input {
         self.text = value;
         self.cursor = self.text.len();
         self.anchor = self.cursor;
+        self.selecting = false;
         self.marked = None;
         self.wrapped_height = 1;
         cx.notify();
@@ -207,7 +210,7 @@ impl Input {
         let line = self
             .lines
             .iter()
-            .find(|line| position.y >= line.origin.y && position.y < line.origin.y + line.height)
+            .find(|line| position.y < line.origin.y + line.height)
             .or_else(|| self.lines.last())?;
         let displayed = line.shaped.closest_index_for_x(position.x - line.origin.x);
         let original = &self.text[line.range.clone()];
@@ -452,12 +455,14 @@ impl Render for Input {
                     .bg(rgba(INPUT))
                     .focus(|style| style.border_color(rgba(FOCUS)))
             })
+            .cursor_text()
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
                     if let Some(index) = this.index(event.position) {
+                        this.selecting = true;
                         this.cursor = index;
                         if !event.modifiers.shift {
                             this.anchor = index;
@@ -465,6 +470,26 @@ impl Render for Input {
                     }
                     cx.notify();
                 }),
+            )
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    this.selecting &= event.pressed_button == Some(MouseButton::Left);
+                    if this.selecting
+                        && let Some(index) = this.index(event.position)
+                        && this.cursor != index
+                    {
+                        this.cursor = index;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.selecting = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.selecting = false),
             )
             .child(
                 canvas(
@@ -520,7 +545,7 @@ impl Render for Input {
                                             point(x(start), line.origin.y),
                                             size(x(end) - x(start), line.height),
                                         ),
-                                        rgba(super::theme::SELECTED),
+                                        rgba(TEXT_SELECTION),
                                     ));
                                 }
                                 let _ = line.shaped.paint(

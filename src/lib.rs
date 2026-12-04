@@ -3,8 +3,21 @@ pub mod agent;
 pub mod credentials;
 pub mod model;
 #[cfg(feature = "openrouter")]
-pub mod openrouter;
+pub mod openrouter {
+    pub use crate::providers::OpenRouter;
+
+    #[cfg(all(windows, feature = "desktop"))]
+    pub async fn public_context_windows()
+    -> Result<std::collections::BTreeMap<String, u64>, crate::model::ModelError> {
+        crate::providers::public_context_windows("openrouter").await
+    }
+}
+pub mod planning;
+pub mod questions;
+pub mod presentation;
 pub mod protocol;
+#[cfg(feature = "openrouter")]
+pub mod providers;
 #[cfg(feature = "service")]
 pub mod service;
 pub mod session;

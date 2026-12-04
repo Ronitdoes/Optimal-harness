@@ -1,5 +1,6 @@
 use crate::{
     model::{BoxFuture, Message, ModelAttempt, ReasoningSetting},
+    planning::{ImplementationPlan, PlanCommand, TaskCommand, TaskList},
     tools::{Decision, ToolOutcome, ValidatedCall},
 };
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,14 @@ pub trait SessionStore: Send {
         self.append(messages)
     }
 
+    fn wait_for_question(&mut self, _id: i64) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async { Err(SessionError("this store does not support user questions".into())) })
+    }
+
+    fn park_questions(&mut self) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async { Err(SessionError("this store cannot park a question run".into())) })
+    }
+
     fn finish(
         &mut self,
         _status: RunStatus,
@@ -164,6 +173,11 @@ pub trait SessionStore: Send {
         Box::pin(async { Ok(()) })
     }
 
+    /// Claim the schema correction so a durable run cannot repeat it after resuming.
+    fn claim_tool_correction(&mut self) -> BoxFuture<'_, StoreResult<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
     fn record_tool_dispatch(&mut self, _dispatch: ToolDispatch) -> BoxFuture<'_, StoreResult<()>> {
         Box::pin(async { Ok(()) })
     }
@@ -174,6 +188,24 @@ pub trait SessionStore: Send {
 
     fn save_checkpoint(&mut self, _checkpoint: Checkpoint) -> BoxFuture<'_, StoreResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn apply_task_command(
+        &mut self,
+        _command: TaskCommand,
+    ) -> BoxFuture<'_, StoreResult<TaskList>> {
+        Box::pin(async { Err(SessionError("this store does not support task lists".into())) })
+    }
+
+    fn apply_plan_command(
+        &mut self,
+        _command: PlanCommand,
+    ) -> BoxFuture<'_, StoreResult<ImplementationPlan>> {
+        Box::pin(async {
+            Err(SessionError(
+                "this store does not support implementation plans".into(),
+            ))
+        })
     }
 }
 
@@ -186,6 +218,20 @@ pub struct MemorySessionStore {
     messages: Vec<Message>,
     checkpoint: Option<Checkpoint>,
     task_start: Option<usize>,
+    run_id: i64,
+    next_sequence: i64,
+    task_lists: Vec<TaskList>,
+    plans: Vec<ImplementationPlan>,
+}
+
+impl MemorySessionStore {
+    pub fn task_lists(&self) -> &[TaskList] {
+        &self.task_lists
+    }
+
+    pub fn plans(&self) -> &[ImplementationPlan] {
+        &self.plans
+    }
 }
 
 impl SessionStore for MemorySessionStore {
@@ -203,13 +249,17 @@ impl SessionStore for MemorySessionStore {
         resume: bool,
     ) -> BoxFuture<'_, StoreResult<Option<ToolBatch>>> {
         if !resume {
+            self.run_id += 1;
             self.task_start = Some(self.messages.len());
+        } else if self.run_id == 0 {
+            self.run_id = 1;
         }
         Box::pin(async { Ok(None) })
     }
 
     fn append(&mut self, messages: Vec<Message>) -> BoxFuture<'_, StoreResult<()>> {
         Box::pin(async move {
+            self.next_sequence += i64::try_from(messages.len()).unwrap_or(0);
             self.messages.extend(messages);
             Ok(())
         })
@@ -223,6 +273,129 @@ impl SessionStore for MemorySessionStore {
         Box::pin(async move {
             self.checkpoint = Some(checkpoint);
             Ok(())
+        })
+    }
+
+    fn finish(
+        &mut self,
+        status: RunStatus,
+        final_message: Option<Message>,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async move {
+            if let Some(message) = final_message {
+                self.next_sequence += 1;
+                self.messages.push(message);
+            }
+            let now = crate::planning::now_millis();
+            for list in &mut self.task_lists {
+                if list.run_id != self.run_id {
+                    continue;
+                }
+                let mut changed = false;
+                for task in &mut list.tasks {
+                    if task.status == crate::planning::TaskStatus::InProgress {
+                        changed = true;
+                        match status {
+                            RunStatus::Completed => {
+                                task.status = crate::planning::TaskStatus::Pending;
+                            }
+                            RunStatus::Cancelled => {
+                                task.status = crate::planning::TaskStatus::Failed;
+                                task.failure_reason = Some("Execution cancelled".into());
+                            }
+                            RunStatus::Interrupted => {
+                                task.status = crate::planning::TaskStatus::Failed;
+                                task.failure_reason = Some("Execution interrupted".into());
+                            }
+                            RunStatus::Failed => {
+                                task.status = crate::planning::TaskStatus::Failed;
+                                task.failure_reason = Some("Execution failed".into());
+                            }
+                            RunStatus::Truncated => {
+                                task.status = crate::planning::TaskStatus::Failed;
+                                task.failure_reason = Some("Response truncated".into());
+                            }
+                            RunStatus::LimitReached => {
+                                task.status = crate::planning::TaskStatus::Failed;
+                                task.failure_reason = Some("Run limit reached".into());
+                            }
+                        }
+                        task.updated_at_ms = now;
+                    }
+                }
+                if changed {
+                    self.next_sequence += 1;
+                    list.last_sequence = self.next_sequence;
+                    list.updated_at_ms = now;
+                }
+            }
+            for plan in &mut self.plans {
+                if plan.run_id == self.run_id
+                    && plan.status == crate::planning::PlanStatus::Drafting
+                {
+                    self.next_sequence += 1;
+                    plan.status = crate::planning::PlanStatus::Rejected;
+                    plan.feedback = Some("Drafting interrupted".into());
+                    plan.last_sequence = self.next_sequence;
+                    plan.updated_at_ms = now;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn apply_task_command(
+        &mut self,
+        command: TaskCommand,
+    ) -> BoxFuture<'_, StoreResult<TaskList>> {
+        Box::pin(async move {
+            self.next_sequence += 1;
+            let seq = self.next_sequence;
+            crate::planning::apply_task_command_in_memory(
+                &mut self.task_lists,
+                self.run_id,
+                seq,
+                command,
+            )
+            .map_err(SessionError)
+        })
+    }
+
+    fn apply_plan_command(
+        &mut self,
+        command: PlanCommand,
+    ) -> BoxFuture<'_, StoreResult<ImplementationPlan>> {
+        Box::pin(async move {
+            let now = crate::planning::now_millis();
+            for existing in &mut self.plans {
+                if matches!(
+                    existing.status,
+                    crate::planning::PlanStatus::Drafting
+                        | crate::planning::PlanStatus::AwaitingApproval
+                ) {
+                    self.next_sequence += 1;
+                    existing.status = crate::planning::PlanStatus::Revised;
+                    existing.last_sequence = self.next_sequence;
+                    existing.updated_at_ms = now;
+                }
+            }
+            self.next_sequence += 1;
+            let seq = self.next_sequence;
+            let plan = ImplementationPlan {
+                id: format!("plan-{}-{seq}", self.run_id),
+                run_id: self.run_id,
+                created_sequence: seq,
+                last_sequence: seq,
+                title: command.title,
+                content: command.content,
+                content_artifact: None,
+                status: command.status,
+                feedback: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            self.plans.push(plan.clone());
+            Ok(plan)
         })
     }
 }

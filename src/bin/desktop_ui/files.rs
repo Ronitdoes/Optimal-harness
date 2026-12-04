@@ -4,9 +4,9 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
 };
 use gpui_kit::{
-    Context, Div, Entity, HighlightStyle, ListHorizontalSizingBehavior, SharedString, StyledText,
-    TextRun, UniformListScrollHandle, Window, WindowTextSystem, div, font, prelude::*, px, rgb,
-    rgba, uniform_list,
+    Context, Div, Entity, HighlightStyle, ListHorizontalSizingBehavior, SharedString, TextRun,
+    UniformListScrollHandle, Window, WindowTextSystem, base::SelectableText, div, font, prelude::*,
+    px, rgb, rgba, uniform_list,
 };
 use optimal::protocol::desktop::{DirectoryEntry, EntryKind, Frame, Request, SourceLine};
 use std::{
@@ -46,57 +46,98 @@ struct PreviewLine {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
 }
 
-fn highlight_source(path: &str, lines: Vec<SourceLine>) -> Vec<PreviewLine> {
+pub(super) fn code_syntaxes() -> &'static SyntaxSet {
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+    SYNTAXES.get_or_init(SyntaxSet::load_defaults_nonewlines)
+}
+
+pub(super) fn code_highlighter(
+    syntax: &syntect::parsing::SyntaxReference,
+) -> HighlightLines<'static> {
     static THEMES: OnceLock<ThemeSet> = OnceLock::new();
-    let syntaxes = SYNTAXES.get_or_init(SyntaxSet::load_defaults_nonewlines);
+    HighlightLines::new(
+        syntax,
+        &THEMES.get_or_init(ThemeSet::load_defaults).themes["base16-ocean.dark"],
+    )
+}
+
+pub(super) fn vivid_syntax_color(mut color: gpui_kit::Hsla) -> gpui_kit::Hsla {
+    if color.s < 0.16 {
+        // Lift monochrome foreground tokens to crisp white-silver while keeping
+        // comments slightly dimmer for clear visual separation.
+        if color.l >= 0.58 {
+            color.h = 0.59;
+            color.s = 0.14;
+            color.l = 0.90;
+        } else {
+            color.h = 0.59;
+            color.s = 0.12;
+            color.l = color.l.clamp(0.55, 0.64);
+        }
+    } else {
+        color.s = (color.s * 1.45 + 0.30).clamp(0.62, 0.94);
+        color.l = color.l.clamp(0.68, 0.78);
+    }
+    color
+}
+
+pub(super) fn highlight_code_line(
+    highlighter: &mut HighlightLines<'_>,
+    text: &str,
+    mut offset: usize,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    highlighter
+        .highlight_line(text, code_syntaxes())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(style, token)| {
+            let start = offset;
+            offset += token.len();
+            let color = style.foreground;
+            let ink = u32::from_be_bytes([0, color.r, color.g, color.b]);
+            let hsla = vivid_syntax_color(rgb(ink).into());
+            (
+                start..offset,
+                HighlightStyle {
+                    color: Some(hsla),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
+pub(super) fn source_syntax(path: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
+    let syntaxes = code_syntaxes();
     let name = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(path);
-    let syntax = syntaxes
-        .find_syntax_by_extension(name)
-        .or_else(|| {
-            let extension = name.rsplit_once('.')?.1;
-            syntaxes.find_syntax_by_extension(extension).or_else(|| {
-                matches!(extension, "ts" | "tsx" | "jsx" | "mjs" | "cjs")
-                    .then(|| syntaxes.find_syntax_by_extension("js"))
-                    .flatten()
-            })
+    syntaxes.find_syntax_by_extension(name).or_else(|| {
+        let extension = name.rsplit_once('.')?.1;
+        syntaxes.find_syntax_by_extension(extension).or_else(|| {
+            matches!(extension, "ts" | "tsx" | "jsx" | "mjs" | "cjs")
+                .then(|| syntaxes.find_syntax_by_extension("js"))
+                .flatten()
         })
-        .or_else(|| {
-            lines
-                .first()
-                .and_then(|line| syntaxes.find_syntax_by_first_line(&line.text))
-        });
-    let mut highlighter = syntax.map(|syntax| {
-        let theme = &THEMES.get_or_init(ThemeSet::load_defaults).themes["base16-ocean.dark"];
-        HighlightLines::new(syntax, theme)
+    })
+}
+
+fn highlight_source(path: &str, lines: Vec<SourceLine>) -> Vec<PreviewLine> {
+    let syntax = source_syntax(path).or_else(|| {
+        lines
+            .first()
+            .and_then(|line| code_syntaxes().find_syntax_by_first_line(&line.text))
     });
+    let mut highlighter = syntax.map(code_highlighter);
     lines
         .into_iter()
         .map(|line| {
             let text = line.text.replace('\t', "    ");
-            let mut offset = 0;
             let highlights = highlighter
                 .as_mut()
-                .and_then(|highlighter| highlighter.highlight_line(&text, syntaxes).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(style, token)| {
-                    let start = offset;
-                    offset += token.len();
-                    let color = style.foreground;
-                    let ink = u32::from_be_bytes([0, color.r, color.g, color.b]);
-                    (
-                        start..offset,
-                        HighlightStyle {
-                            color: Some(rgb(ink).into()),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect();
+                .map(|highlighter| highlight_code_line(highlighter, &text, 0))
+                .unwrap_or_default();
             PreviewLine {
                 number: line.number,
                 text: text.into(),
@@ -104,40 +145,6 @@ fn highlight_source(path: &str, lines: Vec<SourceLine>) -> Vec<PreviewLine> {
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod highlighting_tests {
-    use super::*;
-
-    #[test]
-    fn python_preview_keeps_utf8_offsets_and_colors_tokens() {
-        let lines = highlight_source(
-            "script.py",
-            vec![SourceLine {
-                number: 7,
-                text: "\treturn \"café\" # comment".into(),
-            }],
-        );
-        let line = &lines[0];
-        assert_eq!(line.number, 7);
-        assert_eq!(line.text.as_str(), "    return \"café\" # comment");
-        assert!(
-            line.highlights
-                .iter()
-                .all(|(range, _)| line.text.get(range.clone()).is_some())
-        );
-        let color = |token: &str| {
-            let offset = line.text.find(token).unwrap();
-            line.highlights
-                .iter()
-                .find(|(range, _)| range.contains(&offset))
-                .and_then(|(_, style)| style.color)
-        };
-        assert!(color("return").is_some());
-        assert!(color("comment").is_some());
-        assert_ne!(color("return"), color("comment"));
-    }
 }
 
 struct Tab {
@@ -351,9 +358,14 @@ impl Desktop {
 
     fn open_source(&mut self, path: &str, start_line: usize, history: Vec<usize>) {
         if let Some(key) = self.selected.clone() {
-            if self.files.tab.as_ref().is_none_or(|tab| tab.path != path) {
+            if self.files.tab.as_ref().is_none_or(|tab| tab.path != path)
+                && self.diff_preview.is_none()
+                && self.plan_preview.is_none()
+            {
                 self.motion.open_preview();
             }
+            self.close_run_diff_preview();
+            self.close_plan_preview();
             self.files.sequence += 1;
             let id = self.files.sequence;
             self.files.close_preview();
@@ -792,15 +804,48 @@ fn preview_line(line: &PreviewLine) -> Div {
                 .child(line.number.to_string()),
         )
         .child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .pl_3()
-                .pr_3()
-                .child(StyledText::new(line.text.clone()).with_highlights(line.highlights.clone())),
+            div().flex_none().whitespace_nowrap().pl_3().pr_3().child(
+                SelectableText::new(("source-line", line.number), line.text.clone())
+                    .document_order(line.number as u64)
+                    .highlights(line.highlights.clone()),
+            ),
         )
 }
 
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+#[cfg(test)]
+mod highlighting_tests {
+    use super::*;
+
+    #[test]
+    fn python_preview_keeps_utf8_offsets_and_colors_tokens() {
+        let lines = highlight_source(
+            "script.py",
+            vec![SourceLine {
+                number: 7,
+                text: "\treturn \"café\" # comment".into(),
+            }],
+        );
+        let line = &lines[0];
+        assert_eq!(line.number, 7);
+        assert_eq!(line.text.as_str(), "    return \"café\" # comment");
+        assert!(
+            line.highlights
+                .iter()
+                .all(|(range, _)| line.text.get(range.clone()).is_some())
+        );
+        let color = |token: &str| {
+            let offset = line.text.find(token).unwrap();
+            line.highlights
+                .iter()
+                .find(|(range, _)| range.contains(&offset))
+                .and_then(|(_, style)| style.color)
+        };
+        assert!(color("return").is_some());
+        assert!(color("comment").is_some());
+        assert_ne!(color("return"), color("comment"));
+    }
 }

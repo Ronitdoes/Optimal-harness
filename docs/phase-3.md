@@ -1,4 +1,6 @@
-# Phase 3 durable sessions
+# Phase 3 · Durable sessions
+
+[All phases](phases.md) · [Architecture](architecture.md)
 
 Use a local SQLite file to keep a workspace session across CLI invocations. Windows builds can load the OpenRouter key from Credential Manager. Run `optimal credentials import` with `OPENROUTER_API_KEY` set in the current process to save it. Run `optimal credentials clear` to remove the saved entry. An environment key is also available for a session when the keychain entry is absent.
 

@@ -454,6 +454,26 @@ impl ToolRegistry for Fixture {
 }
 
 #[tokio::test]
+async fn tool_correction_is_claimed_once_across_suspension_and_reopen() {
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("correction.sqlite");
+    let (database, mut store) = setup(&path).await;
+    store.begin(spec(), false).await.unwrap();
+    assert!(store.claim_tool_correction().await.unwrap());
+    assert!(!store.claim_tool_correction().await.unwrap());
+    store
+        .propose(assistant_call(), vec![bound("exact.txt")])
+        .await
+        .unwrap();
+    drop((store, database));
+
+    let reopened = Database::open(&path).await.unwrap();
+    let mut store = reopened.attach(SESSION, "main").await.unwrap();
+    assert!(store.begin(spec(), true).await.unwrap().is_some());
+    assert!(!store.claim_tool_correction().await.unwrap());
+}
+
+#[tokio::test]
 async fn suspended_run_uses_its_saved_reasoning_after_reopen() {
     let scratch = crate::test_scratch();
     let path = scratch.path().join("reasoning.sqlite");
@@ -825,4 +845,242 @@ async fn compacted_history_survives_reopen_and_fork_with_original_messages() {
     assert!(journal.iter().any(|event| event.branch == "alternative"
         && event.kind == "message"
         && event.payload["content"][0]["text"] == "Branch answer."));
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_deletes() {
+    use crate::planning::{PlanAction, PlanCommand, PlanStatus, TaskCommand, TaskSpec, TaskStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("planning.db");
+    let db = Database::open(&path).await.unwrap();
+    let mut main = db.attach(SESSION, "main").await.unwrap();
+
+    // Turn 1: create investigation task list + submit awaiting_approval plan.
+    main.begin(spec(), false).await.unwrap();
+    main.append(vec![Message::text(Role::User, "/plan design feature")])
+        .await
+        .unwrap();
+    let list1 = main
+        .apply_task_command(TaskCommand::Create {
+            phase: Some("Investigation".into()),
+            tasks: vec![TaskSpec {
+                description: "Inspect architecture".into(),
+                status: TaskStatus::Completed,
+                failure_reason: None,
+            }],
+        })
+        .await
+        .unwrap();
+    let plan1 = main
+        .apply_plan_command(PlanCommand {
+            title: "Feature Design".into(),
+            content: "# Feature Design\n\n1. Build core\n2. Test".into(),
+            status: PlanStatus::AwaitingApproval,
+        })
+        .await
+        .unwrap();
+    main.finish(
+        RunStatus::Completed,
+        Some(Message::text(Role::Assistant, "Plan drafted.")),
+    )
+    .await
+    .unwrap();
+    drop(main);
+
+    // Fork into `forked` before approving on `main` -> verify isolated approval & content loading.
+    let sk = |branch: &str| SessionKey {
+        session: SESSION.into(),
+        branch: branch.into(),
+    };
+    db.fork(SESSION, "main", "forked").await.unwrap();
+    let approved = db
+        .resolve_plan(sk("main"), plan1.id.clone(), PlanAction::Approve)
+        .await
+        .unwrap();
+    assert_eq!(approved.status, PlanStatus::ProceededWith);
+
+    let forked_loaded = db
+        .load_plan(sk("forked"), plan1.id.clone())
+        .await
+        .expect("forked plan exists");
+    assert_eq!(forked_loaded.status, PlanStatus::AwaitingApproval);
+    assert!(forked_loaded.content.contains("Build core"));
+
+    let rejected_fork = db
+        .resolve_plan(
+            sk("forked"),
+            plan1.id.clone(),
+            PlanAction::Reject {
+                reason: Some("Not needed on fork".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected_fork.status, PlanStatus::Rejected);
+    assert_eq!(
+        rejected_fork.feedback.as_deref(),
+        Some("Not needed on fork")
+    );
+
+    // Turn 2 on main: creating a new task list stays isolated from list1.
+    let mut main = db.attach(SESSION, "main").await.unwrap();
+    let mut exec_spec = spec();
+    exec_spec.scope = json!({"workspace": 1});
+    main.begin(exec_spec, false).await.unwrap();
+    let list2 = main
+        .apply_task_command(TaskCommand::Create {
+            phase: Some("Execution".into()),
+            tasks: vec![TaskSpec {
+                description: "Implement feature".into(),
+                status: TaskStatus::Completed,
+                failure_reason: None,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_ne!(list1.id, list2.id);
+    main.finish(
+        RunStatus::Completed,
+        Some(Message::text(Role::Assistant, "Implemented.")),
+    )
+    .await
+    .unwrap();
+    drop(main);
+    drop(db);
+
+    // Reopen database and confirm full plan content & isolated lists survived restart.
+    let reopened = Database::open(&path).await.unwrap();
+    let main_plan = reopened
+        .load_plan(sk("main"), plan1.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(main_plan.status, PlanStatus::ProceededWith);
+    assert!(main_plan.content.contains("1. Build core"));
+    let fork_plan = reopened
+        .load_plan(sk("forked"), plan1.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(fork_plan.status, PlanStatus::Rejected);
+
+    // Deleting session cleans up plans and task tables cleanly.
+    reopened.delete_session(SESSION).await.unwrap();
+    assert!(reopened.load_plan(sk("main"), plan1.id.clone()).await.is_err());
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn interrupted_and_cancelled_runs_reconcile_active_tasks_and_draft_plans() {
+    use crate::planning::{PlanCommand, PlanStatus, TaskCommand, TaskSpec, TaskStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reconcile.db");
+    let db = Database::open(&path).await.unwrap();
+
+    // Cancelled run marks `in_progress` tasks as `failed` and discards unfinished `drafting` plan.
+    let mut branch = db.attach(SESSION, "main").await.unwrap();
+    branch.begin(spec(), false).await.unwrap();
+    branch
+        .append(vec![Message::text(Role::User, "Cancelled run")])
+        .await
+        .unwrap();
+    let list = branch
+        .apply_task_command(TaskCommand::Create {
+            phase: None,
+            tasks: vec![
+                TaskSpec {
+                    description: "Done task".into(),
+                    status: TaskStatus::Completed,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Running task".into(),
+                    status: TaskStatus::InProgress,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Queued task".into(),
+                    status: TaskStatus::Pending,
+                    failure_reason: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let draft = branch
+        .apply_plan_command(PlanCommand {
+            title: "Incomplete draft".into(),
+            content: "Draft...".into(),
+            status: PlanStatus::Drafting,
+        })
+        .await
+        .unwrap();
+    branch.finish(RunStatus::Cancelled, None).await.unwrap();
+    drop(branch);
+
+    let page = db
+        .history(
+            SessionKey {
+                session: SESSION.into(),
+                branch: "main".into(),
+            },
+            crate::protocol::desktop::HistoryCursor::Latest,
+            20,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let saved_list = page
+        .task_lists
+        .iter()
+        .find(|l| l.id == list.id)
+        .expect("task list preserved");
+    assert_eq!(saved_list.tasks[0].status, TaskStatus::Completed);
+    assert_eq!(saved_list.tasks[1].status, TaskStatus::Failed);
+    assert_eq!(saved_list.tasks[2].status, TaskStatus::Pending);
+    let saved_draft = page.plans.iter().find(|p| p.id == draft.id).unwrap();
+    assert_eq!(saved_draft.status, PlanStatus::Rejected);
+
+    // Crash recovery (`attach` running `journal::recover`) must reconcile any dangling `in_progress` tasks.
+    let mut crashed = db.attach("crash-session", "main").await.unwrap();
+    crashed.begin(spec(), false).await.unwrap();
+    crashed
+        .append(vec![Message::text(Role::User, "Crashed run")])
+        .await
+        .unwrap();
+    let crashed_list = crashed
+        .apply_task_command(TaskCommand::Create {
+            phase: None,
+            tasks: vec![TaskSpec {
+                description: "Mid-flight task".into(),
+                status: TaskStatus::InProgress,
+                failure_reason: None,
+            }],
+        })
+        .await
+        .unwrap();
+    drop(crashed);
+    drop(db);
+
+    let recovered = Database::open(&path).await.unwrap();
+    drop(recovered.attach("crash-session", "main").await.unwrap());
+    let page = recovered
+        .history(
+            SessionKey {
+                session: "crash-session".into(),
+                branch: "main".into(),
+            },
+            crate::protocol::desktop::HistoryCursor::Latest,
+            20,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let list_after = page
+        .task_lists
+        .iter()
+        .find(|l| l.id == crashed_list.id)
+        .unwrap();
+    assert_eq!(list_after.tasks[0].status, TaskStatus::Failed);
 }

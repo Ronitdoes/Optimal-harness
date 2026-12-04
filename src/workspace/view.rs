@@ -25,6 +25,8 @@ const MAX_COPY: u64 = 128 * 1024 * 1024;
 const MAX_COPY_FILE: u64 = 32 * 1024 * 1024;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(15);
 const SHELL_TIMEOUT: Duration = Duration::from_secs(45);
+const PREVIEW_SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+const HOST_SHELL_TIMEOUT: Duration = Duration::from_secs(240);
 const GIT_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_GLOBAL", "NUL"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -40,6 +42,7 @@ pub(super) fn list(
     let directory = workspace.root.directory(path)?;
     let mut entries = Vec::new();
     let mut truncated = false;
+    let mut skipped_reparse_entries = 0;
     let mut bytes = 0;
     for entry in fs::read_dir(&directory.path)? {
         check_cancel(cancel)?;
@@ -47,7 +50,11 @@ pub(super) fn list(
         let Ok(child) = path.child(&entry.file_name()) else {
             continue;
         };
-        if !workspace.allows(&child) || is_reparse(&entry)? {
+        if !workspace.allows(&child) {
+            continue;
+        }
+        if is_reparse(&entry)? {
+            skipped_reparse_entries += 1;
             continue;
         }
         let item = if entry.file_type()?.is_dir() {
@@ -72,7 +79,15 @@ pub(super) fn list(
         entries.push(item);
     }
     entries.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
-    Ok(json!({ "entries": entries, "truncated": truncated }))
+    let mut result =
+        json!({ "entries": entries, "truncated": truncated || skipped_reparse_entries > 0 });
+    if skipped_reparse_entries > 0 {
+        result["skipped_reparse_entries"] = json!(skipped_reparse_entries);
+        if !truncated {
+            result["truncation_reason"] = json!("reparse_points");
+        }
+    }
+    Ok(result)
 }
 
 fn is_reparse(entry: &fs::DirEntry) -> io::Result<bool> {
@@ -102,13 +117,21 @@ enum ViewEntry<'a> {
     File(&'a fs::DirEntry),
     Directory,
     OmittedDirectory,
+    OmittedReparse,
 }
 
-/// Visit entries in the copied view. The visitor can decline a directory
+#[derive(Clone, Copy)]
+enum ReparsePolicy {
+    Reject,
+    Skip,
+}
+
+/// Visit entries in the workspace view. The visitor can decline a directory
 /// before its children are enumerated, for example when search ignores it.
 fn walk(
     workspace: &WorkspaceInner,
     path: &Relative,
+    reparses: ReparsePolicy,
     check: &impl Fn() -> Result<()>,
     visit: &mut impl FnMut(&Relative, ViewEntry<'_>) -> Result<bool>,
 ) -> Result<()> {
@@ -123,13 +146,19 @@ fn walk(
             continue;
         }
         if is_reparse(&entry)? {
-            return Err(Error::ScopeUnavailable);
+            match reparses {
+                ReparsePolicy::Reject => return Err(Error::ReparseInSnapshot),
+                ReparsePolicy::Skip => {
+                    visit(&child, ViewEntry::OmittedReparse)?;
+                    continue;
+                }
+            }
         }
         if entry.file_type()?.is_dir() {
             if omitted_directory(&child, &entry.path())? {
                 visit(&child, ViewEntry::OmittedDirectory)?;
             } else if visit(&child, ViewEntry::Directory)? {
-                walk(workspace, &child, check, visit)?;
+                walk(workspace, &child, reparses, check, visit)?;
             }
         } else {
             visit(&child, ViewEntry::File(&entry))?;
@@ -179,6 +208,7 @@ fn copy_status(
     let result = walk(
         workspace,
         path,
+        ReparsePolicy::Reject,
         &|| check_cancel(cancel),
         &mut |path, entry| {
             match entry {
@@ -187,6 +217,7 @@ fn copy_status(
                     charge_copy(entry.metadata()?.len(), path.text(), &mut remaining)?
                 }
                 ViewEntry::Directory => (),
+                ViewEntry::OmittedReparse => unreachable!(),
             }
             charge_entry(&mut entries, path)?;
             Ok(true)
@@ -207,7 +238,10 @@ fn audited_sandbox(
     writable: bool,
     deadline: SubprocessDeadline<'_>,
 ) -> Result<Sandbox> {
-    audit_source(workspace, deadline)?;
+    audit_source(workspace, deadline).map_err(|error| match error {
+        Error::ReparseInSnapshot => Error::ScopeUnavailable,
+        error => error,
+    })?;
     create_sandbox(workspace, writable, deadline)
 }
 
@@ -215,7 +249,13 @@ fn audit_source(workspace: &WorkspaceInner, deadline: SubprocessDeadline<'_>) ->
     // Exclusions affect the snapshot. The package must still be unable to
     // access the original workspace, including excluded directories.
     audit::source(workspace.root.clone(), deadline).map_err(|error| match error {
-        Error::Cancelled | Error::AuditLimit { .. } | Error::SetupTimeout(_) => error,
+        Error::AuditLimit { path, limit } => Error::AuditLimit {
+            path: workspace
+                .scoped(&path)
+                .map_or_else(|_| ".".into(), |path| path.text().into()),
+            limit,
+        },
+        Error::Cancelled | Error::SetupTimeout(_) | Error::ReparseInSnapshot => error,
         _ => Error::ScopeUnavailable,
     })
 }
@@ -240,7 +280,7 @@ pub(super) fn measure_shell_setup(
 ) -> Result<[Duration; 3]> {
     use std::time::Instant;
 
-    let deadline = SubprocessDeadline::new(cancel, SHELL_TIMEOUT);
+    let deadline = SubprocessDeadline::new(cancel, PREVIEW_SETUP_TIMEOUT);
     let path = snapshot_scope(workspace, path)?;
     let start = Instant::now();
     audit_source(workspace, deadline)?;
@@ -264,20 +304,28 @@ fn snapshot(
     fs::create_dir_all(path.join(&sandbox.work))?;
     let mut entries = 0;
     let mut omitted = BTreeSet::new();
-    walk(workspace, path, &check, &mut |path, entry| {
-        if matches!(entry, ViewEntry::OmittedDirectory) {
-            omitted.insert(path.text().to_owned());
-            return Ok(false);
-        }
-        charge_entry(&mut entries, path)?;
-        let destination = path.join(&sandbox.work);
-        match entry {
-            ViewEntry::Directory => fs::create_dir(destination)?,
-            ViewEntry::File(_) => copy_source(workspace, path, &destination, remaining, &check)?,
-            ViewEntry::OmittedDirectory => unreachable!(),
-        }
-        Ok(true)
-    })?;
+    walk(
+        workspace,
+        path,
+        ReparsePolicy::Reject,
+        &check,
+        &mut |path, entry| {
+            if matches!(entry, ViewEntry::OmittedDirectory) {
+                omitted.insert(path.text().to_owned());
+                return Ok(false);
+            }
+            charge_entry(&mut entries, path)?;
+            let destination = path.join(&sandbox.work);
+            match entry {
+                ViewEntry::Directory => fs::create_dir(destination)?,
+                ViewEntry::File(_) => {
+                    copy_source(workspace, path, &destination, remaining, &check)?
+                }
+                ViewEntry::OmittedDirectory | ViewEntry::OmittedReparse => unreachable!(),
+            }
+            Ok(true)
+        },
+    )?;
     Ok(omitted)
 }
 
@@ -359,7 +407,10 @@ pub(super) fn search(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     if path.parts().any(build_directory) {
-        return Ok(json!({ "matches": [], "truncated": false, "copy_status": "excluded" }));
+        return Ok(json!({
+            "matches": [], "truncated": true, "copy_status": "excluded",
+            "truncation_reason": "path_excluded"
+        }));
     }
     // A scoped read does not need a subprocess or an ACL audit of unrelated
     // directories. The built-in walker opens each match through the workspace.
@@ -369,6 +420,7 @@ pub(super) fn search(
     match search_with_ripgrep(workspace, pattern, cancel) {
         Err(
             Error::ProgramUnavailable
+            | Error::ReparseInSnapshot
             | Error::AuditLimit { .. }
             | Error::TreeLimit { .. }
             | Error::CopyFileLimit { .. }
@@ -394,7 +446,8 @@ fn search_with_ripgrep(
         .as_ref()
         .ok_or(Error::ProgramUnavailable)?;
     let deadline = SubprocessDeadline::new(cancel, SHELL_TIMEOUT);
-    let sandbox = audited_sandbox(workspace, false, deadline)?;
+    audit_source(workspace, deadline)?;
+    let sandbox = create_sandbox(workspace, false, deadline)?;
     let rg = match program(rg, &sandbox.bin) {
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
             return Err(Error::ProgramUnavailable);
@@ -444,34 +497,90 @@ fn search_with_ripgrep(
     Ok(json!({ "matches": text.lines().collect::<Vec<_>>(), "truncated": output.truncated }))
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct ShellOptions {
+    pub(super) unicode_output: bool,
+}
+
 pub(super) fn shell(
     workspace: &WorkspaceInner,
     path: &Relative,
     command: &str,
     preview: Option<&super::files::Proposal>,
-    unicode_output: bool,
+    options: ShellOptions,
     cancel: &CancellationToken,
 ) -> Result<output::Command> {
-    shell_until(
+    if preview.is_none() {
+        let directory = workspace.root.directory(path)?;
+        let cwd = directory.command_path();
+        let output = runner::host_command(
+            &cwd,
+            command,
+            options.unicode_output,
+            SubprocessDeadline::new(cancel, HOST_SHELL_TIMEOUT),
+            output::CAPTURE_LIMIT,
+        )?;
+        return Ok(output::Command::new(
+            output,
+            options.unicode_output,
+            path.clone(),
+            false,
+        ));
+    }
+    isolated_shell_until(
         workspace,
         path,
         command,
         preview,
-        unicode_output,
-        SubprocessDeadline::new(cancel, SHELL_TIMEOUT),
+        options,
+        SubprocessDeadline::new(cancel, PREVIEW_SETUP_TIMEOUT),
     )
+    .map_err(|error| match error {
+        Error::RevisionMismatch => Error::PreviewStale,
+        Error::ScopeUnavailable | Error::ReparseInSnapshot => Error::PreviewIsolationUnavailable,
+        error => error,
+    })
 }
 
-pub(super) fn shell_until(
+pub(super) fn isolated_shell_until(
     workspace: &WorkspaceInner,
     path: &Relative,
     command: &str,
     preview: Option<&super::files::Proposal>,
-    unicode_output: bool,
+    options: ShellOptions,
     deadline: SubprocessDeadline<'_>,
 ) -> Result<output::Command> {
-    let path = snapshot_scope(workspace, path)?;
-    let mut sandbox = audited_sandbox(workspace, true, deadline)?;
+    command_in_snapshot(workspace, path, command, preview, options, deadline, true)
+}
+
+pub(super) fn inspect_command(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    command: &str,
+    options: ShellOptions,
+    cancel: &CancellationToken,
+) -> Result<output::Command> {
+    command_in_snapshot(workspace, path, command, None, options,
+        SubprocessDeadline::new(cancel, PREVIEW_SETUP_TIMEOUT), false)
+}
+
+fn command_in_snapshot(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    command: &str,
+    preview: Option<&super::files::Proposal>,
+    options: ShellOptions,
+    deadline: SubprocessDeadline<'_>,
+    writable: bool,
+) -> Result<output::Command> {
+    let path = snapshot_scope(workspace, path).map_err(|error| match error {
+        Error::Denied if preview.is_some() => Error::PreviewPathOutsideCopy,
+        error => error,
+    })?;
+    if let Some(preview) = preview {
+        preview.validate_source(&workspace.root)?;
+    }
+    let mut sandbox = audited_sandbox(workspace, writable, deadline)?;
     let mut remaining = MAX_COPY;
     snapshot(workspace, &path, &sandbox, deadline, &mut remaining)?;
     if let Some(preview) = preview {
@@ -486,29 +595,42 @@ pub(super) fn shell_until(
         program(file, &sandbox.bin)?;
     }
     sandbox.work = path.join(&sandbox.work);
+    deadline.check(Error::SetupTimeout("starting the command"))?;
     let output = sandbox.run_until(
         &runner::system32()?.join("cmd.exe"),
-        Arguments::Cmd(command, unicode_output),
+        Arguments::Cmd(command, options.unicode_output),
         &[],
-        deadline,
+        SubprocessDeadline::new(deadline.cancel, SHELL_TIMEOUT),
         output::CAPTURE_LIMIT,
     )?;
-    Ok(output::Command::new(output, unicode_output))
+    Ok(output::Command::new(
+        output,
+        options.unicode_output,
+        path,
+        true,
+    ))
 }
 
-pub(super) fn git(
+struct PreparedGit {
+    sandbox: Sandbox,
+    program: PathBuf,
+    config: Vec<OsString>,
+    excludes: Vec<String>,
+    omitted: BTreeSet<String>,
+    has_head: bool,
+}
+
+fn prepare_git(
     workspace: &WorkspaceInner,
     path: &Relative,
-    diff: bool,
     cancel: &CancellationToken,
-) -> Result<Value> {
+) -> Result<PreparedGit> {
     let binary = workspace
         .programs
         .git
         .as_ref()
         .ok_or(Error::ProgramUnavailable)?;
     let deadline = SubprocessDeadline::new(cancel, SHELL_TIMEOUT);
-    let path = snapshot_scope(workspace, path)?;
     let sandbox = audited_sandbox(workspace, false, deadline)?;
     let git = program(binary, &sandbox.bin)?;
     let installed = binary.parent().ok_or(Error::ProgramUnavailable)?;
@@ -526,16 +648,11 @@ pub(super) fn git(
         }
     }
     let mut remaining = MAX_COPY;
-    let omitted = snapshot(workspace, &path, &sandbox, deadline, &mut remaining)?;
-    copy_git_ancestors(workspace, &path, &sandbox.work, deadline, &mut remaining)?;
+    let omitted = snapshot(workspace, path, &sandbox, deadline, &mut remaining)?;
+    copy_git_ancestors(workspace, path, &sandbox.work, deadline, &mut remaining)?;
     let has_head = git_metadata(workspace, &sandbox.work, cancel, &mut remaining)?;
     let config_copy = sandbox.bin.join("source.config");
-    let mut view = Git {
-        sandbox: &sandbox,
-        program: &git,
-        cancel,
-        config: Vec::new(),
-    };
+    let mut config = Vec::new();
     if copy_optional(
         workspace,
         &Relative::parse(".git/config")?,
@@ -543,19 +660,55 @@ pub(super) fn git(
         cancel,
         &mut remaining,
     )? {
-        view.config = view.scoped_config(&config_copy)?;
+        let view = Git {
+            sandbox: &sandbox,
+            program: &git,
+            cancel,
+            config: Vec::new(),
+        };
+        config = view.scoped_config(&config_copy)?;
     }
+    let view = Git {
+        sandbox: &sandbox,
+        program: &git,
+        cancel,
+        config: config.clone(),
+    };
     let mut excluded = omitted.clone();
-    let index = view.inspect(&["ls-files", "--stage", "-z"], &path)?;
+    let index = view.inspect(&["ls-files", "--stage", "-z"], path)?;
     exclude(workspace, &index.stdout, &mut excluded)?;
     if has_head {
-        let head = view.inspect(&["ls-tree", "--full-tree", "-r", "-z", "HEAD"], &path)?;
+        let head = view.inspect(&["ls-tree", "--full-tree", "-r", "-z", "HEAD"], path)?;
         exclude(workspace, &head.stdout, &mut excluded)?;
     }
     let excludes: Vec<_> = excluded
         .into_iter()
         .map(|path| format!(":(top,exclude,literal){path}"))
         .collect();
+    Ok(PreparedGit {
+        sandbox,
+        program: git,
+        config,
+        excludes,
+        omitted,
+        has_head,
+    })
+}
+
+pub(super) fn git(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    diff: bool,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let path = snapshot_scope(workspace, path)?;
+    let prepared = prepare_git(workspace, &path, cancel)?;
+    let view = Git {
+        sandbox: &prepared.sandbox,
+        program: &prepared.program,
+        cancel,
+        config: prepared.config,
+    };
     let status = view.scoped(
         &[
             "status",
@@ -565,12 +718,12 @@ pub(super) fn git(
             "--ignore-submodules=all",
         ],
         &path,
-        &excludes,
+        &prepared.excludes,
     )?;
     let mut result = json!({
         "porcelain": String::from_utf8_lossy(&status.stdout),
         "truncated": status.truncated,
-        "excluded_directories": omitted,
+        "excluded_directories": prepared.omitted,
     });
     if diff {
         let flags = [
@@ -581,15 +734,103 @@ pub(super) fn git(
             "--ignore-submodules=all",
             "--color=never",
         ];
-        let unstaged = view.scoped(&flags, &path, &excludes)?;
+        let unstaged = view.scoped(&flags, &path, &prepared.excludes)?;
         let mut flags = flags.to_vec();
         flags.push("--cached");
-        let staged = view.scoped(&flags, &path, &excludes)?;
+        let staged = view.scoped(&flags, &path, &prepared.excludes)?;
         result["staged"] = json!(String::from_utf8_lossy(&staged.stdout));
         result["unstaged"] = json!(String::from_utf8_lossy(&unstaged.stdout));
         result["truncated"] = json!(status.truncated || staged.truncated || unstaged.truncated);
     }
     Ok(result)
+}
+
+pub(super) fn has_git_repo(workspace: &WorkspaceInner) -> bool {
+    workspace.programs.git.is_some()
+        && Relative::parse(".git")
+            .ok()
+            .is_some_and(|git_dir| workspace.root.directory(&git_dir).is_ok())
+}
+
+pub(super) fn git_dirty_paths(
+    workspace: &WorkspaceInner,
+    cancel: &CancellationToken,
+) -> Result<BTreeSet<String>> {
+    let root = Relative::parse(".")?;
+    let prepared = prepare_git(workspace, &root, cancel)?;
+    let view = Git {
+        sandbox: &prepared.sandbox,
+        program: &prepared.program,
+        cancel,
+        config: prepared.config,
+    };
+    parse_porcelain_z(&view, &prepared.excludes)
+}
+
+pub(super) fn git_post_shell_snapshot(
+    workspace: &WorkspaceInner,
+    already_tracked: &BTreeSet<String>,
+    cancel: &CancellationToken,
+) -> Result<std::collections::BTreeMap<String, Option<Vec<u8>>>> {
+    let root = Relative::parse(".")?;
+    let prepared = prepare_git(workspace, &root, cancel)?;
+    let view = Git {
+        sandbox: &prepared.sandbox,
+        program: &prepared.program,
+        cancel,
+        config: prepared.config,
+    };
+    let dirty = parse_porcelain_z(&view, &prepared.excludes)?;
+    let mut baselines = std::collections::BTreeMap::new();
+    for path in dirty {
+        if already_tracked.contains(&path) {
+            continue;
+        }
+        let baseline = if prepared.has_head {
+            view.blob(&format!("HEAD:{path}"))?
+        } else {
+            None
+        };
+        baselines.insert(path, baseline);
+    }
+    Ok(baselines)
+}
+
+fn parse_porcelain_z(
+    view: &Git<'_>,
+    excludes: &[String],
+) -> Result<BTreeSet<String>> {
+    let mut command = arguments(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--ignore-submodules=all",
+    ]);
+    command.push("--".into());
+    command.extend(excludes.iter().map(OsString::from));
+    let output = view.run(&command, 1024 * 1024)?;
+    let mut paths = BTreeSet::new();
+    for record in output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let Ok(text) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let Some(path) = text.get(3..) else {
+            continue;
+        };
+        if let Ok(rel) = Relative::parse(path)
+            && !rel.text().is_empty()
+            && rel.text() != "."
+        {
+            paths.insert(rel.text().to_owned());
+        }
+    }
+    Ok(paths)
 }
 
 fn copy_git_ancestors(
@@ -722,6 +963,42 @@ impl Git<'_> {
         }
         command.extend(excludes.iter().map(OsString::from));
         self.run(&command, 16 * 1024)
+    }
+
+    fn blob(&self, spec: &str) -> Result<Option<Vec<u8>>> {
+        let mut command = arguments(&[
+            "--no-pager",
+            "--no-replace-objects",
+            "--git-dir=.git",
+            "--work-tree=.",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotePath=true",
+            "-c",
+            "core.filemode=false",
+        ]);
+        command.extend_from_slice(&self.config);
+        command.extend([OsString::from("cat-file"), OsString::from("-p"), OsString::from(spec)]);
+        let output = self.sandbox.run(
+            self.program,
+            Arguments::Argv(&command),
+            GIT_ENV,
+            self.cancel,
+            VIEW_TIMEOUT,
+            super::paths::MAX_FILE,
+        )?;
+        if output.truncated {
+            return Err(Error::OutputLimit {
+                operation: "Git object inspection",
+                limit: super::paths::MAX_FILE,
+            });
+        }
+        if output.code == Some(0) {
+            Ok(Some(output.stdout))
+        } else {
+            Ok(None)
+        }
     }
 }
 

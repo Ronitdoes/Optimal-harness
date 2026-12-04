@@ -253,7 +253,12 @@ fn read_clipboard_metadata(text: &str) -> Option<String> {
 fn read_image(format: u32) -> Option<ClipboardEntry> {
     let locked = get_clipboard_data(format)?;
     let (bytes, image_format) = if format == CF_DIB.0 as u32 {
-        (convert_dib_to_bmp(locked.as_bytes())?, ImageFormat::Bmp)
+        let bmp = convert_dib_to_bmp(locked.as_bytes())?;
+        if let Some(png) = convert_to_png(&bmp, ImageFormat::Bmp) {
+            (png, ImageFormat::Png)
+        } else {
+            (bmp, ImageFormat::Bmp)
+        }
     } else {
         let image_format = *IMAGE_FORMATS_MAP.get(&format)?;
         (locked.as_bytes().to_vec(), image_format)

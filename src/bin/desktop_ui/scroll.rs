@@ -1,14 +1,91 @@
 use super::motion::reduced_motion;
 use gpui_kit::{
-    AnyElement, App, Bounds, DispatchPhase, Div, Element, ElementId, EntityId, FollowMode,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, ListState,
-    Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, Stateful, Window, point, prelude::*, px,
+    AnyElement, App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId, EntityId,
+    FollowMode, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, ScrollHandle, Stateful, WeakEntity, Window, point, prelude::*, px,
 };
 use std::{
     cell::RefCell,
     rc::Rc,
     time::{Duration, Instant},
 };
+
+thread_local! {
+    static NESTED_SCROLL_STACK: RefCell<Vec<Vec<Hitbox>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn isolate(child: impl IntoElement) -> AnyElement {
+    IsolateScrollElement {
+        child: child.into_any_element(),
+    }
+    .into_any_element()
+}
+
+struct IsolateScrollElement {
+    child: AnyElement,
+}
+
+impl Element for IsolateScrollElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        NESTED_SCROLL_STACK.with(|stack| {
+            if let Some(frame) = stack.borrow_mut().last_mut() {
+                frame.push(hitbox.clone());
+            }
+        });
+        self.child.prepaint(window, cx);
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let id = hitbox.id;
+        window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && id.should_handle_scroll(window) {
+                cx.stop_propagation();
+            }
+        });
+        self.child.paint(window, cx);
+    }
+}
 
 const WHEEL_DURATION: Duration = Duration::from_millis(145);
 const BOTTOM_DURATION: Duration = Duration::from_millis(220);
@@ -19,7 +96,23 @@ pub(super) struct Wheel(Rc<RefCell<WheelState>>);
 #[derive(Default)]
 struct WheelState {
     animation: Option<Animation>,
+    middle: Option<MiddleScroll>,
     scheduled: bool,
+    direction: i8,
+}
+
+struct MiddleScroll {
+    origin: Pixels,
+    delta: Pixels,
+    dragged: bool,
+}
+
+impl MiddleScroll {
+    fn update(&mut self, event: &MouseMoveEvent) {
+        let distance = (event.position.y - self.origin).as_f32();
+        self.delta = px(distance.signum() * ((distance.abs() - 8.).max(0.) / 6.).min(64.));
+        self.dragged |= event.pressed_button == Some(MouseButton::Middle) && self.delta != px(0.);
+    }
 }
 
 struct Animation {
@@ -98,27 +191,38 @@ impl Target {
     }
 
     fn advance(&self, delta: Point<Pixels>) {
+        let (offset, max) = self.position();
+        let next = offset + delta;
+        let next = point(next.x.clamp(px(0.), max.x), next.y.clamp(px(0.), max.y));
+        if next == offset {
+            return;
+        }
         match self {
-            Self::Pane { handle, .. } => {
-                let (offset, max) = self.position();
-                let next = offset + delta;
-                handle.set_offset(-point(
-                    next.x.clamp(px(0.), max.x),
-                    next.y.clamp(px(0.), max.y),
-                ));
-            }
+            Self::Pane { handle, .. } => handle.set_offset(-next),
             Self::Transcript(list) => {
-                // ListState walks measured rows from its current logical anchor.
-                // Backward motion can discover more history as it goes.
-                list.scroll_by(delta.y);
+                // At the tail the logical anchor can point past the last row.
+                // Scroll from the visible viewport's clamped offset instead.
+                list.set_offset_from_scrollbar(-next);
             }
         }
+    }
+
+    fn allows_middle(&self) -> bool {
+        !matches!(
+            self,
+            Self::Pane {
+                horizontal: true,
+                ..
+            }
+        ) || self.position().1.y > px(0.)
     }
 }
 
 impl Wheel {
     pub(super) fn cancel(&self) {
-        self.0.borrow_mut().animation = None;
+        let mut state = self.0.borrow_mut();
+        state.animation = None;
+        state.middle = None;
     }
 
     pub(super) fn pane(
@@ -130,8 +234,16 @@ impl Wheel {
         self.wrap(child, Target::Pane { handle, horizontal })
     }
 
-    pub(super) fn transcript(&self, child: impl IntoElement, list: ListState) -> impl IntoElement {
-        self.wrap(child, Target::Transcript(list))
+    pub(super) fn transcript(
+        &self,
+        child: impl IntoElement,
+        list: ListState,
+        desktop: WeakEntity<super::Desktop>,
+        generation: u64,
+    ) -> impl IntoElement {
+        let mut element = self.wrap(child, Target::Transcript(list));
+        element.history = Some((desktop, generation));
+        element
     }
 
     fn wrap(&self, child: impl IntoElement, target: Target) -> ScrollElement {
@@ -139,18 +251,25 @@ impl Wheel {
             child: child.into_any_element(),
             wheel: self.clone(),
             target,
+            history: None,
         }
     }
 
     pub(super) fn to_bottom(&self, list: ListState, view: EntityId, window: &Window, cx: &mut App) {
         let target = Target::Transcript(list.clone());
+        let (offset, end) = target.position();
+        if list.is_following_tail() || end.y - offset.y <= px(1.) {
+            self.cancel();
+            list.set_follow_mode(FollowMode::Tail);
+            cx.notify(view);
+            return;
+        }
         if cx.reduce_motion() || reduced_motion() {
             self.cancel();
             list.set_follow_mode(FollowMode::Tail);
             cx.notify(view);
             return;
         }
-        let (offset, end) = target.position();
         self.0.borrow_mut().animation = Some(Animation {
             remaining: end - offset,
             started: Instant::now(),
@@ -196,16 +315,30 @@ impl Wheel {
             let (delta, done, bottom) = {
                 let mut state = wheel.0.borrow_mut();
                 state.scheduled = false;
-                let Some(animation) = &mut state.animation else {
-                    return;
-                };
-                let (delta, done) =
-                    animation.step(Instant::now(), cx.reduce_motion() || reduced_motion());
-                let bottom = animation.bottom;
-                if done {
-                    state.animation = None;
+                if let Some(middle) = &state.middle {
+                    if !window.is_window_active() {
+                        state.middle = None;
+                        cx.notify(view);
+                        return;
+                    }
+                    let delta = middle.delta;
+                    if delta == px(0.) {
+                        return;
+                    }
+                    state.direction = if delta < px(0.) { -1 } else { 1 };
+                    (point(px(0.), delta), false, false)
+                } else {
+                    let Some(animation) = &mut state.animation else {
+                        return;
+                    };
+                    let (delta, done) =
+                        animation.step(Instant::now(), cx.reduce_motion() || reduced_motion());
+                    let bottom = animation.bottom;
+                    if done {
+                        state.animation = None;
+                    }
+                    (delta, done, bottom)
                 }
-                (delta, done, bottom)
             };
             target.advance(delta);
             if done
@@ -217,6 +350,62 @@ impl Wheel {
             cx.notify(view);
             if !done {
                 wheel.schedule(target, view, window);
+            }
+        });
+    }
+
+    fn middle_events(&self, hitbox: &Hitbox, target: &Target, window: &mut Window) {
+        let id = hitbox.id;
+        let view = window.current_view();
+        let wheel = self.clone();
+        let middle_target = target.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if event.button != MouseButton::Middle {
+                if phase == DispatchPhase::Capture && wheel.0.borrow_mut().middle.take().is_some() {
+                    cx.notify(view);
+                }
+                return;
+            }
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let mut state = wheel.0.borrow_mut();
+            if state.middle.take().is_some() {
+                cx.stop_propagation();
+                cx.notify(view);
+            } else if id.is_hovered(window) && middle_target.allows_middle() {
+                state.animation = None;
+                state.middle = Some(MiddleScroll {
+                    origin: event.position.y,
+                    delta: px(0.),
+                    dragged: false,
+                });
+                cx.stop_propagation();
+                cx.notify(view);
+            }
+        });
+        let wheel = self.clone();
+        let middle_target = target.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            if let Some(middle) = &mut wheel.0.borrow_mut().middle {
+                middle.update(event);
+            } else {
+                return;
+            }
+            wheel.schedule(middle_target.clone(), view, window);
+            cx.notify(view);
+        });
+        let wheel = self.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Middle {
+                let mut state = wheel.0.borrow_mut();
+                if state.middle.as_ref().is_some_and(|middle| middle.dragged) {
+                    state.middle = None;
+                    cx.notify(view);
+                }
             }
         });
     }
@@ -295,17 +484,43 @@ mod tests {
         assert!(queued.0.borrow().animation.is_none());
         assert!(!Rc::ptr_eq(&wheel.0, &Wheel::default().0));
     }
+
+    #[test]
+    fn middle_scroll_moves_in_both_directions_and_stops_near_the_origin() {
+        let mut middle = MiddleScroll {
+            origin: px(100.),
+            delta: px(0.),
+            dragged: false,
+        };
+        let moved = |y, pressed_button| MouseMoveEvent {
+            position: point(px(0.), px(y)),
+            pressed_button,
+            modifiers: Default::default(),
+        };
+        middle.update(&moved(70., Some(MouseButton::Middle)));
+        assert!(middle.delta < px(0.) && middle.dragged);
+        middle.update(&moved(130., None));
+        assert!(middle.delta > px(0.));
+        middle.update(&moved(104., None));
+        assert_eq!(middle.delta, px(0.));
+    }
 }
 
 struct ScrollElement {
     child: AnyElement,
     wheel: Wheel,
     target: Target,
+    history: Option<(WeakEntity<super::Desktop>, u64)>,
+}
+
+struct ScrollPrepaint {
+    hitbox: Hitbox,
+    nested_hitboxes: Vec<Hitbox>,
 }
 
 impl Element for ScrollElement {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = ScrollPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -332,10 +547,36 @@ impl Element for ScrollElement {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Hitbox {
+    ) -> ScrollPrepaint {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        NESTED_SCROLL_STACK.with(|stack| stack.borrow_mut().push(Vec::new()));
         self.child.prepaint(window, cx);
-        hitbox
+        let nested_hitboxes = NESTED_SCROLL_STACK
+            .with(|stack| stack.borrow_mut().pop())
+            .unwrap_or_default();
+        if let Some((desktop, generation)) = self.history.clone() {
+            let (direction, moving) = {
+                let mut wheel = self.wheel.0.borrow_mut();
+                (
+                    std::mem::take(&mut wheel.direction),
+                    wheel.animation.is_some() || wheel.middle.is_some(),
+                )
+            };
+            window.defer(cx, move |window, app| {
+                let _ = desktop.update(app, |this, cx| {
+                    if this.generation == generation {
+                        if this.probe_history(direction, moving) {
+                            cx.notify();
+                        }
+                        this.advance_history_smoke(window, cx);
+                    }
+                });
+            });
+        }
+        ScrollPrepaint {
+            hitbox,
+            nested_hitboxes,
+        }
     }
 
     fn paint(
@@ -344,11 +585,13 @@ impl Element for ScrollElement {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        hitbox: &mut Hitbox,
+        prepaint: &mut ScrollPrepaint,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let id = hitbox.id;
+        let id = prepaint.hitbox.id;
+        let nested_hitboxes = prepaint.nested_hitboxes.clone();
+        self.wheel.middle_events(&prepaint.hitbox, &self.target, window);
         // In bubble order this runs after the native listener. Continuous input
         // reaches that listener, then stops at this scroll surface.
         window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
@@ -357,13 +600,43 @@ impl Element for ScrollElement {
             }
         });
         self.child.paint(window, cx);
+        if self.wheel.0.borrow().middle.is_some() && window.is_window_active() {
+            // Autoscroll keeps control when the pointer moves over another part of the window.
+            window.set_window_cursor_style(CursorStyle::ResizeUpDown);
+        }
         let target = self.target.clone();
         let wheel = self.wheel.clone();
         let view = window.current_view();
         let line_height = window.line_height();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || !id.should_handle_scroll(window) {
+            if phase != DispatchPhase::Bubble
+                || !id.should_handle_scroll(window)
+                || nested_hitboxes
+                    .iter()
+                    .any(|nested| nested.should_handle_scroll(window))
+            {
                 return;
+            }
+            if wheel.0.borrow_mut().middle.take().is_some() {
+                cx.notify(view);
+            }
+            if let Target::Transcript(list) = &target {
+                let y = event.delta.pixel_delta(px(20.)).y;
+                if y < px(0.) {
+                    let (offset, max) = target.position();
+                    if list.is_following_tail() || max.y - offset.y <= px(0.5) {
+                        wheel.cancel();
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if y != px(0.) {
+                    wheel.0.borrow_mut().direction = if y > px(0.) { -1 } else { 1 };
+                    if y > px(0.) {
+                        list.pause_following_tail();
+                    }
+                    cx.notify(view);
+                }
             }
             let Some(delta) = target.wheel_delta(event.delta, line_height) else {
                 wheel.cancel();
@@ -377,13 +650,9 @@ impl Element for ScrollElement {
             if delta == Point::default() {
                 return;
             }
-            if let Target::Transcript(list) = &target
-                && delta.y < px(0.)
-            {
-                list.pause_following_tail();
-            }
             wheel.queue(delta, Instant::now());
             wheel.schedule(target.clone(), view, window);
+            cx.notify(view);
         });
     }
 }

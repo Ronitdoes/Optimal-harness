@@ -45,6 +45,10 @@ pub struct MessageMetadata {
     pub finish_reason: Option<FinishReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +92,12 @@ pub struct ModelCapabilities {
 }
 
 impl ModelCapabilities {
+    pub(crate) fn accepts_images(&self) -> bool {
+        self.input_modalities
+            .iter()
+            .any(|modality| modality == "image" || modality.starts_with("image/"))
+    }
+
     pub(crate) fn validate_reasoning(&self, setting: ReasoningSetting) -> Result<(), ModelError> {
         if setting.is_auto()
             || self
@@ -112,18 +122,6 @@ pub enum ReasoningEffort {
     Medium,
     Low,
     Minimal,
-}
-
-impl ReasoningEffort {
-    #[cfg(feature = "openrouter")]
-    pub(crate) const ALL: [Self; 6] = [
-        Self::Max,
-        Self::Xhigh,
-        Self::High,
-        Self::Medium,
-        Self::Low,
-        Self::Minimal,
-    ];
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,7 +355,7 @@ fn rate_limit(retry_after: Option<Duration>) -> String {
             format!("Wait {seconds}s and click Retry")
         },
     );
-    format!("OpenRouter rate limit reached (429). {wait}, or choose another model in Settings.")
+    format!("Provider rate limit reached (429). {wait}, or choose another model in Settings.")
 }
 
 pub type ModelSink<'a> = dyn FnMut(ModelEvent) -> Result<(), ModelError> + Send + 'a;

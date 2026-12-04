@@ -206,65 +206,6 @@ pub(super) fn fallback_title(key: &SessionKey) -> &str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::desktop_ui::{SessionConfig, SessionKey};
-
-    #[test]
-    fn groups_use_workspace_paths_and_keep_recent_chats_first() {
-        let chat = |name: &str, workspace: Option<&str>| SessionEntry {
-            key: SessionKey {
-                session: name.into(),
-                branch: "main".into(),
-            },
-            config: workspace.map(|workspace| SessionConfig {
-                workspace: workspace.into(),
-                model: String::new(),
-                tokens: Default::default(),
-                reasoning: Default::default(),
-                allow_write: false,
-                allow_shell: false,
-                full_control: false,
-                protected: Vec::new(),
-            }),
-            title: None,
-        };
-        let mut projects = Projects::new("C:/startup".into());
-        let chats = [
-            chat("recent", Some("C:/one/code")),
-            chat("separate", Some("C:/two/code")),
-            chat("older", Some("C:/one/code")),
-            chat("legacy", None),
-            chat("standalone", Some("")),
-        ];
-        projects.reindex(&chats);
-        let summary: Vec<_> = projects
-            .groups
-            .iter()
-            .map(|group| {
-                (
-                    group.workspace.as_str(),
-                    group
-                        .chats
-                        .iter()
-                        .map(|&index| chats[index].key.session.as_str())
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            summary,
-            [
-                ("C:/startup", vec![]),
-                ("C:/one/code", vec!["recent", "older"]),
-                ("C:/two/code", vec!["separate"]),
-                ("", vec!["legacy", "standalone"]),
-            ]
-        );
-    }
-}
-
 impl Desktop {
     pub(super) fn session_sidebar(
         &mut self,
@@ -702,6 +643,7 @@ impl Desktop {
         let key = entry.key.clone();
         let name = self.session_title(&key).to_owned();
         let active = self.selected.as_ref() == Some(&key);
+        let running = self.is_session_running(&key);
         let session = key.session.clone();
         let menu_id = SharedString::from(format!("session-menu:{}:{}", key.session, key.branch));
         let view = cx.weak_entity();
@@ -729,6 +671,17 @@ impl Desktop {
                 .text_size(px(14.5))
                 .when(active, |row| row.font_weight(FontWeight::MEDIUM))
                 .text_color(rgb(if active { TEXT } else { MUTED }))
+                .when(running, |row| {
+                    row.child(
+                        div()
+                            .size(px(16.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(self.status_loader.clone()),
+                    )
+                })
                 .child(div().min_w_0().flex_1().truncate().child(name))
                 .when(key.branch != "main", |row| {
                     row.child(muted(key.branch.clone()).max_w(px(48.)).truncate())
@@ -831,5 +784,66 @@ impl Desktop {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_ui::{SessionConfig, SessionKey};
+
+    #[test]
+    fn groups_use_workspace_paths_and_keep_recent_chats_first() {
+        let chat = |name: &str, workspace: Option<&str>| SessionEntry {
+            key: SessionKey {
+                session: name.into(),
+                branch: "main".into(),
+            },
+            config: workspace.map(|workspace| SessionConfig {
+                workspace: workspace.into(),
+                model: String::new(),
+                provider: optimal::providers::default_provider(),
+                tokens: Default::default(),
+                reasoning: Default::default(),
+                allow_write: false,
+                allow_shell: false,
+                full_control: false,
+                protected: Vec::new(),
+            }),
+            title: None,
+            active: false,
+        };
+        let mut projects = Projects::new("C:/startup".into());
+        let chats = [
+            chat("recent", Some("C:/one/code")),
+            chat("separate", Some("C:/two/code")),
+            chat("older", Some("C:/one/code")),
+            chat("legacy", None),
+            chat("standalone", Some("")),
+        ];
+        projects.reindex(&chats);
+        let summary: Vec<_> = projects
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.workspace.as_str(),
+                    group
+                        .chats
+                        .iter()
+                        .map(|&index| chats[index].key.session.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("C:/startup", vec![]),
+                ("C:/one/code", vec!["recent", "older"]),
+                ("C:/two/code", vec!["separate"]),
+                ("", vec!["legacy", "standalone"]),
+            ]
+        );
     }
 }

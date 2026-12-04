@@ -5,7 +5,7 @@ use super::{
 use gpui_kit::{Context, FollowMode, ListAlignment, ListState, Window, px};
 use optimal::{
     model::{ReasoningSetting, TokenLimits},
-    protocol::desktop::{Frame, Request, Start},
+    protocol::desktop::{AttachedPrompt, Frame, PromptAttachment, Request},
 };
 use std::{collections::BTreeSet, mem, sync::Arc};
 
@@ -17,13 +17,18 @@ pub(super) struct SessionTab {
 
 struct SessionView {
     draft: String,
+    attachments: Vec<PromptAttachment>,
+    plan_mode: bool,
     transcript: Transcript,
     rows: Vec<ConversationRow>,
+    history: super::history::WindowState,
+    bookmark: Option<super::history::Anchor>,
     expanded_thinking: BTreeSet<i64>,
     expanded_prompts: BTreeSet<i64>,
+    expanded_turns: BTreeSet<i64>,
     list: ListState,
     submitting: bool,
-    pending_prompt: Option<(i64, String)>,
+    pending_prompt: Option<(i64, AttachedPrompt)>,
     local_prompts: Vec<TranscriptItem>,
     prepared: Option<(SessionKey, SessionConfig)>,
     workspace: String,
@@ -31,15 +36,20 @@ struct SessionView {
     permissions: Permissions,
     tokens: TokenLimits,
     reasoning: ReasoningSetting,
-    detail: Option<usize>,
+    detail: Option<(i64, i64)>,
     artifact: Option<Arc<str>>,
     artifact_loading: bool,
+    expanded_run_summaries: BTreeSet<i64>,
+    undoing_run: Option<i64>,
+    diff_preview: Option<super::run_summary::DiffPreview>,
+    plan_preview: Option<super::planning::PlanPreview>,
     notice: Option<String>,
 }
 
 impl Desktop {
     pub(super) fn conversation_list() -> ListState {
-        let list = ListState::new(0, ListAlignment::Top, px(300.));
+        // Measure past the pagination threshold so unseen rows cannot look like an edge.
+        let list = ListState::new(0, ListAlignment::Top, px(360.));
         list.set_follow_mode(FollowMode::Tail);
         list
     }
@@ -90,16 +100,22 @@ impl Desktop {
         }
         self.transcript_wheel.cancel();
         self.tree_scroll.wheel.cancel();
-        self.inspector_scroll.wheel.cancel();
         self.transcript_wheel = Default::default();
         self.flush_transcript_list();
         self.auto_select_session = false;
+        self.history.deactivate();
+        let bookmark = self.scroll_bookmark();
         let outgoing = SessionView {
             draft: self.fields.prompt.read(cx).value().to_string(),
+            attachments: mem::take(&mut self.attachments),
+            plan_mode: mem::take(&mut self.plan_mode),
             transcript: mem::take(&mut self.transcript),
             rows: mem::take(&mut self.conversation_rows),
+            history: mem::take(&mut self.history),
+            bookmark,
             expanded_thinking: mem::take(&mut self.expanded_thinking),
             expanded_prompts: mem::take(&mut self.expanded_prompts),
+            expanded_turns: mem::take(&mut self.expanded_turns),
             list: mem::replace(&mut self.list, Self::conversation_list()),
             submitting: mem::take(&mut self.submitting),
             pending_prompt: self.pending_prompt.take(),
@@ -113,19 +129,44 @@ impl Desktop {
             detail: self.detail.take(),
             artifact: self.artifact.take(),
             artifact_loading: mem::take(&mut self.artifact_loading),
+            expanded_run_summaries: mem::take(&mut self.expanded_run_summaries),
+            undoing_run: self.undoing_run.take(),
+            diff_preview: self.diff_preview.take(),
+            plan_preview: self.plan_preview.take(),
             notice: self.notice.take(),
         };
-        if self.selected.is_none() && !outgoing.draft.is_empty() {
+        if self.selected.is_none()
+            && (!outgoing.draft.is_empty() || outgoing.plan_mode || !outgoing.attachments.is_empty())
+        {
             self.session_tab(None);
         }
+        let outgoing_running = outgoing.submitting
+            || outgoing.pending_prompt.is_some()
+            || outgoing.transcript.activity.active;
         if let Some(tab) = self
             .open_sessions
             .iter_mut()
             .find(|tab| tab.key == self.selected)
         {
+            if let Some(key) = &tab.key {
+                self.history_cache.retain(|cached| cached != key);
+                self.history_cache.push_back(key.clone());
+            }
             tab.saved = Some(outgoing);
         }
+        if outgoing_running {
+            self.send(Request::List, Reply::List);
+            self.ensure_session_poll(cx);
+        }
         self.selected = key;
+        self.history_cache
+            .retain(|cached| Some(cached) != self.selected.as_ref());
+        self.detail_item = None;
+        self.inline_diffs = Default::default();
+        self.detail_loading = false;
+        self.run_summary_scroll.wheel.cancel();
+        self.revising_plan = None;
+        self.resolving_plan = None;
         self.copied_prompt = None;
         self.motion.cancel_prompt();
         self.model_picker_open = false;
@@ -137,10 +178,14 @@ impl Desktop {
             .and_then(|tab| tab.saved.take())
         {
             draft = saved.draft;
+            self.attachments = saved.attachments;
+            self.plan_mode = saved.plan_mode;
             self.transcript = saved.transcript;
             self.conversation_rows = saved.rows;
+            self.history = saved.history;
             self.expanded_thinking = saved.expanded_thinking;
             self.expanded_prompts = saved.expanded_prompts;
+            self.expanded_turns = saved.expanded_turns;
             self.list = saved.list;
             self.submitting = saved.submitting;
             self.pending_prompt = saved.pending_prompt;
@@ -154,10 +199,64 @@ impl Desktop {
             self.detail = saved.detail;
             self.artifact = saved.artifact;
             self.artifact_loading = saved.artifact_loading;
+            self.expanded_run_summaries = saved.expanded_run_summaries;
+            self.undoing_run = saved.undoing_run;
+            self.diff_preview = saved.diff_preview;
+            self.plan_preview = saved.plan_preview;
             self.notice = saved.notice;
         }
+        if !self.history.seeded
+            && let Some(key) = &self.selected
+        {
+            self.history.bookmark = self
+                .history_bookmarks
+                .iter()
+                .position(|(owner, _)| owner == key)
+                .and_then(|index| self.history_bookmarks.remove(index))
+                .map(|(_, anchor)| anchor);
+        }
+        self.evict_inactive_history();
         self.set_draft(draft, window, cx);
         self.connect_session(window, cx);
+    }
+
+    fn evict_inactive_history(&mut self) {
+        while self.history_cache.len() > 2 {
+            let key = self
+                .history_cache
+                .pop_front()
+                .expect("cache has more than two windows");
+            let Some(saved) = self
+                .open_sessions
+                .iter_mut()
+                .find(|tab| tab.key.as_ref() == Some(&key))
+                .and_then(|tab| tab.saved.as_mut())
+            else {
+                continue;
+            };
+            if let Some(anchor) = saved.bookmark.take() {
+                self.history_bookmarks.retain(|(owner, _)| owner != &key);
+                self.history_bookmarks.push_back((key, anchor));
+                if self.history_bookmarks.len() > 64 {
+                    self.history_bookmarks.pop_front();
+                }
+            }
+            saved.transcript = Transcript::default();
+            saved.rows = Vec::new();
+            saved.history = Default::default();
+            saved.expanded_thinking.clear();
+            saved.expanded_prompts.retain(|id| *id < 0);
+            saved.expanded_turns.clear();
+            saved.list = Self::conversation_list();
+            saved.artifact = None;
+            saved.artifact_loading = false;
+            saved.expanded_run_summaries.clear();
+            saved.diff_preview = None;
+            saved.plan_preview = None;
+            if !saved.local_prompts.is_empty() {
+                saved.list.splice(0..0, saved.local_prompts.len());
+            }
+        }
     }
 
     pub(super) fn close_session_tab(
@@ -204,7 +303,8 @@ impl Desktop {
             | Reply::Configuration(key, _)
             | Reply::Resolve(key)
             | Reply::Artifact(key)
-            | Reply::Control(key) => Some(key),
+            | Reply::Control(key)
+            | Reply::UndoRun(key, _) => Some(key),
             _ => return false,
         };
         if self.selected.as_ref() == owner {
@@ -232,12 +332,13 @@ impl Desktop {
                 saved.prepared = Some((key.clone(), config.clone()));
                 saved.permissions = Permissions::ShellOff;
                 self.projects.reveal(&config.workspace);
-                if *send_draft && let Some((_, text)) = saved.pending_prompt.clone() {
+                if *send_draft && let Some((_, prompt)) = saved.pending_prompt.clone() {
                     saved.submitting = true;
+                    let input = Self::start_prompt(prompt, saved.plan_mode);
                     self.send(
                         Request::Start {
                             key: key.clone(),
-                            input: Start::Prompt { text },
+                            input,
                         },
                         Reply::Prompt(key.clone()),
                     );
@@ -268,6 +369,45 @@ impl Desktop {
                 saved.artifact_loading = false;
                 saved.artifact = Some(text.as_str().into());
             }
+            (
+                Reply::UndoRun(_, run_id),
+                Ok(Frame::RunUndone {
+                    run_id: undone_id,
+                    reverted_run_ids,
+                }),
+            ) => {
+                if saved.undoing_run == Some(*run_id) {
+                    saved.undoing_run = None;
+                }
+                let ids: Vec<i64> = if reverted_run_ids.is_empty() {
+                    vec![*undone_id]
+                } else {
+                    reverted_run_ids.clone()
+                };
+                for id in &ids {
+                    if let Some(summary) = saved.transcript.run_summaries.get_mut(id) {
+                        summary.undone = true;
+                    }
+                    if let Some(summary) = &mut saved.transcript.latest_run_summary
+                        && summary.run_id == *id
+                    {
+                        summary.undone = true;
+                    }
+                    if saved
+                        .diff_preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.run_id == *id)
+                    {
+                        saved.diff_preview = None;
+                    }
+                }
+            }
+            (Reply::UndoRun(_, run_id), Err(error)) => {
+                if saved.undoing_run == Some(*run_id) {
+                    saved.undoing_run = None;
+                }
+                saved.notice = Some(error.message.clone());
+            }
             (Reply::Prompt(_) | Reply::Configure(_, _, true), Err(error)) => {
                 saved.notice = Some(error.message.clone());
                 saved.restore_prompt();
@@ -285,22 +425,65 @@ impl Desktop {
         }
         true
     }
+
+    pub(super) fn sync_background_activity(&mut self, entries: &[super::SessionEntry]) {
+        for tab in &mut self.open_sessions {
+            if self.selected.as_ref() != tab.key.as_ref()
+                && let Some(key) = &tab.key
+                && let Some(saved) = &mut tab.saved
+            {
+                let live = entries.iter().any(|entry| &entry.key == key && entry.active);
+                if !live && !saved.submitting && saved.pending_prompt.is_none() {
+                    saved.transcript.activity.active = false;
+                    saved.transcript.activity.state = None;
+                    saved.transcript.activity.status = None;
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_saved_session_running(&self, key: &SessionKey) -> bool {
+        self.open_sessions.iter().any(|tab| {
+            tab.key.as_ref() == Some(key)
+                && tab.saved.as_ref().is_some_and(|saved| {
+                    saved.submitting
+                        || saved.pending_prompt.is_some()
+                        || saved.transcript.activity.active
+                })
+        })
+    }
+
+    pub(super) fn any_saved_session_active(&self) -> bool {
+        self.open_sessions.iter().any(|tab| {
+            tab.key.as_ref() != self.selected.as_ref()
+                && tab.saved.as_ref().is_some_and(|saved| {
+                    saved.submitting
+                        || saved.pending_prompt.is_some()
+                        || saved.transcript.activity.active
+                })
+        })
+    }
 }
 
 impl SessionView {
     fn restore_prompt(&mut self) {
-        if let Some((id, mut text)) = self.pending_prompt.take()
+        if let Some((id, mut prompt)) = self.pending_prompt.take()
             && let Some(index) = self.local_prompts.iter().position(|prompt| prompt.id == id)
         {
             self.local_prompts.remove(index);
             self.expanded_prompts.remove(&id);
             let row = self.rows.len() + index;
-            self.list.splice(row..row + 1, 0);
-            if !self.draft.is_empty() {
-                text.push_str("\n\n");
-                text.push_str(&self.draft);
+            if row < self.list.item_count() {
+                self.list.splice(row..row + 1, 0);
             }
-            self.draft = text;
+            if !self.draft.is_empty() {
+                if !prompt.text.is_empty() {
+                    prompt.text.push_str("\n\n");
+                }
+                prompt.text.push_str(&self.draft);
+            }
+            self.draft = prompt.text;
+            self.attachments = prompt.attachments;
         }
     }
 }

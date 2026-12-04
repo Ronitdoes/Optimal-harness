@@ -180,11 +180,26 @@ pub(super) async fn prepare(
             (messages, input, Some(checkpoint), None)
         } else if (input > limit || (rejected.is_some() && input > target))
             && let Some(batch) = newest_batch
-            && let Some((messages, input, tools, checkpoint)) = preview_batch(
-                history, prompt, task_start, existing, keep, batch, target, limit, input,
+            && let Some(preview) = preview_batch(
+                history,
+                prompt,
+                CompactionRange {
+                    task_start,
+                    existing,
+                    keep,
+                },
+                batch,
+                target,
+                limit,
+                input,
             )
         {
-            (messages, input, checkpoint, Some(tools))
+            (
+                preview.messages,
+                preview.input,
+                preview.checkpoint,
+                Some(preview.tools),
+            )
         } else if input <= limit {
             (current, input, None, None)
         } else if let Some((messages, input, checkpoint)) =
@@ -309,17 +324,33 @@ fn compact(
     None
 }
 
+struct CompactionRange<'a> {
+    task_start: usize,
+    existing: Option<&'a Checkpoint>,
+    keep: usize,
+}
+
+struct BatchPreview {
+    messages: Vec<Message>,
+    input: u64,
+    tools: Vec<ToolDefinition>,
+    checkpoint: Option<Checkpoint>,
+}
+
 fn preview_batch(
     history: &[Message],
     prompt: &Prompt<'_>,
-    task_start: usize,
-    existing: Option<&Checkpoint>,
-    keep: usize,
+    range: CompactionRange<'_>,
     batch: usize,
     target: u64,
     limit: u64,
     original_input: u64,
-) -> Option<(Vec<Message>, u64, Vec<ToolDefinition>, Option<Checkpoint>)> {
+) -> Option<BatchPreview> {
+    let CompactionRange {
+        task_start,
+        existing,
+        keep,
+    } = range;
     let results = &history[batch + 1..];
     let count = results.iter().take_while(|m| m.role == Role::Tool).count();
     let mut projected = history.to_vec();
@@ -376,7 +407,12 @@ fn preview_batch(
         let messages = assemble(&projected, shaped.instructions, task_start, existing);
         let input = estimate(&messages, &shaped, false);
         if input <= target {
-            return Some((messages, input, tools, None));
+            return Some(BatchPreview {
+                messages,
+                input,
+                tools,
+                checkpoint: None,
+            });
         }
         if let Some((messages, input, checkpoint)) = compact(
             &projected,
@@ -396,10 +432,20 @@ fn preview_batch(
                 limit.min(original_input.saturating_sub(1)),
             )
         }) {
-            return Some((messages, input, tools, Some(checkpoint)));
+            return Some(BatchPreview {
+                messages,
+                input,
+                tools,
+                checkpoint: Some(checkpoint),
+            });
         }
         if input <= limit && input < original_input {
-            return Some((messages, input, tools, None));
+            return Some(BatchPreview {
+                messages,
+                input,
+                tools,
+                checkpoint: None,
+            });
         }
     }
     None
@@ -721,9 +767,9 @@ fn summarize(history: &[Message], task_start: usize, budget_tokens: u64) -> Stri
             if cap < 16 {
                 break;
             }
-            let excerpt: String = contents
+            let end = contents.floor_char_boundary(cap);
+            let excerpt: String = contents[..end]
                 .chars()
-                .take(cap)
                 .map(|character| {
                     if character.is_control() {
                         ' '
@@ -732,9 +778,8 @@ fn summarize(history: &[Message], task_start: usize, budget_tokens: u64) -> Stri
                     }
                 })
                 .collect();
-            let length = excerpt.floor_char_boundary(cap.min(excerpt.len()));
-            let line = format!("{label}: {}\n", &excerpt[..length]);
-            remaining_tokens -= estimate_tokens(line.len());
+            let line = format!("{label}: {excerpt}\n");
+            remaining_tokens = remaining_tokens.saturating_sub(estimate_tokens(line.len()));
             snippets.push(line);
         }
         if remaining_tokens < estimate_tokens(24) {
@@ -753,6 +798,16 @@ mod tests {
         session::{MemorySessionStore, tool_message},
         tools::ToolOutcome,
     };
+
+    #[test]
+    fn summary_fits_small_budgets_with_multibyte_text() {
+        let conversation = vec![Message::text(Role::Assistant, "🧪".repeat(60)); 64];
+        for budget in 0..=512 {
+            let summary = summarize(&conversation, 0, budget);
+            assert!(estimate_tokens(summary.len()) <= budget);
+            assert!(!summary.contains('\u{fffd}'));
+        }
+    }
 
     fn prompt<'a>(instructions: &'a [Message], tools: &'a [ToolDefinition]) -> Prompt<'a> {
         Prompt {

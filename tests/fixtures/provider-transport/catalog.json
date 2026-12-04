@@ -1,0 +1,66 @@
+{
+  "name": "Chat transport fixture",
+  "env": [],
+  "models": {
+    "fixture/tool-model": {
+      "id": "fixture/tool-model",
+      "name": "fixture/tool-model",
+      "type": "chat",
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "limit": {
+        "context": 8192,
+        "input": null,
+        "output": 1024
+      },
+      "tools": true,
+      "reasoning": {
+        "supported": true
+      },
+      "routes": [
+        {
+          "protocol": "chat-completions",
+          "base_url": "https://openrouter.ai/api/v1",
+          "native": true
+        }
+      ]
+    },
+    "fixture/text-model": {
+      "id": "fixture/text-model",
+      "name": "fixture/text-model",
+      "type": "chat",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "limit": {
+        "context": null,
+        "input": null,
+        "output": null
+      },
+      "tools": false,
+      "reasoning": {
+        "supported": false
+      },
+      "routes": [
+        {
+          "protocol": "chat-completions",
+          "base_url": "https://openrouter.ai/api/v1",
+          "native": true
+        }
+      ]
+    }
+  },
+  "chat_policy": "openrouter"
+}

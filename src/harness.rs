@@ -1,11 +1,10 @@
 use anyhow::Result;
-#[cfg(feature = "openrouter")]
-use optimal::session::MemorySessionStore;
+mod presentation;
 use optimal::{
     agent::{Agent, RunEvent, RunLimits, RunQueue, RunState},
     model::{
         BoxFuture, Content, FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelProvider,
-        ModelRequest, ModelSink, TokenLimits,
+        ModelRequest, ModelSink,
     },
     session::SessionStore,
     tools::{
@@ -13,6 +12,9 @@ use optimal::{
         ValidatedCall,
     },
 };
+#[cfg(feature = "openrouter")]
+use optimal::{model::TokenLimits, session::MemorySessionStore};
+use presentation::{TerminalText, ToolOutput, color_requested};
 use serde_json::json;
 use std::{
     io::{self, IsTerminal, Write},
@@ -41,28 +43,89 @@ pub async fn demo(store: &mut dyn SessionStore) -> Result<()> {
     });
     run(
         &provider,
-        (DEMO_MODEL, TokenLimits::default()),
+        (DEMO_MODEL, RunLimits::default()),
         Some(DEMO_PROMPT.into()),
         Vec::new(),
         Arithmetic::new,
-        false,
+        ToolOutput::Off,
         store,
     )
     .await
 }
 
 #[cfg(feature = "openrouter")]
-async fn openrouter() -> Result<optimal::openrouter::OpenRouter> {
-    optimal::openrouter::OpenRouter::connect_configured().await
+pub fn providers() -> Result<()> {
+    let providers = optimal::providers::list();
+    if let Some(error) = optimal::providers::configuration_error() {
+        eprintln!("Provider configuration: {error}");
+    }
+    println!("{}", serde_json::to_string_pretty(&providers)?);
+    Ok(())
 }
 
 #[cfg(feature = "openrouter")]
-pub async fn models() -> Result<()> {
-    let provider = openrouter().await?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&provider.models().collect::<Vec<_>>())?
-    );
+pub async fn models(mut args: &[std::ffi::OsString]) -> Result<()> {
+    let mut provider = optimal::providers::DEFAULT_PROVIDER;
+    let mut all = false;
+    while !args.is_empty() {
+        match parse_value(&mut args, "a models option")? {
+            "--provider" => provider = parse_value(&mut args, "a provider ID")?,
+            "--all" => all = true,
+            flag => anyhow::bail!("unknown models option {flag}"),
+        }
+    }
+    let json = if all {
+        serde_json::to_string_pretty(&optimal::providers::entries(provider)?)?
+    } else {
+        serde_json::to_string_pretty(&optimal::providers::models(provider).await?)?
+    };
+    println!("{json}");
+    Ok(())
+}
+
+#[cfg(any(feature = "openrouter", all(windows, feature = "keychain")))]
+fn parse_value<'a>(args: &mut &'a [std::ffi::OsString], what: &str) -> Result<&'a str> {
+    use anyhow::Context;
+    let (value, rest) = args
+        .split_first()
+        .with_context(|| format!("expected {what}"))?;
+    *args = rest;
+    value
+        .to_str()
+        .with_context(|| format!("{what} must be Unicode"))
+}
+
+#[cfg(feature = "openrouter")]
+pub async fn provider_operation(mut args: &[std::ffi::OsString]) -> Result<()> {
+    use anyhow::Context;
+    let operation = parse_value(&mut args, "an operation")?.parse()?;
+    let mut provider = None;
+    let mut model = None;
+    let mut options = None;
+    let mut input = None;
+    let mut output = None;
+    while !args.is_empty() {
+        let flag = parse_value(&mut args, "an operation option")?;
+        let field = match flag {
+            "--provider" => &mut provider,
+            "--model" => &mut model,
+            "--json" => &mut options,
+            "--input" => &mut input,
+            "--output" => &mut output,
+            _ => anyhow::bail!("unknown operation option {flag}"),
+        };
+        *field = Some(parse_value(&mut args, flag)?);
+    }
+    let result = optimal::providers::run_operation(
+        provider.context("--provider is required")?,
+        model.context("--model is required")?,
+        operation,
+        serde_json::from_str(options.unwrap_or("{}")).context("invalid operation JSON")?,
+        input.map(std::path::Path::new),
+        output.map(std::path::Path::new),
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
 
@@ -70,6 +133,8 @@ pub async fn models() -> Result<()> {
 pub async fn chat(args: &[std::ffi::OsString]) -> Result<()> {
     let mut args = args;
     let mut limits = TokenLimits::default();
+    let mut show_tools = ToolOutput::default();
+    let mut provider_id = optimal::providers::DEFAULT_PROVIDER;
     while let Some(flag) = args
         .first()
         .and_then(|arg| arg.to_str())
@@ -79,18 +144,30 @@ pub async fn chat(args: &[std::ffi::OsString]) -> Result<()> {
         if flag == "--" {
             break;
         }
-        parse_token_option(flag, &mut args, &mut limits)?;
+        if flag == "--show-tools" {
+            show_tools = ToolOutput::parse(&mut args)?;
+        } else if flag == "--provider" {
+            provider_id = parse_value(&mut args, "a provider ID")?;
+        } else {
+            parse_token_option(flag, &mut args, &mut limits)?;
+        }
     }
     limits.validate().map_err(anyhow::Error::msg)?;
     let (model, prompt, follow_ups) = chat_args(args)?;
-    let provider = openrouter().await?;
+    let provider = optimal::providers::connect(provider_id, model).await?;
     run(
-        &provider,
-        (model, limits),
+        provider.as_ref(),
+        (
+            model,
+            RunLimits {
+                tokens: limits,
+                ..RunLimits::default()
+            },
+        ),
         Some(prompt),
         follow_ups,
         Arithmetic::new,
-        false,
+        show_tools,
         &mut MemorySessionStore::default(),
     )
     .await
@@ -148,7 +225,9 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
     use std::path::Path;
 
     let mut grant = WorkspaceGrant::default();
-    let mut limits = TokenLimits::default();
+    let mut limits = RunLimits::default();
+    let mut show_tools = ToolOutput::default();
+    let mut provider_id = optimal::providers::DEFAULT_PROVIDER;
     #[cfg(feature = "persistence")]
     let mut persistence = WorkspaceSession::default();
     while let Some(flag) = args
@@ -160,6 +239,14 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
         match flag {
             "--allow-write" => grant.allow_write = true,
             "--allow-shell" => grant.allow_shell = true,
+            "--wall-time-seconds" => {
+                let seconds = parse_value(&mut args, "a wall-time limit in seconds")?
+                    .parse::<std::num::NonZeroU32>()
+                    .context("--wall-time-seconds needs a positive integer")?;
+                limits.wall_time = std::time::Duration::from_secs(u64::from(seconds.get()));
+            }
+            "--show-tools" => show_tools = ToolOutput::parse(&mut args)?,
+            "--provider" => provider_id = parse_value(&mut args, "a provider ID")?,
             "--protect" => {
                 let path = args
                     .first()
@@ -190,10 +277,10 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
             #[cfg(feature = "persistence")]
             "--resume" => persistence.resume = true,
             "--" => break,
-            _ => parse_token_option(flag, &mut args, &mut limits)?,
+            _ => parse_token_option(flag, &mut args, &mut limits.tokens)?,
         }
     }
-    limits.validate().map_err(anyhow::Error::msg)?;
+    limits.tokens.validate().map_err(anyhow::Error::msg)?;
     let (root, args) = args.split_first().context("a workspace path is required")?;
     #[cfg(feature = "persistence")]
     let resume = persistence.resume;
@@ -217,14 +304,14 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
     #[cfg(not(feature = "persistence"))]
     let mut store: Box<dyn SessionStore> = Box::new(MemorySessionStore::default());
     let workspace = Workspace::open(Path::new(root), grant, WorkspacePrograms::discover())?;
-    let provider = openrouter().await?;
+    let provider = optimal::providers::connect(provider_id, model).await?;
     run(
-        &provider,
+        provider.as_ref(),
         (model, limits),
         prompt,
         follow_ups,
         || workspace.start_run(),
-        true,
+        show_tools,
         store.as_mut(),
     )
     .await
@@ -278,14 +365,29 @@ impl WorkspaceSession {
 
 async fn run<T: ToolRegistry + ToolPolicy>(
     provider: &dyn ModelProvider,
-    (model, tokens): (&str, TokenLimits),
+    (model, limits): (&str, RunLimits),
     prompt: Option<String>,
     follow_ups: Vec<String>,
     start_tools: impl Fn() -> T,
-    show_tools: bool,
+    show_tools: ToolOutput,
     store: &mut dyn SessionStore,
 ) -> Result<()> {
     let durable = store.is_durable();
+    let color = color_requested(
+        io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
+    #[cfg(all(
+        windows,
+        any(feature = "workspace", feature = "keychain", feature = "probes")
+    ))]
+    let _console = color.then(presentation::ConsoleColor::enable).flatten();
+    #[cfg(all(
+        windows,
+        any(feature = "workspace", feature = "keychain", feature = "probes")
+    ))]
+    let color = color && _console.is_some();
+    let tool_color = color && io::stderr().is_terminal();
     let terminal_approval = TerminalApproval::default();
     let (input, mut queue) = RunQueue::new();
     let mut follow_ups = follow_ups.into_iter();
@@ -305,7 +407,20 @@ async fn run<T: ToolRegistry + ToolPolicy>(
             let mut report_output = Ok(());
             let mut wrote_text = false;
             let mut separate_text = false;
+            let mut terminal = TerminalText::new(color);
+            let mut write_text = |text: &str, separate: bool| {
+                let mut stdout = io::stdout().lock();
+                if separate {
+                    terminal.finish(&mut stdout)?;
+                    stdout.write_all(b"\n\n")?;
+                }
+                terminal.write(stdout, text)
+            };
             let tools = start_tools();
+            let instructions = tools.definitions().iter().any(|tool| tool.name == "edit_file").then(|| {
+                [optimal::model::Message::text(optimal::model::Role::System,
+                    "Use edit_file or revision-checked write_file to change existing files. Stop on file_in_use or recovery_required and report the blocker. Never delete and recreate a file to apply an edit.")]
+            });
             let policy = CliPolicy {
                 inner: &tools,
                 terminal_approval: &terminal_approval,
@@ -315,11 +430,8 @@ async fn run<T: ToolRegistry + ToolPolicy>(
                 model,
                 tools: &tools,
                 policy: &policy,
-                instructions: &[],
-                limits: RunLimits {
-                    tokens: tokens.clone(),
-                    ..RunLimits::default()
-                },
+                instructions: instructions.as_ref().map_or(&[], |messages| messages.as_slice()),
+                limits: limits.clone(),
             };
             let report = agent
                 .run(store, &mut queue, prompt, &cancellation, |event| {
@@ -329,11 +441,7 @@ async fn run<T: ToolRegistry + ToolPolicy>(
                     report_output = match event {
                         RunEvent::TextDelta(text) if !durable => {
                             wrote_text = true;
-                            if std::mem::take(&mut separate_text) {
-                                write_text("\n\n").and_then(|()| write_text(text))
-                            } else {
-                                write_text(text)
-                            }
+                            write_text(text, std::mem::take(&mut separate_text))
                         }
                         RunEvent::State(RunState::WaitingForModel) if !durable && wrote_text => {
                             separate_text = true;
@@ -344,11 +452,8 @@ async fn run<T: ToolRegistry + ToolPolicy>(
                         {
                             message.content.iter().try_for_each(|block| {
                                 if let Content::Text { text } = block {
-                                    if !durable && wrote_text {
-                                        write_text("\n\n")?;
-                                    }
+                                    write_text(text, !durable && wrote_text)?;
                                     wrote_text = true;
-                                    write_text(text)?;
                                 }
                                 Ok(())
                             })
@@ -357,10 +462,13 @@ async fn run<T: ToolRegistry + ToolPolicy>(
                             io::stderr().lock(),
                             json!({ "approval_id": id, "operation": call }),
                         ),
-                        RunEvent::ToolResult { call_id, result } if show_tools => write_json(
-                            io::stderr().lock(),
-                            json!({ "call_id": call_id, "outcome": result }),
-                        ),
+                        RunEvent::ToolResult {
+                            call_id,
+                            name,
+                            result,
+                        } => {
+                            show_tools.write(io::stderr().lock(), call_id, name, result, tool_color)
+                        }
                         _ => Ok(()),
                     };
                     if report_output.is_err() {
@@ -369,6 +477,7 @@ async fn run<T: ToolRegistry + ToolPolicy>(
                 })
                 .await;
             report_output?;
+            terminal.finish(io::stdout().lock())?;
             if wrote_text {
                 writeln!(io::stdout().lock())?;
             }
@@ -465,26 +574,6 @@ fn terminal_decision(count: usize, line: &str) -> Decision {
     }
 }
 
-#[cfg(test)]
-mod approval_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn approval_requires_a_terminal_and_an_explicit_answer() {
-        let call: ValidatedCall =
-            serde_json::from_value(json!({"id":"fixture","name":"write_file","arguments":{}}))
-                .unwrap();
-        assert_eq!(
-            TerminalApproval::default().ask(&call, false).await,
-            Decision::Deny
-        );
-        assert_eq!(terminal_decision(0, ""), Decision::Deny);
-        assert_eq!(terminal_decision(3, "no\n"), Decision::Deny);
-        assert_eq!(terminal_decision(2, "y\n"), Decision::Deny);
-        assert_eq!(terminal_decision(5, "YES\r\n"), Decision::Allow);
-    }
-}
-
 fn write_json(mut output: impl Write, value: impl serde::Serialize) -> io::Result<()> {
     use std::fmt::Write as _;
     let raw = serde_json::to_string(&value)?;
@@ -506,6 +595,13 @@ pub async fn session_command(args: &[std::ffi::OsString]) -> Result<()> {
     let (path, args) = args
         .split_first()
         .context("session commands require a database path")?;
+    if let [verb, destination] = args
+        && verb == "backup"
+    {
+        optimal::session::sqlite::backup_database(path, destination).await?;
+        println!("Database backup saved.");
+        return Ok(());
+    }
     let args = args
         .iter()
         .map(|arg| arg.to_str().context("session arguments must be Unicode"))
@@ -543,31 +639,49 @@ pub async fn session_command(args: &[std::ffi::OsString]) -> Result<()> {
 }
 
 #[cfg(all(windows, feature = "keychain"))]
-pub fn credential_command(command: Option<&str>) -> Result<()> {
+pub async fn credential_command(mut args: &[std::ffi::OsString]) -> Result<()> {
     use anyhow::{Context, bail};
-    use optimal::credentials::{clear_openrouter, store_openrouter};
-    match command {
-        Some("import") => {
-            let key = zeroize::Zeroizing::new(
-                std::env::var("OPENROUTER_API_KEY")
-                    .context("set OPENROUTER_API_KEY in this process before importing")?,
+    let command = parse_value(&mut args, "import, clear, or login")?;
+    let mut provider = "openrouter";
+    if !args.is_empty() {
+        #[cfg(feature = "openrouter")]
+        {
+            anyhow::ensure!(
+                parse_value(&mut args, "--provider")? == "--provider",
+                "expected --provider"
             );
-            store_openrouter(&key)?;
+            provider = parse_value(&mut args, "a provider ID")?;
+            anyhow::ensure!(args.is_empty(), "unexpected credentials option");
+            optimal::providers::environment_names(provider)?;
         }
-        Some("clear") => clear_openrouter()?,
-        _ => bail!("Use optimal credentials import or optimal credentials clear."),
+        #[cfg(not(feature = "openrouter"))]
+        bail!("provider selection requires provider support");
+    }
+    match command {
+        "import" => {
+            #[cfg(feature = "openrouter")]
+            let key = optimal::providers::import_environment_key(provider)?;
+            #[cfg(not(feature = "openrouter"))]
+            let key = std::env::var("OPENROUTER_API_KEY").ok();
+            let key = zeroize::Zeroizing::new(
+                key.context("set the provider API key environment variable before importing")?,
+            );
+            optimal::credentials::store_provider(provider, &key)?;
+        }
+        "clear" => optimal::credentials::clear_provider(provider)?,
+        #[cfg(feature = "openrouter")]
+        "login" if provider == "github-copilot" => {
+            let flow = optimal::providers::copilot::start().await?;
+            println!(
+                "Open {} and enter {}.",
+                flow.verification_url, flow.user_code
+            );
+            flow.finish().await?;
+            println!("GitHub Copilot credentials saved.");
+        }
+        _ => bail!("Use credentials import, clear, or login --provider github-copilot."),
     }
     Ok(())
-}
-
-fn write_text(text: &str) -> io::Result<()> {
-    let text: String = text
-        .chars()
-        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
-        .collect();
-    let mut out = io::stdout().lock();
-    out.write_all(text.as_bytes())?;
-    out.flush()
 }
 
 struct Arithmetic {
@@ -721,4 +835,24 @@ fn demo_call(
         delta: format!("\"right\":{right}}}"),
     })?;
     Ok(FinishReason::ToolCalls)
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn approval_requires_a_terminal_and_an_explicit_answer() {
+        let call: ValidatedCall =
+            serde_json::from_value(json!({"id":"fixture","name":"write_file","arguments":{}}))
+                .unwrap();
+        assert_eq!(
+            TerminalApproval::default().ask(&call, false).await,
+            Decision::Deny
+        );
+        assert_eq!(terminal_decision(0, ""), Decision::Deny);
+        assert_eq!(terminal_decision(3, "no\n"), Decision::Deny);
+        assert_eq!(terminal_decision(2, "y\n"), Decision::Deny);
+        assert_eq!(terminal_decision(5, "YES\r\n"), Decision::Allow);
+    }
 }

@@ -1,5 +1,7 @@
 use super::{
-    ConversationRow, Desktop, Reply, RightPane, SmokeMode,
+    ConversationRow, Desktop, Reply, RightPane, SmokeMode, attachments, code_view, diff_view,
+    history::RowMeasurement,
+    markdown::Markdown,
     motion::{
         COMPACT_WIDTH, Dock, Entrances, Layout, MAX_RIGHT_WIDTH, MAX_SESSIONS_WIDTH,
         MIN_CONVERSATION_WIDTH, MIN_PREVIEW_WIDTH, MIN_RIGHT_WIDTH, MIN_SESSIONS_WIDTH,
@@ -16,21 +18,24 @@ use gpui_kit::component::{
     input::Input,
     menu::{DropdownMenu, PopupMenuItem},
     resizable::resize_handle,
-    text::TextView,
+    tooltip::Tooltip,
 };
 use gpui_kit::{
     App, Axis, Bounds, BoxShadow, ClickEvent, Context, Div, DragMoveEvent, Entity, FocusHandle,
-    Focusable, FontWeight, IntoElement, KeyDownEvent, Render, SharedString, Window,
-    WindowControlArea, canvas, div, fill, list, point, prelude::*, px, rgb, rgba, size,
+    Focusable, Font, FontWeight, Hsla, IntoElement, KeyDownEvent, ObjectFit, Pixels, Render, Rgba,
+    ShapedLine, SharedString, TextRun, Window, WindowControlArea, canvas, div, fill, img, list,
+    point, prelude::*, px, rgb, rgba, size,
 };
 use optimal::{
     agent::RunState,
     model::{Content, Role, ToolCall},
+    presentation::{StatusTone, diff, tool_status},
     protocol::desktop::{Request, TranscriptItem},
     tools::Decision,
 };
 use std::{
     cell::Cell,
+    f32::consts::PI,
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -40,6 +45,7 @@ const CONVERSATION_WIDTH: f32 = 744.;
 const SESSIONS_INSET: f32 = 5.;
 const CAPTION_BUTTON_WIDTH: f32 = 46.;
 const LOADER_FRAME_MS: u64 = 33;
+const SHIMMER_CYCLE_SECS: f32 = 1.75;
 
 pub(super) struct StatusLoader {
     started: Instant,
@@ -122,6 +128,228 @@ impl Render for StatusLoader {
     }
 }
 
+struct ShimmerCache {
+    text: SharedString,
+    font: Font,
+    font_size: Pixels,
+    shaped: ShapedLine,
+}
+
+/// Renders muted grey status text with a seamless left-to-right white glyph shimmer while active.
+pub(super) struct ShimmerText {
+    text: SharedString,
+    active: bool,
+    font_weight: FontWeight,
+    font_size: Pixels,
+    line_height: Pixels,
+    base_color: u32,
+    peak_color: u32,
+    paused_color: u32,
+    started: Instant,
+    tick_scheduled: Rc<Cell<bool>>,
+    cached: Option<ShimmerCache>,
+}
+
+impl ShimmerText {
+    pub(super) fn new(
+        font_weight: FontWeight,
+        font_size: Pixels,
+        line_height: Pixels,
+        base_color: u32,
+        peak_color: u32,
+        paused_color: u32,
+    ) -> Self {
+        Self {
+            text: SharedString::default(),
+            active: false,
+            font_weight,
+            font_size,
+            line_height,
+            base_color,
+            peak_color,
+            paused_color,
+            started: Instant::now(),
+            tick_scheduled: Rc::new(Cell::new(false)),
+            cached: None,
+        }
+    }
+
+    pub(super) fn sync(&mut self, text: &str, active: bool) {
+        if active && !self.active {
+            self.started = Instant::now();
+        }
+        if self.text.as_ref() != text {
+            self.text = text.to_owned().into();
+            self.cached = None;
+        }
+        self.active = active;
+    }
+
+    fn ensure_shaped(&mut self, window: &Window) -> Option<&ShapedLine> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let mut font = window.text_style().font();
+        font.weight = self.font_weight;
+        let stale = self.cached.as_ref().is_none_or(|cache| {
+            cache.text != self.text || cache.font != font || cache.font_size != self.font_size
+        });
+        if stale {
+            let run = TextRun {
+                len: self.text.len(),
+                font: font.clone(),
+                color: rgb(self.base_color).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(self.text.clone(), self.font_size, &[run], None);
+            self.cached = Some(ShimmerCache {
+                text: self.text.clone(),
+                font,
+                font_size: self.font_size,
+                shaped,
+            });
+        }
+        self.cached.as_ref().map(|cache| &cache.shaped)
+    }
+}
+
+pub(super) fn is_active_execution_state(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::PreparingContext
+            | RunState::WaitingForModel
+            | RunState::StreamingResponse
+            | RunState::ValidatingTools
+            | RunState::ExecutingTools
+            | RunState::RecordingResults
+    )
+}
+
+fn shimmer_intensity(glyph_center_x: f32, line_width: f32, progress: f32) -> f32 {
+    if line_width <= 0.0 {
+        return 0.0;
+    }
+    let band_half = (line_width * 0.45).max(48.0);
+    let t = progress.rem_euclid(1.0);
+    let center_x = -band_half + t * (line_width + 2.0 * band_half);
+    let dist = ((glyph_center_x - center_x).abs() / band_half).min(1.0);
+    let hann = 0.5 * (1.0 + (PI * dist).cos());
+    hann.powf(1.2)
+}
+
+fn lerp_rgb_hex(base: u32, peak: u32, intensity: f32) -> Hsla {
+    let t = intensity.clamp(0.0, 1.0);
+    let channel = |hex: u32, shift: u32| ((hex >> shift) & 0xff) as f32 / 255.0;
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    Rgba {
+        r: mix(channel(base, 16), channel(peak, 16)),
+        g: mix(channel(base, 8), channel(peak, 8)),
+        b: mix(channel(base, 0), channel(peak, 0)),
+        a: 1.0,
+    }
+    .into()
+}
+
+impl Render for ShimmerText {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reduced = cx.reduce_motion() || super::motion::reduced_motion();
+        let animate = self.active && !reduced && window.is_window_active() && !self.text.is_empty();
+        if animate && !self.tick_scheduled.get() {
+            self.tick_scheduled.set(true);
+            let scheduled = Rc::clone(&self.tick_scheduled);
+            let timer = cx
+                .background_executor()
+                .timer(Duration::from_millis(LOADER_FRAME_MS));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                scheduled.set(false);
+                let _ = this.update(cx, |this, cx| {
+                    if this.active {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        let progress = if animate {
+            (self.started.elapsed().as_secs_f32() / SHIMMER_CYCLE_SECS).fract()
+        } else {
+            0.0
+        };
+        let line_height = self.line_height;
+        let base_color = self.base_color;
+        let peak_color = self.peak_color;
+        let static_color: Hsla = rgb(if self.active {
+            self.base_color
+        } else {
+            self.paused_color
+        })
+        .into();
+
+        let Some(shaped) = self.ensure_shaped(window).cloned() else {
+            return canvas(|_, _, _| (), |_, (), _, _| {})
+                .w(px(0.))
+                .h(line_height)
+                .flex_none();
+        };
+        let width = shaped.width;
+
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let padding_top = (line_height - shaped.ascent - shaped.descent) / 2.0;
+                let baseline_y = bounds.origin.y + padding_top + shaped.ascent;
+                let total_width = f32::from(shaped.width);
+                for run in &shaped.runs {
+                    for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                        let color = if animate {
+                            let next_x = run
+                                .glyphs
+                                .get(glyph_ix + 1)
+                                .map(|next| next.position.x)
+                                .unwrap_or(shaped.width)
+                                .max(glyph.position.x);
+                            let center_x = f32::from(glyph.position.x + next_x) * 0.5;
+                            let intensity = shimmer_intensity(center_x, total_width, progress);
+                            lerp_rgb_hex(base_color, peak_color, intensity)
+                        } else {
+                            static_color
+                        };
+                        let glyph_origin = point(
+                            bounds.origin.x + glyph.position.x,
+                            baseline_y + glyph.position.y,
+                        );
+                        if glyph.is_emoji {
+                            let _ = window.paint_emoji(
+                                glyph_origin,
+                                run.font_id,
+                                glyph.id,
+                                shaped.font_size,
+                            );
+                        } else {
+                            let _ = window.paint_glyph(
+                                glyph_origin,
+                                run.font_id,
+                                glyph.id,
+                                shaped.font_size,
+                                color,
+                            );
+                        }
+                    }
+                }
+            },
+        )
+        .w(width)
+        .h(line_height)
+        .flex_none()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ResizeTarget {
     Sessions,
@@ -152,38 +380,36 @@ fn resize_divider(
         .child(
             div().relative().w(px(1.)).h_full().child(
                 resize_handle(id, Axis::Horizontal)
-                    .with_appearance(std::rc::Rc::new(
-                        |handle: &ResizeHandleContext, _, _| {
-                            let (height, color, alpha) = match handle.state() {
-                                ResizeHandleState::Idle => {
-                                    return Some(div().w(px(1.)).h_full().into_any_element());
-                                }
-                                ResizeHandleState::Hovered => (36., 0x737373, 0.75),
-                                ResizeHandleState::Pressed | ResizeHandleState::Dragging => {
-                                    (64., ACCENT, 0.95)
-                                }
-                            };
-                            Some(
-                                div()
-                                    .flex_none()
-                                    .w(px(1.))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(3.))
-                                            .h(px(height))
-                                            .ml(px(-1.))
-                                            .rounded_full()
-                                            .bg(rgb(color))
-                                            .opacity(alpha),
-                                    )
-                                    .into_any_element(),
-                            )
-                        },
-                    ))
+                    .with_appearance(std::rc::Rc::new(|handle: &ResizeHandleContext, _, _| {
+                        let (height, color, alpha) = match handle.state() {
+                            ResizeHandleState::Idle => {
+                                return Some(div().w(px(1.)).h_full().into_any_element());
+                            }
+                            ResizeHandleState::Hovered => (36., 0x737373, 0.75),
+                            ResizeHandleState::Pressed | ResizeHandleState::Dragging => {
+                                (64., ACCENT, 0.95)
+                            }
+                        };
+                        Some(
+                            div()
+                                .flex_none()
+                                .w(px(1.))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(3.))
+                                        .h(px(height))
+                                        .ml(px(-1.))
+                                        .rounded_full()
+                                        .bg(rgb(color))
+                                        .opacity(alpha),
+                                )
+                                .into_any_element(),
+                        )
+                    }))
                     .on_drag(target, |_, _, _, cx| cx.new(|_| EmptyDrag))
                     .on_double_click(cx.listener(move |this, _, window, cx| {
                         on_reset(this, window, cx);
@@ -215,6 +441,8 @@ fn dock_shell(width: f32, left: bool, panel: Option<Div>, focus: &FocusHandle) -
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.flush_transcript_list();
+        self.sync_question_drafts(window, cx);
+        self.smoke_rendered_rows.get_mut().clear();
         self.record_smoke_render();
         let layout = self.layout_for(window);
         let previous = self.layout.replace(layout);
@@ -237,10 +465,15 @@ impl Render for Desktop {
             }
         }
         self.restore_focus(layout, previous, window, cx);
+        self.sync_status_shimmers(cx);
         let empty = self.transcript.items.is_empty()
+            && self.transcript.plans.is_empty()
+            && self.transcript.questions.is_empty()
+            && self.transcript.task_lists.is_empty()
             && self.local_prompts.is_empty()
             && self.transcript.preview.is_none()
-            && !self.transcript.activity.active;
+            && !self.transcript.activity.active
+            && (self.selected.is_none() || self.history.seeded);
         let motion = self.motion.frame(
             layout,
             previous,
@@ -272,13 +505,22 @@ impl Render for Desktop {
             };
             reveal(panel, motion.dock_body, 12., 0., 0.72)
         });
-        let editor = self.file_preview(cx).map(|editor| {
-            reveal(editor, motion.preview, 16., 0., 0.68).track_focus(&self.focus.preview)
-        });
+        let editor = self
+            .run_diff_preview(cx)
+            .or_else(|| self.plan_preview(cx))
+            .or_else(|| self.file_preview(cx))
+            .map(|editor| {
+                reveal(editor, motion.preview, 16., 0., 0.68).track_focus(&self.focus.preview)
+            });
         let show_sessions = motion.sessions_width > 0.01;
         let show_conversation = layout.show_conversation();
         let show_editor = editor.is_some();
         let show_right = motion.right_width > 0.01;
+        if layout.right != Some(Dock::Models) {
+            self.model_picker_focus = None;
+        } else if show_right && let Some(focus) = self.model_picker_focus.take() {
+            focus.focus(window, cx);
+        }
         div()
             .size_full()
             .flex()
@@ -383,7 +625,7 @@ impl Desktop {
             window.viewport_size().width.into(),
             self.sessions_open,
             right,
-            self.files.is_preview_open(),
+            self.files.is_preview_open() || self.diff_preview.is_some() || self.plan_preview.is_some(),
             self.pane_widths,
         )
     }
@@ -529,6 +771,8 @@ impl Desktop {
     pub(super) fn reveal_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.layout_for(window).show_conversation() {
             self.files.close_preview();
+            self.close_run_diff_preview();
+            self.close_plan_preview();
             cx.notify();
         }
         self.focus_prompt(window, cx);
@@ -786,20 +1030,9 @@ impl Desktop {
                                 .border_color(rgba(0))
                                 .text_color(rgb(if selected { TEXT } else { MUTED }))
                                 .focus_visible(|style| style.border_color(rgba(FOCUS)))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .line_height(px(20.))
-                                                .child(name),
-                                        ),
-                                )
+                                .child(div().w_full().min_w_0().flex().items_center().child(
+                                    div().min_w_0().truncate().line_height(px(20.)).child(name),
+                                ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.switch_session(switch_key.clone(), window, cx)
                                 })),
@@ -814,9 +1047,11 @@ impl Desktop {
                                 .size(px(25.))
                                 .rounded_full()
                                 .text_color(rgb(MUTED))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.close_session_tab(close_key.clone(), window, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.close_session_tab(close_key.clone(), window, cx)
+                                    },
+                                )),
                             )
                         }),
                 );
@@ -1042,10 +1277,11 @@ impl Desktop {
             })
             .when(!empty, |pane| {
                 let end_state = self.list.is_scrolled_to_end();
-                let scrolled_up = !self.list.is_following_tail()
-                    && !matches!(end_state, Some(true))
-                    && (end_state == Some(false)
-                        || self.list.max_offset_for_scrollbar().y > px(1.));
+                let scrolled_up = self.history_has_newer()
+                    || (!self.list.is_following_tail()
+                        && !matches!(end_state, Some(true))
+                        && (end_state == Some(false)
+                            || self.list.max_offset_for_scrollbar().y > px(1.)));
                 pane.child(
                     div()
                         .relative()
@@ -1057,6 +1293,25 @@ impl Desktop {
                         .flex_col()
                         .overflow_hidden()
                         .child(self.transcript_list(motion, cx))
+                        .when(self.loading_older(), |pane| {
+                            pane.child(
+                                div()
+                                    .absolute()
+                                    .top_1()
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .rounded(px(8.))
+                                            .px_2()
+                                            .py_1()
+                                            .bg(rgba(CARD))
+                                            .child(muted("Loading earlier messages…")),
+                                    ),
+                            )
+                        })
                         .when(scrolled_up, |pane| {
                             pane.child(
                                 div()
@@ -1090,12 +1345,16 @@ impl Desktop {
                                                 .border_1()
                                                 .border_color(rgba(LINE))
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.transcript_wheel.to_bottom(
-                                                        this.list.clone(),
-                                                        cx.entity_id(),
-                                                        window,
-                                                        cx,
-                                                    );
+                                                    if this.history_has_newer() {
+                                                        this.scroll_to_bottom(cx);
+                                                    } else {
+                                                        this.transcript_wheel.to_bottom(
+                                                            this.list.clone(),
+                                                            cx.entity_id(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
                                                 })),
                                             ),
                                     ),
@@ -1108,10 +1367,9 @@ impl Desktop {
                         .max_w(px(CONVERSATION_WIDTH))
                         .flex_none()
                         .pb_2()
-                        .when_some(
-                            self.visible_run_state(),
-                            |footer, state| footer.child(self.run_status(state, motion.run)),
-                        )
+                        .when_some(self.visible_run_state(), |footer, state| {
+                            footer.child(self.run_status(state, motion.run))
+                        })
                         .when_some(run_notice.map(str::to_owned), |footer, message| {
                             footer.child(
                                 div()
@@ -1133,16 +1391,39 @@ impl Desktop {
             })
     }
 
-    fn visible_run_state(&self) -> Option<RunState> {
-        self
-            .transcript
+    fn sync_status_shimmers(&mut self, cx: &mut Context<Self>) {
+        let visible_state = self.visible_run_state();
+        let (status_label, status_active) = match visible_state {
+            Some(state) => (
+                state_label(state),
+                self.transcript.activity.active && is_active_execution_state(state),
+            ),
+            None => ("", false),
+        };
+        self.status_shimmer.update(cx, |shimmer, _| {
+            shimmer.sync(status_label, status_active);
+        });
+        self.drafting_shimmer.update(cx, |shimmer, _| {
+            shimmer.sync(
+                optimal::planning::PlanStatus::Drafting.label(),
+                self.transcript.activity.active,
+            );
+        });
+    }
+
+    pub(super) fn visible_run_state(&self) -> Option<RunState> {
+        if self.has_pending_questions() {
+            return Some(RunState::WaitingForUser);
+        }
+        self.transcript
             .activity
             .state
             .filter(|state| self.transcript.activity.active && *state != RunState::Idle)
     }
 
-    fn run_status(&self, state: RunState, progress: f32) -> Div {
-        let pill = div()
+    pub(super) fn status_box(&self, state: RunState) -> Div {
+        div()
+            .max_w_full()
             .flex()
             .items_center()
             .gap(px(9.))
@@ -1153,115 +1434,183 @@ impl Desktop {
             .border_1()
             .border_color(rgba(LINE))
             .shadow_sm()
-            .child(self.status_loader.clone())
-            .child(
-                div()
-                    .text_size(px(13.5))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT))
-                    .child(state_label(state)),
-            );
-        div()
-            .flex()
-            .items_start()
-            .pb_2()
-            .child(reveal(pill, progress, 0., 4., 0.2))
+            .when(state != RunState::WaitingForUser, |box_| {
+                box_.child(self.status_loader.clone())
+            })
+            .child(div().min_w_0().overflow_hidden().child(self.status_shimmer.clone()))
+    }
+
+    fn run_status(&self, state: RunState, progress: f32) -> Div {
+        div().flex().items_start().pb_2().child(reveal(
+            self.status_box(state),
+            progress,
+            0.,
+            4.,
+            0.2,
+        ))
     }
 
     fn transcript_list(&self, motion: &MotionFrame, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        let desktop_ref = entity.downgrade();
+        let compact = self.layout.is_some_and(|layout| layout.stacked);
+        let measure_smoke = self
+            .smoke
+            .as_ref()
+            .is_some_and(|smoke| matches!(smoke.mode, SmokeMode::Conversation { long: true }));
         let entering_prompt = motion.prompt.filter(|_| !cx.reduce_motion());
         let list_element = list(self.list.clone(), move |index, _, app| {
             let desktop = entity.read(app);
+            if measure_smoke {
+                desktop.smoke_rendered_rows.borrow_mut().insert(index);
+            }
             let committed = desktop.conversation_rows.get(index).copied();
             let message = match committed {
-                Some(ConversationRow::Message(item)) => Some((item, &desktop.transcript.items[item])),
-                None => desktop
+                Some(ConversationRow::Message(item)) => Some(&desktop.transcript.items[item]),
+                None if desktop.visible_local_prompt_count() > 0 => desktop
                     .local_prompts
-                    .get(index - desktop.conversation_rows.len())
-                    .map(|row| (index, row)),
+                    .get(index - desktop.conversation_rows.len()),
                 _ => None,
             };
             match (message, committed) {
-                (Some((item, row)), _) => {
-                    let thinking = desktop.thinking(
-                        &entity,
-                        index,
-                        row.id,
-                        row.message.content.iter().filter_map(|part| match part {
-                            Content::Reasoning { text } => Some(text.as_str()),
-                            _ => None,
-                        }),
-                    );
+                (
+                    _,
+                    Some(ConversationRow::TurnSummary {
+                        run_id,
+                        duration_ms,
+                        expanded,
+                        ..
+                    }),
+                ) => desktop.turn_summary_row(&entity, run_id, duration_ms, expanded),
+                (_, Some(ConversationRow::CheckpointSummary { run_id, .. })) => {
+                    if let Some(summary) = desktop.transcript.run_summaries.get(&run_id) {
+                        div().w_full().py_2().child(desktop.run_edit_summary_card(
+                            summary,
+                            &entity,
+                            compact,
+                        ))
+                    } else {
+                        div()
+                    }
+                }
+                (Some(row), _) if diff_view::has_cards(row) => {
+                    desktop.inline_diff_row(&entity, row, open_tool_detail(&entity, row))
+                }
+                (Some(row), _) => {
+                    let suppress_thinking = row.run_id.is_some_and(|run_id| {
+                        desktop.transcript.runs.get(&run_id).is_some_and(|info| {
+                            info.has_intermediate
+                                && info.final_event_id == Some(row.event_id)
+                                && !desktop.expanded_turns.contains(&run_id)
+                        })
+                    });
+                    let thinking = if suppress_thinking {
+                        None
+                    } else {
+                        desktop.thinking(
+                            &entity,
+                            row.id,
+                            row.message.content.iter().filter_map(|part| match part {
+                                Content::Reasoning { text } => Some(text.as_str()),
+                                _ => None,
+                            }),
+                        )
+                    };
                     let prompt_expanded = desktop.expanded_prompts.contains(&row.id);
                     let prompt_copied = desktop.copied_prompt == Some(row.id);
                     transcript_row(
                         row,
-                        item,
+                        RowMeasurement(entity.downgrade(), row.id),
                         thinking,
                         prompt_expanded,
                         prompt_copied,
                         entering_prompt
                             .filter(|(id, _)| *id == row.id)
                             .map_or(1., |(_, progress)| progress),
-                        toggle_prompt(&entity, index, row.id),
+                        toggle_prompt(&entity, row.id),
                         copy_prompt_handler(&entity, row.id),
-                        open_tool_detail(&entity, item),
+                        open_tool_detail(&entity, row),
                     )
                 }
-                (_, Some(ConversationRow::Activity {
-                    first,
-                    end,
-                    expanded,
-                })) => desktop.activity_group(&entity, index, first, end, expanded),
+                (
+                    _,
+                    Some(ConversationRow::Activity {
+                        first,
+                        end,
+                        id,
+                        expanded,
+                    }),
+                ) => desktop.activity_group(&entity, id, first, end, expanded),
+                (_, Some(ConversationRow::ActivityItem(item))) => {
+                    desktop.activity_item(&entity, &desktop.transcript.items[item])
+                }
+                (_, Some(ConversationRow::PlanCard(idx))) => {
+                    desktop.plan_card(&desktop.transcript.plans[idx], &entity, app)
+                }
+                (_, Some(ConversationRow::QuestionCard { id, .. })) => {
+                    desktop.transcript.questions.iter().find(|card| card.id == id)
+                        .map_or_else(div, |card| desktop.question_card(card, &entity, app))
+                }
+                (_, Some(ConversationRow::TaskListCard(idx))) => {
+                    let list = &desktop.transcript.task_lists[idx];
+                    let latest_run = desktop
+                        .transcript
+                        .task_lists
+                        .iter()
+                        .map(|l| l.run_id)
+                        .chain(desktop.transcript.items.iter().filter_map(|i| i.run_id))
+                        .max();
+                    let animate_active = desktop.transcript.activity.active
+                        && !desktop.transcript.runs.contains_key(&list.run_id)
+                        && Some(list.run_id) == latest_run;
+                    desktop.task_list_card(list, animate_active, &entity)
+                }
                 _ => {
                     let has_preview = desktop.transcript.preview.as_ref().is_some_and(|preview| {
-                        !preview.text.is_empty() || !preview.reasoning.trim().is_empty()
+                        !preview.text.is_empty()
+                            || !preview.reasoning.trim().is_empty()
+                            || preview.plan_draft.is_some()
                     });
                     div()
                         .w_full()
                         .when(has_preview, |row| row.py_3())
                         .when_some(desktop.transcript.preview.as_ref(), |row, preview| {
                             row.when_some(
-                                desktop.thinking(
-                                    &entity,
-                                    index,
-                                    preview.id,
-                                    [preview.reasoning.as_str()],
-                                ),
+                                desktop.thinking(&entity, preview.id, [preview.reasoning.as_str()]),
                                 |row, thinking| row.child(thinking),
                             )
                             .when(!preview.text.is_empty(), |row| {
-                                row.child(
-                                    TextView::markdown(
-                                        SharedString::from(format!("preview-{}", preview.id)),
-                                        preview.text.clone(),
-                                    )
-                                    .selectable(true)
-                                    .text_size(px(15.))
-                                    .line_height(px(24.)),
-                                )
+                                row.child(Markdown::new(
+                                    &preview.text,
+                                    format!("preview-{}", preview.id),
+                                    RowMeasurement(entity.downgrade(), preview.id),
+                                ))
+                            })
+                            .when_some(preview.plan_draft.as_ref(), |row, draft| {
+                                row.child(desktop.drafting_plan_card(draft))
                             })
                         })
                 }
             }
-            .when(index == 0, |row| row.mt_4())
             .into_any_element()
         })
         .flex_1()
         .min_h_0()
         .w_full()
         .max_w(px(CONVERSATION_WIDTH))
+        .pt_4()
         .pb_3();
-        self.transcript_wheel
-            .transcript(list_element, self.list.clone())
+        self.transcript_wheel.transcript(
+            list_element,
+            self.list.clone(),
+            desktop_ref,
+            self.generation,
+        )
     }
 
     fn thinking<'a>(
         &self,
         entity: &Entity<Self>,
-        index: usize,
         id: i64,
         text: impl IntoIterator<Item = &'a str>,
     ) -> Option<Div> {
@@ -1281,7 +1630,7 @@ impl Desktop {
                 .pb_2()
                 .child(
                     action_icon(
-                        button(("thinking", index), "Thinking").ghost(),
+                        button(("thinking", id as usize), "Thinking").ghost(),
                         if expanded { DOWN } else { RIGHT },
                     )
                     .aria_expanded(expanded)
@@ -1290,7 +1639,7 @@ impl Desktop {
                             if !this.expanded_thinking.remove(&id) {
                                 this.expanded_thinking.insert(id);
                             }
-                            this.list.splice(index..index + 1, 1);
+                            this.remeasure_message(id);
                             cx.notify();
                         });
                     }),
@@ -1322,10 +1671,42 @@ impl Desktop {
         )
     }
 
+    fn turn_summary_row(
+        &self,
+        entity: &Entity<Self>,
+        run_id: i64,
+        duration_ms: u64,
+        expanded: bool,
+    ) -> Div {
+        let label = format!("Worked for {}", format_worked_duration(duration_ms));
+        let handle = entity.clone();
+        div().w_full().flex().items_center().pt_1().pb_1().child(
+            div()
+                .id(("turn-summary", run_id as usize))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .py_1()
+                .text_size(px(13.5))
+                .text_color(rgb(MUTED))
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .aria_expanded(expanded)
+                .child(label)
+                .child(icon(if expanded { DOWN } else { RIGHT }, 13.))
+                .on_click(move |_, _, app| {
+                    handle.update(app, |this, cx| {
+                        this.toggle_turn_summary(run_id);
+                        cx.notify();
+                    });
+                }),
+        )
+    }
+
     fn activity_group(
         &self,
         entity: &Entity<Self>,
-        index: usize,
+        id: i64,
         first: usize,
         end: usize,
         expanded: bool,
@@ -1341,11 +1722,9 @@ impl Desktop {
                 .iter()
                 .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()));
             if !has_text
-                && row
-                    .message
-                    .content
-                    .iter()
-                    .any(|part| matches!(part, Content::Reasoning { text } if !text.trim().is_empty()))
+                && row.message.content.iter().any(
+                    |part| matches!(part, Content::Reasoning { text } if !text.trim().is_empty()),
+                )
             {
                 thoughts += 1;
             }
@@ -1360,104 +1739,87 @@ impl Desktop {
         let tools = calls.max(results);
         let label = activity_summary(thoughts, tools);
         let handle = entity.clone();
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_start()
-            .py_1()
-            .child(
-                action_icon(
-                    button(("activity-group", first), label).ghost(),
-                    if expanded { DOWN } else { RIGHT },
-                )
-                .aria_expanded(expanded)
-                .on_click(move |_, _, app| {
-                    handle.update(app, |this, cx| {
-                        if let Some(ConversationRow::Activity { expanded, .. }) =
-                            this.conversation_rows.get_mut(index)
-                        {
-                            *expanded = !*expanded;
-                            this.list.splice(index..index + 1, 1);
-                            cx.notify();
-                        }
-                    });
-                }),
+        div().w_full().flex().flex_col().items_start().py_1().child(
+            action_icon(
+                button(("activity-group", id as usize), label).ghost(),
+                if expanded { DOWN } else { RIGHT },
             )
-            .when(expanded, |group| {
-                group.child(
-                    div()
-                        .w_full()
-                        .ml_3()
-                        .pl_2()
-                        .border_l_1()
-                        .border_color(rgba(LINE))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(items.iter().enumerate().map(|(offset, row)| {
-                            let item = first + offset;
-                            if row.message.role == Role::Tool {
-                                transcript_row(
-                                    row,
-                                    item,
-                                    None,
-                                    false,
-                                    false,
-                                    1.,
-                                    |_, _, _| {},
-                                    |_, _, _| {},
-                                    open_tool_detail(entity, item),
+            .aria_expanded(expanded)
+            .on_click(move |_, _, app| {
+                handle.update(app, |this, cx| {
+                    this.toggle_activity_group(id);
+                    cx.notify();
+                });
+            }),
+        )
+    }
+
+    fn activity_item(&self, entity: &Entity<Self>, row: &TranscriptItem) -> Div {
+        let body = if row.message.role == Role::Tool {
+            transcript_row(
+                row,
+                RowMeasurement(entity.downgrade(), row.id),
+                None,
+                false,
+                false,
+                1.,
+                |_, _, _| {},
+                |_, _, _| {},
+                open_tool_detail(entity, row),
+            )
+        } else {
+            let has_text = row
+                .message
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()));
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(
+                    row.message
+                        .content
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(part, block)| {
+                            if let Content::Reasoning { text } = block
+                                && !has_text
+                                && !text.trim().is_empty()
+                            {
+                                Some(
+                                    div()
+                                        .p_2()
+                                        .rounded(px(7.))
+                                        .bg(rgba(CARD))
+                                        .border_1()
+                                        .border_color(rgba(LINE))
+                                        .text_color(rgb(MUTED))
+                                        .child(SelectableText::new(
+                                            SharedString::from(format!(
+                                                "activity-think-{}-{part}",
+                                                row.id
+                                            )),
+                                            text.trim().to_owned(),
+                                        )),
                                 )
                             } else {
-                                let has_text = row.message.content.iter().any(|part| {
-                                    matches!(part, Content::Text { text } if !text.trim().is_empty())
-                                });
-                                let reasoning = (!has_text).then(|| {
-                                    row.message
-                                        .content
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(part_ix, part)| match part {
-                                            Content::Reasoning { text }
-                                                if !text.trim().is_empty() =>
-                                            {
-                                                Some(
-                                                    div()
-                                                        .p_2()
-                                                        .rounded(px(7.))
-                                                        .bg(rgba(CARD))
-                                                        .border_1()
-                                                        .border_color(rgba(LINE))
-                                                        .text_color(rgb(MUTED))
-                                                        .child(SelectableText::new(
-                                                            SharedString::from(format!(
-                                                                "activity-think-{}-{part_ix}",
-                                                                row.id
-                                                            )),
-                                                            text.trim().to_owned(),
-                                                        )),
-                                                )
-                                            }
-                                            _ => None,
-                                        })
-                                        .collect::<Vec<_>>()
-                                });
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .when_some(reasoning, |block, parts| block.children(parts))
-                                    .children(row.message.content.iter().filter_map(|part| {
-                                        match part {
-                                            Content::ToolCall(call) => Some(tool_call_row(call)),
-                                            _ => None,
-                                        }
-                                    }))
+                                None
                             }
-                        })),
+                        }),
                 )
-            })
+                .children(row.message.content.iter().filter_map(|part| match part {
+                    Content::ToolCall(call) => Some(tool_call_row(call)),
+                    _ => None,
+                }))
+        };
+        div()
+            .ml_3()
+            .pl_2()
+            .border_l_1()
+            .border_color(rgba(LINE))
+            .pb_1()
+            .child(body)
     }
 }
 
@@ -1485,10 +1847,62 @@ fn caption_button(
         .child(icon(path, 18.))
 }
 
+fn compact_user_file_chip(name: String) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py(px(2.))
+        .rounded_md()
+        .bg(rgba(PANEL))
+        .child(icon(FILE, 13.))
+        .child(div().max_w(px(205.)).truncate().child(name))
+        .into_any_element()
+}
+
+fn compact_user_image_chip(
+    id: (&'static str, usize),
+    name: String,
+    url: String,
+    decoded: std::sync::Arc<gpui_kit::Image>,
+) -> gpui_kit::AnyElement {
+    let preview_name = name.clone();
+    let tip_name = name.clone();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px_2()
+        .py(px(2.))
+        .rounded_md()
+        .bg(rgba(PANEL))
+        .border_1()
+        .border_color(rgba(LINE))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(HOVER)))
+        .tooltip(move |window, app| Tooltip::new(tip_name.clone()).build(window, app))
+        .on_click(move |_, window, app| {
+            attachments::open_image_preview(preview_name.clone(), url.clone(), window, app);
+        })
+        .child(
+            div()
+                .size(px(18.))
+                .flex_none()
+                .rounded(px(4.))
+                .overflow_hidden()
+                .bg(rgba(CARD))
+                .child(img(decoded).size_full().object_fit(ObjectFit::Cover)),
+        )
+        .child(div().max_w(px(205.)).truncate().child(name))
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transcript_row(
     row: &TranscriptItem,
-    index: usize,
+    measurement: RowMeasurement,
     thinking: Option<Div>,
     prompt_expanded: bool,
     prompt_copied: bool,
@@ -1497,10 +1911,16 @@ fn transcript_row(
     copy_prompt: impl Fn(String, &mut Window, &mut App) + 'static,
     show: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let index = row.id as usize;
     let user_text = (row.message.role == Role::User).then(|| {
         row.message
             .content
             .iter()
+            .take(if row.message.metadata.attachments.is_empty() {
+                row.message.content.len()
+            } else {
+                1
+            })
             .filter_map(|part| match part {
                 Content::Text { text } if !text.is_empty() => Some(text.as_str()),
                 _ => None,
@@ -1508,9 +1928,7 @@ fn transcript_row(
             .collect::<Vec<_>>()
             .join("\n\n")
     });
-    let prompt_preview = user_text
-        .as_deref()
-        .and_then(collapsed_prompt_preview);
+    let prompt_preview = user_text.as_deref().and_then(collapsed_prompt_preview);
     let is_long_prompt = prompt_preview.is_some();
 
     let body = div()
@@ -1529,9 +1947,10 @@ fn transcript_row(
                 full_text
             };
             body.when(!shown.is_empty(), |body| {
-                body.child(markdown(
+                body.child(Markdown::new(
                     shown,
                     format!("u-{}-{prompt_expanded}", row.id),
+                    measurement.clone(),
                 ))
             })
             .when(is_long_prompt, |body| {
@@ -1554,6 +1973,40 @@ fn transcript_row(
                 )
             })
         })
+        .when(row.message.role == Role::User, |body| {
+            let mut chips: Vec<gpui_kit::AnyElement> = Vec::new();
+            for (attach_ix, name) in row.message.metadata.attachments.iter().enumerate() {
+                if let Some(Content::Image { url }) = row.message.content.get(1 + attach_ix)
+                    && let Some(decoded) = attachments::cached_data_url_image(url)
+                {
+                    chips.push(compact_user_image_chip(
+                        ("user-image", index * 16 + attach_ix),
+                        name.clone(),
+                        url.clone(),
+                        decoded,
+                    ));
+                } else {
+                    chips.push(compact_user_file_chip(name.clone()));
+                }
+            }
+            if chips.is_empty() && row.message.metadata.attachments.is_empty() {
+                for (part_ix, part) in row.message.content.iter().enumerate() {
+                    if let Content::Image { url } = part
+                        && let Some(decoded) = attachments::cached_data_url_image(url)
+                    {
+                        chips.push(compact_user_image_chip(
+                            ("user-content-image", index * 16 + part_ix),
+                            "Image".into(),
+                            url.clone(),
+                            decoded,
+                        ));
+                    }
+                }
+            }
+            body.when(!chips.is_empty(), |body| {
+                body.child(div().flex().flex_wrap().gap_2().children(chips))
+            })
+        })
         .when(row.message.role != Role::User, |body| {
             body.children(
                 row.message
@@ -1562,28 +2015,26 @@ fn transcript_row(
                     .enumerate()
                     .filter_map(|(part_ix, part)| match part {
                         Content::Text { text } if !text.is_empty() => Some(
-                            TextView::markdown(
-                                SharedString::from(format!("msg-{}-{part_ix}", row.id)),
-                                text.clone(),
+                            Markdown::new(
+                                text,
+                                format!("msg-{}-{part_ix}", row.id),
+                                measurement.clone(),
                             )
-                            .selectable(true)
-                            .text_size(px(15.))
-                            .line_height(px(24.))
                             .into_any_element(),
                         ),
                         Content::ToolResult { result, .. } => {
-                            let status = result["status"]
-                                .as_str()
-                                .unwrap_or("Tool result")
-                                .replace('_', " ");
+                            let status = result["status"].as_str().unwrap_or("Tool result");
                             let path = result
                                 .pointer("/result/path")
                                 .and_then(|path| path.as_str());
                             Some(
-                                muted(path.map_or(status.clone(), |path| {
-                                    format!("{status} · {path}")
-                                }))
-                                .into_any_element(),
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(status_pill(status))
+                                    .when_some(path, |row, path| row.child(muted(path.to_owned())))
+                                    .into_any_element(),
                             )
                         }
                         _ => None,
@@ -1645,6 +2096,27 @@ fn transcript_row(
     }
 }
 
+fn format_worked_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        return "<1s".to_owned();
+    }
+    let total_seconds = ms / 1_000;
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        if minutes > 0 {
+            format!("{hours}h {minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
 fn activity_summary(thoughts: usize, tools: usize) -> String {
     match (thoughts, tools) {
         (0, 0) => "Tool activity".to_owned(),
@@ -1685,7 +2157,6 @@ fn tool_call_row(call: &ToolCall) -> Div {
 
 fn toggle_prompt(
     entity: &Entity<Desktop>,
-    row_index: usize,
     id: i64,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     let handle = entity.clone();
@@ -1694,7 +2165,7 @@ fn toggle_prompt(
             if !this.expanded_prompts.remove(&id) {
                 this.expanded_prompts.insert(id);
             }
-            this.list.splice(row_index..row_index + 1, 1);
+            this.remeasure_message(id);
             cx.notify();
         });
     }
@@ -1714,12 +2185,15 @@ fn copy_prompt_handler(
 
 fn open_tool_detail(
     entity: &Entity<Desktop>,
-    item: usize,
+    item: &TranscriptItem,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     let handle = entity.clone();
+    let (sequence, id) = (item.sequence, item.event_id);
     move |_, _, app| {
         handle.update(app, |this, cx| {
-            this.detail = Some(item);
+            this.detail = Some((sequence, id));
+            this.detail_requested = None;
+            this.detail_loading = false;
             this.artifact = None;
             this.artifact_loading = false;
             this.model_picker_open = false;
@@ -1727,13 +2201,6 @@ fn open_tool_detail(
             cx.notify();
         });
     }
-}
-
-fn label(title: &'static str) -> Div {
-    div()
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_color(rgb(MUTED))
-        .child(title)
 }
 
 fn token_field(name: &'static str, state: &Entity<gpui_kit::component::input::InputState>) -> Div {
@@ -1755,6 +2222,21 @@ fn token_field(name: &'static str, state: &Entity<gpui_kit::component::input::In
 
 impl Desktop {
     fn model_picker(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let provider_query = self
+            .fields
+            .provider_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let matching_providers = self.providers.iter().filter(|provider| {
+            provider.id.contains(&provider_query)
+                || provider.name.to_lowercase().contains(&provider_query)
+        });
+        let current_provider = self
+            .providers
+            .iter()
+            .find(|provider| provider.id == self.catalog_provider);
         let filter = self
             .fields
             .model_search
@@ -1770,7 +2252,7 @@ impl Desktop {
         let no_matches = models.peek().is_none() && !filter.is_empty();
         let locked = self.submitting || self.transcript.activity.active;
         panel(width)
-            .child(panel_header("OpenRouter models").child(
+            .child(panel_header("Models and providers").child(
                 icon_button("close-models", CLOSE, "Close model picker").on_click(
                     cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)),
                 ),
@@ -1786,11 +2268,37 @@ impl Desktop {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(title("OpenRouter API key"))
+                            .child(button("provider-picker", current_provider.map_or("Choose provider", |provider| provider.name.as_str()).to_owned())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.provider_picker_open = !this.provider_picker_open;
+                                    cx.notify();
+                                })))
+                            .when_some(current_provider.filter(|provider| !provider.chat), |section, provider| {
+                                if provider.operations.is_empty() {
+                                    section.child(muted("Connection support is unavailable."))
+                                } else {
+                                    section.child(muted("This provider offers model operations here."))
+                                }
+                            })
                             .when(!self.credential.is_empty(), |section| {
                                 section.child(muted(self.credential.clone()))
                             }),
                     )
+                    .when(self.provider_picker_open, |section| {
+                        section.child(Input::new(&self.fields.provider_search).aria_label("Search providers").small())
+                            .child(div().id("provider-results").max_h(px(200.)).overflow_y_scroll()
+                                .children(matching_providers.map(|provider| {
+                                    let id = provider.id.clone();
+                                    row_button(gpui_kit::SharedString::from(format!("provider:{id}")), provider.name.clone())
+                                        .selected(id == self.catalog_provider)
+                                        .child(div().truncate().child(provider.name.clone()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fields.key.update(cx, |field, cx| field.set(String::new(), cx));
+                                            this.use_catalog(id.clone());
+                                            cx.notify();
+                                        }))
+                                })))
+                    })
                     .child(
                         div()
                             .flex()
@@ -1802,6 +2310,13 @@ impl Desktop {
                                     .on_click(cx.listener(|this, _, _, cx| this.store_key(cx))),
                             ),
                     )
+                    .when(self.catalog_provider == "github-copilot", |section| {
+                        section.child(button("copilot-connect", if self.copilot_signing_in { "Waiting for GitHub…" } else { "Sign in with GitHub" })
+                            .on_click(cx.listener(|this, _, _, cx| this.connect_copilot(cx))))
+                            .when_some(self.copilot_code.as_ref(), |section, (url, code)| {
+                                section.child(muted(format!("Open {url} and enter {code}.")))
+                            })
+                    })
                     .child(
                         Input::new(&self.fields.model_search)
                             .aria_label("Search models")
@@ -1810,6 +2325,22 @@ impl Desktop {
                             .text_size(px(UI_FONT_SIZE)),
                     ),
             )
+            .child(div().px_3().pb_2()
+                .child(button("provider-operation-toggle", "Model operations").on_click(cx.listener(|this, _, _, cx| {
+                    this.operation_open = !this.operation_open;
+                    cx.notify();
+                })))
+                .when(self.operation_open, |panel| {
+                    panel.child(muted("Enter an operation, a model, options, and any input or output path."))
+                        .child(Input::new(&self.fields.operation).aria_label("Operation JSON").small())
+                        .child(button("provider-operation-run", if self.operation_running { "Running…" } else { "Run" })
+                            .on_click(cx.listener(|this, _, _, cx| this.run_provider_operation(cx))))
+                        .child(button("provider-jobs", "Video jobs")
+                            .on_click(cx.listener(|this, _, _, _| this.send(Request::ProviderJobs, Reply::ProviderJobs))))
+                        .when_some(self.operation_result.as_ref(), |panel, result| {
+                            panel.child(div().id("operation-result").max_h(px(160.)).overflow_y_scroll().child(muted(result.clone())))
+                        })
+                }))
             .child(
                 self.models_scroll.vertical(
                     div()
@@ -1840,7 +2371,7 @@ impl Desktop {
                             |list| list.child(muted("The model catalog is currently empty.").p_2()),
                         )
                         .children(models.map(|model| {
-                            let selected = *model == self.model;
+                            let selected = *model == self.model && self.provider == self.catalog_provider;
                             let model = model.clone();
                             let id = gpui_kit::SharedString::from(format!("model:{model}"));
                             row_button(id, model.clone())
@@ -1906,21 +2437,28 @@ impl Desktop {
             )
     }
 
-    fn inspector(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let detail = self
-            .detail
-            .and_then(|index| self.transcript.items.get(index))
-            .or_else(|| {
-                self.transcript
-                    .latest_diff
-                    .and_then(|id| self.transcript.items.iter().rev().find(|row| row.id == id))
-            });
-        let current = &self.inspector_body.read(cx).key;
-        let detail_key = detail.map(|row| {
-            (row.id, row.message.content.iter().any(|part| {
-            matches!(part, Content::ToolResult { result, .. } if result["details_archived"] == true)
-        }))
+    fn inspector(&mut self, width: f32, cx: &mut Context<Self>) -> Div {
+        let target = self.detail.or(self.transcript.latest_diff_event);
+        if let Some((sequence, id)) = target
+            && self.detail_requested != Some(id)
+            && self
+                .transcript
+                .items
+                .iter()
+                .find(|row| row.event_id == id)
+                .is_none_or(archived_output)
+        {
+            self.request_detail(sequence, id);
+        }
+        let cached = self
+            .detail_item
+            .as_ref()
+            .filter(|row| target.is_some_and(|(_, id)| row.event_id == id));
+        let detail = cached.map(|row| row.as_ref()).or_else(|| {
+            target.and_then(|(_, id)| self.transcript.items.iter().find(|row| row.event_id == id))
         });
+        let current = &self.inspector_body.read(cx).key;
+        let detail_key = detail.map(|row| (row.id, archived_output(row)));
         let digest = self.transcript.artifacts.get("diff");
         let artifact_matches = match (&self.artifact, &current.artifact) {
             (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -1937,12 +2475,14 @@ impl Desktop {
                 .copied()
                 .eq(self.transcript.pending.keys().copied())
             || !artifact_matches
-            || current.artifact_loading != self.artifact_loading
+            || current.artifact_loading != (self.artifact_loading || self.detail_loading)
             || current.digest.as_ref() != digest
         {
             self.inspector_body.update(cx, |body, cx| {
                 if body.key.generation != self.generation || body.key.detail != detail_key {
-                    body.detail = detail.cloned();
+                    body.detail = cached
+                        .cloned()
+                        .or_else(|| detail.cloned().map(std::sync::Arc::new));
                 }
                 if body.key.generation != self.generation
                     || !body.key.approvals.iter().copied().eq(self
@@ -1960,7 +2500,7 @@ impl Desktop {
                     decision: self.transcript.latest_decision,
                     approvals: self.transcript.pending.keys().copied().collect(),
                     artifact: self.artifact.clone(),
-                    artifact_loading: self.artifact_loading,
+                    artifact_loading: self.artifact_loading || self.detail_loading,
                     digest: digest.cloned(),
                 };
                 cx.notify();
@@ -1997,7 +2537,7 @@ pub(super) struct InspectorBody {
     scroll: super::scroll::PaneScroll,
     key: InspectorKey,
     approvals: Vec<optimal::protocol::desktop::Approval>,
-    detail: Option<TranscriptItem>,
+    detail: Option<std::sync::Arc<TranscriptItem>>,
 }
 
 impl InspectorBody {
@@ -2045,6 +2585,25 @@ impl Render for InspectorBody {
                 })
                 .children(self.approvals.iter().map(|approval| {
                     let id = approval.id;
+                    let operation = &approval.operation;
+                    let execution = match operation.name() {
+                        "apply_patch" => {
+                            Some("Isolated proposal test · Changes stay in a private copy")
+                        }
+                        "execute_command"
+                            if operation
+                                .arguments()
+                                .get("use_preview")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true) =>
+                        {
+                            Some("Isolated proposal test · Changes stay in a private copy")
+                        }
+                        "execute_command" => {
+                            Some("Windows shell · Runs as your user with access to live files")
+                        }
+                        _ => None,
+                    };
                     let arguments = serde_json::to_string_pretty(approval.operation.arguments())
                         .unwrap_or_default();
                     div()
@@ -2062,9 +2621,11 @@ impl Render for InspectorBody {
                                 .text_color(rgb(GOLD))
                                 .child(format!("Approve {}", approval.operation.name())),
                         )
-                        .child(code(
-                            &arguments,
+                        .when_some(execution, |card, label| card.child(muted(label)))
+                        .child(code_view::output(
                             SharedString::from(format!("approval-{id}")),
+                            "Arguments",
+                            &arguments,
                         ))
                         .child(
                             div()
@@ -2084,7 +2645,8 @@ impl Render for InspectorBody {
                     "Changes"
                 }))
                 .when_some(self.key.artifact.as_ref(), |pane, text| {
-                    pane.child(diff_text(text, "artifact-diff"))
+                    let result = serde_json::json!({ "result": { "diff": text } });
+                    pane.child(diff_view::activity("artifact-diff".into(), &result))
                 })
                 .when(
                     self.key.artifact.is_none() && self.key.artifact_loading,
@@ -2145,6 +2707,7 @@ fn state_label(state: RunState) -> &'static str {
         RunState::StreamingResponse => "Responding",
         RunState::ValidatingTools => "Validating tools",
         RunState::AwaitingApproval => "Awaiting approval",
+        RunState::WaitingForUser => "Waiting for your answers",
         RunState::ExecutingTools => "Executing tools",
         RunState::RecordingResults => "Recording results",
         RunState::Completed => "Completed",
@@ -2155,172 +2718,31 @@ fn state_label(state: RunState) -> &'static str {
     }
 }
 
-fn markdown(text: &str, scope: impl std::fmt::Display) -> Div {
-    let mut out = div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .text_size(px(15.))
-        .line_height(px(24.));
-    let mut lines = text.split_inclusive('\n').peekable();
-    let mut blocks = 0;
-    while let Some(line) = lines.next() {
-        blocks += 1;
-        if blocks == 256 {
-            return out.child(SelectableText::new(
-                SharedString::from(format!("{scope}-rest")),
-                format!("{line}{}", lines.collect::<String>()),
-            ));
-        }
-        if line.trim_start().starts_with("```") {
-            let mut block = String::new();
-            for line in lines.by_ref() {
-                if line.trim_start().starts_with("```") {
-                    break;
-                }
-                block.push_str(line);
-            }
-            out = out.child(code(&block, SharedString::from(format!("{scope}-c-{blocks}"))));
-            continue;
-        }
-        let text = line.trim();
-        if let Some(heading) = text
-            .strip_prefix("### ")
-            .or_else(|| text.strip_prefix("## "))
-            .or_else(|| text.strip_prefix("# "))
-        {
-            out = out.child(
-                div()
-                    .text_size(px(17.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(SelectableText::new(
-                        SharedString::from(format!("{scope}-h-{blocks}")),
-                        heading.to_owned(),
-                    )),
-            );
-        } else if let Some(item) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
-            out = out.child(div().pl_3().child(inline(
-                SharedString::from(format!("{scope}-b-{blocks}")),
-                &format!("• {item}"),
-            )));
-        } else {
-            let mut paragraph = line.to_owned();
-            while lines.peek().is_some_and(|line| {
-                !["```", "# ", "## ", "### ", "- ", "* "]
-                    .iter()
-                    .any(|prefix| line.trim_start().starts_with(prefix))
-            }) {
-                paragraph.push_str(lines.next().expect("next paragraph line"));
-            }
-            out = out.child(inline(
-                SharedString::from(format!("{scope}-p-{blocks}")),
-                &paragraph,
-            ));
-        }
-    }
-    out
-}
-
-fn inline(id: SharedString, text: &str) -> SelectableText {
-    let mut display = String::new();
-    let mut highlights = Vec::new();
-    let mut remaining = text;
-    while let Some(index) = remaining.find(['*', '`']) {
-        display.push_str(&remaining[..index]);
-        remaining = &remaining[index..];
-        let marker = if remaining.starts_with("**") {
-            "**"
-        } else {
-            &remaining[..1]
-        };
-        let content = &remaining[marker.len()..];
-        if let Some(end) = content.find(marker).filter(|end| *end > 0) {
-            let start = display.len();
-            display.push_str(&content[..end]);
-            let style = if marker == "`" {
-                gpui_kit::HighlightStyle {
-                    color: Some(rgb(ACCENT).into()),
-                    ..Default::default()
-                }
-            } else {
-                gpui_kit::HighlightStyle {
-                    font_weight: Some(gpui_kit::FontWeight::SEMIBOLD),
-                    ..Default::default()
-                }
-            };
-            highlights.push((start..display.len(), style));
-            remaining = &content[end + marker.len()..];
-        } else {
-            display.push_str(marker);
-            remaining = content;
-        }
-    }
-    display.push_str(remaining);
-    SelectableText::new(id, display).highlights(highlights)
-}
-
-fn code(text: &str, id: SharedString) -> Div {
-    let content = text.trim_end_matches(['\r', '\n']);
+fn status_pill(status: &str) -> Div {
+    let (tone, marker) = tool_status(status);
+    let (ink, background) = match tone {
+        StatusTone::Positive => (SUCCESS, CARD),
+        StatusTone::Error => (DANGER, CARD),
+        StatusTone::Denied => (GOLD, CARD),
+        StatusTone::Quiet => (DIM, CARD),
+        StatusTone::Warning => (GOLD, WARNING_SURFACE),
+    };
     div()
-        .font_family("Consolas")
-        .text_size(px(UI_FONT_SIZE))
-        .line_height(px(21.))
-        .p_3()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgba(LINE))
-        .bg(rgba(CODE_BG))
-        .when(!content.is_empty(), |box_| {
-            box_.child(SelectableText::new(id, content.to_owned()))
-        })
-}
-
-fn diff_text(text: &str, scope: impl std::fmt::Display) -> Div {
-    let mut lines = text.lines();
-    let visible = lines
-        .by_ref()
-        .take(640)
-        .enumerate()
-        .map(|(line_ix, line)| {
-            let color = if line.starts_with('+') {
-                SUCCESS
-            } else if line.starts_with('-') {
-                DANGER
-            } else {
-                MUTED
-            };
-            let row = div().text_color(rgb(color));
-            if line.is_empty() {
-                row.h(px(20.))
-            } else {
-                row.child(SelectableText::new(
-                    SharedString::from(format!("{scope}-d-{line_ix}")),
-                    line.to_owned(),
-                ))
-            }
-        })
-        .collect::<Vec<_>>();
-    let rest = lines.count();
-    div()
-        .font_family("Consolas")
         .flex()
-        .flex_col()
-        .bg(rgba(CODE_BG))
-        .p_2()
-        .rounded_md()
-        .children(visible)
-        .when(rest > 0, |pane| {
-            let patch = text.to_owned();
-            pane.child(
-                button(
-                    "copy-patch",
-                    format!("Copy complete patch · {rest} more lines"),
-                )
-                .on_click(move |_, _, app| {
-                    app.write_to_clipboard(gpui_kit::ClipboardItem::new_string(patch.clone()))
-                }),
-            )
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py(px(2.))
+        .rounded_full()
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(ink))
+        .bg(rgba(background))
+        .when(tone == StatusTone::Warning, |pill| {
+            pill.border_1().border_color(rgba(WARNING_BORDER))
         })
+        .child(marker)
+        .child(status.replace('_', " "))
 }
 
 fn detail_view(row: &TranscriptItem) -> Div {
@@ -2330,16 +2752,19 @@ fn detail_view(row: &TranscriptItem) -> Div {
             continue;
         };
         if result["details_archived"] == true {
-            out = out.child("Older output is available in session replay.");
+            out = out.child("This tool output exceeds the desktop display limit.");
             continue;
         }
         if let Some(status) = result["status"].as_str() {
-            out = out.child(label("Outcome")).child(status.replace('_', " "));
+            out = out.child(div().flex().items_start().child(status_pill(status)));
+        }
+        if diff::has_cards(result) {
+            out = out.child(diff_view::activity(
+                SharedString::from(format!("detail-diff-{}-{part_ix}", row.id)),
+                result,
+            ));
         }
         for (title, name) in [
-            ("Diff", "diff"),
-            ("Staged", "staged"),
-            ("Unstaged", "unstaged"),
             ("Git status", "porcelain"),
             ("Standard output", "stdout"),
             ("Standard error", "stderr"),
@@ -2349,23 +2774,26 @@ fn detail_view(row: &TranscriptItem) -> Div {
                 .filter(|text| !text.is_empty())
             {
                 let id = SharedString::from(format!("detail-{}-{part_ix}-{name}", row.id));
-                out = out.child(label(title)).child(
-                    if matches!(name, "diff" | "staged" | "unstaged") {
-                        diff_text(text, id)
-                    } else {
-                        code(text, id)
-                    },
-                );
+                out = out.child(code_view::output(id, title, text));
             }
         }
         if let Some(exit) = result["result"]["exit_code"].as_i64() {
             out = out.child(format!("Exit code {exit}"));
+        }
+        if let Some(note) = result["result"]["scope_note"].as_str() {
+            out = out.child(note.to_owned());
         }
         if let Some(message) = result["message"].as_str() {
             out = out.child(message.to_owned());
         }
     }
     out
+}
+
+fn archived_output(row: &TranscriptItem) -> bool {
+    row.message.content.iter().any(|part| {
+        matches!(part, Content::ToolResult { result, .. } if result["details_archived"] == true)
+    })
 }
 
 const PROMPT_MAX_LINES: usize = 6;
@@ -2461,5 +2889,67 @@ mod prompt_preview_tests {
             assert!(alphas.iter().all(|&alpha| (0x2a..=0xf0).contains(&alpha)));
             assert!(alphas.iter().max() > alphas.iter().min());
         }
+    }
+
+    #[test]
+    fn formats_worked_duration_labels() {
+        assert_eq!(format_worked_duration(450), "<1s");
+        assert_eq!(format_worked_duration(42_000), "42s");
+        assert_eq!(format_worked_duration(458_000), "7m 38s");
+        assert_eq!(format_worked_duration(3_900_000), "1h 5m");
+    }
+
+    #[test]
+    fn shimmer_loops_seamlessly_with_soft_bell_falloff() {
+        let width = 120.0;
+        // Both start (t = 0) and end (t -> 1) are outside the sweep band across the entire text
+        // so looping produces zero jump.
+        for x in [0.0, 30.0, 60.0, 90.0, 120.0] {
+            assert_eq!(shimmer_intensity(x, width, 0.0), 0.0);
+            assert!(shimmer_intensity(x, width, 0.9999) < 1e-4);
+        }
+        // At t = 0.5, the sweep center is at width / 2 and peaks cleanly at 1.0 with symmetric wings.
+        let center = shimmer_intensity(60.0, width, 0.5);
+        assert!((center - 1.0).abs() < 1e-5);
+        let left = shimmer_intensity(40.0, width, 0.5);
+        let right = shimmer_intensity(80.0, width, 0.5);
+        assert!((left - right).abs() < 1e-5);
+        assert!(left > 0.0 && left < center);
+    }
+
+    #[test]
+    fn shimmer_animates_only_actively_running_states() {
+        for active_state in [
+            RunState::PreparingContext,
+            RunState::WaitingForModel,
+            RunState::StreamingResponse,
+            RunState::ValidatingTools,
+            RunState::ExecutingTools,
+            RunState::RecordingResults,
+        ] {
+            assert!(is_active_execution_state(active_state));
+        }
+        for inactive_or_paused in [
+            RunState::Idle,
+            RunState::AwaitingApproval,
+            RunState::WaitingForUser,
+            RunState::Completed,
+            RunState::Cancelled,
+            RunState::Interrupted,
+            RunState::Failed,
+            RunState::LimitReached,
+        ] {
+            assert!(!is_active_execution_state(inactive_or_paused));
+        }
+    }
+
+    #[test]
+    fn lerp_color_stays_between_muted_and_peak_white() {
+        let base_hsla: Hsla = rgb(MUTED).into();
+        let peak_hsla: Hsla = rgb(TEXT).into();
+        let at_zero = lerp_rgb_hex(MUTED, TEXT, 0.0);
+        let at_one = lerp_rgb_hex(MUTED, TEXT, 1.0);
+        assert!((at_zero.l - base_hsla.l).abs() < 1e-3);
+        assert!((at_one.l - peak_hsla.l).abs() < 1e-3);
     }
 }

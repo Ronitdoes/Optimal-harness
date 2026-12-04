@@ -1,6 +1,4 @@
-use super::{
-    Desktop, Permissions, Reply, Request, RightPane, SessionKey, theme::*,
-};
+use super::{Desktop, Permissions, SessionKey, attachments, theme::*};
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -10,8 +8,9 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use gpui_kit::{
-    Anchor, AnyElement, Bounds, Context, Div, Focusable, IntoElement, PathBuilder, Render, Window,
-    canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    Anchor, AnyElement, Bounds, Context, Div, Focusable, FontWeight, IntoElement, Keystroke,
+    MouseButton, PathBuilder, Render, SharedString, Window, canvas, div, fill, point, prelude::*,
+    px, relative, rgb, rgba, size,
 };
 use optimal::model::{ReasoningCapabilities, ReasoningEffort, ReasoningSetting};
 use optimal::protocol::desktop::PromptContext;
@@ -44,14 +43,17 @@ fn context_limit(
     catalog: &BTreeMap<String, u64>,
 ) -> Option<u64> {
     let model = context.model.as_deref().unwrap_or(selected_model);
-    context.window_tokens.filter(|&limit| limit > 0).or_else(|| {
-        catalog
-            .get(model)
-            .copied()
-            .into_iter()
-            .chain(configured.filter(|_| model == selected_model))
-            .min()
-    })
+    context
+        .window_tokens
+        .filter(|&limit| limit > 0)
+        .or_else(|| {
+            catalog
+                .get(model)
+                .copied()
+                .into_iter()
+                .chain(configured.filter(|_| model == selected_model))
+                .min()
+        })
 }
 
 fn context_ring(ratio: f32) -> impl IntoElement {
@@ -220,21 +222,399 @@ impl Picker {
     }
 }
 
-const PERMISSION_MODES: [(Permissions, &str, &str); 3] = [
-    (Permissions::ShellOff, "Shell off", "Ask before writes"),
-    (
-        Permissions::ShellOn,
-        "Shell on",
-        "Ask before writes and shell commands",
-    ),
-    (
-        Permissions::FullControl,
-        "Full control",
-        "Allow workspace writes and sandboxed shell commands without asking",
-    ),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlashCommand {
+    Connect,
+    Models,
+    Plan,
+}
+
+impl SlashCommand {
+    const ALL: [Self; 3] = [Self::Connect, Self::Models, Self::Plan];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Connect => "/connect",
+            Self::Models => "/models",
+            Self::Plan => "/plan",
+        }
+    }
+
+    fn description(self, plan_mode: bool) -> &'static str {
+        match self {
+            Self::Connect => "Connect a provider",
+            Self::Models => "Browse and select models",
+            Self::Plan if plan_mode => "Exit Plan mode",
+            Self::Plan => "Enter read-only Plan mode",
+        }
+    }
+
+    fn matching_token(token: &str, allow_mode_only: bool) -> impl Iterator<Item = Self> + '_ {
+        Self::ALL.into_iter().filter(move |command| {
+            (allow_mode_only || *command == Self::Plan)
+                && token.starts_with('/')
+                && (command.name().starts_with(token)
+                    || command.name() == token.trim_end_matches([' ', '\t']))
+        })
+    }
+
+    fn active_query(text: &str, cursor: usize) -> Option<(usize, &str, bool)> {
+        let prefix = text.get(..cursor)?;
+        if prefix.starts_with('/')
+            && text[cursor..].trim().is_empty()
+            && !prefix.trim_end_matches([' ', '\t']).contains(char::is_whitespace)
+        {
+            return Self::matching_token(prefix, true)
+                .next()
+                .map(|_| (0, prefix, true));
+        }
+        let start = prefix.rfind(char::is_whitespace).map_or(0, |ws| {
+            ws + prefix[ws..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8)
+        });
+        let token = &prefix[start..];
+        let at_start = start == 0 && text[cursor..].trim().is_empty();
+        Self::matching_token(token, at_start)
+            .next()
+            .map(|_| (start, token, at_start))
+    }
+
+    fn matching(text: &str, cursor: usize) -> impl Iterator<Item = Self> + '_ {
+        let (token, at_start) = Self::active_query(text, cursor)
+            .map(|(_, token, at_start)| (token, at_start))
+            .unwrap_or(("", false));
+        Self::matching_token(token, at_start)
+    }
+
+    fn is_exact_token(self, token: &str) -> bool {
+        token.trim_end_matches([' ', '\t']) == self.name()
+    }
+
+    fn should_execute(self, token: &str, at_start: bool) -> bool {
+        at_start && (self.is_exact_token(token) || self != Self::Plan)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn slash_commands_match_standalone_and_inline_plan_tokens() {
+    assert_eq!(SlashCommand::matching("/", 1).count(), 3);
+    assert_eq!(
+        SlashCommand::matching("/mo", 3).next(),
+        Some(SlashCommand::Models)
+    );
+    assert_eq!(
+        SlashCommand::matching("/plan ", 6).next(),
+        Some(SlashCommand::Plan)
+    );
+    assert_eq!(
+        SlashCommand::matching("please use /pl", 14).next(),
+        Some(SlashCommand::Plan)
+    );
+    assert_eq!(
+        SlashCommand::matching("design /plan then code", 12).next(),
+        Some(SlashCommand::Plan)
+    );
+    assert!(!SlashCommand::Plan.should_execute("/pl", true));
+    assert!(!SlashCommand::Plan.should_execute("/pla", true));
+    assert!(!SlashCommand::Plan.should_execute("/pla", false));
+    assert!(SlashCommand::Plan.should_execute("/plan", true));
+    assert!(SlashCommand::Plan.should_execute("/plan ", true));
+    assert!(!SlashCommand::Plan.should_execute("/plan", false));
+    assert!(SlashCommand::Models.should_execute("/mo", true));
+    for (prompt, cursor) in [
+        ("/home/project", 13),
+        ("/pl ", 4),
+        ("please use /mo", 14),
+        ("src/plan", 8),
+    ] {
+        assert!(
+            SlashCommand::matching(prompt, cursor).next().is_none(),
+            "{prompt}"
+        );
+    }
+}
+
+struct PermissionOption {
+    mode: Permissions,
+    title: &'static str,
+    detail: &'static str,
+    icon_path: &'static str,
+    warning: bool,
+}
+
+const PERMISSION_WARN: u32 = 0xea7c38;
+
+const PERMISSION_OPTIONS: [PermissionOption; 3] = [
+    PermissionOption {
+        mode: Permissions::ShellOff,
+        title: "Shell off",
+        detail: "Ask before file writes. Windows shell and proposal tests are off.",
+        icon_path: "icons/hand.svg",
+        warning: false,
+    },
+    PermissionOption {
+        mode: Permissions::ShellOn,
+        title: "Shell on",
+        detail: "Ask before file writes or commands. The Windows shell can reach files outside the workspace.",
+        icon_path: TERMINAL,
+        warning: false,
+    },
+    PermissionOption {
+        mode: Permissions::FullControl,
+        title: "Full control",
+        detail: "Automatically allow file writes and commands. The Windows shell can reach files outside the workspace.",
+        icon_path: "icons/shield-alert.svg",
+        warning: true,
+    },
 ];
 
 impl Desktop {
+    fn slash_cursor(&self, text: &str, cx: &Context<Self>) -> usize {
+        self.fields
+            .prompt
+            .read(cx)
+            .selected_range()
+            .start
+            .min(text.len())
+    }
+
+    pub(super) fn prompt_changed(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.draft_has_text = !text.trim().is_empty();
+        let cursor = self.slash_cursor(text, cx);
+        self.slash_selection = SlashCommand::matching(text, cursor).next().map(|_| 0);
+        self.attachment_menu_dismissed = false;
+        self.at_selection = 0;
+        if self.active_at_query(text, cx).is_some() {
+            self.ensure_workspace_files(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn navigate_slash_menu(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if key.modifiers.number_of_modifiers() == 0 && self.attachment_menu_open(window, cx) {
+            let text = self.fields.prompt.read(cx).value().to_string();
+            let count = self.at_menu_count(&text, cx);
+            if count > 0 {
+                match key.key.as_str() {
+                    "up" => {
+                        self.at_selection = (self.at_selection + count - 1) % count;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "down" => {
+                        self.at_selection = (self.at_selection + 1) % count;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "tab" => {
+                        if self.accept_selected_at_item(window, cx) {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    "escape" => {
+                        self.attachment_menu_dismissed = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(selected) = self.slash_selection else {
+            return;
+        };
+        if key.modifiers.number_of_modifiers() != 0
+            || !self.fields.prompt.read(cx).focus_handle(cx).is_focused(window)
+        {
+            return;
+        }
+        let text = self.fields.prompt.read(cx).value().to_string();
+        let cursor = self.slash_cursor(&text, cx);
+        let count = SlashCommand::matching(&text, cursor).count();
+        if count == 0 {
+            return;
+        }
+        if key.key == "tab"
+            && let Some(command) = SlashCommand::matching(&text, cursor).nth(selected)
+        {
+            if self.complete_slash_command(command, &text, cursor, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        self.slash_selection = match key.key.as_str() {
+            "up" => Some((selected + count - 1) % count),
+            "down" => Some((selected + 1) % count),
+            "escape" => None,
+            _ => return,
+        };
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn complete_slash_command(
+        &mut self,
+        command: SlashCommand,
+        text: &str,
+        cursor: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((start, token, standalone)) = SlashCommand::active_query(text, cursor) else {
+            return false;
+        };
+        if command.should_execute(token, standalone) {
+            self.run_slash_command(command, window, cx);
+            return true;
+        }
+        let suffix = if text[cursor..].starts_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        let replacement = format!("{}{}", command.name(), suffix);
+        let updated = format!("{}{}{}", &text[..start], replacement, &text[cursor..]);
+        let next_cursor = start + replacement.len();
+        self.set_draft_with_cursor(updated, next_cursor, window, cx);
+        self.slash_selection = None;
+        cx.notify();
+        true
+    }
+
+    pub(super) fn submit_slash_command(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cursor = self.slash_cursor(text, cx);
+        let selected = if self.fields.prompt.read(cx).focus_handle(cx).is_focused(window) {
+            self.slash_selection
+        } else {
+            None
+        };
+        if let Some(index) = selected
+            && let Some(command) = SlashCommand::matching(text, cursor).nth(index)
+            && let Some((_, token, at_start)) = SlashCommand::active_query(text, cursor)
+        {
+            if command.should_execute(token, at_start) {
+                self.run_slash_command(command, window, cx);
+                return true;
+            }
+            return self.complete_slash_command(command, text, cursor, window, cx);
+        }
+        if let Some(command) = SlashCommand::matching(text, cursor)
+            .find(|command| command.name() == text.trim())
+        {
+            self.run_slash_command(command, window, cx);
+            return true;
+        }
+        false
+    }
+
+    fn run_slash_command(
+        &mut self,
+        command: SlashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if command == SlashCommand::Plan && !self.toggle_plan_mode(cx) {
+            return;
+        }
+        self.set_draft(String::new(), window, cx);
+        self.notice = None;
+        if command != SlashCommand::Plan {
+            let connect = command == SlashCommand::Connect;
+            self.provider_picker_open = connect;
+            if !self.model_picker_open {
+                self.toggle_model_picker(window, cx);
+            }
+            let search = if connect {
+                &self.fields.provider_search
+            } else {
+                &self.fields.model_search
+            };
+            search.update(cx, |input, cx| input.set_value("", window, cx));
+            self.model_picker_focus = Some(search.read(cx).focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_plan_mode(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.prompt_locked() || self.transcript.activity.active {
+            self.notice = Some("Finish or stop the active run before changing Plan mode.".into());
+            cx.notify();
+            return false;
+        }
+        self.plan_mode = !self.plan_mode;
+        cx.notify();
+        true
+    }
+
+    fn slash_menu(&self, selected: usize, text: &str, cx: &mut Context<Self>) -> Div {
+        let cursor = self.slash_cursor(text, cx);
+        let standalone = SlashCommand::active_query(text, cursor)
+            .is_some_and(|(_, _, standalone)| standalone);
+        let text_owned = text.to_owned();
+        div()
+            .absolute()
+            .bottom(relative(1.))
+            .left_2()
+            .max_w(relative(1.))
+            .w(px(325.))
+            .mb_1()
+            .p_1()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(LINE))
+            .bg(rgba(CARD))
+            .shadow_md()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .children(
+                SlashCommand::matching(text, cursor)
+                    .enumerate()
+                    .map(|(index, command)| {
+                        let draft = text_owned.clone();
+                        row_button(command.name(), command.description(self.plan_mode))
+                            .tab_stop(false)
+                            .selected(index == selected)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().w(px(81.)).flex_none().child(command.name()))
+                                    .child(
+                                        muted(if !standalone && command == SlashCommand::Plan {
+                                            "Run this turn in read-only Plan mode"
+                                        } else {
+                                            command.description(self.plan_mode)
+                                        })
+                                        .truncate(),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let cursor = this.slash_cursor(&draft, cx);
+                                this.complete_slash_command(command, &draft, cursor, window, cx);
+                            }))
+                    }),
+            )
+    }
+
     pub(super) fn context_limit(&self, context: &PromptContext) -> Option<u64> {
         let configured = self
             .selected_config()
@@ -243,22 +623,13 @@ impl Desktop {
         context_limit(context, &self.model, configured, &self.context_windows)
     }
 
-    pub(super) fn composer(
-        &self,
-        compact: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn composer(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let active = self.transcript.activity.active;
-        let locked = self.submitting
-            || self.pending_prompt.is_some()
-            || self
-                .selected
-                .as_ref()
-                .is_some_and(|key| self.deleting_sessions.contains(&key.session));
+        let locked = self.prompt_locked() || self.has_pending_questions();
         let input = self.fields.prompt.read(cx);
         let focused = input.focus_handle(cx).is_focused(window);
-        let has_draft = self.draft_has_text;
+        let has_draft = self.draft_has_text || !self.attachments.is_empty();
+        let show_attachment_menu = self.attachment_menu_open(window, cx);
         let model = self
             .model
             .split_once('/')
@@ -296,6 +667,7 @@ impl Desktop {
             cx,
         );
         div()
+            .relative()
             .w_full()
             .flex()
             .flex_col()
@@ -346,19 +718,65 @@ impl Desktop {
                     .border_1()
                     .border_color(rgba(if focused { FOCUS } else { LINE }))
                     .bg(rgba(COMPOSER))
+                    .when(!self.attachments.is_empty(), |composer| {
+                        composer.child(self.attachment_chips(cx))
+                    })
+                    .when(self.plan_mode, |composer| {
+                        composer.child(
+                            div().px_3().pt_2().flex().items_center().child(
+                                div()
+                                    .id("composer-plan")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(HOVER)))
+                                    .tooltip(move |window, app| {
+                                        Tooltip::new("Plan mode active · Click to exit")
+                                            .build(window, app)
+                                    })
+                                    .when(!(locked || active), |el| {
+                                        el.on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_plan_mode(cx);
+                                            this.focus_prompt(window, cx);
+                                        }))
+                                    })
+                                    .child(icon(PLAN_ICON, 13.).text_color(rgb(DIM)))
+                                    .child(
+                                        div()
+                                            .text_size(px(UI_FONT_SIZE))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(PLAN_LINK))
+                                            .child("plan"),
+                                    ),
+                            ),
+                        )
+                    })
                     .child(
                         div()
                             .relative()
                             .w_full()
                             .min_h(px(43.))
                             .px_3()
-                            .pt_2()
+                            .when(!self.plan_mode, |box_div| box_div.pt_2())
                             .child(
                                 Textarea::new(&self.fields.prompt)
                                     .appearance(false)
                                     .aria_label("Message")
                                     .text_size(px(UI_FONT_SIZE))
-                                    .w_full(),
+                                    .w_full()
+                                    .on_paste({
+                                        let entity = cx.entity();
+                                        move |clipboard, window, app| {
+                                            entity.update(app, |this, cx| {
+                                                this.paste_clipboard(clipboard, window, cx)
+                                            })
+                                        }
+                                    }),
                             ),
                     )
                     .child(
@@ -377,13 +795,14 @@ impl Desktop {
                                     .min_w_0()
                                     .child(
                                         icon_button(
-                                            "composer-files",
+                                            "composer-media",
                                             PLUS,
-                                            "Browse files and insert a path",
+                                            "Add images",
                                         )
+                                        .disabled(locked || self.attachment_picker_open)
                                         .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.toggle_pane(RightPane::Files, cx)
+                                            cx.listener(|this, _, window, cx| {
+                                                this.pick_attachments(attachments::Kind::Image, window, cx);
                                             }),
                                         ),
                                     )
@@ -398,7 +817,7 @@ impl Desktop {
                                     .gap_1()
                                     .flex_none()
                                     .child(self.permission_picker(compact, cx))
-                                    .when(active && has_draft, |bar| {
+                                    .when(active && self.draft_has_text && self.attachments.is_empty() && !self.plan_mode, |bar| {
                                         bar.child(
                                             button("steer", "Steer")
                                                 .small()
@@ -411,7 +830,7 @@ impl Desktop {
                                     })
                                     .child(
                                         run_button(active, cx)
-                                            .disabled(!active && (!has_draft || locked))
+                                            .disabled(!active && (!has_draft || locked || self.attachment_picker_open))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if active {
                                                     this.stop();
@@ -424,6 +843,10 @@ impl Desktop {
                             ),
                     ),
             )
+            .when_some(self.slash_selection.filter(|_| focused), |composer, selected| {
+                composer.child(self.slash_menu(selected, &self.fields.prompt.read(cx).value(), cx))
+            })
+            .when(show_attachment_menu, |composer| composer.child(self.attachment_menu(cx)))
     }
 
     fn context_window(&self) -> impl IntoElement {
@@ -626,8 +1049,7 @@ impl Desktop {
                     if matches!(picker, Picker::Model) {
                         let _ = open_view.update(app, |this, cx| {
                             if this.models.is_empty() && !this.models_loading {
-                                this.models_loading = true;
-                                this.send(Request::Settings { load_models: true }, Reply::Settings);
+                                this.refresh_provider_catalog();
                                 cx.notify();
                             }
                         });
@@ -716,7 +1138,11 @@ impl Desktop {
                                             .on_click(cx.listener(move |popover, _, window, cx| {
                                                 popover.dismiss(window, cx);
                                                 let _ = view.update(cx, |this, cx| match picker {
-                                                    Picker::Model if this.model != value => {
+                                                    Picker::Model
+                                                        if this.model != value
+                                                            || this.provider
+                                                                != this.catalog_provider =>
+                                                    {
                                                         this.choose_model(value.clone(), cx)
                                                     }
                                                     Picker::Model => (),
@@ -819,15 +1245,13 @@ impl Desktop {
 
     fn permission_picker(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.permissions();
-        let locked =
-            self.workspace.is_empty() || self.submitting || self.transcript.activity.active;
         let name = if self.workspace.is_empty() {
             "No workspace grants"
         } else {
-            PERMISSION_MODES
+            PERMISSION_OPTIONS
                 .iter()
-                .find(|(mode, _, _)| Some(*mode) == selected)
-                .map_or("Read only", |(_, name, _)| *name)
+                .find(|option| Some(option.mode) == selected)
+                .map_or("Read only", |option| option.title)
         };
         let view = cx.weak_entity();
         let trigger = if compact {
@@ -837,24 +1261,134 @@ impl Desktop {
                 .small()
                 .dropdown_caret(true)
         };
-        trigger.dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-            PERMISSION_MODES.iter().fold(
-                menu.min_w(px(220.)).label("Workspace permissions"),
-                |menu, &(mode, title, detail)| {
-                    let view = view.clone();
-                    menu.item(
-                        PopupMenuItem::new(title)
-                            .checked(selected == Some(mode))
-                            .disabled(locked)
-                            .on_click(move |_, _, app| {
-                                let _ =
-                                    view.update(app, |this, cx| this.choose_permissions(mode, cx));
+        Popover::new("composer-permissions")
+            .anchor(Anchor::BottomRight)
+            .p_2()
+            .rounded(px(14.))
+            .bg(rgba(CARD))
+            .border_1()
+            .border_color(rgba(LINE))
+            .trigger(trigger)
+            .content(move |_, _, cx| {
+                let Some(desktop) = view.upgrade() else {
+                    return div();
+                };
+                let desktop = desktop.read(cx);
+                let selected = desktop.permissions();
+                let locked = desktop.workspace.is_empty()
+                    || desktop.submitting
+                    || desktop.transcript.activity.active;
+                let status_hint = if desktop.workspace.is_empty() {
+                    Some("No workspace")
+                } else if desktop.submitting || desktop.transcript.activity.active {
+                    Some("Running")
+                } else {
+                    None
+                };
+                div()
+                    .w(px(396.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .pt(px(4.))
+                            .pb(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(MUTED))
+                                    .child("How should Optimal actions be approved?"),
+                            )
+                            .when_some(status_hint, |header, hint| {
+                                header.child(
+                                    div().text_size(px(12.)).text_color(rgb(DIM)).child(hint),
+                                )
                             }),
                     )
-                    .label(detail)
-                },
-            )
-        })
+                    .children(PERMISSION_OPTIONS.iter().map(|option| {
+                        let mode = option.mode;
+                        let is_selected = selected == Some(mode);
+                        let title_color = if option.warning {
+                            PERMISSION_WARN
+                        } else {
+                            TEXT
+                        };
+                        let detail_color = if option.warning {
+                            PERMISSION_WARN
+                        } else {
+                            MUTED
+                        };
+                        let icon_color = if option.warning {
+                            PERMISSION_WARN
+                        } else {
+                            MUTED
+                        };
+                        let view = view.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "permission-option:{}",
+                                option.title
+                            )))
+                            .w_full()
+                            .rounded(px(10.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .when(locked, |row| row.opacity(0.45))
+                            .when(!locked, |row| {
+                                row.cursor_pointer().hover(|style| style.bg(rgba(HOVER)))
+                            })
+                            .when(is_selected, |row| row.bg(rgba(NAV_HOVER)))
+                            .child(icon(option.icon_path, 18.).text_color(rgb(icon_color)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(title_color))
+                                            .child(option.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .line_height(px(16.))
+                                            .text_color(rgb(detail_color))
+                                            .child(option.detail),
+                                    ),
+                            )
+                            .when(is_selected, |row| {
+                                row.child(icon(CHECK, 16.).text_color(rgb(title_color)))
+                            })
+                            .on_click(cx.listener(move |popover, _, window, cx| {
+                                if locked {
+                                    return;
+                                }
+                                popover.dismiss(window, cx);
+                                let _ =
+                                    view.update(cx, |this, cx| this.choose_permissions(mode, cx));
+                            }))
+                    }))
+                    .child(
+                        div().px(px(10.)).py(px(6.)).text_size(px(12.5)).line_height(px(16.))
+                            .text_color(rgb(MUTED))
+                            .child("Proposal tests run in isolated copies. Ordinary shell commands run as your Windows user and can reach paths protected by the file tools."),
+                    )
+            })
     }
 }
 

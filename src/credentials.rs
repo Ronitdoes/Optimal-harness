@@ -1,4 +1,4 @@
-//! The Windows Credential Manager entry for OpenRouter.
+//! Provider secrets in Windows Credential Manager.
 
 use std::{io, ptr::null_mut};
 use windows_sys::Win32::{
@@ -14,7 +14,7 @@ const TARGET: &str = "Optimal/OpenRouter";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
-    #[error("invalid OpenRouter API key")]
+    #[error("invalid provider ID or API key")]
     Invalid,
     #[error("Windows Credential Manager could not complete the operation")]
     Unavailable,
@@ -30,6 +30,34 @@ pub fn store_openrouter(key: &str) -> Result<(), CredentialError> {
 
 pub fn clear_openrouter() -> Result<(), CredentialError> {
     clear(TARGET)
+}
+
+fn provider_target(id: &str) -> Result<String, CredentialError> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        return Err(CredentialError::Invalid);
+    }
+    Ok(if id == "openrouter" {
+        TARGET.into()
+    } else {
+        format!("Optimal/Providers/{id}")
+    })
+}
+
+pub fn load_provider(id: &str) -> Result<Option<Zeroizing<String>>, CredentialError> {
+    load(&provider_target(id)?)
+}
+
+pub fn store_provider(id: &str, key: &str) -> Result<(), CredentialError> {
+    store(&provider_target(id)?, key)
+}
+
+pub fn clear_provider(id: &str) -> Result<(), CredentialError> {
+    clear(&provider_target(id)?)
 }
 
 fn target(name: &str) -> Vec<u16> {

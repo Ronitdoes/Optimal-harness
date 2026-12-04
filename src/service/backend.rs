@@ -4,7 +4,10 @@ use crate::{
         ModelRequest, ModelSink, Role, ToolCall,
     },
     protocol::desktop::{Frame, SessionConfig},
-    tools::{Decision, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry, ValidatedCall},
+    tools::{
+        Decision, Field, FieldType, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry,
+        ValidatedCall,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -27,12 +30,15 @@ pub(super) async fn validate(
         !config.model.is_empty()
             && config.model.len() <= 256
             && !config.model.chars().any(char::is_control),
-        "enter an OpenRouter model ID"
+        "enter a model ID"
     );
     ensure!(
         !demo || config.model == DEMO_MODEL,
         "the offline service uses optimal/demo"
     );
+    if !demo {
+        crate::providers::environment_names(&config.provider)?;
+    }
     ensure!(
         config.workspace.len() <= 4096 && config.protected.len() <= 64,
         "workspace settings exceed their size limit"
@@ -52,6 +58,38 @@ pub(super) async fn validate(
 }
 
 pub(super) async fn tools(config: &SessionConfig, database: &Path) -> Result<Box<dyn Tools>> {
+    Ok(tools_with_tracker(config, database, None, false).await?.0)
+}
+
+#[cfg(all(windows, feature = "workspace"))]
+pub(super) type Tracker = crate::workspace::RunEditTracker;
+#[cfg(not(all(windows, feature = "workspace")))]
+pub(super) type Tracker = ();
+
+#[cfg(all(windows, feature = "workspace"))]
+fn build_grant(config: &SessionConfig, database: &Path) -> Result<crate::workspace::WorkspaceGrant> {
+    let path = Path::new(&config.workspace);
+    let mut grant = crate::workspace::WorkspaceGrant {
+        allow_write: config.allow_write,
+        allow_shell: config.allow_shell,
+        full_control: config.full_control,
+        protected_paths: config.protected.clone(),
+    };
+    grant.protect_database(path, database)?;
+    Ok(grant)
+}
+
+#[cfg(all(windows, feature = "workspace"))]
+pub(super) type BaselineRecorderOpt = Option<std::sync::Arc<dyn crate::workspace::BaselineRecorder>>;
+#[cfg(not(all(windows, feature = "workspace")))]
+pub(super) type BaselineRecorderOpt = Option<()>;
+
+pub(super) async fn tools_with_tracker(
+    config: &SessionConfig,
+    database: &Path,
+    recorder: BaselineRecorderOpt,
+    planning: bool,
+) -> Result<(Box<dyn Tools>, Option<Tracker>)> {
     ensure!(
         !config.full_control || (config.allow_write && config.allow_shell),
         "full control requires writes and shell access"
@@ -61,42 +99,108 @@ pub(super) async fn tools(config: &SessionConfig, database: &Path) -> Result<Box
             !config.allow_write && !config.allow_shell && config.protected.is_empty(),
             "select a workspace before changing its grants"
         );
-        return Ok(Box::new(Empty));
+        return Ok((Box::new(Empty), None));
     }
     #[cfg(all(windows, feature = "workspace"))]
     {
-        use crate::workspace::{Workspace, WorkspaceGrant, WorkspacePrograms};
+        use crate::workspace::{Workspace, WorkspacePrograms};
         let (config, database) = (config.clone(), database.to_owned());
         let run = tokio::task::spawn_blocking(move || {
-            let path = Path::new(&config.workspace);
-            let mut grant = WorkspaceGrant {
-                allow_write: config.allow_write,
-                allow_shell: config.allow_shell,
-                full_control: config.full_control,
-                protected_paths: config.protected,
-            };
-            grant.protect_database(path, &database)?;
-            Ok::<_, anyhow::Error>(
-                Workspace::open(path, grant, WorkspacePrograms::discover())?.start_run(),
-            )
+            let grant = build_grant(&config, &database)?;
+            let root = Path::new(&config.workspace);
+            let programs = WorkspacePrograms::discover();
+            let workspace = Workspace::open_granted(root, grant, programs, planning)?;
+            let mut run = workspace.start_run();
+            if let Some(recorder) = recorder {
+                run = run.with_baseline_recorder(recorder);
+            }
+            Ok::<_, anyhow::Error>(run)
         })
         .await??;
-        Ok(Box::new(run))
+        let tracker = run.tracker();
+        Ok((Box::new(run), Some(tracker)))
     }
     #[cfg(not(all(windows, feature = "workspace")))]
     {
-        let _ = database;
+        let _ = (database, recorder, planning);
         anyhow::bail!("workspace tools require the Windows workspace backend")
     }
 }
 
-pub(super) async fn provider(demo: bool) -> Result<Box<dyn ModelProvider>> {
+#[cfg(all(windows, feature = "workspace"))]
+fn to_cascade_entries(
+    items: &[crate::session::sqlite::CascadeRestoreItem],
+) -> Vec<crate::workspace::CascadeRestoreEntry> {
+    items
+        .iter()
+        .map(|item| crate::workspace::CascadeRestoreEntry {
+            path: item.path.clone(),
+            expected_current_sha256: item.expected_current_sha256.clone(),
+            target_baseline: item.target_baseline.clone(),
+            snapshot_omitted: item.snapshot_omitted,
+        })
+        .collect()
+}
+
+pub(super) async fn preview_undo_run(
+    config: &SessionConfig,
+    database: &Path,
+    items: &[crate::session::sqlite::CascadeRestoreItem],
+) -> Result<Vec<crate::protocol::desktop::UndoConflict>> {
+    ensure!(
+        !config.workspace.is_empty(),
+        "This session has no workspace."
+    );
+    #[cfg(all(windows, feature = "workspace"))]
+    {
+        let grant = build_grant(config, database)?;
+        let entries = to_cascade_entries(items);
+        let conflicts =
+            crate::workspace::preview_undo_conflicts(config.workspace.clone().into(), grant, entries)
+                .await?;
+        Ok(conflicts
+            .into_iter()
+            .map(|c| crate::protocol::desktop::UndoConflict {
+                path: c.path,
+                reason: c.reason,
+            })
+            .collect())
+    }
+    #[cfg(not(all(windows, feature = "workspace")))]
+    {
+        let _ = (database, items);
+        anyhow::bail!("workspace undo requires the Windows workspace backend")
+    }
+}
+
+pub(super) async fn undo_run(
+    config: &SessionConfig,
+    database: &Path,
+    items: &[crate::session::sqlite::CascadeRestoreItem],
+) -> Result<()> {
+    ensure!(
+        !config.workspace.is_empty(),
+        "This session has no workspace."
+    );
+    #[cfg(all(windows, feature = "workspace"))]
+    {
+        let grant = build_grant(config, database)?;
+        let entries = to_cascade_entries(items);
+        crate::workspace::execute_cascade_undo(config.workspace.clone().into(), grant, entries)
+            .await
+    }
+    #[cfg(not(all(windows, feature = "workspace")))]
+    {
+        let _ = (database, items);
+        anyhow::bail!("workspace undo requires the Windows workspace backend")
+    }
+}
+
+pub(super) async fn provider(demo: bool, id: &str, model: &str) -> Result<Box<dyn ModelProvider>> {
     if demo {
         return Ok(Box::new(Demo::new()));
     }
-    Ok(Box::new(
-        crate::openrouter::OpenRouter::connect_configured().await?,
-    ))
+    crate::providers::connect(id, model).await
 }
 
 pub(super) async fn workspace_view(
@@ -141,12 +245,12 @@ pub(super) async fn workspace_view(
     }
 }
 
-pub(super) async fn settings(demo: bool, load_models: bool) -> Result<Frame> {
-    #[cfg(windows)]
-    let saved_key = crate::credentials::load_openrouter()?.is_some();
-    #[cfg(not(windows))]
-    let saved_key = false;
-    let environment_key = std::env::var_os("OPENROUTER_API_KEY").is_some();
+pub(super) async fn settings(demo: bool, load_models: bool, provider: &str) -> Result<Frame> {
+    let (saved_key, environment_key) = if demo {
+        (false, false)
+    } else {
+        crate::providers::credential_status(provider)?
+    };
     let mut reasoning_models = BTreeMap::new();
     let mut context_windows = BTreeMap::new();
     let models = if demo {
@@ -154,11 +258,10 @@ pub(super) async fn settings(demo: bool, load_models: bool) -> Result<Frame> {
             context_windows.insert(DEMO_MODEL.into(), window);
         }
         vec![DEMO_MODEL.into()]
-    } else if load_models && (saved_key || environment_key) {
-        crate::openrouter::OpenRouter::connect_configured()
+    } else if load_models {
+        crate::providers::models(provider)
             .await?
-            .models()
-            .take(2048)
+            .into_iter()
             .map(|model| {
                 if let Some(reasoning) = &model.reasoning {
                     reasoning_models.insert(model.id.clone(), reasoning.clone());
@@ -166,7 +269,7 @@ pub(super) async fn settings(demo: bool, load_models: bool) -> Result<Frame> {
                 if let Some(window) = model.context_tokens {
                     context_windows.insert(model.id.clone(), window);
                 }
-                model.id.clone()
+                model.id
             })
             .collect()
     } else {
@@ -181,7 +284,233 @@ pub(super) async fn settings(demo: bool, load_models: bool) -> Result<Frame> {
     })
 }
 
+pub(super) fn with_harness_tools(existing: Box<dyn Tools>, planning: bool) -> Box<dyn Tools> {
+    let mut definitions = existing.definitions().to_vec();
+    definitions.push(crate::questions::definition());
+    if !definitions
+        .iter()
+        .any(|tool| tool.name == crate::planning::MANAGE_TASKS_TOOL)
+    {
+        definitions.push(crate::planning::manage_tasks_definition());
+    }
+    if planning
+        && !definitions
+            .iter()
+            .any(|tool| tool.name == crate::planning::SUBMIT_PLAN_TOOL)
+    {
+        definitions.push(crate::planning::submit_plan_definition());
+    }
+    Box::new(HarnessTools {
+        existing,
+        definitions,
+        planning,
+    })
+}
+
+struct HarnessTools {
+    existing: Box<dyn Tools>,
+    definitions: Vec<ToolDefinition>,
+    planning: bool,
+}
+
+impl ToolPolicy for HarnessTools {
+    fn unoffered_tool(&self, name: &str) -> crate::tools::ToolError {
+        if self.planning && matches!(name, "execute_command" | "apply_patch" | "inspect_command") {
+            crate::tools::ToolError::PlanShellRestricted
+        } else {
+            self.existing.unoffered_tool(name)
+        }
+    }
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        if matches!(
+            call.name(),
+            crate::planning::MANAGE_TASKS_TOOL | crate::planning::SUBMIT_PLAN_TOOL
+        ) {
+            Box::pin(async { Decision::Allow })
+        } else {
+            self.existing.authorize(call)
+        }
+    }
+
+    fn approval_scope(&self) -> serde_json::Value {
+        let mut scope = self.existing.approval_scope();
+        if self.planning {
+            scope["question_plan_mode"] = true.into();
+        }
+        scope
+    }
+
+    fn requires_approval(&self, call: &ValidatedCall) -> bool {
+        !matches!(
+            call.name(),
+            crate::planning::MANAGE_TASKS_TOOL | crate::planning::SUBMIT_PLAN_TOOL
+        ) && self.existing.requires_approval(call)
+    }
+}
+
+impl ToolRegistry for HarnessTools {
+    fn definitions(&self) -> &[ToolDefinition] {
+        &self.definitions
+    }
+
+    fn supports_parallel(&self, call: &ValidatedCall) -> bool {
+        !matches!(
+            call.name(),
+            crate::planning::MANAGE_TASKS_TOOL | crate::planning::SUBMIT_PLAN_TOOL
+        ) && self.existing.supports_parallel(call)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        self.existing.execute(call, cancellation)
+    }
+
+    fn finish_run(&self) -> BoxFuture<'_, ()> {
+        self.existing.finish_run()
+    }
+
+    fn awaits_cancellation(&self) -> bool {
+        self.existing.awaits_cancellation()
+    }
+}
+
 struct Empty;
+
+pub(super) fn with_media_tools(
+    existing: Box<dyn Tools>,
+    config: &SessionConfig,
+    database: crate::session::sqlite::Database,
+    demo: bool,
+) -> Result<Box<dyn Tools>> {
+    if demo {
+        return Ok(existing);
+    }
+    let entries = crate::providers::entries(&config.provider)?;
+    let mut definitions = existing.definitions().to_vec();
+    let mut enabled = BTreeMap::new();
+    for (name, kind, operation) in [
+        (
+            "generate_image",
+            "image",
+            crate::providers::Operation::Image,
+        ),
+        (
+            "generate_video",
+            "video",
+            crate::providers::Operation::Video,
+        ),
+    ] {
+        if entries
+            .iter()
+            .any(|model| model.operation == kind && model.available)
+        {
+            definitions.push(ToolDefinition {
+                name: name.into(),
+                description: format!("Generate a {kind} when the user explicitly requests one. Use an available {kind} model on the current provider."),
+                fields: ["model", "prompt"].into_iter().map(|name| {
+                    (name.into(), Field { kind: FieldType::String, required: true })
+                }).collect(),
+            });
+            enabled.insert(name, operation);
+        }
+    }
+    if enabled.is_empty() {
+        return Ok(existing);
+    }
+    Ok(Box::new(MediaTools {
+        existing,
+        provider: config.provider.clone(),
+        enabled,
+        definitions,
+        database,
+    }))
+}
+
+struct MediaTools {
+    existing: Box<dyn Tools>,
+    provider: String,
+    enabled: BTreeMap<&'static str, crate::providers::Operation>,
+    definitions: Vec<ToolDefinition>,
+    database: crate::session::sqlite::Database,
+}
+
+impl ToolPolicy for MediaTools {
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        if self.enabled.contains_key(call.name()) {
+            Box::pin(async { Decision::Allow })
+        } else {
+            self.existing.authorize(call)
+        }
+    }
+
+    fn approval_scope(&self) -> serde_json::Value {
+        self.existing.approval_scope()
+    }
+
+    fn requires_approval(&self, call: &ValidatedCall) -> bool {
+        self.enabled.contains_key(call.name()) || self.existing.requires_approval(call)
+    }
+}
+
+impl ToolRegistry for MediaTools {
+    fn definitions(&self) -> &[ToolDefinition] {
+        &self.definitions
+    }
+
+    fn supports_parallel(&self, call: &ValidatedCall) -> bool {
+        !self.enabled.contains_key(call.name()) && self.existing.supports_parallel(call)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        let Some(operation) = self.enabled.get(call.name()).copied() else {
+            return self.existing.execute(call, cancellation);
+        };
+        Box::pin(async move {
+            let model = call.arguments()["model"].as_str().expect("validated model");
+            let prompt = call.arguments()["prompt"]
+                .as_str()
+                .expect("validated prompt");
+            let result = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return ToolOutcome::OutcomeUnknown,
+                result = async {
+                    if operation == crate::providers::Operation::Image {
+                        let bytes = crate::providers::generate_image(&self.provider, model, prompt).await?;
+                        let digest = self.database.store_artifact(bytes).await?;
+                        Ok(serde_json::json!({"type":"generated_image","artifact":digest}))
+                    } else {
+                        let result = crate::providers::run_operation(
+                            &self.provider, model, operation, serde_json::json!({"prompt":prompt}), None, None,
+                        ).await?;
+                        if let crate::providers::OperationResult::Job { job } = &result {
+                            self.database.record_provider_job(job.clone()).await?;
+                        }
+                        Ok::<_, anyhow::Error>(serde_json::to_value(result)?)
+                    }
+                } => result,
+            };
+            match result {
+                Ok(result) => ToolOutcome::Success { result },
+                Err(error) => ToolOutcome::Failed {
+                    message: error.to_string(),
+                    code: None,
+                },
+            }
+        })
+    }
+
+    fn finish_run(&self) -> BoxFuture<'_, ()> {
+        self.existing.finish_run()
+    }
+}
+
 impl ToolRegistry for Empty {
     fn definitions(&self) -> &[ToolDefinition] {
         &[]
@@ -231,6 +560,58 @@ impl ModelProvider for Demo {
     ) -> BoxFuture<'a, std::result::Result<FinishReason, ModelError>> {
         Box::pin(async move {
             emit(ModelEvent::Started { request_id: None })?;
+            #[cfg(test)]
+            if request.messages.last().is_some_and(|message| {
+                message.role == Role::User && matches!(message.content.as_slice(),
+                    [Content::Text { text }] if text == "Exercise native clarification")
+            }) {
+                emit(ModelEvent::ToolCallStarted { index: 0, id: "task-sibling".into(), name: "manage_tasks".into() })?;
+                emit(ModelEvent::ToolArgumentsDelta { index: 0, delta:
+                    r#"{"action":"create","tasks":[{"description":"Proceed after clarification"}]}"#.into() })?;
+                emit(ModelEvent::ToolCallStarted { index: 1, id: "clarification-fixture".into(), name: "ask_user".into() })?;
+                emit(ModelEvent::ToolArgumentsDelta { index: 1, delta: r#"{
+                    "questions":[{"id":"goal","title":"What is the goal?","kind":"free_text","required":true},
+                    {"id":"notes","title":"Any notes?","kind":"free_text","required":false}]
+                }"#.into() })?;
+                return Ok(FinishReason::ToolCalls);
+            }
+            #[cfg(all(test, windows, feature = "workspace"))]
+            if request.tools.iter().any(|tool| tool.name == "write_file")
+                && request.messages.last().is_some_and(|message| {
+                    message.role == Role::User
+                        && matches!(message.content.as_slice(),
+                        [Content::Text { text }] if text == "Exercise tool validation recovery")
+                })
+            {
+                let correcting = request.messages.iter().any(|message| {
+                    message.role == Role::System && message.content.iter().any(|part| {
+                        matches!(part, Content::Text { text } if text.contains("unknown field `initial_field`"))
+                    })
+                });
+                let (draft, arguments) = if correcting {
+                    (
+                        "Correction draft",
+                        r#"{"path":"fixture.txt","content":"fixture","retry_field":false}"#,
+                    )
+                } else {
+                    (
+                        "Rejected draft",
+                        r#"{"path":"fixture.txt","content":"fixture","initial_field":false}"#,
+                    )
+                };
+                emit(ModelEvent::TextDelta(draft.into()))?;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                emit(ModelEvent::ToolCallStarted {
+                    index: 0,
+                    id: "invalid-demo-write".into(),
+                    name: "write_file".into(),
+                })?;
+                emit(ModelEvent::ToolArgumentsDelta {
+                    index: 0,
+                    delta: arguments.into(),
+                })?;
+                return Ok(FinishReason::ToolCalls);
+            }
             if request.tool_choice.is_none() && request.tools.iter().any(|tool| tool.name == "write_file")
                 && request.messages.last().is_some_and(|msg| msg.role == Role::User
                     && matches!(msg.content.as_slice(), [Content::Text { text }] if text == "Write the demo file")) {

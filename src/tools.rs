@@ -4,13 +4,16 @@ use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, fmt};
 use tokio_util::sync::CancellationToken;
 
-/// Phase 1 tool schemas describe closed objects with scalar fields.
+/// Tool schemas describe closed objects with scalar, enum, and array fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldType {
     String,
     Integer,
     Number,
     Boolean,
+    Enum(&'static [&'static str]),
+    StringArray,
+    ObjectArray(&'static [(&'static str, FieldType, bool)]),
 }
 
 impl FieldType {
@@ -20,15 +23,149 @@ impl FieldType {
             Self::Integer => "integer",
             Self::Number => "number",
             Self::Boolean => "boolean",
+            Self::Enum(_) => "string",
+            Self::StringArray | Self::ObjectArray(_) => "array",
         }
     }
 
-    fn accepts(self, value: &Value) -> bool {
+    fn json_schema(self) -> Value {
         match self {
-            Self::String => value.is_string(),
-            Self::Integer => value.is_i64() || value.is_u64(),
-            Self::Number => value.is_number(),
-            Self::Boolean => value.is_boolean(),
+            Self::String | Self::Integer | Self::Number | Self::Boolean => {
+                json!({ "type": self.json_type() })
+            }
+            Self::Enum(values) => json!({
+                "type": "string",
+                "enum": values,
+            }),
+            Self::StringArray => json!({
+                "type": "array",
+                "items": { "type": "string" },
+            }),
+            Self::ObjectArray(fields) => {
+                let mut properties = Map::new();
+                let mut required = Vec::new();
+                for &(name, kind, is_required) in fields {
+                    properties.insert(name.to_owned(), kind.json_schema());
+                    if is_required {
+                        required.push(Value::String(name.to_owned()));
+                    }
+                }
+                json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                        "additionalProperties": false,
+                    }
+                })
+            }
+        }
+    }
+
+    fn validate_value(self, name: &str, value: &Value) -> Result<(), ToolError> {
+        match self {
+            Self::String => {
+                if value.is_string() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::Integer => {
+                if value.is_i64() || value.is_u64() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::Number => {
+                if value.is_number() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::Boolean => {
+                if value.is_boolean() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::Enum(allowed) => {
+                let Some(text) = value.as_str() else {
+                    return Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: "string",
+                    });
+                };
+                if allowed.contains(&text) {
+                    Ok(())
+                } else {
+                    Err(ToolError::InvalidValue {
+                        name: diagnostic_name(name),
+                        allowed: allowed.join(", "),
+                    })
+                }
+            }
+            Self::StringArray => {
+                let Some(items) = value.as_array() else {
+                    return Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: "array",
+                    });
+                };
+                for item in items {
+                    if !item.is_string() {
+                        return Err(ToolError::WrongType {
+                            name: diagnostic_name(name),
+                            expected: "array of strings",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Self::ObjectArray(fields) => {
+                let Some(items) = value.as_array() else {
+                    return Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: "array",
+                    });
+                };
+                for item in items {
+                    let Some(object) = item.as_object() else {
+                        return Err(ToolError::WrongType {
+                            name: diagnostic_name(name),
+                            expected: "array of objects",
+                        });
+                    };
+                    for (key, val) in object {
+                        let Some((_, kind, _)) = fields.iter().find(|&&(f, _, _)| f == key) else {
+                            return Err(ToolError::UnknownField(diagnostic_name(key)));
+                        };
+                        kind.validate_value(key, val)?;
+                    }
+                    for &(field_name, _, required) in fields {
+                        if required && !object.contains_key(field_name) {
+                            return Err(ToolError::MissingField(diagnostic_name(field_name)));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -51,7 +188,7 @@ impl ToolDefinition {
         let properties: Map<_, _> = self
             .fields
             .iter()
-            .map(|(name, field)| (name.clone(), json!({ "type": field.kind.json_type() })))
+            .map(|(name, field)| (name.clone(), field.kind.json_schema()))
             .collect();
         let required: Vec<_> = self
             .fields
@@ -70,14 +207,15 @@ impl ToolDefinition {
         let Arguments(arguments) =
             serde_json::from_str(&call.arguments).map_err(|_| ToolError::InvalidJson)?;
         for (name, value) in &arguments {
-            let field = self.fields.get(name).ok_or(ToolError::UnknownField)?;
-            if !field.kind.accepts(value) {
-                return Err(ToolError::WrongType(name.clone()));
-            }
+            let field = self
+                .fields
+                .get(name)
+                .ok_or_else(|| ToolError::UnknownField(diagnostic_name(name)))?;
+            field.kind.validate_value(name, value)?;
         }
         for (name, field) in &self.fields {
             if field.required && !arguments.contains_key(name) {
-                return Err(ToolError::MissingField(name.clone()));
+                return Err(ToolError::MissingField(diagnostic_name(name)));
             }
         }
         Ok(ValidatedCall {
@@ -85,6 +223,18 @@ impl ToolDefinition {
             name: call.name.clone(),
             arguments,
         })
+    }
+}
+
+pub(crate) fn diagnostic_name(name: &str) -> String {
+    if (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        name.to_owned()
+    } else {
+        "<invalid name>".into()
     }
 }
 
@@ -118,14 +268,23 @@ impl<'de> Deserialize<'de> for Arguments {
 pub enum ToolError {
     #[error("tool was not offered to the model")]
     UnknownTool,
+    #[error("Plan mode keeps the live workspace read-only. Use inspect_command if offered. To run commands against the live workspace, exit Plan mode and select a permission setting with shell access.")]
+    PlanShellRestricted,
     #[error("tool arguments must be a valid JSON object with unique keys")]
     InvalidJson,
-    #[error("tool arguments contain an unknown field")]
-    UnknownField,
-    #[error("tool argument {0} has the wrong type")]
-    WrongType(String),
-    #[error("required tool argument {0} is missing")]
+    #[error("unknown field `{0}`")]
+    UnknownField(String),
+    #[error("field `{name}` must be a JSON {expected}")]
+    WrongType {
+        name: String,
+        expected: &'static str,
+    },
+    #[error("field `{name}` must be one of: {allowed}")]
+    InvalidValue { name: String, allowed: String },
+    #[error("required field `{0}` is missing")]
     MissingField(String),
+    #[error("{0}")]
+    InvalidArguments(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,7 +323,10 @@ pub enum ToolOutcome {
         code: Option<ToolFailureCode>,
     },
     Denied,
-    Interrupted,
+    Interrupted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+    },
     Skipped,
     OutputOmitted,
     OutcomeUnknown,
@@ -177,6 +339,19 @@ pub enum ToolFailureCode {
     PermissionDenied,
     LimitExceeded,
     InvalidArgument,
+    RevisionMismatch,
+    FileInUse,
+    RecoveryRequired,
+    EditTextNotFound,
+    NotADirectory,
+    StartLineOutOfRange,
+    InvalidByteOffset,
+    PreviewMissing,
+    PreviewStale,
+    PreviewPathOutsideCopy,
+    PreviewIsolationUnavailable,
+    PermissionAuditTooLarge,
+    PermissionAuditTimedOut,
 }
 
 impl ToolOutcome {
@@ -186,7 +361,7 @@ impl ToolOutcome {
             Self::Applied { .. } => "applied",
             Self::Failed { .. } => "failed",
             Self::Denied => "denied",
-            Self::Interrupted => "interrupted",
+            Self::Interrupted { .. } => "interrupted",
             Self::Skipped => "skipped",
             Self::OutputOmitted => "output_omitted",
             Self::OutcomeUnknown => "outcome_unknown",
@@ -202,6 +377,9 @@ pub enum Decision {
 }
 
 pub trait ToolPolicy: Send + Sync {
+    fn unoffered_tool(&self, _name: &str) -> ToolError {
+        ToolError::UnknownTool
+    }
     fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision>;
 
     /// Decide a manual approval when the session has no approval journal.

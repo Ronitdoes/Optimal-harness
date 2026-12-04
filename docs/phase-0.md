@@ -1,10 +1,14 @@
-# Phase 0 foundation probes
+# Phase 0 · Foundation and Windows build
+
+[All phases](phases.md) · [Architecture](architecture.md)
 
 The workspace has one package with a GPUI-independent protocol library, a CLI, and an optional Windows GPUI binary. Both clients send the same typed, versioned command to a Tokio worker. Each demonstration emits a start event, five progress events and a completion event over a bounded channel with sequences 1 through 7.
 
 ## Reproduce on Windows x64
 
-Install Rustup and put the 64-bit compiler before any older MinGW installations on `PATH`. The Windows reference build uses w64devkit 2.11.0 for the C dependencies and native build tools. The Rust toolchain is selected by [rust-toolchain.toml](../rust-toolchain.toml). [Cargo.lock](../Cargo.lock) pins the GPUI 0.2.2 registry artifact by checksum. The published package records Zed commit `69e2130295c2649963eb639fc70b4f2ee8ea1624` and a dirty source tree, so the registry artifact is the reproducible pin. [w64devkit 2.11.0](https://github.com/skeeto/w64devkit/releases/tag/v2.11.0)
+Run the native harness qualification suites on the Windows host, where the tests can create AppContainer profiles and Job Objects. Ordinary shell commands can use the [installed Windows toolchain](phase-2.md#installed-windows-runtimes).
+
+Install Rustup and put the 64-bit compiler before any older MinGW installations on `PATH`. The Windows reference build uses w64devkit 2.11.0 for the C dependencies and native build tools. The Rust toolchain is selected by `rust-toolchain.toml`. `Cargo.lock` pins `gpui-kit` 0.11.0 and `gpui-pre` 0.3.14. The Windows backend builds from `vendor/gpui-pre-windows`, which contains the startup callback fix. [w64devkit 2.11.0](https://github.com/skeeto/w64devkit/releases/tag/v2.11.0)
 
 ```powershell
 rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
@@ -38,7 +42,7 @@ cargo run --locked -- isolation
 cargo run --locked --features desktop --bin optimal-desktop -- --smoke
 ```
 
-Run the desktop command without `--smoke` to keep the window open. Click **Check responsiveness** while progress is streaming. Smoke mode verifies that the window renders multiple times while receiving events, checks the final sequence and exits automatically. Use a Windows session with a display and a working Direct3D driver.
+Run the desktop command without `--smoke` to keep the window open. Click **Check responsiveness** while progress is streaming. Smoke mode verifies that the window renders multiple times while receiving events, checks the final sequence and exits automatically. Use a Windows session with a display and a working Direct3D driver. For the installed release build, see [Phase 5](phase-5.md#build-and-install).
 
 The SQLite, filesystem and isolation probes accept a scratch parent as an optional argument. They create temporary files below that directory, which defaults to the current working directory. Choose a parent on the filesystem under evaluation. Use the debug build for the desktop check. GPUI's release build requires the Windows SDK shader compiler.
 
@@ -57,7 +61,11 @@ The SQLite, filesystem and isolation probes accept a scratch parent as an option
 
 Create-if-absent stages completed bytes in the target directory and publishes with `std::fs::hard_link`. Linking introduces the final name in one operation and fails if that name already exists. It requires same-volume hard-link support. The probe tests the commit primitive in a fresh scratch directory. Workspace path authorization, link and junction handling, and crash durability remain separate qualification work. [CreateHardLinkW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createhardlinkw)
 
-For an existing file, a Windows read handle opened with only `FILE_SHARE_READ` supplies the observed file identity and bytes. Holding it blocks the tested in-place write, save by rename and proposed replacement. Closing it before publishing introduces a race. Existing-file edits on the Windows filesystems covered by this prototype therefore use the **unapplied patch** fallback, and a mismatch from the observed base is a conflict. No existing-file replacement mechanism is qualified. [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+The original prototype tested publishing a replacement while holding a Windows read handle. The guard blocked writes, saves by rename and the prototype's own replacement. The direct edit workflow instead holds an exclusive read/write handle and updates that same file, with a synced recovery record kept until commit or rollback. [Manual edit recovery](phase-2.md#manual-recovery)
+
+The follow-up Windows x64 NTFS probe used `FILE_SHARE_READ | FILE_SHARE_DELETE`. An independent write encountered error 32 (`ERROR_SHARING_VIOLATION`). Ordinary replacement with `MoveFileExW` or `FileRenameInfo` encountered error 5 (`ERROR_ACCESS_DENIED`). With `FileRenameInfoEx` and POSIX replace flags, both the independent rename and the tool rename succeeded while the guard and a second reader held the original file open. The reader still saw the original bytes. This share mode cannot protect a replacement from a competing save by rename. [Tool contract](phase-2.md#files-commands-and-git)
+
+Revision-checked deletion uses a handle with read and delete access that shares reads. The tool validates the revision and sets delete disposition on the same handle. A reader that shares delete access can keep the name pending until it closes. [Tool contract](phase-2.md#files-commands-and-git)
 
 ## Isolation strategy
 

@@ -12,6 +12,8 @@ pub(super) struct Response {
     text: String,
     reasoning: String,
     calls: BTreeMap<u32, ToolCall>,
+    plan_call_index: Option<u32>,
+    plan_title_emitted: Option<String>,
 }
 
 impl Response {
@@ -26,13 +28,15 @@ impl Response {
             text: String::new(),
             reasoning: String::new(),
             calls: BTreeMap::new(),
+            plan_call_index: None,
+            plan_title_emitted: None,
         }
     }
 
     pub(super) fn apply(
         &mut self,
         event: ModelEvent,
-        preview: impl FnOnce(RunEvent<'_>),
+        mut preview: impl FnMut(RunEvent<'_>),
     ) -> Result<(), ModelError> {
         if let ModelEvent::Started { request_id } = event {
             if mem::replace(&mut self.started, true) {
@@ -59,6 +63,7 @@ impl Response {
                 {
                     return Err(ModelError::Protocol("invalid or duplicate tool start"));
                 }
+                let is_plan = name == crate::planning::SUBMIT_PLAN_TOOL;
                 self.calls.insert(
                     index,
                     ToolCall {
@@ -67,13 +72,28 @@ impl Response {
                         arguments: String::new(),
                     },
                 );
+                if is_plan {
+                    self.plan_call_index = Some(index);
+                    self.plan_title_emitted = None;
+                    preview(RunEvent::PlanDrafting { title: None });
+                }
             }
             ModelEvent::ToolArgumentsDelta { index, delta } => {
-                self.calls
+                let call = self
+                    .calls
                     .get_mut(&index)
-                    .ok_or(ModelError::Protocol("arguments before tool start"))?
-                    .arguments
-                    .push_str(&delta);
+                    .ok_or(ModelError::Protocol("arguments before tool start"))?;
+                call.arguments.push_str(&delta);
+                if self.plan_call_index == Some(index)
+                    && let Some(title) =
+                        crate::planning::extract_streaming_plan_title(&call.arguments)
+                    && self.plan_title_emitted.as_ref() != Some(&title)
+                {
+                    self.plan_title_emitted = Some(title.clone());
+                    preview(RunEvent::PlanDrafting {
+                        title: Some(&title),
+                    });
+                }
             }
             ModelEvent::ContinuationDelta(data) => {
                 let Value::Array(mut details) = data else {

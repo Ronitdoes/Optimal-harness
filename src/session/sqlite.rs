@@ -1,8 +1,12 @@
 //! SQLite storage on a bounded, dedicated blocking worker.
 
+mod backup;
 #[cfg(feature = "service")]
 mod feed;
+#[cfg(feature = "service")]
+mod history;
 mod journal;
+pub use backup::backup_database;
 #[cfg(feature = "service")]
 pub use feed::{FeedHead, SessionConfig, SessionEntry, SessionKey};
 
@@ -12,7 +16,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -21,13 +28,41 @@ use tokio::sync::{mpsc, oneshot};
 #[cfg(feature = "service")]
 use std::sync::Weak;
 
+#[cfg(feature = "service")]
+pub(crate) type RunBaselines = Vec<(String, Option<Vec<u8>>)>;
+
+#[cfg(feature = "service")]
+pub(crate) struct CascadeRestoreItem {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub action: String,
+    pub added: usize,
+    pub removed: usize,
+    pub expected_current_sha256: Option<String>,
+    pub target_baseline: Option<Vec<u8>>,
+    pub snapshot_omitted: bool,
+}
+
+#[cfg(feature = "service")]
+pub(crate) struct RunUndoPlan {
+    pub config: SessionConfig,
+    pub target_run_id: i64,
+    pub reverted_run_ids: Vec<i64>,
+    pub turns: Vec<crate::protocol::desktop::UndoTurnInfo>,
+    pub items: Vec<CascadeRestoreItem>,
+    pub chain_conflicts: Vec<crate::protocol::desktop::UndoConflict>,
+}
+
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 type Result<T> = StoreResult<T>;
+const APPLICATION_ID: i64 = 0x4f50_544d;
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Clone)]
 pub struct Database {
     worker: Arc<Worker>,
     path: PathBuf,
+    question_updates: Arc<tokio::sync::Notify>,
 }
 
 struct Worker {
@@ -107,6 +142,7 @@ impl Database {
         });
         Ok(Self {
             worker,
+            question_updates: Arc::default(),
             path: response
                 .await
                 .map_err(|_| error("SQLite worker stopped"))??,
@@ -227,9 +263,12 @@ impl Database {
             database: self.clone(),
             branch,
             run: None,
+            last_run: None,
             previews: false,
             projection,
             lease,
+            run_observer: None,
+            plan_id: None,
         })
     }
 
@@ -257,10 +296,35 @@ impl Database {
         self.work(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let source = branch_id(&tx, &session, &from)?;
-            tx.execute(
+            let destination: i64 = tx.query_row(
                 "INSERT INTO branches(session_id,name,head)
-                SELECT session_id,?1,head FROM branches WHERE id=?2",
+                SELECT session_id,?1,head FROM branches WHERE id=?2 RETURNING id",
                 params![branch, source],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO desktop_history_events
+                SELECT ?1,sequence,event_id,kind,origin,summary,retired
+                FROM desktop_history_events WHERE branch_id=?2",
+                params![destination, source],
+            )?;
+            tx.execute(
+                "INSERT INTO implementation_plans
+                SELECT id,session_id,?1,run_id,created_sequence,last_sequence,title,content_artifact,status,feedback,created_at_ms,updated_at_ms
+                FROM implementation_plans WHERE branch_id=?2",
+                params![destination, source],
+            )?;
+            tx.execute(
+                "INSERT INTO task_lists
+                SELECT id,session_id,?1,run_id,created_sequence,last_sequence,phase,created_at_ms,updated_at_ms
+                FROM task_lists WHERE branch_id=?2",
+                params![destination, source],
+            )?;
+            tx.execute(
+                "INSERT INTO task_items
+                SELECT ?1,list_id,id,position,description,status,failure_reason,created_at_ms,updated_at_ms
+                FROM task_items WHERE branch_id=?2",
+                params![destination, source],
             )?;
             tx.commit()?;
             Ok(())
@@ -277,6 +341,40 @@ impl Database {
             .await
     }
 
+    pub async fn answer_question(
+        &self,
+        session: &str,
+        branch: &str,
+        id: i64,
+        answers: crate::questions::Answers,
+    ) -> Result<(crate::questions::QuestionCard, bool)> {
+        let (session, branch) = (session.to_owned(), branch.to_owned());
+        let updates = self.question_updates.clone();
+        self.work(move |db| {
+            let answer = journal::answer_question(db, &session, &branch, id, answers)?;
+            updates.notify_waiters();
+            Ok(answer)
+        })
+        .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn waiting_question_run(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<(i64, RunSpec)>> {
+        let key = key.clone();
+        self.work(move |db| journal::waiting_question_run(db, &key.session, &key.branch))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn cancel_waiting_question_run(&self, key: &SessionKey) -> Result<i64> {
+        let key = key.clone();
+        self.work(move |db| journal::cancel_waiting_question_run(db, &key.session, &key.branch))
+            .await
+    }
+
     pub async fn artifact(&self, digest: &str) -> Result<Option<Vec<u8>>> {
         let digest = digest.to_owned();
         self.work(move |db| {
@@ -290,21 +388,183 @@ impl Database {
         })
         .await
     }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn store_artifact(&self, bytes: Vec<u8>) -> Result<String> {
+        self.work(move |db| journal::artifact(db, &bytes)).await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_provider_job(
+        &self,
+        job: crate::providers::ProviderJob,
+    ) -> Result<()> {
+        self.work(move |db| {
+            let changed = db.execute(
+                "INSERT INTO provider_jobs(provider, model, job, status) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(provider, job) DO UPDATE SET status=excluded.status
+                 WHERE model=excluded.model",
+                params![job.provider, job.model, job.id, job.status],
+            )?;
+            if changed != 1 {
+                return Err(error("the provider job belongs to a different model"));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn provider_jobs(&self) -> Result<Vec<crate::providers::ProviderJob>> {
+        self.work(|db| {
+            let mut sql = db.prepare("SELECT provider, model, job, status FROM provider_jobs ORDER BY rowid DESC LIMIT 100")?;
+            let rows = sql.query_map([], |row| {
+                Ok(crate::providers::ProviderJob { provider: row.get(0)?, model: row.get(1)?, id: row.get(2)?, status: row.get(3)? })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }).await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn provider_job_model(
+        &self,
+        provider: String,
+        job: String,
+    ) -> Result<Option<String>> {
+        self.work(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT model FROM provider_jobs WHERE provider=?1 AND job=?2",
+                    params![provider, job],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_run_baseline(
+        &self,
+        run_id: i64,
+        path: String,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.work(move |db| journal::record_run_baseline(db, run_id, &path, bytes.as_deref()))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn load_run_baselines(&self, run_id: i64) -> Result<RunBaselines> {
+        self.work(move |db| journal::load_run_baselines(db, run_id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_run_summary(
+        &self,
+        run_id: i64,
+        summary: crate::presentation::diff::RunEditSummary,
+        combined_diff: String,
+    ) -> Result<()> {
+        self.work(move |db| journal::record_run_summary(db, run_id, summary, &combined_diff))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn load_run_undo_plan(
+        &self,
+        key: SessionKey,
+        run_id: i64,
+    ) -> Result<RunUndoPlan> {
+        self.work(move |db| journal::load_run_undo_plan(db, &key, run_id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_run_undone(
+        &self,
+        key: SessionKey,
+        run_ids: Vec<i64>,
+    ) -> Result<()> {
+        self.work(move |db| journal::record_runs_undone(db, &key, &run_ids))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn resolve_plan(
+        &self,
+        key: SessionKey,
+        plan_id: String,
+        action: crate::planning::PlanAction,
+    ) -> Result<crate::planning::ImplementationPlan> {
+        self.work(move |db| journal::resolve_plan(db, &key, &plan_id, &action))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn load_plan(
+        &self,
+        key: SessionKey,
+        plan_id: String,
+    ) -> Result<crate::planning::ImplementationPlan> {
+        self.work(move |db| journal::load_plan(db, &key, &plan_id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn suspended_plan_id(&self, key: SessionKey) -> Result<Option<String>> {
+        self.work(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT rp.plan_id
+                     FROM run_plans rp
+                     JOIN runs r ON r.id = rp.run_id
+                     JOIN branches b ON b.id = r.branch_id
+                     JOIN sessions s ON s.id = b.session_id
+                     WHERE s.name = ?1 AND b.name = ?2 AND r.status = 'waiting'
+                     ORDER BY r.id DESC LIMIT 1",
+                    params![key.session, key.branch],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
 }
 
 pub struct SqliteSessionStore {
     database: Database,
     branch: i64,
     run: Option<i64>,
+    last_run: Option<i64>,
     previews: bool,
     projection: journal::Projection,
     lease: Arc<File>,
+    run_observer: Option<Arc<AtomicI64>>,
+    plan_id: Option<String>,
 }
 
 impl SqliteSessionStore {
     pub fn with_previews(mut self) -> Self {
         self.previews = true;
         self
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn with_run_observer(mut self, observer: Arc<AtomicI64>) -> Self {
+        self.run_observer = Some(observer);
+        self
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn with_plan(mut self, plan_id: Option<String>) -> Self {
+        self.plan_id = plan_id;
+        self
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn last_run_id(&self) -> Option<i64> {
+        self.run.or(self.last_run)
     }
     fn run(&self) -> Result<i64> {
         self.run
@@ -384,10 +644,15 @@ impl SessionStore for SqliteSessionStore {
                 return Err(error("this branch already has an active run"));
             }
             let branch = self.branch;
+            let plan_id = self.plan_id.clone();
             let (run, batch, projection) = self
-                .work(move |db| journal::begin(db, branch, spec, resume))
+                .work(move |db| journal::begin(db, branch, spec, resume, plan_id.as_deref()))
                 .await?;
             self.run = Some(run);
+            self.last_run = Some(run);
+            if let Some(observer) = &self.run_observer {
+                observer.store(run, Ordering::Release);
+            }
             self.projection = projection;
             Ok(batch)
         })
@@ -427,6 +692,35 @@ impl SessionStore for SqliteSessionStore {
         })
     }
 
+    fn wait_for_question(&mut self, id: i64) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let run = self.run()?;
+            let updates = self.database.question_updates.clone();
+            loop {
+                let changed = updates.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self
+                    .work(move |db| journal::question_answered(db, run, id))
+                    .await?
+                {
+                    return Ok(());
+                }
+                changed.await;
+            }
+        })
+    }
+
+    fn park_questions(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::park_questions(db, run))
+                .await?;
+            self.run = None;
+            Ok(())
+        })
+    }
+
     fn finish(
         &mut self,
         status: RunStatus,
@@ -455,6 +749,14 @@ impl SessionStore for SqliteSessionStore {
         })
     }
 
+    fn claim_tool_correction(&mut self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::claim_tool_correction(db, run))
+                .await
+        })
+    }
+
     fn record_tool_dispatch(&mut self, dispatch: ToolDispatch) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let run = self.run()?;
@@ -474,6 +776,28 @@ impl SessionStore for SqliteSessionStore {
                 .await?;
             self.projection.checkpoint = Some(saved);
             Ok(())
+        })
+    }
+
+    fn apply_task_command(
+        &mut self,
+        command: crate::planning::TaskCommand,
+    ) -> BoxFuture<'_, Result<crate::planning::TaskList>> {
+        Box::pin(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::apply_task_command(db, run, command))
+                .await
+        })
+    }
+
+    fn apply_plan_command(
+        &mut self,
+        command: crate::planning::PlanCommand,
+    ) -> BoxFuture<'_, Result<crate::planning::ImplementationPlan>> {
+        Box::pin(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::apply_plan_command(db, run, command))
+                .await
         })
     }
 }
@@ -498,7 +822,6 @@ fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
 }
 
 fn connect(path: &Path, create: bool) -> Result<Connection> {
-    const APPLICATION_ID: i64 = 0x4f50_544d;
     let flags = if create {
         OpenFlags::default()
     } else {
@@ -523,13 +846,48 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", 1)?;
         }
-        (APPLICATION_ID, 1) => (),
-        (APPLICATION_ID, 2) => (),
+        (APPLICATION_ID, 1..=SCHEMA_VERSION) => (),
         _ => return Err(error("unsupported SQLite session schema version")),
     }
     if version < 2 {
         tx.execute_batch(include_str!("sqlite/desktop.sql"))?;
         tx.pragma_update(None, "user_version", 2)?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("sqlite/history.sql"))?;
+        tx.pragma_update(None, "user_version", 3)?;
+    }
+    if version < 4 {
+        tx.execute_batch(
+            "CREATE TABLE provider_jobs (
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            job TEXT NOT NULL,
+            status TEXT NOT NULL,
+            PRIMARY KEY (provider, job)
+        );",
+        )?;
+        tx.pragma_update(None, "user_version", 4)?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("sqlite/run_edits.sql"))?;
+        tx.pragma_update(None, "user_version", 5)?;
+    }
+    if version < 6 {
+        tx.execute_batch(include_str!("sqlite/run_timings.sql"))?;
+        tx.pragma_update(None, "user_version", 6)?;
+    }
+    if version < 7 {
+        tx.execute_batch(include_str!("sqlite/run_checkpoints.sql"))?;
+        tx.pragma_update(None, "user_version", 7)?;
+    }
+    if version < 8 {
+        tx.execute_batch(include_str!("sqlite/planning.sql"))?;
+        tx.pragma_update(None, "user_version", 8)?;
+    }
+    if version < 9 {
+        tx.execute_batch(include_str!("sqlite/questions.sql"))?;
+        tx.pragma_update(None, "user_version", 9)?;
     }
     tx.commit()?;
     let mode = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;

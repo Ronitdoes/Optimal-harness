@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(windows)]
 #[path = "desktop_ui/mod.rs"]
 mod desktop_ui;
@@ -156,6 +158,40 @@ mod windows {
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    let result = run_desktop();
+    if std::env::args_os().len() == 1
+        && let Err(error) = &result
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+        let title: Vec<u16> = "Optimal could not start"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let message: Vec<u16> = format!("{error:#}").encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    result
+}
+
+#[cfg(windows)]
+fn run_desktop() -> anyhow::Result<()> {
+    if std::env::args_os().len() == 2
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("optimal-desktop {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let _running = optimal::service::installation::protect_running_app()?;
     if std::env::args().any(|arg| arg == "--smoke") {
         windows::run()
     } else {

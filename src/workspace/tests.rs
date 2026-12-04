@@ -10,6 +10,9 @@ use crate::{
 use serde_json::json;
 use std::{fs, process::Command, time::Duration};
 
+mod direct_edit;
+mod host_shell;
+
 fn scratch() -> tempfile::TempDir {
     crate::test_scratch()
 }
@@ -41,6 +44,133 @@ fn call(run: &WorkspaceRun, name: &str, args: Value) -> ValidatedCall {
             arguments: args.to_string(),
         })
         .unwrap()
+}
+
+#[tokio::test]
+async fn revision_checked_delete_previews_rejects_stale_and_restores_exact_bytes() {
+    let directory = scratch();
+    let path = directory.path().join("note.txt");
+    let contents = "\u{feff}first\r\nsecond\r\n";
+    fs::write(&path, contents).unwrap();
+    let run = workspace(directory.path()).start_run();
+    let read = result(tool(&run, "read_file", json!({"path": "note.txt"})).await);
+    let stale = json!({"path": "note.txt", "revision": "0".repeat(64)});
+    assert_eq!(
+        tool(&run, "delete_file", stale).await,
+        Error::RevisionMismatch.tool_failure()
+    );
+    let mut args = json!({"path": "note.txt", "revision": read["revision"], "preview": true});
+    let preview = result(tool(&run, "delete_file", args.clone()).await);
+    assert_eq!(preview["deleted"], false);
+    assert_eq!(preview["bytes"], contents.len());
+    assert!(preview.get("content").is_none());
+    assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
+
+    args["preview"] = json!(false);
+    let ToolOutcome::Applied { result: deleted } = tool(&run, "delete_file", args.clone()).await
+    else {
+        panic!("the deletion should commit");
+    };
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["pending_handles"], false);
+    assert_eq!(deleted["sha256"], preview["sha256"]);
+    assert_eq!(deleted["content"], contents);
+    for (name, arguments) in [
+        ("read_file", json!({"path": "note.txt"})),
+        ("delete_file", args),
+    ] {
+        assert!(matches!(
+            tool(&run, name, arguments).await,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::NotFound),
+                ..
+            }
+        ));
+    }
+    let restore = json!({"path": "note.txt", "restore_deleted": true});
+    assert!(matches!(
+        tool(&run, "write_file", restore.clone()).await,
+        ToolOutcome::Applied { .. }
+    ));
+    assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
+    assert_eq!(
+        tool(&run, "write_file", restore).await,
+        Error::Conflict.tool_failure()
+    );
+}
+
+#[tokio::test]
+async fn delete_waits_for_a_compatible_reader_and_preserves_files_it_cannot_delete() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let directory = scratch();
+    let path = directory.path().join("note.txt");
+    fs::write(&path, "keep until closed").unwrap();
+    let run = workspace(directory.path()).start_run();
+    let read = result(tool(&run, "read_file", json!({"path": "note.txt"})).await);
+    let args = json!({"path": "note.txt", "revision": read["revision"]});
+    assert!(run.requires_approval(&call(&run, "delete_file", args.clone())));
+    let no_write = Workspace::open(
+        directory.path(),
+        WorkspaceGrant::default(),
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
+    assert_eq!(
+        tool(&no_write, "delete_file", args.clone()).await,
+        ToolOutcome::Denied
+    );
+    fs::write(directory.path().join("protected.txt"), "protected").unwrap();
+    assert_eq!(
+        tool(
+            &run,
+            "delete_file",
+            json!({"path": "protected.txt", "revision": read["revision"]})
+        )
+        .await,
+        ToolOutcome::Denied
+    );
+    let permissions = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+    assert!(matches!(
+        tool(&run, "delete_file", args.clone()).await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            ..
+        }
+    ));
+    fs::set_permissions(&path, permissions).unwrap();
+
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(&path)
+        .unwrap();
+    assert!(matches!(
+        tool(&run, "delete_file", args.clone()).await,
+        ToolOutcome::Failed { .. }
+    ));
+    drop(writer);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "keep until closed");
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(&path)
+        .unwrap();
+    let deleted = result(tool(&run, "delete_file", args).await);
+    assert_eq!(deleted["pending_handles"], true);
+    assert_eq!(
+        paths::read(&reader, paths::MAX_FILE).unwrap(),
+        b"keep until closed"
+    );
+    drop(reader);
+    assert!(!path.exists());
 }
 
 #[tokio::test]
@@ -157,16 +287,22 @@ async fn workspace_excludes_its_session_database_and_sidecars() {
         "visible fixture",
         "{shell}"
     );
-    let protected = result(
-        tool(
-            &run,
-            "execute_command",
-            json!({"command":"type conversation.sqlite"}),
-        )
-        .await,
-    );
+    let protected = isolated_command(&run, ".", "type conversation.sqlite").unwrap();
     assert_eq!(protected["stdout"], "", "{protected}");
     assert_ne!(protected["exit_code"], 0, "{protected}");
+}
+
+fn isolated_command(run: &WorkspaceRun, path: &str, command: &str) -> Result<Value> {
+    let cancel = CancellationToken::new();
+    let output = view::isolated_shell_until(
+        &run.workspace,
+        &Relative::parse(path)?,
+        command,
+        None,
+        view::ShellOptions::default(),
+        SubprocessDeadline::new(&cancel, Duration::from_secs(45)),
+    )?;
+    Ok(output::History::default().result(output, None))
 }
 
 fn result(outcome: ToolOutcome) -> Value {
@@ -265,6 +401,11 @@ async fn workspace_failures_distinguish_missing_paths_permissions_and_invalid_ar
     use ToolFailureCode::*;
     let scratch = scratch();
     let run = workspace(scratch.path()).start_run();
+    fs::write(scratch.path().join("regular.txt"), "regular file").unwrap();
+    assert_eq!(
+        tool(&run, "list_files", json!({"path":"regular.txt"})).await,
+        Error::NotADirectory.tool_failure()
+    );
     for (name, path) in [
         ("read_file", "missing.txt"),
         ("read_file", "missing/file.txt"),
@@ -318,14 +459,25 @@ async fn workspace_failures_distinguish_missing_paths_permissions_and_invalid_ar
             ..
         }
     ));
-    let invalid_regex = tool(&run, "search", json!({"pattern":"[","mode":"filename"})).await;
+    let invalid_regex = tool(&run, "search", json!({"pattern":"*.md","mode":"filename"})).await;
     assert!(matches!(
         invalid_regex,
         ToolOutcome::Failed {
             code: Some(InvalidArgument),
-            ..
-        }
+            message,
+        } if message.contains("pattern") && message.contains("regular expression")
+            && message.contains(r"\.md$")
     ));
+    fs::write(scratch.path().join("README.md"), "example").unwrap();
+    let filenames = result(
+        tool(
+            &run,
+            "search",
+            json!({"pattern":r"\.md$","mode":"filename"}),
+        )
+        .await,
+    );
+    assert_eq!(filenames["matches"], json!(["README.md"]));
     assert!(matches!(
         tool(&run, "list_files", json!({})).await,
         ToolOutcome::Success { .. }
@@ -410,6 +562,212 @@ fn appcontainer_can_run_cmd_and_capture_output() {
     );
 }
 
+#[test]
+fn shell_native_listing_fixture() {
+    if !Path::new("root-only.txt").is_file() && !Path::new("nested-only.txt").is_file() {
+        return;
+    }
+    let mut entries: Vec<_> = fs::read_dir(".")
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    for name in entries {
+        println!("NATIVE {}", name.to_str().unwrap());
+    }
+    let current = std::env::current_dir().unwrap();
+    let volume = current.ancestors().last().unwrap();
+    let available = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW(
+            paths::wide(volume).as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0;
+    if !available {
+        println!("Volume metadata: {}", io::Error::last_os_error());
+    }
+}
+
+#[tokio::test]
+async fn edit_schemas_reject_preview_and_a_stale_overlay_requires_a_fresh_revision() {
+    let directory = scratch();
+    let target = directory.path().join("note.txt");
+    fs::write(&target, "original").unwrap();
+    let run = workspace(directory.path()).start_run();
+    for (name, args) in [
+        ("apply_patch", json!({"command":"type note.txt"})),
+        (
+            "execute_command",
+            json!({"command":"type note.txt", "use_preview":true}),
+        ),
+    ] {
+        assert_eq!(
+            tool(&run, name, args).await,
+            Error::PreviewMissing.tool_failure()
+        );
+    }
+    let read = result(tool(&run, "read_file", json!({"path":"note.txt"})).await);
+    for (name, args) in [
+        (
+            "propose_edit",
+            json!({"path":"note.txt", "revision":read["revision"], "old_text":"original", "new_text":"proposed", "preview":true}),
+        ),
+        (
+            "edit_file",
+            json!({"path":"note.txt", "revision":read["revision"], "old_text":"original", "new_text":"proposed", "preview":false}),
+        ),
+        (
+            "write_file",
+            json!({"path":"note.txt", "revision":read["revision"], "content":"proposed", "preview":true}),
+        ),
+    ] {
+        let definition = run
+            .definitions()
+            .iter()
+            .find(|definition| definition.name == name)
+            .unwrap();
+        assert!(matches!(
+            definition.validate(&crate::model::ToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            }),
+            Err(crate::tools::ToolError::UnknownField(name)) if name == "preview"
+        ));
+    }
+    result(tool(&run, "propose_edit", json!({
+        "path":"note.txt", "revision":read["revision"], "old_text":"original", "new_text":"overlay"
+    })).await);
+    fs::write(&target, "external save").unwrap();
+    let apply = json!({"command":"type note.txt"});
+    assert_eq!(
+        tool(&run, "apply_patch", apply.clone()).await,
+        Error::PreviewStale.tool_failure()
+    );
+    let fresh = result(tool(&run, "read_file", json!({"path":"note.txt"})).await);
+    result(
+        tool(
+            &run,
+            "write_file",
+            json!({"path":"note.txt", "revision":fresh["revision"], "content":"overlay", "propose":true}),
+        )
+        .await,
+    );
+    let applied = result(tool(&run, "apply_patch", apply).await);
+    assert_eq!(applied["stdout"], "overlay");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "external save");
+}
+
+#[tokio::test]
+async fn host_shell_and_isolated_native_reads_can_enumerate_their_working_directories() {
+    let directory = scratch();
+    let root = directory.path();
+    for path in ["nested", "target"] {
+        fs::create_dir(root.join(path)).unwrap();
+    }
+    for path in [
+        "root-only.txt",
+        "nested/nested-only.txt",
+        "protected.txt",
+        "target/omitted.txt",
+    ] {
+        fs::write(root.join(path), "fixture").unwrap();
+    }
+    let run = workspace(root).start_run();
+    for (path, prefix, expected) in [
+        (".", "", "root-only.txt"),
+        (".", r"cd nested && ", "nested-only.txt"),
+        ("nested", "", "nested-only.txt"),
+    ] {
+        let probe = result(
+            tool(
+                &run,
+                "execute_command",
+                json!({"path":path,"command":format!("{prefix}dir /b .")}),
+            )
+            .await,
+        );
+        assert_eq!(probe["exit_code"], 0, "{probe}");
+        assert_eq!(probe["execution_mode"], "host");
+        assert_eq!(probe["working_directory"], path);
+        assert!(probe.get("copy_scope").is_none());
+        let listing = probe["stdout"].as_str().unwrap();
+        assert!(listing.lines().any(|line| line == expected), "{probe}");
+        if expected == "root-only.txt" {
+            assert!(listing.contains("protected.txt") && listing.contains("target"));
+        }
+        let files = result(
+            tool(
+                &run,
+                "list_files",
+                json!({"path": if prefix.is_empty() { path } else { "nested" }}),
+            )
+            .await,
+        );
+        let entries = files["entries"].as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["path"].as_str().unwrap().ends_with(expected))
+        );
+        assert!(!entries.iter().any(|entry| entry["path"] == "protected.txt"));
+        if expected == "root-only.txt" {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry["path"] == "target" && entry["copy_status"] == "excluded")
+            );
+        }
+    }
+
+    let mut sandbox = runner::Sandbox::new(true).unwrap();
+    fs::create_dir(sandbox.work.join("nested")).unwrap();
+    fs::write(sandbox.work.join("root-only.txt"), "fixture").unwrap();
+    fs::write(sandbox.work.join("nested/nested-only.txt"), "fixture").unwrap();
+    let executable = sandbox.bin.join("listing.exe");
+    fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    for (path, expected) in [(".", "root-only.txt"), ("nested", "nested-only.txt")] {
+        if path != "." {
+            sandbox.work = sandbox.work.join(path);
+        }
+        let native = sandbox
+            .run(
+                &executable,
+                runner::Arguments::Argv(&[
+                    "--exact".into(),
+                    "workspace::tests::shell_native_listing_fixture".into(),
+                    "--nocapture".into(),
+                ]),
+                &[],
+                &CancellationToken::new(),
+                Duration::from_secs(20),
+                runner::OUTPUT_LIMIT,
+            )
+            .unwrap();
+        assert_eq!(
+            native.code,
+            Some(0),
+            "{}\n{}",
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&native.stderr)
+        );
+        let listing = String::from_utf8(native.stdout).unwrap();
+        println!("Native probe for {path}: {listing}");
+        assert!(
+            listing
+                .lines()
+                .any(|line| line == format!("NATIVE {expected}")),
+            "{listing}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn shell_preserves_native_grouping_batch_redirection_and_unicode() {
     use std::os::windows::process::CommandExt;
@@ -446,7 +804,7 @@ async fn shell_preserves_native_grouping_batch_redirection_and_unicode() {
         "alpha\r\nbeta\r\nTAIL_ONCE \r\nnested=child\r\nnested=stderr\r\n"
     );
     assert_eq!(output["stderr"], "");
-    assert!(!scratch.path().join("nested result.txt").exists());
+    assert!(scratch.path().join("nested result.txt").is_file());
     let native = Command::new(program)
         .current_dir(scratch.path())
         .creation_flags(CREATE_NO_WINDOW)
@@ -497,14 +855,7 @@ async fn qa_ledger_detects_the_withdrawal_defect_and_passes_with_the_preview() {
     fs::write(path.join("ledger.cmd"), &defective).unwrap();
     fs::write(path.join("checks.cmd"), batch(CHECKS)).unwrap();
     let run = workspace(path).start_run();
-    let red = result(
-        tool(
-            &run,
-            "execute_command",
-            json!({"command":"call checks.cmd"}),
-        )
-        .await,
-    );
+    let red = isolated_command(&run, ".", "call checks.cmd").unwrap();
     let red_text = red["stdout"].as_str().unwrap();
     assert_eq!(red["exit_code"], 1, "{red}");
     assert!(
@@ -515,7 +866,7 @@ async fn qa_ledger_detects_the_withdrawal_defect_and_passes_with_the_preview() {
     assert!(red_text.contains("RESULT checks=13 failures=5"), "{red}");
 
     let source = result(tool(&run, "read_file", json!({"path":"ledger.cmd"})).await);
-    let preview = result(tool(&run, "edit_file", json!({
+    let preview = result(tool(&run, "propose_edit", json!({
         "path":"ledger.cmd", "revision":source["revision"], "old_text":DEFECT, "new_text":CORRECT,
     })).await);
     assert_eq!(preview["edit"], "unapplied");
@@ -544,6 +895,7 @@ async fn qa_ledger_detects_the_withdrawal_defect_and_passes_with_the_preview() {
         fs::read_to_string(path.join("ledger.cmd")).unwrap(),
         defective
     );
+    assert_eq!(green["execution_mode"], "isolated");
     assert!(!path.join("ledger.tsv").exists());
     assert!(!path.join("ledger-capture.txt").exists());
 }
@@ -687,6 +1039,8 @@ async fn protected_file_and_git_history_never_reach_client_store_or_model() {
         .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
         .unwrap();
     let run = workspace(path).start_run();
+    let read = result(tool(&run, "read_file", json!({"path":"ordinary.txt"})).await);
+    result(tool(&run, "propose_edit", json!({"path":"ordinary.txt", "revision":read["revision"], "old_text":"PHASE2_VISIBLE", "new_text":"PHASE2_VISIBLE overlaid"})).await);
     let script = Script::new(vec![
         ("read_file", json!({"path":"PROTECTED.txt"})),
         ("read_file", json!({"path":"ordinary.txt"})),
@@ -697,7 +1051,7 @@ async fn protected_file_and_git_history_never_reach_client_store_or_model() {
         ),
         ("git_diff", json!({})),
         (
-            "execute_command",
+            "apply_patch",
             json!({"command": format!(
             "type \"{}\" & type \"{}\" & type .git\\HEAD & type ordinary.txt",
             path.join("protected.txt").display(), pack.display())}),
@@ -759,14 +1113,18 @@ async fn protected_file_and_git_history_never_reach_client_store_or_model() {
         .status()
         .unwrap();
     assert!(status.success());
+    junction(&path.join("audit-link"), &path.join(".git"));
     let denied = workspace(path).start_run();
     for (name, args) in [
         ("search", json!({"pattern":"PHASE2_"})),
         ("git_diff", json!({})),
-        ("execute_command", json!({"command":"type ordinary.txt"})),
     ] {
         assert_eq!(tool(&denied, name, args).await, ToolOutcome::Denied);
     }
+    assert!(matches!(
+        isolated_command(&denied, ".", "type ordinary.txt"),
+        Err(Error::ScopeUnavailable)
+    ));
     assert_eq!(
         result(tool(&denied, "read_file", json!({"path":"ordinary.txt"})).await)["lines"][0]["text"],
         "PHASE2_VISIBLE"
@@ -798,7 +1156,7 @@ async fn an_unapplied_edit_can_fix_a_test_in_isolation_and_preserve_user_changes
     let before = result(tool(&run, "execute_command", json!({"command":"check.cmd"})).await);
     assert_eq!(before["exit_code"], 3, "{before}");
     let base = result(tool(&run, "read_file", json!({"path":"code.txt"})).await);
-    let edit = result(tool(&run, "edit_file", json!({
+    let edit = result(tool(&run, "propose_edit", json!({
         "path":"code.txt","revision":base["revision"],"old_text":"incorrect","new_text":"correct"
     })).await);
     assert_eq!(edit["edit"], "unapplied");
@@ -807,14 +1165,7 @@ async fn an_unapplied_edit_can_fix_a_test_in_isolation_and_preserve_user_changes
     assert!(patch.contains("\n user unrelated change\r\n"));
     assert!(!patch.contains("\n+user") && !patch.contains("\n-user"));
 
-    let test = result(
-        tool(
-            &run,
-            "execute_command",
-            json!({"command":"check.cmd","use_preview":true}),
-        )
-        .await,
-    );
+    let test = result(tool(&run, "apply_patch", json!({"command":"check.cmd"})).await);
     assert_eq!(test["exit_code"], 0, "{test}");
     assert_eq!(test["preview"], "code.txt");
     let created = result(
@@ -937,7 +1288,7 @@ async fn competing_in_place_and_rename_saves_win_and_preview_preserves_bom_and_c
     });
     assert!(matches!(
         preview.confirm(&workspace.0.root, &cancel),
-        Err(Error::Conflict)
+        Err(Error::RevisionMismatch)
     ));
     assert_eq!(fs::read(&target).unwrap(), b"user saved in place\n");
 
@@ -965,7 +1316,7 @@ async fn competing_in_place_and_rename_saves_win_and_preview_preserves_bom_and_c
     });
     assert!(matches!(
         preview.confirm(&workspace.0.root, &cancel),
-        Err(Error::Conflict)
+        Err(Error::RevisionMismatch)
     ));
     assert_eq!(fs::read(&target).unwrap(), b"user saved in place\n");
 }
@@ -978,9 +1329,23 @@ async fn existing_file_tools_explain_how_to_apply_their_proposals() {
     let run = workspace(scratch.path()).start_run();
     let read = result(tool(&run, "read_file", json!({"path":"document.txt"})).await);
     let revision = &read["revision"];
+    for name in ["edit_file", "propose_edit"] {
+        let mut edit = json!({
+            "path":"document.txt", "revision":revision, "old_text":"absent", "new_text":"proposed"
+        });
+        assert_eq!(
+            tool(&run, name, edit.clone()).await,
+            Error::EditTextNotFound.tool_failure()
+        );
+        edit["revision"] = json!("invalid");
+        assert_eq!(
+            tool(&run, name, edit).await,
+            Error::InvalidRevision.tool_failure()
+        );
+    }
     let proposals = [
         (
-            "edit_file",
+            "propose_edit",
             json!({
                 "path":"document.txt", "revision":revision, "old_text":"original", "new_text":"proposed"
             }),
@@ -988,7 +1353,7 @@ async fn existing_file_tools_explain_how_to_apply_their_proposals() {
         (
             "write_file",
             json!({
-                "path":"document.txt", "revision":revision, "content":"proposed\n"
+                "path":"document.txt", "revision":revision, "content":"proposed\n", "propose":true
             }),
         ),
     ];
@@ -997,12 +1362,12 @@ async fn existing_file_tools_explain_how_to_apply_their_proposals() {
         assert_eq!(proposal["edit"], "unapplied");
         assert!(proposal["diff"].as_str().unwrap().contains("+proposed"));
         let guidance = proposal["apply_guidance"].as_str().unwrap();
-        assert!(guidance.contains("apply it with your editor"));
+        assert!(guidance.contains("edit_file"));
         assert!(guidance.contains("use_preview"));
         assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
 
         let mut no_op = args.clone();
-        if *name == "edit_file" {
+        if *name == "propose_edit" {
             no_op["new_text"] = "original".into();
         } else {
             no_op["content"] = "original\n".into();
@@ -1016,7 +1381,10 @@ async fn existing_file_tools_explain_how_to_apply_their_proposals() {
     for (name, args) in proposals {
         assert!(matches!(
             tool(&run, name, args).await,
-            ToolOutcome::Failed { message, .. } if message == Error::Conflict.to_string()
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::RevisionMismatch),
+                ..
+            }
         ));
     }
     assert_eq!(fs::read_to_string(&target).unwrap(), "saved separately\n");
@@ -1037,6 +1405,24 @@ async fn existing_file_tools_explain_how_to_apply_their_proposals() {
         fs::read_to_string(scratch.path().join("new.txt")).unwrap(),
         "new\n"
     );
+    let empty = result(
+        tool(
+            &run,
+            "write_file",
+            json!({"path":"empty.txt", "content":""}),
+        )
+        .await,
+    );
+    assert_eq!(empty["bytes"], 0);
+    assert!(
+        empty["diff"]
+            .as_str()
+            .unwrap()
+            .contains("index 0000000..e69de29\n")
+    );
+    let first = result(tool(&run, "read_file", json!({"path":"empty.txt"})).await);
+    assert_eq!(first["lines"], json!([]));
+    assert_eq!(first["truncated"], false);
 }
 
 #[test]
@@ -1085,6 +1471,159 @@ fn junction(alias: &Path, target: &Path) {
 }
 
 #[tokio::test]
+async fn search_reports_reparse_omissions_while_copy_planning_rejects_them() {
+    let scratch = scratch();
+    let root = scratch.path().join("repo");
+    let outside = scratch.path().join("outside");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(root.join("src/visible.txt"), "fixture_match\n").unwrap();
+    fs::write(outside.join("outside.txt"), "fixture_match\n").unwrap();
+    junction(&root.join("src").join("link"), &outside);
+
+    let workspace = Workspace::open(
+        &root,
+        WorkspaceGrant::default(),
+        WorkspacePrograms::default(),
+    )
+    .unwrap();
+    let run = workspace.start_run();
+    let names = result(
+        tool(
+            &run,
+            "search",
+            json!({
+                "path": "src", "mode": "filename", "pattern": r"\.txt$"
+            }),
+        )
+        .await,
+    );
+    let content = result(tool(&run, "search", json!({"pattern": "fixture_match"})).await);
+    assert_eq!(names["matches"], json!(["src/visible.txt"]));
+    assert_eq!(
+        content["matches"],
+        json!(["src/visible.txt:1:fixture_match"])
+    );
+    for search in [names, content] {
+        assert_eq!(search["truncated"], true);
+        assert_eq!(search["truncation_reason"], "reparse_points");
+        assert_eq!(search["skipped_reparse_entries"], 1);
+    }
+    let listing = result(tool(&run, "list_files", json!({"path": "src"})).await);
+    assert_eq!(
+        listing["entries"],
+        json!([{"path": "src/visible.txt", "kind": "file"}])
+    );
+    assert_eq!(listing["skipped_reparse_entries"], 1);
+    let root_listing = result(tool(&run, "list_files", json!({})).await);
+    assert_eq!(root_listing["entries"][0]["copy_status"], "unavailable");
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn plan_command_reads_copy_and_cannot_write_copy_or_live_file() {
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::create_dir(root.join("src")).unwrap();
+    let live = root.join("src").join("note.txt");
+    fs::write(&live, "original").unwrap();
+    let run = Workspace::open_granted(
+        root,
+        WorkspaceGrant { allow_shell: true, ..WorkspaceGrant::default() },
+        WorkspacePrograms::default(),
+        true,
+    ).unwrap().start_run();
+    let inspection = result(tool(&run, "inspect_command", json!({
+        "path": "src", "command": "type note.txt"
+    })).await);
+    assert_eq!(inspection["stdout"], "original");
+    assert_eq!(inspection["execution_mode"], "isolated");
+    for target in ["note.txt".to_owned(), format!("\"{}\"", live.display())] {
+        let write = result(tool(&run, "inspect_command", json!({
+            "path": "src", "command": format!("echo modified > {target}")
+        })).await);
+        assert_ne!(write["exit_code"], 0);
+    }
+    assert_eq!(fs::read_to_string(live).unwrap(), "original");
+}
+
+#[tokio::test]
+async fn delete_directory_only_removes_empty_granted_directories() {
+    let scratch = scratch();
+    let root = scratch.path().join("repo");
+    let outside = scratch.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    for path in ["parent/empty", "occupied", "protected", "reserved"] {
+        fs::create_dir_all(root.join(path)).unwrap();
+    }
+    fs::write(root.join("occupied/.env"), "hidden child").unwrap();
+    fs::write(root.join("file.txt"), "file").unwrap();
+    junction(&root.join("junction"), &outside);
+    let run = Workspace::open(
+        &root,
+        WorkspaceGrant {
+            allow_write: true,
+            protected_paths: vec!["protected".into(), "reserved/settings.txt".into()],
+            ..Default::default()
+        },
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
+    let read_only = Workspace::open(
+        &root,
+        WorkspaceGrant::default(),
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
+    let args = json!({"path": "parent/empty"});
+    assert!(run.requires_approval(&call(&run, "delete_directory", args.clone())));
+    assert_eq!(
+        tool(&read_only, "delete_directory", args.clone()).await,
+        ToolOutcome::Denied
+    );
+    for path in [
+        ".",
+        "protected",
+        "reserved",
+        "junction",
+        "file.txt",
+        "../outside",
+    ] {
+        assert_eq!(
+            tool(&run, "delete_directory", json!({"path": path})).await,
+            ToolOutcome::Denied,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        tool(&run, "delete_directory", json!({"path": "occupied"})).await,
+        Error::DirectoryNotEmpty.tool_failure()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("occupied/.env")).unwrap(),
+        "hidden child"
+    );
+    assert!(outside.is_dir());
+    assert_eq!(
+        tool(&run, "delete_directory", args.clone()).await,
+        ToolOutcome::Applied {
+            result: json!({"path": "parent/empty", "deleted": true, "pending_handles": false})
+        }
+    );
+    assert!(!root.join("parent/empty").exists());
+    assert!(root.join("parent").is_dir());
+    assert!(matches!(
+        tool(&run, "delete_directory", args).await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::NotFound),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
 async fn workspace_paths_reject_links_junctions_traversal_and_streams() {
     let scratch = scratch();
     let path = scratch.path().join("repo");
@@ -1117,7 +1656,12 @@ async fn workspace_paths_reject_links_junctions_traversal_and_streams() {
         ToolOutcome::Denied
     );
     assert_eq!(
-        tool(&run, "execute_command", json!({"command":"dir /a"})).await,
+        tool(
+            &run,
+            "execute_command",
+            json!({"path":"junction","command":"dir /a"})
+        )
+        .await,
         ToolOutcome::Denied
     );
     assert!(!outside.join("new.txt").exists());
@@ -1339,11 +1883,29 @@ async fn byte_offsets_are_zero_based_utf8_indices_after_the_bom() {
         assert!(matches!(
             error,
             ToolOutcome::Failed {
-                code: Some(ToolFailureCode::InvalidArgument),
+                code: Some(ToolFailureCode::InvalidByteOffset),
                 ..
             }
         ));
     }
+    assert_eq!(
+        tool(
+            &run,
+            "read_file",
+            json!({"path":"offsets.txt", "start_line":4})
+        )
+        .await,
+        Error::StartLineOutOfRange(4).tool_failure()
+    );
+    assert_eq!(
+        tool(
+            &run,
+            "read_file",
+            json!({"path":"offsets.txt", "start_line":-5})
+        )
+        .await,
+        Error::InvalidStartLine.tool_failure()
+    );
 }
 
 #[tokio::test]
@@ -1386,6 +1948,16 @@ async fn oversized_utf8_line_has_a_forward_continuation() {
         offset = next;
     }
     assert_eq!(collected, line);
+    let tail = result(
+        tool(
+            &run,
+            "read_file",
+            json!({"path":"long.txt", "start_line":2}),
+        )
+        .await,
+    );
+    assert_eq!(tail["lines"], json!([{"number":2, "text":"after"}]));
+    assert_eq!(tail["truncated"], false);
 }
 
 #[tokio::test]
@@ -1427,6 +1999,19 @@ async fn large_generated_tree_does_not_block_scoped_search_shell_or_git() {
         .await,
     );
     assert_eq!(search["matches"], json!(["src/main.rs:1:visible_marker"]));
+    for mode in ["content", "filename"] {
+        let excluded = result(
+            tool(
+                &run,
+                "search",
+                json!({"path":"target", "pattern":"fixture", "mode":mode}),
+            )
+            .await,
+        );
+        assert_eq!(excluded["matches"], json!([]));
+        assert_eq!(excluded["truncated"], true);
+        assert_eq!(excluded["truncation_reason"], "path_excluded");
+    }
     let output = result(tool(&run, "execute_command", json!({"command":"echo hi"})).await);
     assert_eq!(output["exit_code"], 0);
     assert_eq!(output["stdout"].as_str().unwrap().trim(), "hi");
@@ -1447,10 +2032,13 @@ async fn large_generated_tree_does_not_block_scoped_search_shell_or_git() {
         .output()
         .unwrap();
     assert!(acl.status.success(), "{acl:?}");
-    assert_eq!(
-        tool(&run, "execute_command", json!({"command":"echo hi"})).await,
-        ToolOutcome::Denied
-    );
+    assert!(matches!(
+        isolated_command(&run, ".", "echo hi"),
+        Err(Error::ScopeUnavailable)
+    ));
+    let host = result(tool(&run, "execute_command", json!({"command":"echo hi"})).await);
+    assert_eq!(host["execution_mode"], "host");
+    assert_eq!(host["exit_code"], 0);
 }
 
 #[test]
@@ -1458,12 +2046,12 @@ fn shell_deadline_covers_the_workspace_audit() {
     let scratch = scratch();
     let workspace = workspace(scratch.path());
     let cancel = CancellationToken::new();
-    let outcome = view::shell_until(
+    let outcome = view::isolated_shell_until(
         &workspace.0,
         &Relative::parse(".").unwrap(),
         "echo should not run",
         None,
-        false,
+        view::ShellOptions::default(),
         SubprocessDeadline::new(&cancel, Duration::ZERO),
     );
     let Err(error) = outcome else {
@@ -1481,6 +2069,7 @@ async fn shell_and_git_scope_copy_to_one_directory_and_still_audit_the_source() 
     let scratch = scratch();
     let root = scratch.path();
     fs::create_dir_all(root.join("project/child")).unwrap();
+    fs::create_dir(root.join("project/docs")).unwrap();
     git(root, &["init", "-q"]);
     fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
     fs::write(root.join("project/.gitattributes"), "*.txt text\n").unwrap();
@@ -1500,17 +2089,20 @@ async fn shell_and_git_scope_copy_to_one_directory_and_still_audit_the_source() 
         .unwrap();
     let run = workspace(root).start_run();
     let command = "type file.txt & if exist ..\\..\\other.txt echo unexpected";
-    let shell = result(
-        tool(
-            &run,
-            "execute_command",
-            json!({
-                "path": "PROJECT/child", "command": command
-            }),
-        )
-        .await,
-    );
+    let shell = isolated_command(&run, "PROJECT/child", command).unwrap();
     assert_eq!(shell["stdout"].as_str().unwrap().trim(), "unstaged");
+    assert_eq!(shell["copy_scope"], "project/child");
+    assert_eq!(shell["execution_mode"], "isolated");
+    assert!(shell.get("scope_note").is_none());
+    let failed = isolated_command(&run, "project/child", r"cd ..\docs").unwrap();
+    assert_ne!(failed["exit_code"], 0);
+    assert_eq!(failed["copy_scope"], "project/child");
+    let note = failed["scope_note"].as_str().unwrap();
+    assert!(note.contains("outside") && note.contains("common parent"));
+    for stream in ["stdout", "stderr"] {
+        assert!(!failed[stream].as_str().unwrap().contains(note));
+    }
+    assert!(root.join("project/docs").is_dir());
     let diff = result(tool(&run, "git_diff", json!({"path":"project/child"})).await);
     assert!(
         diff["porcelain"]
@@ -1523,7 +2115,7 @@ async fn shell_and_git_scope_copy_to_one_directory_and_still_audit_the_source() 
     assert!(!diff.to_string().contains("other.txt"));
     assert!(!diff.to_string().contains("skip.ignored"));
     let inside = result(tool(&run, "read_file", json!({"path":"project/child/file.txt"})).await);
-    result(tool(&run, "edit_file", json!({
+    result(tool(&run, "propose_edit", json!({
         "path":"project/child/file.txt", "revision":inside["revision"], "old_text":"unstaged", "new_text":"preview"
     })).await);
     let preview = result(
@@ -1541,22 +2133,19 @@ async fn shell_and_git_scope_copy_to_one_directory_and_still_audit_the_source() 
         fs::read_to_string(root.join("project/child/file.txt")).unwrap(),
         "unstaged\n"
     );
-    for name in ["git_status", "execute_command"] {
-        let args = if name == "execute_command" {
-            json!({"path":".","command":"echo full"})
-        } else {
-            json!({"path":"."})
-        };
-        assert!(matches!(
-            tool(&run, name, args).await,
-            ToolOutcome::Failed {
-                code: Some(ToolFailureCode::LimitExceeded),
-                ..
-            }
-        ));
-    }
+    assert!(matches!(
+        isolated_command(&run, ".", "echo full"),
+        Err(Error::CopyFileLimit { .. })
+    ));
+    assert!(matches!(
+        tool(&run, "git_status", json!({"path":"."})).await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::LimitExceeded),
+            ..
+        }
+    ));
     let read = result(tool(&run, "read_file", json!({"path":"other.txt"})).await);
-    assert_eq!(result(tool(&run, "edit_file", json!({
+    assert_eq!(result(tool(&run, "propose_edit", json!({
         "path":"other.txt", "revision":read["revision"], "old_text":"changed", "new_text":"preview"
     })).await)["edit"], "unapplied");
     assert_eq!(
@@ -1568,7 +2157,7 @@ async fn shell_and_git_scope_copy_to_one_directory_and_still_audit_the_source() 
             })
         )
         .await,
-        ToolOutcome::Denied
+        Error::PreviewPathOutsideCopy.tool_failure()
     );
 
     let status = Command::new(runner::system32().unwrap().join("icacls.exe"))
@@ -1577,17 +2166,10 @@ async fn shell_and_git_scope_copy_to_one_directory_and_still_audit_the_source() 
         .status()
         .unwrap();
     assert!(status.success());
-    assert_eq!(
-        tool(
-            &run,
-            "execute_command",
-            json!({
-                "path":"project/child", "command":"echo blocked"
-            })
-        )
-        .await,
-        ToolOutcome::Denied
-    );
+    assert!(matches!(
+        isolated_command(&run, "project/child", "echo blocked"),
+        Err(Error::ScopeUnavailable)
+    ));
     assert_eq!(
         tool(&run, "git_status", json!({"path":"project/child"})).await,
         ToolOutcome::Denied
@@ -1690,7 +2272,9 @@ fn the_shared_deadline_applies_after_command_launch() {
         SubprocessDeadline::new(&cancel, Duration::from_secs(2)),
         runner::OUTPUT_LIMIT,
     );
-    assert!(matches!(outcome, Err(Error::Timeout)));
+    let outcome = outcome.unwrap();
+    assert!(matches!(outcome.stop, Some(runner::CommandStop::Timeout)));
+    assert!(outcome.truncated);
     let recovery = sandbox
         .run(
             &program,
@@ -1728,17 +2312,11 @@ async fn measure_shell_startup_on_windows_workspace() {
             snapshot.as_secs_f64() * 1000.0,
         );
         let start = Instant::now();
-        let outcome = tool(
-            &run,
-            "execute_command",
-            json!({"command":"echo RETEST_ALIVE", "path":path.text()}),
-        )
-        .await;
+        let output = isolated_command(&run, path.text(), "echo RETEST_ALIVE").unwrap();
         println!(
             "execute_command elapsed {:.2}s",
             start.elapsed().as_secs_f64()
         );
-        let output = result(outcome);
         assert_eq!(output["exit_code"], 0);
         assert_eq!(output["stdout"].as_str().unwrap().trim(), "RETEST_ALIVE");
     }
@@ -1786,11 +2364,8 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
     assert_eq!(names["matches"], json!(["src/keep.tmp"]));
     let content = result(tool(&run, "search", json!({"pattern":"fixture_match"})).await);
     assert_eq!(content["matches"], json!(["src/keep.tmp:1:fixture_match"]));
-    let output = tool(&run, "execute_command", json!({"command":"echo hi"})).await;
-    assert!(
-        matches!(output, ToolOutcome::Failed { message, code: Some(ToolFailureCode::LimitExceeded) }
-        if message.contains("large/data.bin") && message.contains("per-file copy limit"))
-    );
+    assert!(matches!(isolated_command(&run, ".", "echo hi"),
+        Err(Error::CopyFileLimit { path, .. }) if path == "large/data.bin"));
     let output = tool(&run, "execute_command", json!({"command":"x".repeat(4097)})).await;
     assert!(
         matches!(output, ToolOutcome::Failed { message, code: Some(ToolFailureCode::LimitExceeded) }
@@ -1804,5 +2379,167 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
     .await;
     assert!(
         matches!(read, ToolOutcome::Failed { message, code: Some(ToolFailureCode::LimitExceeded) } if message.contains("400-line page limit"))
+    );
+}
+
+#[tokio::test]
+async fn run_edit_tracker_summarizes_net_changes_and_undo_rejects_external_edits() {
+    use crate::presentation::diff::RunFileStatus;
+
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::write(root.join("modify.txt"), "one\ntwo\n").unwrap();
+    fs::write(root.join("remove.txt"), "gone\nline2\n").unwrap();
+    fs::write(root.join("revert.txt"), "same\n").unwrap();
+
+    let ws = workspace(root);
+    let run = ws.start_run();
+    let tracker = run.tracker();
+
+    // Edit modify.txt twice -> net change is "one\nthree\nfour\n"
+    let read_mod = result(tool(&run, "read_file", json!({"path":"modify.txt"})).await);
+    let rev_mod = read_mod["revision"].as_str().unwrap().to_owned();
+    result(
+        tool(
+            &run,
+            "edit_file",
+            json!({"path":"modify.txt","revision":rev_mod,"old_text":"two","new_text":"three"}),
+        )
+        .await,
+    );
+    let read_mod2 = result(tool(&run, "read_file", json!({"path":"modify.txt"})).await);
+    let rev_mod2 = read_mod2["revision"].as_str().unwrap().to_owned();
+    result(
+        tool(
+            &run,
+            "edit_file",
+            json!({"path":"modify.txt","revision":rev_mod2,"old_text":"three","new_text":"three\nfour"}),
+        )
+        .await,
+    );
+
+    // Edit revert.txt and edit it back -> net 0 changes
+    let rev_rev = result(tool(&run, "read_file", json!({"path":"revert.txt"})).await)["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    result(
+        tool(
+            &run,
+            "edit_file",
+            json!({"path":"revert.txt","revision":rev_rev,"old_text":"same","new_text":"temp"}),
+        )
+        .await,
+    );
+    let rev_rev2 = result(tool(&run, "read_file", json!({"path":"revert.txt"})).await)["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    result(
+        tool(
+            &run,
+            "edit_file",
+            json!({"path":"revert.txt","revision":rev_rev2,"old_text":"temp","new_text":"same"}),
+        )
+        .await,
+    );
+
+    // Create a new file and delete an existing file
+    result(
+        tool(
+            &run,
+            "write_file",
+            json!({"path":"docs/added.md","content":"hello\nworld\n"}),
+        )
+        .await,
+    );
+    let rev_del = result(tool(&run, "read_file", json!({"path":"remove.txt"})).await)["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    result(
+        tool(
+            &run,
+            "delete_file",
+            json!({"path":"remove.txt","revision":rev_del}),
+        )
+        .await,
+    );
+
+    run.finish_run().await;
+    let edits = tracker
+        .finalize(Vec::new(), &CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("expected edits");
+    assert_eq!(edits.files.len(), 3);
+    assert_eq!(edits.files[0].path, "docs/added.md");
+    assert_eq!(edits.files[0].status, RunFileStatus::Created);
+    assert_eq!((edits.files[0].added, edits.files[0].removed), (2, 0));
+    assert_eq!(edits.files[1].path, "modify.txt");
+    assert_eq!(edits.files[1].status, RunFileStatus::Modified);
+    assert_eq!((edits.files[1].added, edits.files[1].removed), (2, 1));
+    assert_eq!(edits.files[2].path, "remove.txt");
+    assert_eq!(edits.files[2].status, RunFileStatus::Deleted);
+    assert_eq!((edits.files[2].added, edits.files[2].removed), (0, 2));
+    assert_eq!((edits.total_added, edits.total_removed), (4, 3));
+
+    // Conflict check: modifying a touched file externally blocks Undo
+    fs::write(root.join("modify.txt"), "external change\n").unwrap();
+    let entries: Vec<_> = edits
+        .files
+        .iter()
+        .map(|f| {
+            let baseline = match f.path.as_str() {
+                "modify.txt" => Some(b"one\ntwo\n".to_vec()),
+                "remove.txt" => Some(b"gone\nline2\n".to_vec()),
+                _ => None,
+            };
+            UndoFileEntry {
+                path: f.path.clone(),
+                baseline,
+                post_sha256: f.post_sha256.clone(),
+            }
+        })
+        .collect();
+    assert!(
+        undo_run_edits(root.to_path_buf(), WorkspaceGrant::default(), entries)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("modify.txt")).unwrap(),
+        "external change\n"
+    );
+
+    // Restore post-run state and verify Undo succeeds cleanly
+    fs::write(root.join("modify.txt"), "one\nthree\nfour\n").unwrap();
+    let entries: Vec<_> = edits
+        .files
+        .iter()
+        .map(|f| {
+            let baseline = match f.path.as_str() {
+                "modify.txt" => Some(b"one\ntwo\n".to_vec()),
+                "remove.txt" => Some(b"gone\nline2\n".to_vec()),
+                _ => None,
+            };
+            UndoFileEntry {
+                path: f.path.clone(),
+                baseline,
+                post_sha256: f.post_sha256.clone(),
+            }
+        })
+        .collect();
+    undo_run_edits(root.to_path_buf(), WorkspaceGrant::default(), entries)
+        .await
+        .unwrap();
+    assert!(!root.join("docs/added.md").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("modify.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("remove.txt")).unwrap(),
+        "gone\nline2\n"
     );
 }

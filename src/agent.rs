@@ -6,12 +6,18 @@ use crate::{
         Content, FinishReason, Message, ModelAttempt, ModelAttemptOutcome, ModelError, ModelEvent,
         ModelProvider, ModelRequest, ReasoningSetting, Role, TokenLimits, ToolCall, ToolChoice,
     },
+    planning::{
+        ImplementationPlan, MANAGE_TASKS_TOOL, SUBMIT_PLAN_TOOL, TaskList, compact_plan_result,
+        compact_task_list_result, parse_plan_command, parse_task_command,
+    },
+    questions::{ASK_USER, QuestionForm},
     session::{
         BatchCall, BoundCall, CallState, CallUpdate, RunSpec, RunStatus, SessionError,
         SessionStore, ToolBatch, ToolDispatch, tool_message,
     },
     tools::{
-        Decision, ToolDefinition, ToolError, ToolOutcome, ToolPolicy, ToolRegistry, ValidatedCall,
+        Decision, ToolDefinition, ToolError, ToolFailureCode, ToolOutcome, ToolPolicy,
+        ToolRegistry, ValidatedCall, diagnostic_name,
     },
 };
 use context::{Budget, Prompt, Rejected};
@@ -24,6 +30,11 @@ const WALL_TIME: &str = "wall time";
 const FINAL_ANSWER_GRACE: Duration = Duration::from_secs(45);
 const WALL_TIME_WARNING: &str = "The run reached its time limit before a final answer was available. Send a follow-up to resume from the saved conversation.";
 
+enum FinalAnswer {
+    Deadline,
+    NoToolsOffered,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
@@ -33,6 +44,7 @@ pub enum RunState {
     StreamingResponse,
     ValidatingTools,
     AwaitingApproval,
+    WaitingForUser,
     ExecutingTools,
     RecordingResults,
     Completed,
@@ -61,17 +73,26 @@ pub enum RunEvent<'a> {
         id: i64,
         call: &'a ValidatedCall,
     },
+    QuestionsRequested { id: i64, form: &'a QuestionForm },
     FinalMessage(&'a Message),
     ToolResult {
         call_id: &'a str,
+        name: &'a str,
         result: &'a serde_json::Value,
     },
+    PlanDrafting {
+        title: Option<&'a str>,
+    },
+    TaskListUpdated(&'a TaskList),
+    PlanUpdated(&'a ImplementationPlan),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
     #[error("run cancelled")]
     Cancelled,
+    #[error("run suspended while waiting for user answers")]
+    SuspendedForUser,
     #[error("run limit reached: {0}")]
     Limit(&'static str),
     #[error("model is not in the provider catalog")]
@@ -86,8 +107,10 @@ pub enum RunError {
     Filtered,
     #[error("unsupported model finish reason")]
     UnsupportedFinish,
-    #[error(transparent)]
-    Tool(#[from] ToolError),
+    #[error("invalid run state transition from {from:?} to {to:?}")]
+    InvalidTransition { from: RunState, to: RunState },
+    #[error("Tool `{tool}` rejected: {source}")]
+    Tool { tool: String, source: ToolError },
     #[error(transparent)]
     Session(#[from] SessionError),
 }
@@ -129,25 +152,30 @@ impl Default for RunLimits {
 pub struct RunInput {
     pub steering: mpsc::Sender<String>,
     pub follow_ups: mpsc::Sender<String>,
+    pub(crate) suspend: CancellationToken,
 }
 
 pub struct RunQueue {
     steering: mpsc::Receiver<String>,
     follow_ups: mpsc::Receiver<String>,
+    suspend: CancellationToken,
 }
 
 impl RunQueue {
     pub fn new() -> (RunInput, Self) {
         let (steer, steering) = mpsc::channel(16);
         let (follow_up, follow_ups) = mpsc::channel(16);
+        let suspend = CancellationToken::new();
         (
             RunInput {
                 steering: steer,
                 follow_ups: follow_up,
+                suspend: suspend.clone(),
             },
             Self {
                 steering,
                 follow_ups,
+                suspend,
             },
         )
     }
@@ -184,6 +212,24 @@ impl Agent<'_> {
         store: &mut dyn SessionStore,
         queue: &mut RunQueue,
         prompt: Option<String>,
+        cancellation: &CancellationToken,
+        emit: impl FnMut(RunEvent<'_>) + Send,
+    ) -> RunReport {
+        self.run_message(
+            store,
+            queue,
+            prompt.map(|text| Message::text(Role::User, text)),
+            cancellation,
+            emit,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_message(
+        &self,
+        store: &mut dyn SessionStore,
+        queue: &mut RunQueue,
+        prompt: Option<Message>,
         cancellation: &CancellationToken,
         mut emit: impl FnMut(RunEvent<'_>) + Send,
     ) -> RunReport {
@@ -229,7 +275,11 @@ impl Agent<'_> {
             Ok(resumed) => {
                 let result = self
                     .run_turns(store, queue, prompt, resumed, &mut run)
-                    .await;
+                    .await
+                    .and_then(|message| {
+                        check_transition(run.state, RunState::Completed)?;
+                        Ok(message)
+                    });
                 run.fence.cancellation.cancel();
                 let status = status_for(&result);
                 let message = match &result {
@@ -237,7 +287,12 @@ impl Agent<'_> {
                     Err(RunError::Truncated) => run.partial.as_ref(),
                     _ => None,
                 };
-                match store.finish(status, message.cloned()).await {
+                let saved = if matches!(&result, Err(RunError::SuspendedForUser)) {
+                    store.park_questions().await
+                } else {
+                    store.finish(status, message.cloned()).await
+                };
+                match saved {
                     Ok(()) => {
                         if let Some(message) = message {
                             (run.emit)(RunEvent::FinalMessage(message));
@@ -253,11 +308,14 @@ impl Agent<'_> {
         let state = match &result {
             Ok(()) => RunState::Completed,
             Err(RunError::Cancelled) => RunState::Cancelled,
+            Err(RunError::SuspendedForUser) => RunState::WaitingForUser,
             Err(RunError::Limit(_)) => RunState::LimitReached,
             Err(RunError::Model(ModelError::Interrupted)) => RunState::Interrupted,
             Err(_) => RunState::Failed,
         };
-        run.transition(state);
+        // Completion was checked before committing the final message. Failure
+        // states can be published from any stage, including a failed begin.
+        (run.emit)(RunEvent::State(state));
         self.tools.finish_run().await;
         RunReport {
             state,
@@ -270,13 +328,13 @@ impl Agent<'_> {
         &self,
         store: &mut dyn SessionStore,
         queue: &mut RunQueue,
-        prompt: Option<String>,
+        prompt: Option<Message>,
         resumed: Option<ToolBatch>,
         run: &mut Run<'_>,
     ) -> Result<Message, RunError> {
-        if let Some(text) = prompt {
+        if let Some(message) = prompt {
             run.task_start = Some(store.history().len());
-            store.append(vec![Message::text(Role::User, text)]).await?;
+            store.append(vec![message]).await?;
         }
         let capabilities = self
             .provider
@@ -298,7 +356,7 @@ impl Agent<'_> {
         );
 
         if let Some(batch) = resumed {
-            run.transition(RunState::ValidatingTools);
+            run.transition(RunState::ValidatingTools)?;
             let mut resume_tools = tools.to_vec();
             if capabilities.supports_tools
                 && batch
@@ -319,7 +377,7 @@ impl Agent<'_> {
                 .into());
             }
             match run
-                .execute_batch(self.tools, self.policy, store, batch)
+                .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
                 .await
             {
                 Ok(()) | Err(RunError::Limit(WALL_TIME)) => (),
@@ -329,13 +387,19 @@ impl Agent<'_> {
 
         let mut recovering_length = false;
         let mut length_recovery_used = false;
+        let mut tool_correction_used = false;
+        let mut tool_correction: Option<String> = None;
         loop {
             let wall_time_reached = match run.fence.check() {
                 Ok(()) => false,
                 Err(RunError::Limit(WALL_TIME)) => true,
                 Err(error) => return Err(error),
             };
-            run.transition(RunState::PreparingContext);
+            // A deadline reached during context preparation can re-enter this
+            // loop to request a final answer with tools disabled.
+            if run.state != RunState::PreparingContext {
+                run.transition(RunState::PreparingContext)?;
+            }
             let steering = queue.take_steering();
             if !steering.is_empty() {
                 store.append(steering).await?;
@@ -348,7 +412,9 @@ impl Agent<'_> {
                 return Err(RunError::EmptySession);
             }
             if wall_time_reached {
-                return self.finish_at_deadline(store, run, tools, budget).await;
+                return self
+                    .finish_with_text(store, run, tools, budget, FinalAnswer::Deadline)
+                    .await;
             }
             let instruction = if recovering_length {
                 Some(concat!(
@@ -364,7 +430,8 @@ impl Agent<'_> {
                 None
             };
             let offered_tools = if recovering_length { &[] } else { tools };
-            let instructions = if let Some(instruction) = instruction {
+            let correction = tool_correction.take();
+            let instructions = if let Some(instruction) = correction.as_deref().or(instruction) {
                 let mut instructions = self.instructions.to_vec();
                 instructions.push(Message::text(Role::System, instruction));
                 std::borrow::Cow::Owned(instructions)
@@ -388,7 +455,9 @@ impl Agent<'_> {
                 Ok(turn) => turn,
                 Err(RunError::Limit(WALL_TIME)) => continue,
                 Err(RunError::Limit("context tokens")) if Instant::now() >= run.fence.deadline => {
-                    return self.finish_at_deadline(store, run, tools, budget).await;
+                    return self
+                        .finish_with_text(store, run, tools, budget, FinalAnswer::Deadline)
+                        .await;
                 }
                 Err(error) => return Err(error),
             };
@@ -416,17 +485,43 @@ impl Agent<'_> {
                     }
                 }
                 FinishReason::ToolCalls if Instant::now() >= run.fence.deadline => continue,
-                FinishReason::ToolCalls if calls.is_empty() || offered_tools.is_empty() => {
+                FinishReason::ToolCalls if calls.is_empty() => {
                     return Err(ModelError::Protocol("tool finish without offered calls").into());
                 }
                 // Steering received while streaming can supersede a proposed batch before approval.
                 FinishReason::ToolCalls if !queue.steering.is_empty() => continue,
+                FinishReason::ToolCalls if offered_tools.is_empty() => {
+                    return self
+                        .finish_with_text(
+                            store,
+                            run,
+                            &[],
+                            budget,
+                            FinalAnswer::NoToolsOffered,
+                        )
+                        .await;
+                }
                 FinishReason::ToolCalls => {
-                    run.transition(RunState::ValidatingTools);
-                    let calls = self.bind_calls(&assistant, &offered_tools)?;
+                    run.transition(RunState::ValidatingTools)?;
+                    let calls = match self.bind_calls(&assistant, &offered_tools) {
+                        Ok(calls) => calls,
+                        Err(error @ RunError::Tool { .. })
+                            if !tool_correction_used && store.claim_tool_correction().await? =>
+                        {
+                            tool_correction_used = true;
+                            tool_correction = Some(format!(
+                                "The entire previous tool batch was rejected before any approval or execution. \
+                                 {error}. Correct the batch using tools currently offered, or answer with text \
+                                 and explain any verification you could not perform. \
+                                 Continue from completed tool results and avoid repeating completed actions."
+                            ));
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let batch = store.propose(assistant, calls).await?;
                     match run
-                        .execute_batch(self.tools, self.policy, store, batch)
+                        .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
                         .await
                     {
                         Ok(()) | Err(RunError::Limit(WALL_TIME)) => (),
@@ -456,23 +551,38 @@ impl Agent<'_> {
         }
     }
 
-    async fn finish_at_deadline(
+    async fn finish_with_text(
         &self,
         store: &mut dyn SessionStore,
         run: &mut Run<'_>,
         tools: &[ToolDefinition],
         budget: Budget,
+        final_answer: FinalAnswer,
     ) -> Result<Message, RunError> {
-        let deadline = run.fence.deadline + FINAL_ANSWER_GRACE;
-        let mut instructions = self.instructions.to_vec();
-        instructions.push(Message::text(
-            Role::System,
-            concat!(
+        if matches!(final_answer, FinalAnswer::NoToolsOffered) {
+            run.transition(RunState::PreparingContext)?;
+        }
+        let (deadline, instruction, fallback) = match final_answer {
+            FinalAnswer::Deadline => (
+                run.fence.deadline + FINAL_ANSWER_GRACE,
+                concat!(
                 "The run has reached its time limit and tools are disabled. ",
                 "Do not call any tools. Answer with text only. Summarize your findings ",
                 "from the conversation and completed tool results, and state what remains unfinished."
+                ),
+                WALL_TIME_WARNING,
             ),
-        ));
+            FinalAnswer::NoToolsOffered => (
+                run.fence.deadline,
+                concat!(
+                    "No tools were available for the previous model turn. Answer with text only, ",
+                    "using the conversation and completed tool results. State what remains unfinished."
+                ),
+                "No tools were available for this turn. Send a follow-up to continue from the saved conversation.",
+            ),
+        };
+        let mut instructions = self.instructions.to_vec();
+        instructions.push(Message::text(Role::System, instruction));
         let mut offered_tools = tools;
         loop {
             let prompt = Prompt {
@@ -502,7 +612,7 @@ impl Agent<'_> {
                 )) if !offered_tools.is_empty() => {
                     // A provider may reject tool_choice=none even though it accepts tools.
                     offered_tools = &[];
-                    run.transition(RunState::PreparingContext);
+                    run.transition(RunState::PreparingContext)?;
                     continue;
                 }
                 Err(RunError::Limit(WALL_TIME) | RunError::Model(_)) => break,
@@ -511,10 +621,10 @@ impl Agent<'_> {
             if run.fence.cancellation.is_cancelled() {
                 return Err(RunError::Cancelled);
             }
-            if matches!(
-                reason,
-                FinishReason::Stop | FinishReason::ToolCalls | FinishReason::Length
-            ) {
+            if matches!(reason, FinishReason::Stop | FinishReason::Length)
+                || (reason == FinishReason::ToolCalls
+                    && matches!(final_answer, FinalAnswer::Deadline))
+            {
                 message.content.retain(
                     |part| matches!(part, Content::Text { text } if !text.trim().is_empty()),
                 );
@@ -530,12 +640,12 @@ impl Agent<'_> {
                 break;
             }
             offered_tools = &[];
-            run.transition(RunState::PreparingContext);
+            run.transition(RunState::PreparingContext)?;
         }
         if run.fence.cancellation.is_cancelled() {
             return Err(RunError::Cancelled);
         }
-        Ok(Message::text(Role::Assistant, WALL_TIME_WARNING))
+        Ok(Message::text(Role::Assistant, fallback))
     }
 
     fn bind_calls(
@@ -551,14 +661,21 @@ impl Agent<'_> {
                 _ => None,
             })
             .collect();
-        Ok(Run::validate_calls(&calls, tools)?
+        Ok(Run::validate_calls(&calls, tools, self.policy)?
             .into_iter()
             .map(|call| BoundCall {
-                manual: call.name() != context::READ_OUTPUT && self.policy.requires_approval(&call),
+                manual: !is_harness_tool(call.name()) && self.policy.requires_approval(&call),
                 call,
             })
             .collect())
     }
+}
+
+fn is_harness_tool(name: &str) -> bool {
+    matches!(
+        name,
+        context::READ_OUTPUT | MANAGE_TASKS_TOOL | SUBMIT_PLAN_TOOL | ASK_USER
+    )
 }
 
 fn status_for(result: &Result<Message, RunError>) -> RunStatus {
@@ -675,8 +792,8 @@ impl ReadProgress {
 }
 
 impl Run<'_> {
-    fn transition(&mut self, next: RunState) {
-        transition(&mut self.state, self.emit, next);
+    fn transition(&mut self, next: RunState) -> Result<(), RunError> {
+        transition(&mut self.state, self.emit, next)
     }
 
     async fn request_turn(
@@ -735,7 +852,7 @@ impl Run<'_> {
                             },
                         ),
                     });
-                    self.transition(RunState::PreparingContext);
+                    self.transition(RunState::PreparingContext)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -755,9 +872,10 @@ impl Run<'_> {
         if let Some(id) = preview {
             (self.emit)(RunEvent::PreviewStarted { id });
         }
-        self.transition(RunState::WaitingForModel);
+        self.transition(RunState::WaitingForModel)?;
         let mut response = Response::new(provider.name(), request.model);
         let mut requests = 0_u32;
+        let mut state_error = None;
         let mut sink = |event| {
             if matches!(event, ModelEvent::RequestAttempted) {
                 requests = requests.saturating_add(1);
@@ -765,8 +883,11 @@ impl Run<'_> {
             }
             if matches!(event, ModelEvent::Started { .. })
                 && self.state == RunState::WaitingForModel
+                && let Err(error) =
+                    transition(&mut self.state, self.emit, RunState::StreamingResponse)
             {
-                transition(&mut self.state, self.emit, RunState::StreamingResponse);
+                state_error = Some(error);
+                return Err(ModelError::Interrupted);
             }
             response.apply(event, |event| (self.emit)(event))
         };
@@ -776,6 +897,7 @@ impl Run<'_> {
             .wait_until(deadline, provider.stream(request.clone(), &mut sink))
             .await
             .and_then(|result| result.map_err(Into::into));
+        let terminal = state_error.map_or(terminal, Err);
         attempt.duration_ms = Some(elapsed_ms(started));
         attempt.provider_requests = requests;
         attempt.provider_retries = requests.saturating_sub(1);
@@ -817,6 +939,7 @@ impl Run<'_> {
     fn validate_calls(
         calls: &[&ToolCall],
         tools: &[ToolDefinition],
+        policy: &dyn ToolPolicy,
     ) -> Result<Vec<ValidatedCall>, RunError> {
         let mut ids = BTreeSet::new();
         let mut validated = Vec::with_capacity(calls.len());
@@ -827,8 +950,21 @@ impl Run<'_> {
             let tool = tools
                 .iter()
                 .find(|tool| tool.name == call.name)
-                .ok_or(ToolError::UnknownTool)?;
-            validated.push(tool.validate(call)?);
+                .ok_or_else(|| RunError::Tool {
+                    tool: diagnostic_name(&call.name),
+                    source: policy.unoffered_tool(&call.name),
+                })?;
+            let valid = tool.validate(call).map_err(|source| RunError::Tool {
+                tool: diagnostic_name(&tool.name),
+                source,
+            })?;
+            if valid.name() == ASK_USER {
+                QuestionForm::from_call(&valid).map_err(|message| RunError::Tool {
+                    tool: ASK_USER.into(),
+                    source: ToolError::InvalidArguments(message),
+                })?;
+            }
+            validated.push(valid);
         }
         Ok(validated)
     }
@@ -839,13 +975,13 @@ impl Run<'_> {
         store: &mut dyn SessionStore,
         calls: &[BatchCall],
     ) -> Result<Vec<Option<ToolOutcome>>, RunError> {
-        self.transition(RunState::AwaitingApproval);
+        self.transition(RunState::AwaitingApproval)?;
         let mut decisions = Vec::with_capacity(calls.len());
         for entry in calls {
             self.fence.check()?;
             let call = &entry.bound.call;
             let Some(id) = entry.approval_id else {
-                let decision = if call.name() == context::READ_OUTPUT {
+                let decision = if is_harness_tool(call.name()) {
                     Decision::Allow
                 } else {
                     self.fence.wait(policy.authorize(call)).await?
@@ -861,7 +997,7 @@ impl Run<'_> {
             let bound = &entry.bound;
             let mut state = store.call(id, bound.clone(), CallUpdate::Inspect).await?;
             if matches!(state, CallState::Pending | CallState::Approved) {
-                let decision = if call.name() == context::READ_OUTPUT {
+                let decision = if is_harness_tool(call.name()) {
                     Decision::Allow
                 } else {
                     self.fence.wait(policy.authorize(call)).await?
@@ -915,7 +1051,43 @@ impl Run<'_> {
         policy: &dyn ToolPolicy,
         store: &mut dyn SessionStore,
         proposal: ToolBatch,
+        suspend: &CancellationToken,
     ) -> Result<(), RunError> {
+        let mut waiting_since = None;
+        // Questions are a barrier for the entire batch, including calls listed before them.
+        for entry in proposal
+            .calls
+            .iter()
+            .filter(|entry| entry.bound.call.name() == ASK_USER)
+        {
+            let id = entry
+                .approval_id
+                .ok_or_else(|| SessionError("User questions require a durable session.".into()))?;
+            if matches!(
+                store
+                    .call(id, entry.bound.clone(), CallUpdate::Inspect)
+                    .await?,
+                CallState::Recorded(_)
+            ) {
+                continue;
+            }
+            if waiting_since.is_none() {
+                self.fence.check()?;
+                self.transition(RunState::WaitingForUser)?;
+                waiting_since = Some(Instant::now());
+            }
+            let form = QuestionForm::from_call(&entry.bound.call).map_err(SessionError)?;
+            (self.emit)(RunEvent::QuestionsRequested { id, form: &form });
+            tokio::select! {
+                biased;
+                () = self.fence.cancellation.cancelled() => return Err(RunError::Cancelled),
+                () = suspend.cancelled() => return Err(RunError::SuspendedForUser),
+                result = store.wait_for_question(id) => result?,
+            }
+        }
+        if let Some(started) = waiting_since {
+            self.fence.deadline += started.elapsed();
+        }
         let mut failure = None;
         let decisions = match self.authorize(policy, store, &proposal.calls).await {
             Ok(decisions) => decisions,
@@ -925,7 +1097,7 @@ impl Run<'_> {
             }
             Err(error) => return Err(error),
         };
-        self.transition(RunState::ExecutingTools);
+        self.transition(RunState::ExecutingTools)?;
         let mut batch = vec![proposal.assistant];
         let mut only_rereads = !proposal.calls.is_empty();
         let mut calls = proposal.calls.iter().zip(decisions).enumerate().peekable();
@@ -935,13 +1107,13 @@ impl Run<'_> {
                 && group[0].2.is_none()
                 && !entry.bound.manual
                 && tools.supports_parallel(&entry.bound.call)
-                && entry.bound.call.name() != context::READ_OUTPUT;
+                && !is_harness_tool(entry.bound.call.name());
             if parallel {
                 while group.len() < 4
                     && calls.peek().is_some_and(|(_, (entry, existing))| {
                         existing.is_none()
                             && !entry.bound.manual
-                            && entry.bound.call.name() != context::READ_OUTPUT
+                            && !is_harness_tool(entry.bound.call.name())
                             && tools.supports_parallel(&entry.bound.call)
                     })
                 {
@@ -957,6 +1129,87 @@ impl Run<'_> {
                     }
                     *existing = prepare_dispatch(store, entry, failure.is_some()).await?;
                 }
+            }
+
+            if group.len() == 1
+                && group[0].2.is_none()
+                && matches!(
+                    group[0].1.bound.call.name(),
+                    MANAGE_TASKS_TOOL | SUBMIT_PLAN_TOOL
+                )
+            {
+                let (position, entry, _) = group.pop().expect("single harness call");
+                let call = &entry.bound.call;
+                let (outcome, duration, stopped) = match self.fence.check() {
+                    Ok(()) => {
+                        let started = Instant::now();
+                        let outcome = match call.name() {
+                            MANAGE_TASKS_TOOL => match parse_task_command(call) {
+                                Ok(cmd) => match store.apply_task_command(cmd).await {
+                                    Ok(list) => {
+                                        (self.emit)(RunEvent::TaskListUpdated(&list));
+                                        ToolOutcome::Success {
+                                            result: compact_task_list_result(&list),
+                                        }
+                                    }
+                                    Err(err) => ToolOutcome::Failed {
+                                        message: err.0,
+                                        code: Some(ToolFailureCode::InvalidArgument),
+                                    },
+                                },
+                                Err(message) => ToolOutcome::Failed {
+                                    message,
+                                    code: Some(ToolFailureCode::InvalidArgument),
+                                },
+                            },
+                            SUBMIT_PLAN_TOOL => match parse_plan_command(call) {
+                                Ok(cmd) => match store.apply_plan_command(cmd).await {
+                                    Ok(plan) => {
+                                        (self.emit)(RunEvent::PlanUpdated(&plan));
+                                        ToolOutcome::Success {
+                                            result: compact_plan_result(&plan),
+                                        }
+                                    }
+                                    Err(err) => ToolOutcome::Failed {
+                                        message: err.0,
+                                        code: Some(ToolFailureCode::InvalidArgument),
+                                    },
+                                },
+                                Err(message) => ToolOutcome::Failed {
+                                    message,
+                                    code: Some(ToolFailureCode::InvalidArgument),
+                                },
+                            },
+                            _ => unreachable!(),
+                        };
+                        (outcome, Some(elapsed_ms(started)), None)
+                    }
+                    Err(error) => (ToolOutcome::Skipped, None, Some(error)),
+                };
+                failure = failure.or(stopped);
+                if let Some(id) = entry.approval_id {
+                    store
+                        .call(
+                            id,
+                            entry.bound.clone(),
+                            CallUpdate::Record {
+                                outcome: outcome.clone(),
+                                context_omitted: false,
+                            },
+                        )
+                        .await?;
+                }
+                if let Some(duration_ms) = duration {
+                    store
+                        .record_tool_dispatch(ToolDispatch {
+                            position,
+                            duration_ms,
+                            outcome: outcome.category(),
+                        })
+                        .await?;
+                }
+                batch.push(tool_message(call.id(), &outcome));
+                continue;
             }
 
             let fence = &self.fence;
@@ -1020,7 +1273,7 @@ impl Run<'_> {
                 batch.push(tool_message(call.id(), &outcome));
             }
         }
-        self.transition(RunState::RecordingResults);
+        self.transition(RunState::RecordingResults)?;
         let recorded_from = store.history().len();
         store.close_batch(batch).await?;
         self.reads.repeated_batches = if only_rereads {
@@ -1030,7 +1283,16 @@ impl Run<'_> {
         };
         for message in &store.history()[recorded_from..] {
             if let [Content::ToolResult { call_id, result }] = message.content.as_slice() {
-                (self.emit)(RunEvent::ToolResult { call_id, result });
+                let name = proposal
+                    .calls
+                    .iter()
+                    .find(|entry| entry.bound.call.id() == call_id)
+                    .map_or("tool", |entry| entry.bound.call.name());
+                (self.emit)(RunEvent::ToolResult {
+                    call_id,
+                    name,
+                    result,
+                });
             }
         }
         failure.map_or_else(|| self.fence.check(), Err)
@@ -1079,11 +1341,19 @@ async fn dispatch(
         Ok(outcome) => (outcome, None),
         Err(error) => {
             cancellation.cancel();
-            let outcome = if tools.awaits_cancellation() {
+            let mut outcome = if tools.awaits_cancellation() {
                 execution.await
             } else {
-                ToolOutcome::Interrupted
+                ToolOutcome::Interrupted { result: None }
             };
+            if matches!(error, RunError::Limit(WALL_TIME))
+                && let ToolOutcome::Interrupted {
+                    result: Some(result),
+                } = &mut outcome
+                && result["interruption_reason"] == "cancelled"
+            {
+                result["interruption_reason"] = "run_deadline".into();
+            }
             (outcome, Some(error))
         }
     };
@@ -1124,29 +1394,63 @@ async fn wait_for_decision(
     }
 }
 
-fn transition(state: &mut RunState, emit: &mut (dyn FnMut(RunEvent<'_>) + Send), next: RunState) {
-    use RunState::*;
-    assert!(
-        matches!(
-            (*state, next),
-            (
-                Idle | WaitingForModel | StreamingResponse | RecordingResults,
-                PreparingContext
-            ) | (Idle, ValidatingTools)
-                | (PreparingContext, WaitingForModel)
-                | (WaitingForModel, StreamingResponse)
-                | (StreamingResponse, ValidatingTools)
-                | (
-                    PreparingContext | WaitingForModel | StreamingResponse,
-                    Completed
-                )
-                | (ValidatingTools, AwaitingApproval)
-                | (AwaitingApproval, ExecutingTools)
-                | (ExecutingTools, RecordingResults)
-                | (_, Cancelled | Failed | Interrupted | LimitReached)
-        ),
-        "invalid run state transition from {state:?} to {next:?}",
-    );
+fn transition(
+    state: &mut RunState,
+    emit: &mut (dyn FnMut(RunEvent<'_>) + Send),
+    next: RunState,
+) -> Result<(), RunError> {
+    check_transition(*state, next)?;
     *state = next;
     emit(RunEvent::State(next));
+    Ok(())
+}
+
+fn check_transition(from: RunState, to: RunState) -> Result<(), RunError> {
+    use RunState::*;
+    if matches!(
+        (from, to),
+        (
+            Idle | WaitingForModel | StreamingResponse | ValidatingTools | RecordingResults,
+            PreparingContext
+        ) | (Idle, ValidatingTools)
+            | (PreparingContext, WaitingForModel)
+            | (WaitingForModel, StreamingResponse)
+            | (StreamingResponse, ValidatingTools)
+            | (
+                PreparingContext | WaitingForModel | StreamingResponse,
+                Completed
+            )
+            | (ValidatingTools, AwaitingApproval | WaitingForUser)
+            | (WaitingForUser, AwaitingApproval)
+            | (AwaitingApproval, ExecutingTools)
+            | (ExecutingTools, RecordingResults)
+            | (_, Cancelled | Failed | Interrupted | LimitReached)
+    ) {
+        Ok(())
+    } else {
+        Err(RunError::InvalidTransition { from, to })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_transition_leaves_the_state_and_event_stream_intact() {
+        let mut state = RunState::Idle;
+        let result = transition(
+            &mut state,
+            &mut |_| panic!("unexpected state event"),
+            RunState::ExecutingTools,
+        );
+        assert!(matches!(
+            result,
+            Err(RunError::InvalidTransition {
+                from: RunState::Idle,
+                to: RunState::ExecutingTools,
+            })
+        ));
+        assert_eq!(state, RunState::Idle);
+    }
 }

@@ -4,7 +4,7 @@ use optimal::{
         BoxFuture, Content, FinishReason, Message, ModelCapabilities, ModelError, ModelEvent,
         ModelProvider, ModelRequest, ModelSink, Role, ToolChoice,
     },
-    session::{MemorySessionStore, SessionStore},
+    session::{MemorySessionStore, SessionStore, StoreResult},
     tools::{
         Decision, Field, FieldType, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry,
         ValidatedCall,
@@ -145,6 +145,7 @@ struct Tools {
     def: [ToolDefinition; 1],
     policy: Decision,
     approvals: AtomicUsize,
+    manual_decisions: Option<Mutex<Vec<String>>>,
     dispatches: Mutex<Vec<String>>,
     stop_execution: Option<CancellationToken>,
     blocked_call: Option<&'static str>,
@@ -169,6 +170,7 @@ impl Tools {
             }],
             policy,
             approvals: AtomicUsize::new(0),
+            manual_decisions: None,
             dispatches: Mutex::new(Vec::new()),
             stop_execution: None,
             blocked_call: None,
@@ -241,6 +243,11 @@ impl ToolRegistry for Tools {
                     }),
                 };
             }
+            if call.name() == "write_file" {
+                return ToolOutcome::Applied {
+                    result: call.arguments()["text"].clone(),
+                };
+            }
             ToolOutcome::Success {
                 result: call.arguments()["text"].clone(),
             }
@@ -253,6 +260,22 @@ impl ToolPolicy for Tools {
         Box::pin(async move {
             self.approvals.fetch_add(1, Ordering::Relaxed);
             self.policy
+        })
+    }
+
+    fn requires_approval(&self, _: &ValidatedCall) -> bool {
+        self.manual_decisions.is_some()
+    }
+
+    fn approve_ephemeral<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(async move {
+            self.manual_decisions
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(call.id().into());
+            Decision::Allow
         })
     }
 }
@@ -287,7 +310,10 @@ async fn batches_keep_each_result_associated_with_its_call_id() {
             Some("Echo both inputs".into()),
             &CancellationToken::new(),
             |event| {
-                if let RunEvent::ToolResult { call_id, result } = event {
+                if let RunEvent::ToolResult {
+                    call_id, result, ..
+                } = event
+                {
                     emitted.push((
                         call_id.to_owned(),
                         result["result"].as_str().unwrap().to_owned(),
@@ -447,15 +473,37 @@ async fn ephemeral_manual_approval_fails_closed_and_obeys_the_run_fence() {
 
 #[tokio::test]
 async fn validates_every_call_before_authorizing_any() {
-    for (id, args) in [
-        ("first", ARGS),
-        ("second", r#"{"text":3}"#),
-        ("second", r#"{"text":"a","text":"b"}"#),
-        ("second", r#"{"text":"a","extra":false}"#),
-        ("second", "{}"),
-        ("second", "{"),
+    for (id, args, expected, attempts) in [
+        ("first", ARGS, "duplicate tool call id", 1),
+        (
+            "second",
+            r#"{"text":3}"#,
+            "field `text` must be a JSON string",
+            2,
+        ),
+        (
+            "second",
+            r#"{"text":"a","text":"b"}"#,
+            "valid JSON object with unique keys",
+            2,
+        ),
+        (
+            "second",
+            r#"{"text":"a","extra":false}"#,
+            "unknown field `extra`",
+            2,
+        ),
+        (
+            "second",
+            r#"{"text":"a","bad\nfield":false}"#,
+            "unknown field `<invalid name>`",
+            2,
+        ),
+        ("second", "{}", "required field `text` is missing", 2),
+        ("second", "{", "valid JSON object with unique keys", 2),
     ] {
-        let provider = Provider::new([Turn::calls(&[("first", ARGS), (id, args)])]);
+        let provider =
+            Provider::new((0..attempts).map(|_| Turn::calls(&[("first", ARGS), (id, args)])));
         let tools = Tools::new(Decision::Allow);
         let mut store = MemorySessionStore::default();
         let (_, mut queue) = RunQueue::new();
@@ -476,7 +524,167 @@ async fn validates_every_call_before_authorizing_any() {
         assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
         assert!(tools.dispatches.lock().unwrap().is_empty());
         assert_eq!(store.history().len(), 1);
+        assert_eq!(provider.requests.lock().unwrap().len(), attempts);
+        let error = report.result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        if attempts == 2 {
+            assert!(error.starts_with("Tool `echo` rejected:"), "{error}");
+        }
+        assert!(!error.contains("bad\nfield"));
     }
+}
+
+#[tokio::test]
+async fn repeated_unknown_tool_returns_validation_error_without_dispatching() {
+    let provider = Provider::new([
+        Turn::calls_named("execute_command", &[("first", "{}")]),
+        Turn::calls_named("execute_command", &[("again", "{}")]),
+    ]);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Check this change.".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Failed);
+    assert!(matches!(
+        report.result,
+        Err(RunError::Tool { tool, source: optimal::tools::ToolError::UnknownTool })
+            if tool == "execute_command"
+    ));
+    assert_eq!(store.history().len(), 1);
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1]);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn empty_tool_offer_on_recovery_reports_the_turn_not_the_tool() {
+    let mut truncated = Turn::stop("Partial answer");
+    truncated.finish = FinishReason::Length;
+    let provider = Provider::new([
+        truncated,
+        Turn::calls(&[("recovery", ARGS)]),
+        Turn::calls(&[("text-only", ARGS)]),
+    ]);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Echo".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert!(matches!(
+        store.history().last().map(|message| message.content.as_slice()),
+        Some([Content::Text { text }]) if text.starts_with("No tools were available for this turn.")
+    ));
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 0, 0]);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn corrects_an_invalid_batch_without_repeating_a_completed_write() {
+    let provider = Provider::new([
+        Turn::calls_named("write_file", &[("completed", r#"{"text":"first write"}"#)]),
+        Turn::calls_named(
+            "write_file",
+            &[
+                ("blocked-sibling", ARGS),
+                (
+                    "invalid",
+                    r#"{"text":"private fixture value","extra":true}"#,
+                ),
+            ],
+        ),
+        Turn::calls_named("write_file", &[("corrected", ARGS)]),
+        Turn::stop("done"),
+    ]);
+    let mut tools = Tools::new(Decision::Allow);
+    tools.def[0].name = "write_file".into();
+    tools.manual_decisions = Some(Mutex::default());
+    let mut store = MemorySessionStore::default();
+    let mut applied = Vec::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Make two writes".into()),
+            &CancellationToken::new(),
+            |event| {
+                if let RunEvent::ToolResult {
+                    call_id, result, ..
+                } = event
+                {
+                    assert_eq!(result["status"], "applied");
+                    applied.push(call_id.to_owned());
+                }
+            },
+        )
+        .await;
+    report.result.unwrap();
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *tools.manual_decisions.unwrap().lock().unwrap(),
+        ["completed", "corrected"]
+    );
+    assert_eq!(
+        *tools.dispatches.lock().unwrap(),
+        ["completed", "corrected"]
+    );
+    assert_eq!(applied, ["completed", "corrected"]);
+    let requests = provider.requests.lock().unwrap();
+    let correction = serde_json::to_string(&requests[2]).unwrap();
+    assert!(correction.contains("Tool `write_file` rejected: unknown field `extra`"));
+    assert!(correction.contains("first write"));
+    for history in [&requests[3][..], store.history()] {
+        let history = serde_json::to_string(history).unwrap();
+        assert!(!history.contains("unknown field") && !history.contains("private fixture value"));
+        assert!(!history.contains("blocked-sibling"));
+    }
+    assert!(!correction.contains("private fixture value"));
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn cancelling_the_correction_avoids_approval_and_dispatch() {
+    let mut retry = Turn::stop("Waiting on correction");
+    retry.hold_open = true;
+    let provider = Provider::new([Turn::calls(&[("invalid", "{}")]), retry]);
+    let tools = Tools::new(Decision::Allow);
+    let cancellation = CancellationToken::new();
+    let mut store = MemorySessionStore::default();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Echo".into()),
+            &cancellation,
+            |event| {
+                if matches!(event, RunEvent::TextDelta("Waiting on correction")) {
+                    cancellation.cancel();
+                }
+            },
+        )
+        .await;
+    assert!(matches!(report.result, Err(RunError::Cancelled)));
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+    assert_eq!(store.history().len(), 1);
 }
 
 #[tokio::test]
@@ -711,6 +919,72 @@ async fn deadline_retries_once_without_tools_and_warns_if_no_text() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn deadline_during_context_preparation_enters_final_answer_once() {
+    struct SlowSteering(MemorySessionStore);
+
+    impl SessionStore for SlowSteering {
+        fn history(&self) -> &[Message] {
+            self.0.history()
+        }
+
+        fn append(&mut self, messages: Vec<Message>) -> BoxFuture<'_, StoreResult<()>> {
+            Box::pin(async move {
+                if self.0.history().len() == 1 {
+                    // The steering write outlasts the ordinary run deadline.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                self.0.append(messages).await
+            })
+        }
+    }
+
+    let provider = Provider::new([Turn::stop("A final answer.")]);
+    let tools = Tools::new(Decision::Allow);
+    let mut agent = agent(&provider, &tools);
+    agent.limits.wall_time = Duration::from_millis(50);
+    let mut store = SlowSteering(MemorySessionStore::default());
+    let (input, mut queue) = RunQueue::new();
+    input.steering.try_send("New context".into()).unwrap();
+    let mut states = Vec::new();
+    let report = agent
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Echo".into()),
+            &CancellationToken::new(),
+            |event| {
+                if let RunEvent::State(state) = event {
+                    states.push(state);
+                }
+            },
+        )
+        .await;
+
+    report.result.unwrap();
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(
+        states,
+        [
+            RunState::PreparingContext,
+            RunState::WaitingForModel,
+            RunState::StreamingResponse,
+            RunState::Completed
+        ]
+    );
+    assert_eq!(
+        *provider.tool_choices.lock().unwrap(),
+        [Some(ToolChoice::None)]
+    );
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+    assert_eq!(
+        store.history()[2].content,
+        [Content::Text {
+            text: "A final answer.".into()
+        }]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn deadline_records_interrupted_batch_before_final_answer() {
     let provider = Provider::new([
         Turn::calls(&[("first", ARGS), ("blocked", ARGS), ("skipped", ARGS)]),
@@ -936,4 +1210,286 @@ async fn cancelled_execution_records_interrupted_and_skipped_results() {
             result: json!({"status":"skipped"})
         },]
     );
+}
+
+struct PlanningTools {
+    defs: Vec<ToolDefinition>,
+    inner: Tools,
+}
+
+impl PlanningTools {
+    fn new(inner: Tools) -> Self {
+        Self {
+            defs: vec![
+                inner.def[0].clone(),
+                optimal::planning::manage_tasks_definition(),
+                optimal::planning::submit_plan_definition(),
+            ],
+            inner,
+        }
+    }
+}
+
+impl ToolPolicy for PlanningTools {
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        self.inner.authorize(call)
+    }
+}
+
+impl ToolRegistry for PlanningTools {
+    fn definitions(&self) -> &[ToolDefinition] {
+        &self.defs
+    }
+
+    fn supports_parallel(&self, call: &ValidatedCall) -> bool {
+        self.inner.supports_parallel(call)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        token: &'a CancellationToken,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        self.inner.execute(call, token)
+    }
+}
+
+fn planning_agent<'a>(provider: &'a Provider, tools: &'a PlanningTools) -> Agent<'a> {
+    Agent {
+        provider,
+        tools,
+        policy: tools,
+        model: MODEL,
+        instructions: &[],
+        limits: RunLimits::default(),
+    }
+}
+
+fn mixed_turn(calls: &[(&str, &str, serde_json::Value)]) -> Turn {
+    let mut events = Vec::new();
+    for (index, (id, name, args)) in calls.iter().enumerate() {
+        let index = index as u32;
+        events.push(ModelEvent::ToolCallStarted {
+            index,
+            id: (*id).into(),
+            name: (*name).into(),
+        });
+        events.push(ModelEvent::ToolArgumentsDelta {
+            index,
+            delta: args.to_string(),
+        });
+    }
+    Turn {
+        events,
+        finish: FinishReason::ToolCalls,
+        hold_open: false,
+    }
+}
+
+#[tokio::test]
+async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, TaskStatus};
+
+    // First verify mid-batch emission before a blocked subsequent tool finishes.
+    let token = CancellationToken::new();
+    let mut inner_blocked = Tools::new(Decision::Allow);
+    inner_blocked.blocked_call = Some("blocked-echo");
+    let planning_blocked = PlanningTools::new(inner_blocked);
+    let provider_blocked = Provider::new([mixed_turn(&[
+        (
+            "t-create",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "phase": "Investigation",
+                "tasks": [
+                    {"description": "Inspect architecture", "status": "in_progress"},
+                    {"description": "Audit persistence"}
+                ]
+            }),
+        ),
+        ("blocked-echo", "echo", json!({"text": "wait"})),
+    ])]);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let saw_live = Mutex::new(Vec::new());
+    let report = planning_agent(&provider_blocked, &planning_blocked)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Investigate".into()),
+            &token,
+            |event| {
+                if let RunEvent::TaskListUpdated(list) = event {
+                    saw_live.lock().unwrap().push(list.clone());
+                    // Cancel immediately upon observing the mid-batch TaskListUpdated event
+                    // so we prove it arrived BEFORE `blocked-echo` finished or the turn ended.
+                    token.cancel();
+                }
+            },
+        )
+        .await;
+    assert_eq!(report.state, RunState::Cancelled);
+    {
+        let captured = saw_live.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].phase.as_deref(), Some("Investigation"));
+        assert_eq!(captured[0].tasks.len(), 2);
+        assert_eq!(captured[0].tasks[0].status, TaskStatus::InProgress);
+    }
+    // Cancelling the run must reconcile abandoned `in_progress` tasks to `failed` on finish().
+    let persisted = store.task_lists();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].tasks[0].status, TaskStatus::Failed);
+    assert!(
+        persisted[0].tasks[0]
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cancelled"))
+    );
+
+    // Next verify create -> add -> update -> reorder -> second list in one turn, plus
+    // ensuring `RunState::Completed` never auto-completes pending tasks and resets `in_progress` to `pending`.
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "phase": "Implementation",
+                "tasks": [
+                    {"description": "First step", "status": "in_progress"},
+                    {"description": "Second step"}
+                ]
+            }),
+        )]),
+        mixed_turn(&[(
+            "t2",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "add",
+                "tasks": [{"description": "Third step", "status": "pending"}]
+            }),
+        )]),
+        mixed_turn(&[(
+            "t3",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "update",
+                "tasks": [
+                    {"id": "t-1-1-1", "status": "completed"},
+                    {"id": "t-1-1-2", "status": "failed", "failure_reason": "Missing fixture"},
+                    {"id": "t-1-1-3", "description": "Third step revised", "status": "skipped"}
+                ]
+            }),
+        )]),
+        mixed_turn(&[
+            (
+                "t4",
+                MANAGE_TASKS_TOOL,
+                json!({
+                    "action": "reorder",
+                    "task_ids": ["t-1-1-3", "t-1-1-1", "t-1-1-2"]
+                }),
+            ),
+            (
+                "t5",
+                MANAGE_TASKS_TOOL,
+                json!({
+                    "action": "create",
+                    "phase": "Verification",
+                    "tasks": [{"description": "Run test suite", "status": "in_progress"}]
+                }),
+            ),
+        ]),
+        Turn::stop("Finished."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Execute".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+
+    let lists = store.task_lists();
+    assert_eq!(lists.len(), 2);
+    assert_eq!(lists[0].phase.as_deref(), Some("Implementation"));
+    assert_eq!(
+        lists[0]
+            .tasks
+            .iter()
+            .map(|t| (t.id.as_str(), t.status))
+            .collect::<Vec<_>>(),
+        [
+            ("t-1-1-3", TaskStatus::Skipped),
+            ("t-1-1-1", TaskStatus::Completed),
+            ("t-1-1-2", TaskStatus::Failed),
+        ]
+    );
+    assert_eq!(lists[0].tasks[0].description, "Third step revised");
+    assert_eq!(lists[0].tasks[2].failure_reason.as_deref(), Some("Missing fixture"));
+    assert!(lists[0].tasks[0].created_at_ms > 0);
+    assert!(lists[0].tasks[0].updated_at_ms >= lists[0].tasks[0].created_at_ms);
+
+    // Verification task stayed `in_progress` when model stopped; finish() reconciles to `pending`, NOT `completed`.
+    assert_eq!(lists[1].phase.as_deref(), Some("Verification"));
+    assert_eq!(lists[1].tasks[0].status, TaskStatus::Pending);
+    assert!(tools.inner.dispatches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn submit_plan_emits_drafting_and_plan_updated_events() {
+    use optimal::planning::{PlanStatus, SUBMIT_PLAN_TOOL};
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "p1",
+            SUBMIT_PLAN_TOOL,
+            json!({
+                "title": "Inline Task Progress Plan",
+                "content": "# Goal\n\nImplement live tasks.",
+                "status": "awaiting_approval"
+            }),
+        )]),
+        Turn::stop("Plan ready for approval."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let mut drafting_titles = Vec::new();
+    let mut updated_plans = Vec::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Create plan".into()),
+            &CancellationToken::new(),
+            |event| match event {
+                RunEvent::PlanDrafting { title } => {
+                    drafting_titles.push(title.map(str::to_owned));
+                }
+                RunEvent::PlanUpdated(plan) => updated_plans.push(plan.clone()),
+                _ => {}
+            },
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(
+        drafting_titles,
+        vec![None, Some("Inline Task Progress Plan".to_string())]
+    );
+    assert_eq!(updated_plans.len(), 1);
+    assert_eq!(updated_plans[0].status, PlanStatus::AwaitingApproval);
+    assert_eq!(store.plans().len(), 1);
+    assert_eq!(store.plans()[0].title, "Inline Task Progress Plan");
+    assert!(store.plans()[0].content.contains("Implement live tasks."));
 }

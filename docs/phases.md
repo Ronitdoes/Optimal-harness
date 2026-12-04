@@ -1,68 +1,27 @@
-# Development Phases
+# Development phases
 
-See [Implementation steps](implementation-steps.md) for the ordered build and verification checklist.
+Use [Architecture](architecture.md) for the current design. Phases 0–5 cover the working product and its release process. Phase 6 describes expansion work.
 
-## 14. Development Roadmap
+| Phase | Guide or focus | Verification or exit criterion |
+|---|---|---|
+| 0 · Foundation | [Windows build and probes](phase-0.md) | Reproduce the native build, filesystem and process isolation probes, and a responsive GPUI smoke run. |
+| 1 · Harness | [Headless agent and provider transport](phase-1.md) | Complete the offline multi-step demo. Dispatch validated calls once on a clean stream and zero times on a failed stream. |
+| 2 · Workspace tools | [File edits, permissions, and Windows shell](phase-2.md) | Verify direct edits and recovery, host commands and cancellations, and isolated proposal tests and Git inspection. |
+| 3 · Persistence | [SQLite sessions and approvals](phase-3.md) | Recover completed answers and pending approvals. Surface uncertain execution and claim a tool call at most once. |
+| 4 · Desktop | [Build, launch, and reconnect](phase-4.md) | Exercise the core GPUI workflows, history paging, reconnect, and competing approval responses. |
+| 5 · Release hardening | [Windows installer, diagnostics, and recovery](phase-5.md) | Qualify clean install, upgrade, uninstall, and recovery on the Windows 11 x64 release matrix. Verify runtime limits and the host and isolated tool permission labels. |
+| 6 · Expansion | Additional providers, skills, MCP, interactive terminals, Git worktrees, and code indexing | Qualify each new capability against the existing provider, permission, persistence, and recovery contracts. |
 
-### Phase 0 — Foundation
+## Native verification
 
-Validate GPUI on Windows, event channels, Tokio integration, SQLite writes, streaming HTTP, and tool-runner isolation.
+Use PowerShell and the [Windows build setup](phase-0.md#reproduce-on-windows-x64). These suites use temporary NTFS workspaces and need permission to start native test processes, AppContainers, named pipes, and loopback listeners.
 
-**Exit criterion:** Reproducible proof of concept and feasible sandbox strategy.
+```powershell
+cargo test --locked --offline --features service --all-targets -- --test-threads=1
+cargo test --locked --offline --features desktop --all-targets -- --test-threads=1
+cargo clippy --locked --offline --all-targets --features desktop -- -D warnings
+```
 
-### Phase 1 — Harness
+Before timed verification, warm the test build with `cargo test --locked --offline --features desktop --all-targets --no-run`. Run the service and desktop suites separately so each has its own time budget and results.
 
-Build normalized messages, the OpenRouter HTTPS adapter with API-key authentication, streaming parser, state machine, tool-call validation, mock providers, and minimal CLI.
-
-**Exit criterion:** The headless CLI completes a deterministic multi-step task using the in-memory store. The stream fixtures dispatch a validated call once on a clean tool turn and zero times when valid arguments are followed by a stream failure.
-
-### Phase 2 — Tools
-
-Build file tools, ripgrep, shell execution, Git status/diff, permissions, workspace checks, cancellation, and edit conflicts.
-
-**Exit criterion:** Fix a failing test in a dirty temporary repository and show the agent's exact edit alongside the full workspace changes. The concurrent save/create, protected-file access and workspace mutation lock tests in the [implementation checklist](implementation-steps.md) pass.
-
-### Phase 3 — Persistence
-
-Add SQLite migrations, event history, branching, recovery, usage, keychain, context, and compaction.
-
-**Exit criterion:** Forced restart restores completed answers and pending approvals, exposes uncertain operations and never silently reruns them. Racing approval replies yield at most one dispatch.
-
-### Phase 4 — Desktop
-
-Build workspace navigation, streamed conversations, approvals, diffs, settings, session switching, keyboard controls, and IPC reconnection.
-
-**Exit criterion:** Core coding workflows work through GPUI. Reconnect during a streamed answer or just after commit reconstructs one complete answer with no missing or duplicate text. Two windows resolving the same request observe one decision.
-
-### Phase 5 — Hardening
-
-Perform security, resource-limit, compatibility, crash, installer, and platform sandbox tests; add diagnostics and releases.
-
-**Exit criterion:** Each advertised platform has passing evidence for required isolation, safe editing on supported filesystems, packaging and recovery checks. A failed or unverified required check blocks that platform's release.
-
-### Phase 6 — Expansion
-
-Add providers, skills, MCP, interactive terminals, Git worktrees, symbol-aware exploration, and eventually safe executable extensions.
-
-**Exit criterion:** New features preserve stability and modularity.
-
-### Release scope
-
-| Capability | First public release | Later |
-|---|:---:|:---:|
-| GPUI desktop application | Yes | |
-| Native Rust harness | Yes | |
-| OpenRouter via HTTPS API key | Yes | |
-| File editing and shell | Yes | |
-| Permission system | Yes | |
-| SQLite sessions | Yes | |
-| Context compaction | Yes | |
-| Git diff/review | Yes | |
-| Enforceable sandboxing | Yes | |
-| Additional providers | | Yes |
-| MCP/extensions | | Yes |
-| Multiple agents | | Yes |
-| Semantic code indexing | | Yes |
-| Remote execution | | Yes |
-
-Only call a release production-ready on operating systems where sandboxing, packaging, and recovery have actually been validated. Windows-first is reasonable.
+The December 3, 2026 Windows host verification recorded 158 passing service tests and 199 passing desktop tests, with zero failures and three ignored tests in each suite. Strict desktop Clippy passed.

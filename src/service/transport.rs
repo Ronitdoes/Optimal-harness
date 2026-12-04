@@ -25,7 +25,8 @@ mod platform {
         System::{
             Pipes::GetNamedPipeServerProcessId,
             Threading::{
-                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetCurrentProcess, OpenProcess, OpenProcessToken,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
             },
         },
     };
@@ -48,9 +49,7 @@ mod platform {
 
         pub async fn connect(&self) -> io::Result<Client> {
             let pipe = ClientOptions::new().open(&self.name)?;
-            let mut pid = 0;
-            check(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) })?;
-            let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+            let process = server_process(&pipe, PROCESS_QUERY_LIMITED_INFORMATION)?;
             if user_sid(process.as_raw_handle())? != self.user {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -92,6 +91,16 @@ mod platform {
                     .create_with_security_attributes_raw(&self.name, (&raw mut attributes).cast())
             }
         }
+    }
+
+    pub(crate) fn server_exit_handle(pipe: &Client) -> io::Result<OwnedHandle> {
+        server_process(pipe, PROCESS_SYNCHRONIZE)
+    }
+
+    fn server_process(pipe: &Client, access: u32) -> io::Result<OwnedHandle> {
+        let mut pid = 0;
+        check(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) })?;
+        owned(unsafe { OpenProcess(access, 0, pid) })
     }
 
     pub struct Listener {
@@ -263,6 +272,8 @@ mod platform {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use platform::server_exit_handle;
 pub use platform::{Client, Endpoint};
 
 impl Endpoint {

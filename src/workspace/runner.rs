@@ -89,15 +89,13 @@ fn closing_the_runner_job_terminates_processes_without_normal_cleanup() {
     let (_stderr, stderr) = pipe(false).unwrap();
     drop(stdin_write);
     let job = Job::new().unwrap();
-    let shell = sandbox
-        .launch(
-            &job,
-            &program,
-            &mut line,
-            &environment,
-            [&stdin, &stdout, &stderr],
-        )
-        .unwrap();
+    let shell = Process {
+        work: &sandbox.work,
+        sid: Some(sandbox.profile.sid),
+        environment: &environment,
+    }
+    .launch(&job, &program, &mut line, [&stdin, &stdout, &stderr])
+    .unwrap();
     drop((stdin, stdout, stderr));
     let ready = sandbox.work.join("child.ready");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -195,13 +193,18 @@ impl Sandbox {
         timeout: Duration,
         limit: usize,
     ) -> Result<Captured> {
-        self.run_until(
+        let captured = self.run_until(
             program,
             arguments,
             environment,
             SubprocessDeadline::new(cancellation, timeout),
             limit,
-        )
+        )?;
+        match captured.stop {
+            Some(CommandStop::Cancelled) => Err(Error::Cancelled),
+            Some(CommandStop::Timeout) => Err(Error::Timeout),
+            None => Ok(captured),
+        }
     }
 
     pub(super) fn run_until(
@@ -212,34 +215,18 @@ impl Sandbox {
         deadline: SubprocessDeadline<'_>,
         limit: usize,
     ) -> Result<Captured> {
-        let check = || deadline.check(Error::SetupTimeout("starting the command"));
-        check()?;
-        let mut command_line = command_line(program, arguments)?;
         let environment = self.environment(environment)?;
-        let mut job = Job::new()?;
-        let (stdout, stdout_write) = pipe(false)?;
-        let (stderr, stderr_write) = pipe(false)?;
-        let (stdin_read, stdin) = pipe(true)?;
-        drop(stdin);
-        check()?;
-        let process = self.launch(
-            &job,
-            program,
-            &mut command_line,
-            &environment,
-            [&stdin_read, &stdout_write, &stderr_write],
-        )?;
-        drop((stdin_read, stdout_write, stderr_write));
-        let result = capture(&process, &stdout, &stderr, deadline, limit);
-        job.finish()?;
-        result
+        Process {
+            work: &self.work,
+            sid: Some(self.profile.sid),
+            environment: &environment,
+        }
+        .run_until(program, arguments, deadline, limit)
     }
 
     fn environment(&self, extra: &[(&str, &str)]) -> Result<Vec<u16>> {
         let system = system32()?;
-        let mut path = self.bin.as_os_str().to_owned();
-        path.push(";");
-        path.push(&system);
+        let path = env::join_paths([&self.bin, &system]).map_err(|_| Error::ScopeUnavailable)?;
         let mut vars: BTreeMap<&str, OsString> = BTreeMap::from([
             ("ComSpec", system.join("cmd.exe").into_os_string()),
             (
@@ -260,14 +247,153 @@ impl Sandbox {
                 .iter()
                 .map(|(key, value)| (*key, OsString::from(value))),
         );
-        let mut block = Vec::new();
-        for (key, value) in vars {
-            block.extend(key.encode_utf16());
-            block.push(b'=' as u16);
-            block.extend(wide(value));
-        }
+        Ok(environment_block(vars.iter().map(|(name, value)| {
+            (OsStr::new(name), value.as_os_str())
+        })))
+    }
+}
+
+pub(super) fn host_command(
+    work: &Path,
+    command: &str,
+    unicode: bool,
+    deadline: SubprocessDeadline<'_>,
+    limit: usize,
+) -> Result<Captured> {
+    let environment = host_environment(env::vars_os());
+    Process {
+        work,
+        sid: None,
+        environment: &environment,
+    }
+    .run_until(
+        &system32()?.join("cmd.exe"),
+        Arguments::Cmd(command, unicode),
+        deadline,
+        limit,
+    )
+}
+
+fn host_environment(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<u16> {
+    let mut vars: Vec<_> = vars
+        .into_iter()
+        .filter(|(name, _)| !is_host_secret(name))
+        .collect();
+    vars.sort_by_cached_key(|(name, _)| name.to_string_lossy().to_uppercase());
+    environment_block(
+        vars.iter()
+            .map(|(name, value)| (name.as_os_str(), value.as_os_str())),
+    )
+}
+
+fn is_host_secret(name: &OsStr) -> bool {
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    is_provider_secret(name)
+        || matches!(upper.as_str(), "SSH_AUTH_SOCK" | "SSH_AGENT_PID")
+        || ["AWS_", "GH_", "GITHUB_"]
+            .into_iter()
+            .any(|prefix| upper.starts_with(prefix))
+        || [
+            "_TOKEN",
+            "_KEY",
+            "_SECRET",
+            "_PAT",
+            "_PASSWORD",
+            "_PASSPHRASE",
+        ]
+        .into_iter()
+        .any(|suffix| upper.ends_with(suffix))
+}
+
+fn is_provider_secret(name: &OsStr) -> bool {
+    #[cfg(feature = "openrouter")]
+    return crate::providers::credential_environment(name);
+    #[cfg(not(feature = "openrouter"))]
+    name.eq_ignore_ascii_case("OPENROUTER_API_KEY")
+}
+
+fn environment_block<'a>(vars: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>) -> Vec<u16> {
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        block.extend(key.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(wide(value));
+    }
+    if block.is_empty() {
         block.push(0);
-        Ok(block)
+    }
+    block.push(0);
+    block
+}
+
+#[test]
+fn host_environment_filters_credentials_and_keeps_tool_paths() {
+    let block = host_environment(
+        [
+            ("SystemRoot", r"C:\Windows"),
+            ("Path", r"C:\Tools"),
+            ("OPTIMAL_TEST_ROOT", r"D:\fixture"),
+            ("OpenRouter_API_Key", "placeholder"),
+            ("Gh_Token", "placeholder"),
+            ("GitHub_Enterprise", "placeholder"),
+            ("aws_profile", "placeholder"),
+            ("ssh_auth_sock", "placeholder"),
+            ("SSH_AGENT_PID", "placeholder"),
+            ("test_token", "placeholder"),
+            ("test_key", "placeholder"),
+            ("test_secret", "placeholder"),
+            ("test_pat", "placeholder"),
+            ("test_password", "placeholder"),
+            ("test_passphrase", "placeholder"),
+        ]
+        .map(|(name, value)| (name.into(), value.into())),
+    );
+    assert_eq!(
+        String::from_utf16(&block).unwrap(),
+        "OPTIMAL_TEST_ROOT=D:\\fixture\0Path=C:\\Tools\0SystemRoot=C:\\Windows\0\0"
+    );
+}
+
+struct Process<'a> {
+    work: &'a Path,
+    sid: Option<PSID>,
+    environment: &'a [u16],
+}
+
+impl Process<'_> {
+    fn run_until(
+        &self,
+        program: &Path,
+        arguments: Arguments<'_>,
+        deadline: SubprocessDeadline<'_>,
+        limit: usize,
+    ) -> Result<Captured> {
+        let check = || deadline.check(Error::SetupTimeout("starting the command"));
+        check()?;
+        let mut command_line = command_line(program, arguments)?;
+        let mut job = Job::new()?;
+        let (stdout, stdout_write) = pipe(false)?;
+        let (stderr, stderr_write) = pipe(false)?;
+        let (stdin_read, stdin) = pipe(true)?;
+        drop(stdin);
+        check()?;
+        let process = self.launch(
+            &job,
+            program,
+            &mut command_line,
+            [&stdin_read, &stdout_write, &stderr_write],
+        )?;
+        drop((stdin_read, stdout_write, stderr_write));
+        let result = capture(&process, &stdout, &stderr, deadline, limit);
+        job.finish()?;
+        let mut captured = result?;
+        if captured.stop.is_some() {
+            // The job has stopped writing. Keep the bytes already waiting in the pipes.
+            let remaining = limit - captured.stdout.len() - captured.stderr.len();
+            let read = drain(&stdout, &mut captured.stdout, remaining)?;
+            drain(&stderr, &mut captured.stderr, remaining - read)?;
+        }
+        Ok(captured)
     }
 
     fn launch(
@@ -275,23 +401,24 @@ impl Sandbox {
         job: &Job,
         program: &Path,
         arguments: &mut [u16],
-        environment: &[u16],
         [stdin, stdout, stderr]: [&OwnedHandle; 3],
     ) -> Result<OwnedHandle> {
-        let capabilities = SECURITY_CAPABILITIES {
-            AppContainerSid: self.profile.sid,
+        let capabilities = self.sid.map(|sid| SECURITY_CAPABILITIES {
+            AppContainerSid: sid,
             ..Default::default()
-        };
+        });
         let jobs = [job.handle.as_raw_handle()];
         let inherited = [
             stdin.as_raw_handle(),
             stdout.as_raw_handle(),
             stderr.as_raw_handle(),
         ];
-        let mut attributes = Attributes::new(3)?;
+        let mut attributes = Attributes::new(if capabilities.is_some() { 3 } else { 2 })?;
         // The values and their handles outlive the attribute list and process creation.
         unsafe {
-            attributes.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
+            if let Some(capabilities) = &capabilities {
+                attributes.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, capabilities)?;
+            }
             attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
             attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?;
         }
@@ -311,8 +438,8 @@ impl Sandbox {
                 null(),
                 1,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                environment.as_ptr().cast(),
-                wide(&self.work).as_ptr(),
+                self.environment.as_ptr().cast(),
+                wide(self.work).as_ptr(),
                 &startup.StartupInfo,
                 &mut process,
             )
@@ -370,10 +497,8 @@ pub(super) fn command_line(program: &Path, arguments: Arguments<'_>) -> Result<V
 
 pub(super) fn decode_shell_output(bytes: &[u8], unicode: bool, truncated: bool) -> String {
     if unicode {
-        let mut units: Vec<_> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let (pairs, remainder) = bytes.as_chunks::<2>();
+        let mut units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
         if truncated
             && units
                 .last()
@@ -382,7 +507,7 @@ pub(super) fn decode_shell_output(bytes: &[u8], unicode: bool, truncated: bool) 
             units.pop();
         }
         let mut text = String::from_utf16_lossy(units.strip_prefix(&[0xfeff]).unwrap_or(&units));
-        if !truncated && !bytes.len().is_multiple_of(2) {
+        if !truncated && !remainder.is_empty() {
             text.push(char::REPLACEMENT_CHARACTER);
         }
         return text;
@@ -438,6 +563,13 @@ pub(super) struct Captured {
     pub(super) stderr: Vec<u8>,
     pub(super) code: Option<u32>,
     pub(super) truncated: bool,
+    pub(super) stop: Option<CommandStop>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CommandStop {
+    Cancelled,
+    Timeout,
 }
 
 fn capture(
@@ -452,9 +584,18 @@ fn capture(
         stderr: Vec::new(),
         code: None,
         truncated: false,
+        stop: None,
     };
     loop {
-        deadline.check(Error::Timeout)?;
+        if let Err(error) = deadline.check(Error::Timeout) {
+            captured.stop = Some(match error {
+                Error::Cancelled => CommandStop::Cancelled,
+                _ => CommandStop::Timeout,
+            });
+            captured.truncated = true;
+            captured.code = None;
+            return Ok(captured);
+        }
         let remaining = limit - captured.stdout.len() - captured.stderr.len();
         let progress = if remaining == 0 {
             let mut overflow = Vec::new();

@@ -25,7 +25,6 @@ const STACKED_COMPOSER_WIDTH: f32 = 520.;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Dock {
     Files,
-    Activity,
     Models,
 }
 
@@ -33,7 +32,6 @@ impl Dock {
     pub(super) fn width(self) -> f32 {
         match self {
             Self::Files => 232.,
-            Self::Activity => 300.,
             Self::Models => 310.,
         }
     }
@@ -44,7 +42,6 @@ pub(super) struct PaneWidths {
     pub(super) sessions: f32,
     pub(super) conversation: Option<f32>,
     pub(super) files: f32,
-    pub(super) activity: f32,
     pub(super) models: f32,
 }
 
@@ -54,7 +51,6 @@ impl Default for PaneWidths {
             sessions: SESSIONS_WIDTH,
             conversation: None,
             files: Dock::Files.width(),
-            activity: Dock::Activity.width(),
             models: Dock::Models.width(),
         }
     }
@@ -64,7 +60,6 @@ impl PaneWidths {
     pub(super) fn right(self, dock: Dock) -> f32 {
         match dock {
             Dock::Files => self.files,
-            Dock::Activity => self.activity,
             Dock::Models => self.models,
         }
     }
@@ -72,7 +67,6 @@ impl PaneWidths {
     pub(super) fn set_right(&mut self, dock: Dock, width: f32) {
         match dock {
             Dock::Files => self.files = width,
-            Dock::Activity => self.activity = width,
             Dock::Models => self.models = width,
         }
     }
