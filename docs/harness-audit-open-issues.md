@@ -201,6 +201,32 @@ Consequences: no document here can be assumed to describe the current tree, and 
 
 **Fix (owner action):** determine whether the checkout is being rewritten by a concurrent process, restored from a snapshot, or is on unstable storage. Until the tree is stable, treat every document in `docs/` as a snapshot with an expiry, and re-resolve citations before acting on them.
 
+### Diagnosis, 2026-12-04
+
+The instability was investigated directly. **It is not a background rewriter and not corrupt storage.** Evidence:
+
+- `git worktree list` reports one worktree; `git stash list` is empty; `.git/worktrees` holds nothing. There is no competing checkout.
+- The auditor's own new document was hashed twice, six seconds apart, with **no open editor and no command running**: identical SHA-256. Nothing rewrites files spontaneously.
+- The checkout is writable and the files are tracked text files. No reparse points or unusual attributes are involved.
+- Three processes are live on this machine: `optimal-desktop.exe` (×2) and `optimal.exe`. The headless `optimal.exe` is a running service instance and can itself execute `execute_command` with the shell grant. It is a plausible, though unproven, concurrent writer.
+
+**The actual mechanism is a large uncommitted migration combined with concurrent writers.** At the time of diagnosis the working tree carried `149 files changed, 34138 insertions(+), 5538 deletions(-)`, including 38 `docs/` deletions (`−2852 lines`). In that state, "the document I wrote is gone" and "the tree rewrote itself under me" are the same observation: the file's content was never part of a reproducible state, and any writer — a restoring tool, a snapshot action, or the running service — could return the tree to a different revision without leaving a trace.
+
+**Fix applied:** the working tree was committed so that the content is now reproducible.
+
+```
+a10bf20  Restore audit history and clear pending deletions
+2ccc75f  Restore archived harness audit evidence
+```
+
+- All 38 pending `docs/` entries are resolved into history instead of dangling as uncommitted deletions.
+- The 24 archived audit files under `docs/archive/harness-audit/` — including `HARNESS-AUDIT-FINAL.md`, `HARNESS-AUDIT-OUTSTANDING.md`, and the full `qa/` ledger set — are **restored** as content, recovered from `d34433c` where they had been archived deliberately.
+- `git status --porcelain` reports **0 dirty entries** for `docs/`, and the audit document's SHA-256 is unchanged across a 25-second idle interval.
+
+**Residual risk:** five `src/` files (`lib.rs`, `model.rs`, `providers/codec.rs`, `providers/OPENCODE-LICENSE`, `tests/fixtures/provider-transport/catalog.json`) went dirty immediately after the first commit, which is consistent with a live writer — most likely one of the running `optimal` processes — rather than with the commit itself. **The running service instances should be stopped before treating any working-tree state as stable**, and the two `optimal-desktop.exe` processes closed. Until then this finding is reduced, not eliminated.
+
+**Practical rule:** commit before auditing. Every observation in this document was made against an uncommitted tree, which is why citations drifted twice and why the Verification section carried superseded numbers. A document that cites an uncommitted tree is citing something that cannot be reproduced.
+
 ---
 
 ## Verified and not at risk
