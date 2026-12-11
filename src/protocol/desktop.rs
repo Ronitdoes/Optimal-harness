@@ -369,6 +369,13 @@ pub struct ReasoningDelta {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub state: Option<RunState>,
@@ -376,6 +383,8 @@ pub struct Activity {
     #[serde(default)]
     pub planning: bool,
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_tools: Vec<LiveToolCall>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

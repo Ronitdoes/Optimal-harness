@@ -10,7 +10,6 @@ use optimal::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -567,9 +566,14 @@ impl Desktop {
         {
             self.merge_items(vec![item], false, None);
         } else {
+            let is_tool_result = item.message.role == Role::Tool;
             self.history.bytes += item.bytes;
             let index = self.transcript.items.len();
             self.transcript.items.push(item);
+            if is_tool_result {
+                self.rebuild_conversation_rows();
+                return;
+            }
             let header = append_row(
                 &self.transcript.items,
                 index,
@@ -1016,12 +1020,30 @@ impl Desktop {
     }
 
     pub(super) fn remeasure_message(&self, id: i64) {
-        if let Some(index) = self
-            .row_keys()
-            .iter()
-            .position(|key| *key == RowKey::Message(id))
-        {
+        if let Some(index) = self.row_keys().iter().position(|key| {
+            matches!(*key, RowKey::Message(row_id) | RowKey::ActivityItem(row_id) if row_id == id)
+        }) {
             self.list.remeasure_items(index..index + 1);
+        }
+    }
+
+    fn toggle_command_id(&mut self, call_id: String) {
+        self.flush_transcript_list();
+        if !self.expanded_commands.remove(&call_id) {
+            self.expanded_commands.insert(call_id);
+        }
+    }
+
+    pub(super) fn toggle_command(&mut self, call_id: String, row_id: i64) {
+        self.toggle_command_id(call_id);
+        self.remeasure_message(row_id);
+    }
+
+    pub(super) fn toggle_live_command(&mut self, call_id: String) {
+        self.toggle_command_id(call_id);
+        if self.has_response_tail() {
+            let tail = self.row_keys().len().saturating_sub(1);
+            self.list.remeasure_items(tail..tail + 1);
         }
     }
 
@@ -1043,56 +1065,11 @@ impl Desktop {
         }
     }
 
-    pub(super) fn request_detail(&mut self, sequence: i64, event_id: i64) {
-        if self.detail_requested == Some(event_id)
-            || self
-                .detail_item
-                .as_ref()
-                .is_some_and(|item| item.event_id == event_id)
-        {
-            return;
-        }
-        if let Some(key) = self.selected.clone() {
-            self.detail_loading = true;
-            self.detail_requested = Some(event_id);
-            self.send(
-                Request::HistoryDetail {
-                    key,
-                    sequence,
-                    event_id,
-                },
-                Reply::HistoryDetail(self.generation, event_id),
-            );
-        }
-    }
-
     pub(super) fn remeasure_question(&self, id: i64) {
         if let Some(index) = self.conversation_rows.iter().position(|row| {
             matches!(row, ConversationRow::QuestionCard { id: card_id, .. } if *card_id == id)
         }) && index < self.list.item_count() {
             self.list.remeasure_items(index..index + 1);
-        }
-    }
-
-    pub(super) fn apply_detail_reply(
-        &mut self,
-        epoch: u64,
-        event_id: i64,
-        result: Result<Frame, ReplyError>,
-    ) {
-        if epoch != self.generation
-            || self
-                .detail
-                .or(self.transcript.latest_diff_event)
-                .is_none_or(|(_, id)| id != event_id)
-        {
-            return;
-        }
-        self.detail_loading = false;
-        match result {
-            Ok(Frame::HistoryDetail { item }) => self.detail_item = Some(Arc::new(item.into())),
-            Err(error) => self.notice = Some(error.message),
-            _ => self.notice = Some("Tool output is unavailable.".into()),
         }
     }
 }
@@ -1117,6 +1094,72 @@ fn collect_internal_call_ids(items: &[TranscriptItem]) -> HashSet<String> {
         record_internal_call_ids(item, &mut ids);
     }
     ids
+}
+
+struct ToolPairing {
+    /// Non-internal `ToolCall` IDs whose `ToolResult` does not render as an inline diff card,
+    /// so their paired `Role::Tool` row is suppressed in favor of one combined row.
+    paired_non_diff_calls: HashSet<String>,
+    /// `ToolCall` IDs whose `ToolResult` renders as an inline diff card, so the `ToolCall` side
+    /// does not duplicate the edit row.
+    diff_card_calls: HashSet<String>,
+}
+
+fn collect_tool_pairing(items: &[TranscriptItem]) -> ToolPairing {
+    let mut diff_results = HashSet::new();
+    let mut non_diff_results = HashSet::new();
+    for item in items {
+        if item.message.role != Role::Tool {
+            continue;
+        }
+        for part in &item.message.content {
+            if let Content::ToolResult { call_id, result } = part {
+                if optimal::presentation::diff::has_cards(result) {
+                    diff_results.insert(call_id.as_str());
+                } else {
+                    non_diff_results.insert(call_id.as_str());
+                }
+            }
+        }
+    }
+    let mut paired_non_diff_calls = HashSet::new();
+    let mut diff_card_calls = HashSet::new();
+    for item in items {
+        for part in &item.message.content {
+            if let Content::ToolCall(call) = part
+                && !is_internal_planning_tool(&call.name)
+            {
+                if diff_results.contains(call.id.as_str()) {
+                    diff_card_calls.insert(call.id.clone());
+                } else if non_diff_results.contains(call.id.as_str()) {
+                    paired_non_diff_calls.insert(call.id.clone());
+                }
+            }
+        }
+    }
+    ToolPairing {
+        paired_non_diff_calls,
+        diff_card_calls,
+    }
+}
+
+pub(super) fn paired_tool_entry<'a>(
+    items: &'a [TranscriptItem],
+    call_id: &str,
+) -> Option<(&'a TranscriptItem, &'a serde_json::Value)> {
+    items.iter().rev().find_map(|item| {
+        if item.message.role != Role::Tool {
+            return None;
+        }
+        item.message.content.iter().find_map(|part| match part {
+            Content::ToolResult { call_id: id, result } if id == call_id => Some((item, result)),
+            _ => None,
+        })
+    })
+}
+
+pub(super) fn diff_result_call_ids(items: &[TranscriptItem]) -> HashSet<String> {
+    collect_tool_pairing(items).diff_card_calls
 }
 
 fn build_conversation_rows(
@@ -1178,12 +1221,13 @@ fn build_conversation_rows(
         };
 
     let internal_calls = collect_internal_call_ids(items);
+    let pairing = collect_tool_pairing(items);
     let mut rows = Vec::with_capacity(items.len() + cards.len());
     let mut index = 0;
     while index < items.len() {
         let Some(run_id) = items[index].run_id else {
             emit_cards_before(items[index].sequence, &mut card_ix, &mut rows);
-            append_row(items, index, &mut rows, groups, &internal_calls);
+            append_row_with_pairing(items, index, &mut rows, groups, &internal_calls, &pairing);
             index += 1;
             continue;
         };
@@ -1197,7 +1241,7 @@ fn build_conversation_rows(
         let Some(info) = runs.get(&run_id).filter(|info| info.has_intermediate) else {
             for i in index..run_end {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-                append_row(items, i, &mut rows, groups, &internal_calls);
+                append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
             }
             emit_cards_for_run(run_id, &mut card_ix, &mut rows);
             if has_checkpoint {
@@ -1212,7 +1256,7 @@ fn build_conversation_rows(
         let Some(final_id) = info.final_event_id else {
             for i in index..run_end {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-                append_row(items, i, &mut rows, groups, &internal_calls);
+                append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
             }
             emit_cards_for_run(run_id, &mut card_ix, &mut rows);
             if has_checkpoint {
@@ -1227,7 +1271,7 @@ fn build_conversation_rows(
         let Some(final_idx) = (index..run_end).find(|&i| items[i].event_id == final_id) else {
             for i in index..run_end {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-                append_row(items, i, &mut rows, groups, &internal_calls);
+                append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
             }
             emit_cards_for_run(run_id, &mut card_ix, &mut rows);
             if has_checkpoint {
@@ -1247,7 +1291,7 @@ fn build_conversation_rows(
 
         for i in index..first_intermediate {
             emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-            append_row(items, i, &mut rows, groups, &internal_calls);
+            append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
         }
 
         let has_reasoning_on_final = items[final_idx].message.content.iter().any(|part| {
@@ -1256,7 +1300,7 @@ fn build_conversation_rows(
 
         let has_visible_intermediate = (first_intermediate..final_idx).any(|i| {
             let mut probe = Vec::new();
-            append_row(items, i, &mut probe, groups, &internal_calls);
+            append_row_with_pairing(items, i, &mut probe, groups, &internal_calls, &pairing);
             !probe.is_empty()
         });
 
@@ -1273,7 +1317,7 @@ fn build_conversation_rows(
             for i in first_intermediate..final_idx {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
                 if expanded {
-                    append_row(items, i, &mut rows, groups, &internal_calls);
+                    append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
                 }
             }
         } else {
@@ -1284,7 +1328,7 @@ fn build_conversation_rows(
 
         for i in final_idx..run_end {
             emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-            append_row(items, i, &mut rows, groups, &internal_calls);
+            append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
         }
         emit_cards_for_run(run_id, &mut card_ix, &mut rows);
         if has_checkpoint {
@@ -1309,6 +1353,18 @@ fn append_row(
     groups: &HashMap<i64, (i64, bool)>,
     internal_calls: &HashSet<String>,
 ) -> Option<usize> {
+    let pairing = collect_tool_pairing(items);
+    append_row_with_pairing(items, index, rows, groups, internal_calls, &pairing)
+}
+
+fn append_row_with_pairing(
+    items: &[TranscriptItem],
+    index: usize,
+    rows: &mut Vec<ConversationRow>,
+    groups: &HashMap<i64, (i64, bool)>,
+    internal_calls: &HashSet<String>,
+    pairing: &ToolPairing,
+) -> Option<usize> {
     let item = &items[index];
     if item.message.role == Role::User && item.message.metadata.hidden {
         return None;
@@ -1318,15 +1374,25 @@ fn append_row(
         rows.push(ConversationRow::Message(index));
         return None;
     }
-    let calls = content
-        .iter()
-        .any(|part| matches!(part, Content::ToolCall(call) if !is_internal_planning_tool(&call.name)));
+    let calls = content.iter().any(|part| {
+        matches!(
+            part,
+            Content::ToolCall(call)
+                if !is_internal_planning_tool(&call.name)
+                    && !pairing.diff_card_calls.contains(&call.id)
+        )
+    });
     let all_calls = content
         .iter()
         .any(|part| matches!(part, Content::ToolCall(_)));
     let result = item.message.role == Role::Tool
         && content.iter().any(|part| {
-            matches!(part, Content::ToolResult { call_id, .. } if !internal_calls.contains(call_id.as_str()))
+            matches!(
+                part,
+                Content::ToolResult { call_id, .. }
+                    if !internal_calls.contains(call_id.as_str())
+                        && !pairing.paired_non_diff_calls.contains(call_id.as_str())
+            )
         });
     if item.message.role != Role::Tool
         && (!all_calls
@@ -1372,7 +1438,7 @@ fn append_row(
         let (id, expanded) = groups
             .get(&item.event_id)
             .copied()
-            .unwrap_or((item.event_id, false));
+            .unwrap_or((item.event_id, true));
         rows.push(ConversationRow::Activity {
             first: index,
             end: index + 1,
@@ -1655,10 +1721,21 @@ mod tests {
         for index in 0..items.len() {
             append_row(&items, index, &mut rows, &HashMap::new(), &HashSet::new());
         }
-        assert!(matches!(rows.as_slice(), [
-            ConversationRow::Message(0),
-            ConversationRow::Activity { first: 1, end: 80, expanded: false, .. },
-        ]));
+        assert!(matches!(
+            rows.as_slice(),
+            [
+                ConversationRow::Message(0),
+                ConversationRow::Activity {
+                    first: 1,
+                    end: 80,
+                    expanded: true,
+                    ..
+                },
+                ConversationRow::ActivityItem(1),
+                ..
+            ]
+        ));
+        assert_eq!(rows.len(), 81);
     }
 
     #[test]
@@ -1681,11 +1758,26 @@ mod tests {
         for index in 0..items.len() {
             append_row(&items, index, &mut rows, &HashMap::new(), &HashSet::new());
         }
-        assert!(matches!(rows.as_slice(), [
-            ConversationRow::Activity { first: 0, end: 1, expanded: false, .. },
-            ConversationRow::Message(1),
-            ConversationRow::Activity { first: 2, end: 3, expanded: false, .. },
-        ]));
+        assert!(matches!(
+            rows.as_slice(),
+            [
+                ConversationRow::Activity {
+                    first: 0,
+                    end: 1,
+                    expanded: true,
+                    ..
+                },
+                ConversationRow::ActivityItem(0),
+                ConversationRow::Message(1),
+                ConversationRow::Activity {
+                    first: 2,
+                    end: 3,
+                    expanded: true,
+                    ..
+                },
+                ConversationRow::ActivityItem(2),
+            ]
+        ));
     }
 
     #[test]
@@ -1698,7 +1790,7 @@ mod tests {
                     role: Role::Tool,
                     metadata: MessageMetadata::default(),
                     content: vec![Content::ToolResult {
-                        call_id: "call".into(),
+                        call_id: format!("orphan-{seq}"),
                         result: serde_json::Value::Null,
                     }],
                 },
@@ -1816,9 +1908,10 @@ mod tests {
                 ConversationRow::Activity {
                     first: 2,
                     end: 3,
-                    expanded: false,
+                    expanded: true,
                     ..
                 },
+                ConversationRow::ActivityItem(2),
                 ConversationRow::Message(3),
             ]
         ));
@@ -2044,10 +2137,11 @@ mod tests {
                 ConversationRow::Message(0),
                 ConversationRow::Activity {
                     first: 1,
-                    end: 3,
-                    expanded: false,
+                    end: 2,
+                    expanded: true,
                     ..
                 },
+                ConversationRow::ActivityItem(1),
                 ConversationRow::TaskListCard(0),
                 ConversationRow::PlanCard(0),
                 ConversationRow::Message(7),
@@ -2184,5 +2278,96 @@ mod tests {
             };
             assert!(result["details_archived"].is_null());
         }
+    }
+
+    #[test]
+    fn tool_call_and_result_pairing_deduplicates_reads_commands_and_edits() {
+        let items = vec![
+            item(
+                1,
+                32,
+                Message {
+                    role: Role::Assistant,
+                    metadata: MessageMetadata::default(),
+                    content: vec![Content::ToolCall(ToolCall {
+                        id: "r1".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"src/view.rs"}"#.into(),
+                    })],
+                },
+            ),
+            item(
+                2,
+                32,
+                Message {
+                    role: Role::Tool,
+                    metadata: MessageMetadata::default(),
+                    content: vec![Content::ToolResult {
+                        call_id: "r1".into(),
+                        result: serde_json::json!({
+                            "status": "success",
+                            "result": { "path": "src/view.rs", "lines": [{"number": 10, "text": "x"}] }
+                        }),
+                    }],
+                },
+            ),
+            item(
+                3,
+                32,
+                Message {
+                    role: Role::Assistant,
+                    metadata: MessageMetadata::default(),
+                    content: vec![Content::ToolCall(ToolCall {
+                        id: "e1".into(),
+                        name: "edit_file".into(),
+                        arguments: r#"{"path":"src/view.rs"}"#.into(),
+                    })],
+                },
+            ),
+            item(
+                4,
+                32,
+                Message {
+                    role: Role::Tool,
+                    metadata: MessageMetadata::default(),
+                    content: vec![Content::ToolResult {
+                        call_id: "e1".into(),
+                        result: serde_json::json!({
+                            "status": "applied",
+                            "result": {
+                                "path": "src/view.rs",
+                                "diff": "--- a/src/view.rs\n+++ b/src/view.rs\n@@ -1 +1 @@\n-a\n+b\n"
+                            }
+                        }),
+                    }],
+                },
+            ),
+        ];
+
+        let rows = build_conversation_rows(
+            &items,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            (&[], &[], &[]),
+            &BTreeSet::new(),
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            rows.as_slice(),
+            [
+                ConversationRow::Activity {
+                    first: 0,
+                    end: 1,
+                    expanded: true,
+                    ..
+                },
+                ConversationRow::ActivityItem(0),
+                ConversationRow::Message(3),
+            ]
+        ));
+        let (paired_item, paired_val) = paired_tool_entry(&items, "r1").unwrap();
+        assert_eq!(paired_item.sequence, 2);
+        assert_eq!(paired_val["status"], "success");
+        assert!(diff_result_call_ids(&items).contains("e1"));
     }
 }

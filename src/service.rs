@@ -783,6 +783,7 @@ impl Service {
                     planning,
                     state: Some(RunState::Idle),
                     status: None,
+                    active_tools: Vec::new(),
                 },
                 preview: None,
                 controls: Some(Controls {
@@ -814,6 +815,7 @@ impl Service {
             live.controls = None;
             live.preview = None;
             live.activity.active = false;
+            live.activity.active_tools.clear();
             if let Some(state) = job.terminal_state {
                 live.activity.state = Some(state);
             }
@@ -1039,6 +1041,9 @@ impl Service {
                         if !is_terminal_run_state(state) {
                             live.activity.state = Some(state);
                         }
+                        if state != RunState::ExecutingTools {
+                            live.activity.active_tools.clear();
+                        }
                         if state == RunState::WaitingForUser {
                             live.preview = None;
                         }
@@ -1051,6 +1056,20 @@ impl Service {
                         {
                             let _ = accepted.send(Ok(()));
                         }
+                    }
+                    RunEvent::ToolStarted { call } => {
+                        let id = call.id().to_owned();
+                        if !live.activity.active_tools.iter().any(|tool| tool.id == id) {
+                            live.activity.active_tools.push(wire::LiveToolCall {
+                                id,
+                                name: call.name().to_owned(),
+                                arguments: serde_json::to_string(call.arguments())
+                                    .unwrap_or_default(),
+                            });
+                        }
+                    }
+                    RunEvent::ToolFinished { call_id } => {
+                        live.activity.active_tools.retain(|tool| tool.id != call_id);
                     }
                     RunEvent::PreviewStarted { id } => {
                         live.preview = Some(Preview {

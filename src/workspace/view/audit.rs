@@ -115,7 +115,7 @@ fn scan_source(
             send,
             batch: Vec::with_capacity(BATCH_SIZE),
             entries: 0,
-            saw_reparse: false,
+            reparse_path: None,
             deadline,
             failed: &failed,
         };
@@ -154,8 +154,9 @@ fn scan_source(
         if result.is_err() {
             failed.store(true, Ordering::Release);
         }
-        result.and_then(|()| {
-            if scan.saw_reparse { Err(Error::ReparseInSnapshot) } else { Ok(()) }
+        result.and_then(|()| match scan.reparse_path {
+            Some(path) => Err(Error::ReparseInSnapshot(Some(path))),
+            None => Ok(()),
         })
     });
     if let Some(error) = failure.into_inner().expect("audit failure") {
@@ -169,7 +170,7 @@ struct Scan<'a> {
     send: SyncSender<Vec<Leaf>>,
     batch: Vec<Leaf>,
     entries: usize,
-    saw_reparse: bool,
+    reparse_path: Option<String>,
     deadline: SubprocessDeadline<'a>,
     failed: &'a AtomicBool,
 }
@@ -206,7 +207,14 @@ impl Scan<'_> {
             if super::is_reparse(&entry)? {
                 // Complete the ordinary ACL audit so a reparse point cannot hide
                 // an unsafe grant elsewhere. This tree will never be copied.
-                self.saw_reparse = true;
+                if self.reparse_path.is_none() {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(Path::new("."))
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    self.reparse_path = Some(rel);
+                }
                 continue;
             }
             if entry.file_type()?.is_dir() {
@@ -290,7 +298,7 @@ mod tests {
                             _parent: None,
                         }],
                         entries: 1,
-                        saw_reparse: false,
+                        reparse_path: None,
                         deadline,
                         failed,
                     };

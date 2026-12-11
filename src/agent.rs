@@ -94,6 +94,12 @@ pub enum RunEvent<'a> {
         form: &'a QuestionForm,
     },
     FinalMessage(&'a Message),
+    ToolStarted {
+        call: &'a ValidatedCall,
+    },
+    ToolFinished {
+        call_id: &'a str,
+    },
     ToolResult {
         call_id: &'a str,
         name: &'a str,
@@ -1432,6 +1438,13 @@ impl Run<'_> {
                 continue;
             }
 
+            for (_, entry, existing) in &group {
+                if existing.is_none() {
+                    (self.emit)(RunEvent::ToolStarted {
+                        call: &entry.bound.call,
+                    });
+                }
+            }
             let fence = &self.fence;
             let history = store.history();
             let run_call = |index: usize| {
@@ -1460,6 +1473,13 @@ impl Run<'_> {
                     tokio::join!(run_call(0), run_call(1), run_call(2), run_call(3));
                 [first, second, third, fourth]
             };
+            for (_, entry, existing) in &group {
+                if existing.is_none() {
+                    (self.emit)(RunEvent::ToolFinished {
+                        call_id: entry.bound.call.id(),
+                    });
+                }
+            }
             for ((position, entry, existing), dispatched) in group.into_iter().zip(outcomes) {
                 let outcome = if let Some((outcome, duration, stopped)) = dispatched {
                     failure = failure.or(stopped);

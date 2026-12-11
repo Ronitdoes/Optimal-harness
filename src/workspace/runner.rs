@@ -6,7 +6,8 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Write},
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -216,6 +217,20 @@ impl Sandbox {
         limit: usize,
     ) -> Result<Captured> {
         let environment = self.environment(environment)?;
+        let (staged, _guard) = match arguments {
+            Arguments::Cmd(command, unicode) => {
+                if let Some((cmd_path, guard)) = prepare_cmd_script(command, Some(&self.bin))? {
+                    (Some((cmd_path, unicode)), Some(guard))
+                } else {
+                    (None, None)
+                }
+            }
+            Arguments::Argv(_) => (None, None),
+        };
+        let arguments = match &staged {
+            Some((cmd_path, unicode)) => Arguments::Cmd(cmd_path, *unicode),
+            None => arguments,
+        };
         Process {
             work: &self.work,
             sid: Some(self.profile.sid),
@@ -261,6 +276,8 @@ pub(super) fn host_command(
     limit: usize,
 ) -> Result<Captured> {
     let environment = host_environment(env::vars_os());
+    let script = prepare_cmd_script(command, None)?;
+    let cmd = script.as_ref().map_or(command, |(path, _)| path.as_str());
     Process {
         work,
         sid: None,
@@ -268,10 +285,35 @@ pub(super) fn host_command(
     }
     .run_until(
         &system32()?.join("cmd.exe"),
-        Arguments::Cmd(command, unicode),
+        Arguments::Cmd(cmd, unicode),
         deadline,
         limit,
     )
+}
+
+fn prepare_cmd_script(
+    command: &str,
+    script_dir: Option<&Path>,
+) -> Result<Option<(String, tempfile::TempPath)>> {
+    if !command.contains(['\r', '\n']) {
+        return Ok(None);
+    }
+    let mut script = String::from("@echo off\r\n");
+    for line in command.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        script.push_str(line);
+        script.push_str("\r\n");
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("optimal-cmd-").suffix(".cmd");
+    let mut file = match script_dir {
+        Some(dir) => builder.tempfile_in(dir)?,
+        None => builder.tempfile()?,
+    };
+    file.write_all(script.as_bytes())?;
+    file.flush()?;
+    let path = file.into_temp_path();
+    let quoted = format!("\"{}\"", path.display());
+    Ok(Some((quoted, path)))
 }
 
 fn host_environment(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<u16> {

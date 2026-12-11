@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const MAX_ENTRIES: usize = 8192;
-const MAX_AUDIT_ENTRIES: usize = 262_144;
+const MAX_AUDIT_ENTRIES: usize = 1_048_576;
 const MAX_COPY: u64 = 128 * 1024 * 1024;
 const MAX_COPY_FILE: u64 = 32 * 1024 * 1024;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(15);
@@ -152,7 +152,9 @@ fn walk(
         }
         if is_reparse(&entry)? {
             match reparses {
-                ReparsePolicy::Reject => return Err(Error::ReparseInSnapshot),
+                ReparsePolicy::Reject => {
+                    return Err(Error::ReparseInSnapshot(Some(child.text().to_owned())));
+                }
                 ReparsePolicy::Skip => {
                     visit(&child, ViewEntry::OmittedReparse)?;
                     continue;
@@ -238,16 +240,24 @@ fn copy_status(
     }
 }
 
+fn audited_sandbox_detailed(
+    workspace: &WorkspaceInner,
+    writable: bool,
+    deadline: SubprocessDeadline<'_>,
+) -> Result<Sandbox> {
+    audit_source(workspace, deadline)?;
+    create_sandbox(workspace, writable, deadline)
+}
+
 fn audited_sandbox(
     workspace: &WorkspaceInner,
     writable: bool,
     deadline: SubprocessDeadline<'_>,
 ) -> Result<Sandbox> {
-    audit_source(workspace, deadline).map_err(|error| match error {
-        Error::ReparseInSnapshot => Error::ScopeUnavailable,
+    audited_sandbox_detailed(workspace, writable, deadline).map_err(|error| match error {
+        Error::ReparseInSnapshot(_) => Error::ScopeUnavailable,
         error => error,
-    })?;
-    create_sandbox(workspace, writable, deadline)
+    })
 }
 
 fn audit_source(workspace: &WorkspaceInner, deadline: SubprocessDeadline<'_>) -> Result<()> {
@@ -260,7 +270,7 @@ fn audit_source(workspace: &WorkspaceInner, deadline: SubprocessDeadline<'_>) ->
                 .map_or_else(|_| ".".into(), |path| path.text().into()),
             limit,
         },
-        Error::Cancelled | Error::SetupTimeout(_) | Error::ReparseInSnapshot => error,
+        Error::Cancelled | Error::SetupTimeout(_) | Error::ReparseInSnapshot(_) => error,
         _ => Error::ScopeUnavailable,
     })
 }
@@ -425,7 +435,7 @@ pub(super) fn search(
     match search_with_ripgrep(workspace, pattern, cancel) {
         Err(
             Error::ProgramUnavailable
-            | Error::ReparseInSnapshot
+            | Error::ReparseInSnapshot(_)
             | Error::AuditLimit { .. }
             | Error::TreeLimit { .. }
             | Error::CopyFileLimit { .. }
@@ -532,21 +542,24 @@ pub(super) fn shell(
             false,
         ));
     }
-    isolated_shell_until(
+    command_in_snapshot(
         workspace,
         path,
         command,
         preview,
         options,
         SubprocessDeadline::new(cancel, PREVIEW_SETUP_TIMEOUT),
+        true,
     )
     .map_err(|error| match error {
         Error::RevisionMismatch => Error::PreviewStale,
-        Error::ScopeUnavailable | Error::ReparseInSnapshot => Error::PreviewIsolationUnavailable,
+        Error::ScopeUnavailable => Error::PreviewIsolationUnavailable(None),
+        Error::ReparseInSnapshot(path) => Error::PreviewIsolationUnavailable(path),
         error => error,
     })
 }
 
+#[cfg(test)]
 pub(super) fn isolated_shell_until(
     workspace: &WorkspaceInner,
     path: &Relative,
@@ -555,7 +568,12 @@ pub(super) fn isolated_shell_until(
     options: ShellOptions,
     deadline: SubprocessDeadline<'_>,
 ) -> Result<output::Command> {
-    command_in_snapshot(workspace, path, command, preview, options, deadline, true)
+    command_in_snapshot(workspace, path, command, preview, options, deadline, true).map_err(
+        |error| match error {
+            Error::ReparseInSnapshot(_) => Error::ScopeUnavailable,
+            error => error,
+        },
+    )
 }
 
 pub(super) fn inspect_command(
@@ -585,7 +603,7 @@ fn command_in_snapshot(
     if let Some(preview) = preview {
         preview.validate_source(&workspace.root)?;
     }
-    let mut sandbox = audited_sandbox(workspace, writable, deadline)?;
+    let mut sandbox = audited_sandbox_detailed(workspace, writable, deadline)?;
     let mut remaining = MAX_COPY;
     snapshot(workspace, &path, &sandbox, deadline, &mut remaining)?;
     if let Some(preview) = preview {

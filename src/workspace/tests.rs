@@ -88,10 +88,11 @@ async fn revision_checked_delete_previews_rejects_stale_and_restores_exact_bytes
         ));
     }
     let restore = json!({"path": "note.txt", "restore_deleted": true});
-    assert!(matches!(
-        tool(&run, "write_file", restore.clone()).await,
-        ToolOutcome::Applied { .. }
-    ));
+    let restored = result(tool(&run, "write_file", restore.clone()).await);
+    assert_eq!(restored["restored"], true);
+    let restored_rev = restored["revision"].as_str().unwrap().to_owned();
+    let reread = result(tool(&run, "read_file", json!({"path": "note.txt"})).await);
+    assert_eq!(reread["revision"].as_str(), Some(restored_rev.as_str()));
     assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
     assert_eq!(
         tool(&run, "write_file", restore).await,
@@ -2650,4 +2651,80 @@ async fn run_edit_tracker_summarizes_net_changes_and_undo_rejects_external_edits
         fs::read_to_string(root.join("remove.txt")).unwrap(),
         "gone\nline2\n"
     );
+}
+
+#[tokio::test]
+async fn preview_isolation_unavailable_reports_offending_reparse_path_and_multiline_commands_run_all_lines() {
+    let scratch = scratch();
+    let root = scratch.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("probe.txt"), "before\n").unwrap();
+    fs::write(root.join("bin.dat"), [0xff_u8, 0x00, 0xfe]).unwrap();
+    let outside = scratch.path().join("outside-target");
+    fs::create_dir(&outside).unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
+    junction(&root.join("target").join("audit-link"), &outside);
+
+    let run = workspace(&root).start_run();
+    let binary_read = tool(&run, "read_file", json!({"path": "bin.dat"})).await;
+    assert!(matches!(
+        binary_read,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::InvalidArgument),
+            ..
+        }
+    ));
+
+    let read = result(tool(&run, "read_file", json!({"path": "probe.txt"})).await);
+    let _proposed = tool(
+        &run,
+        "propose_edit",
+        json!({
+            "path": "probe.txt",
+            "revision": read["revision"],
+            "old_text": "before",
+            "new_text": "after"
+        }),
+    )
+    .await;
+    let preview_err = tool(&run, "apply_patch", json!({"command": "type probe.txt"})).await;
+    match preview_err {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PreviewIsolationUnavailable),
+            message,
+        } => {
+            assert!(
+                message.contains("target/audit-link"),
+                "expected offending reparse path in message, got: {message}"
+            );
+        }
+        other => panic!("expected PreviewIsolationUnavailable, got {other:?}"),
+    }
+
+    let multi = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({"command": "echo LINE-ONE\necho LINE-TWO\necho LINE-THREE"}),
+        )
+        .await,
+    );
+    assert_eq!(multi["exit_code"], 0);
+    let stdout = multi["stdout"].as_str().unwrap();
+    assert!(stdout.contains("LINE-ONE"), "{stdout}");
+    assert!(stdout.contains("LINE-TWO"), "{stdout}");
+    assert!(stdout.contains("LINE-THREE"), "{stdout}");
+
+    let early_exit = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({"command": "echo FIRST\nexit /b 7\necho AFTER"}),
+        )
+        .await,
+    );
+    assert_eq!(early_exit["exit_code"], 7);
+    let early_out = early_exit["stdout"].as_str().unwrap();
+    assert!(early_out.contains("FIRST"), "{early_out}");
+    assert!(!early_out.contains("AFTER"), "{early_out}");
 }

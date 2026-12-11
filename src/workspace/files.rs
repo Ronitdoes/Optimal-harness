@@ -173,7 +173,14 @@ impl DeletedFile {
             return Err(Error::Invalid);
         }
         publish_new(root, path, &self.contents, cancel)?;
-        Ok(json!({ "path": path.text(), "edit": "applied", "restored": true }))
+        let restored = Base::read(root, path)?;
+        Ok(json!({
+            "path": path.text(),
+            "edit": "applied",
+            "restored": true,
+            "revision": restored.revision,
+            "revision_note": "Restoring recreates the file on disk with a new identity and revision; use this returned revision for subsequent edits or deletes."
+        }))
     }
 }
 

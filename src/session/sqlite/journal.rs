@@ -1856,12 +1856,17 @@ pub(super) fn apply_task_command(
         TaskCommand::Reorder { list_id, task_ids } => {
             let list_id = resolve_target_list_id(&tx, run, list_id.as_deref(), false)?;
             let current = load_task_list_tx(&tx, run.branch, &list_id)?;
+            let unique: std::collections::HashSet<&str> =
+                task_ids.iter().map(String::as_str).collect();
             if task_ids.len() != current.tasks.len()
+                || unique.len() != task_ids.len()
                 || !task_ids
                     .iter()
                     .all(|id| current.tasks.iter().any(|t| &t.id == id))
             {
-                return Err(error("task_ids must contain every task in the target list"));
+                return Err(error(
+                    "task_ids must contain every unique task in the target list",
+                ));
             }
             let mut update_pos = tx.prepare_cached(
                 "UPDATE task_items SET position = ?1, updated_at_ms = ?2

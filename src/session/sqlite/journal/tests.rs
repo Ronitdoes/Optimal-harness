@@ -1251,6 +1251,55 @@ async fn a_later_run_can_correct_a_finished_runs_task_list() {
 }
 
 #[tokio::test]
+async fn task_reorder_persists_requested_order_across_completed_and_pending_items() {
+    use crate::planning::{TaskCommand, TaskSpec, TaskStatus};
+
+    let dir = crate::test_scratch();
+    let path = dir.path().join("task-reorder.db");
+    let db = Database::open(&path).await.unwrap();
+    let mut store = db.attach(SESSION, "main").await.unwrap();
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "Reorder tasks")])
+        .await
+        .unwrap();
+
+    let created = store
+        .apply_task_command(TaskCommand::Create {
+            phase: None,
+            tasks: vec![
+                TaskSpec {
+                    description: "Done 1".into(),
+                    status: TaskStatus::Completed,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Done 2".into(),
+                    status: TaskStatus::Completed,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Open 1".into(),
+                    status: TaskStatus::Pending,
+                    failure_reason: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let reversed: Vec<String> = created.tasks.iter().rev().map(|t| t.id.clone()).collect();
+    let reordered = store
+        .apply_task_command(TaskCommand::Reorder {
+            list_id: None,
+            task_ids: reversed.clone(),
+        })
+        .await
+        .unwrap();
+    let actual: Vec<String> = reordered.tasks.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(actual, reversed);
+}
+
+#[tokio::test]
 async fn current_run_open_tasks_counts_filters_caps_and_updates_in_sqlite() {
     use crate::planning::{OPEN_TASK_EXAMPLE_LIMIT, TaskCommand, TaskPatch, TaskSpec, TaskStatus};
 

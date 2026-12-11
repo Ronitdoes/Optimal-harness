@@ -46,12 +46,14 @@ struct FileKey(Source, usize);
 
 #[derive(Default)]
 struct Cards {
+    snapshot_open: bool,
     open: HashSet<FileKey>,
     more: usize,
 }
 
 #[derive(Clone, Copy)]
 enum Action {
+    ToggleSnapshot,
     Toggle(FileKey),
     More,
     Load,
@@ -64,6 +66,10 @@ impl Cards {
 
     fn apply(&mut self, action: Action) -> bool {
         match action {
+            Action::ToggleSnapshot => {
+                self.snapshot_open = !self.snapshot_open;
+                self.snapshot_open
+            }
             Action::Toggle(key) => {
                 if self.open.remove(&key) {
                     false
@@ -244,10 +250,10 @@ impl Desktop {
         div()
             .w_full()
             .min_w_0()
-            .py_2()
+            .py(px(1.))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(2.))
             .children(parts.into_iter().map(|(part, result)| {
                 let cards = self
                     .inline_diffs
@@ -315,62 +321,170 @@ fn group(
     });
     let missing_files = summary.total.saturating_sub(summary.files.len());
     let capture_notice = diff::git_capture_notice(result);
-    let git_snapshot = capture_notice.is_some() || summary.files.iter().any(|file| {
-        matches!(file.source, Source::Staged | Source::Unstaged)
-    });
+    let git_snapshot = capture_notice.is_some()
+        || summary
+            .files
+            .iter()
+            .any(|file| matches!(file.source, Source::Staged | Source::Unstaged));
+    let (total_added, total_removed) = summary
+        .files
+        .iter()
+        .filter_map(|file| file.counts)
+        .fold((0usize, 0usize), |acc, counts| {
+            (acc.0 + counts.added, acc.1 + counts.removed)
+        });
+    let total_files = summary.total;
+    let show_files = !git_snapshot || state.snapshot_open;
+    let file_rows: Vec<Div> = if show_files {
+        summary
+            .files
+            .into_iter()
+            .map(|file| {
+                let key = FileKey(file.source, file.index);
+                let open = state.open.contains(&key);
+                let patch = patches[match file.source {
+                    Source::Edit => 0,
+                    Source::Staged => 1,
+                    Source::Unstaged => 2,
+                }]
+                .get(file.index)
+                .copied();
+                let toggle = action.clone();
+                let load = action.clone();
+                let id = format!("{scope}-{:?}-{}", file.source, file.index);
+                let label = source_label(file.source, result);
+                file_card(
+                    &id,
+                    label,
+                    file,
+                    open,
+                    patch,
+                    move |_, _, app| toggle(Action::Toggle(key), app),
+                )
+                .when(open && patch.is_none() && archived, |card| {
+                    card.child(load_status(&id, detail, load))
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     div()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(4.))
         .when(git_snapshot, |group| {
-            group.child(muted("Workspace Git snapshot"))
-        })
-        .children(summary.files.into_iter().map(|file| {
-            let key = FileKey(file.source, file.index);
-            let open = state.open.contains(&key);
-            let patch = patches[match file.source {
-                Source::Edit => 0,
-                Source::Staged => 1,
-                Source::Unstaged => 2,
-            }]
-            .get(file.index)
-            .copied();
             let toggle = action.clone();
-            let load = action.clone();
-            let id = format!("{scope}-{:?}-{}", file.source, file.index);
-            let label = source_label(file.source, result);
-            file_card(
-                &id,
-                label,
-                file,
-                open,
-                patch,
-                move |_, _, app| toggle(Action::Toggle(key), app),
-            )
-            .when(open && patch.is_none() && archived, |card| {
-                card.child(load_status(&id, detail, load))
-            })
-        }))
-        .when_some(capture_notice, |group, notice| {
-            group.child(muted(notice))
-        })
-        .when(missing_files > 0, |group| {
-            if archived && state.limit() > FILE_PAGE {
-                group.child(load_status(scope, detail, action))
-            } else {
-                group.child(
-                    div().flex().child(
-                        button(
-                            SharedString::from(format!("{scope}-more")),
-                            format!("Show more files ({missing_files})"),
+            let count_label = match total_files {
+                0 => "clean".to_owned(),
+                1 => "1 file".to_owned(),
+                n => format!("{n} files"),
+            };
+            group.child(
+                div().w_full().min_w_0().flex().items_center().child(
+                    div()
+                        .id(SharedString::from(format!("{scope}-snapshot-toggle")))
+                        .max_w_full()
+                        .min_w_0()
+                        .min_h(px(26.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(NAV_HOVER)))
+                        .active(|style| style.bg(rgba(PRESSED)))
+                        .on_click(move |_, _, app| toggle(Action::ToggleSnapshot, app))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(rgb(MUTED))
+                                .child("Checked"),
                         )
-                        .small()
-                        .on_click(move |_, _, app| action(Action::More, app)),
-                    ),
-                )
-            }
+                        .child(icon(FILE_DIFF, 13.).text_color(rgb(MUTED)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child("Workspace Git snapshot"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.5))
+                                .line_height(px(18.))
+                                .text_color(rgb(DIM))
+                                .child(format!("({count_label})")),
+                        )
+                        .when(total_added > 0 || total_removed > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(
+                                        div()
+                                            .text_color(rgb(DIFF_ADD))
+                                            .child(format!("+{total_added}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(DIFF_DEL))
+                                            .child(format!("-{total_removed}")),
+                                    ),
+                            )
+                        })
+                        .child(
+                            icon(if state.snapshot_open { DOWN } else { RIGHT }, 13.)
+                                .flex_none()
+                                .text_color(rgb(MUTED)),
+                        ),
+                ),
+            )
+        })
+        .when(show_files, |group| {
+            let body = div()
+                .w_full()
+                .min_w_0()
+                .when(git_snapshot, |el| {
+                    el.pl_2().border_l_1().border_color(rgba(LINE))
+                })
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(file_rows)
+                .when_some(capture_notice, |el, notice| el.child(muted(notice)))
+                .when(missing_files > 0, |el| {
+                    if archived && state.limit() > FILE_PAGE {
+                        el.child(load_status(scope, detail, action))
+                    } else {
+                        el.child(
+                            div().flex().child(
+                                button(
+                                    SharedString::from(format!("{scope}-more")),
+                                    format!("Show more files ({missing_files})"),
+                                )
+                                .small()
+                                .on_click(move |_, _, app| action(Action::More, app)),
+                            ),
+                        )
+                    }
+                });
+            group.child(body)
         })
 }
 
@@ -412,25 +526,27 @@ fn file_card(
 ) -> Div {
     let patch = patch.map(|patch| SharedString::from(patch.to_owned()));
     let path: SharedString = file.path.clone().into();
-    let (dir, name) = split_dir_and_name(&file.path);
-    let dir_text = dir.to_owned();
+    let (_dir, name) = split_dir_and_name(&file.path);
     let name_text = name.to_owned();
-    let (badge_bg, badge_border, badge_fg) = match label {
-        "Applied" | "Staged" => (0x162b21ff, 0x28543eff, DIFF_ADD),
-        "Proposed" | "Unstaged" => (0x2f291eff, 0x52452aff, GOLD),
-        _ => (SUMMARY_BADGE, SUMMARY_BADGE_BORDER, MUTED),
+    let verb = match label {
+        "Proposed" => "Proposed",
+        "Staged" => "Staged",
+        "Unstaged" => "Unstaged",
+        _ => "Edited",
     };
-    let toggle_row = div()
+    let pill = div()
         .id(SharedString::from(format!("{id}-toggle")))
-        .flex_1()
+        .max_w_full()
         .min_w_0()
-        .h(px(36.))
-        .px(px(10.))
+        .min_h(px(26.))
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(6.))
         .flex()
         .items_center()
         .gap(px(8.))
         .cursor_pointer()
-        .hover(|style| style.bg(rgba(HOVER)))
+        .hover(|style| style.bg(rgba(NAV_HOVER)))
         .active(|style| style.bg(rgba(PRESSED)))
         .tooltip({
             let tip = path.clone();
@@ -438,145 +554,87 @@ fn file_card(
         })
         .on_click(toggle)
         .child(
-            icon(if open { DOWN } else { RIGHT }, 13.)
+            div()
                 .flex_none()
-                .text_color(rgb(MUTED)),
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .text_color(rgb(MUTED))
+                .child(verb),
         )
         .child(
             div()
-                .flex()
-                .items_center()
-                .flex_1()
                 .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(12.5))
+                .truncate()
+                .text_size(px(13.))
                 .line_height(px(18.))
-                .when(!dir_text.is_empty(), |row| {
-                    row.child(div().text_color(rgb(MUTED)).child(dir_text))
-                })
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .truncate()
-                        .child(name_text),
-                ),
-        );
-    let header = div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(TEXT))
+                .child(name_text),
+        )
+        .when_some(file.counts, |row, counts| {
+            row.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(
+                        div()
+                            .text_color(rgb(DIFF_ADD))
+                            .child(format!("+{}", counts.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(DIFF_DEL))
+                            .child(format!("-{}", counts.removed)),
+                    ),
+            )
+        });
+    let header_row = div()
         .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.))
-        .bg(rgba(SUMMARY_SURFACE))
-        .when(open, |header| header.border_b_1().border_color(rgba(LINE)))
-        .child(toggle_row)
-        .child(
-            div()
-                .flex_none()
-                .pr(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(px(99.))
-                        .bg(rgba(badge_bg))
-                        .border_1()
-                        .border_color(rgba(badge_border))
-                        .text_size(px(11.))
-                        .line_height(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(badge_fg))
-                        .child(label),
+        .child(pill)
+        .when(open, |row| {
+            row.when_some(patch.clone(), |row, patch| {
+                row.child(
+                    icon_button(
+                        SharedString::from(format!("{id}-copy")),
+                        COPY,
+                        "Copy file patch",
+                    )
+                    .small()
+                    .on_click(move |_, _, app| {
+                        app.write_to_clipboard(ClipboardItem::new_string(patch.to_string()));
+                    }),
                 )
-                .when_some(file.counts, |actions, counts| {
-                    actions.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                div()
-                                    .text_color(rgb(DIFF_ADD))
-                                    .child(format!("+{}", counts.added)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(DIFF_DEL))
-                                    .child(format!("−{}", counts.removed)),
-                            ),
-                    )
-                })
-                .when_some(patch.clone(), |actions, patch| {
-                    actions.child(
-                        icon_button(
-                            SharedString::from(format!("{id}-copy")),
-                            COPY,
-                            "Copy file patch",
-                        )
-                        .small()
-                        .on_click(move |_, _, app| {
-                            app.write_to_clipboard(ClipboardItem::new_string(patch.to_string()));
-                        }),
-                    )
-                }),
-        );
+            })
+        });
     div()
         .w_full()
         .min_w_0()
-        .overflow_hidden()
         .flex()
         .flex_col()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(rgba(LINE))
-        .bg(rgba(PANEL))
-        .child(header)
+        .gap(px(4.))
+        .child(header_row)
         .when_some(patch.filter(|_| open), |card, patch| {
-            card.child(patch_body(id.to_owned().into(), path, patch, VIEW_ROWS))
+            card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgba(LINE))
+                    .bg(rgba(PANEL))
+                    .overflow_hidden()
+                    .child(patch_body(id.to_owned().into(), path, patch, VIEW_ROWS)),
+            )
         })
-}
-
-pub(super) fn activity(scope: SharedString, result: &Value) -> impl IntoElement {
-    let patches = serde_json::json!({
-        "status": result["status"],
-        "result": {
-            "path": result["result"]["path"],
-            "edit": result["result"]["edit"],
-            "diff": result["result"]["diff"],
-            "staged": result["result"]["staged"],
-            "unstaged": result["result"]["unstaged"],
-            "truncated": result["result"]["truncated"],
-            "git_capture": result["result"]["git_capture"],
-        },
-    });
-    ViewElement::new(ActivityDiffs { scope, patches })
-}
-
-struct ActivityDiffs {
-    scope: SharedString,
-    patches: Value,
-}
-
-impl RenderOnce for ActivityDiffs {
-    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
-        let cards = window.use_keyed_state(self.scope.clone(), app, |_, _| Cards::default());
-        group(&self.scope, &self.patches, cards.read(app), None, {
-            let cards = cards.clone();
-            move |action, app| {
-                cards.update(app, |cards, cx| {
-                    cards.apply(action);
-                    cx.notify();
-                })
-            }
-        })
-    }
 }
 
 pub(super) fn side_by_side_body(
@@ -1182,6 +1240,11 @@ mod tests {
         let staged = FileKey(Source::Staged, 0);
         let unstaged = FileKey(Source::Unstaged, 0);
         let mut state = Cards::default();
+        assert!(!state.snapshot_open);
+        assert!(state.apply(Action::ToggleSnapshot));
+        assert!(state.snapshot_open);
+        assert!(!state.apply(Action::ToggleSnapshot));
+        assert!(!state.snapshot_open);
         assert!(state.open.is_empty());
         assert_eq!(state.limit(), FILE_PAGE);
         assert!(state.apply(Action::Toggle(staged)));

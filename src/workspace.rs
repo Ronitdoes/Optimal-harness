@@ -83,10 +83,8 @@ enum Error {
         "The preview copy does not include the proposal or the selected directory. Set path to a directory that can be copied and contains the proposed file."
     )]
     PreviewPathOutsideCopy,
-    #[error(
-        "The preview runner could not verify isolation from the original workspace. Use a smaller checkout with ordinary NTFS permissions and no reparse points."
-    )]
-    PreviewIsolationUnavailable,
+    #[error("{}", preview_isolation_message(.0.as_deref()))]
+    PreviewIsolationUnavailable(Option<String>),
     #[error("The file is in use. Close handles to it, re-read the file, and retry the edit.")]
     FileInUse,
     #[error(
@@ -95,8 +93,8 @@ enum Error {
     RecoveryRequired(String),
     #[error("Required workspace isolation is unavailable.")]
     ScopeUnavailable,
-    #[error("The workspace copy contains a reparse point.")]
-    ReparseInSnapshot,
+    #[error("{}", reparse_snapshot_message(.0.as_deref()))]
+    ReparseInSnapshot(Option<String>),
     #[error("Another run holds the workspace mutation lock.")]
     Busy,
     #[error("The command runner could not start in isolation.")]
@@ -166,6 +164,22 @@ enum Error {
     CommandInterrupted(Value),
 }
 
+fn preview_isolation_message(path: Option<&str>) -> String {
+    match path {
+        Some(path) => format!(
+            "The preview runner could not verify isolation from the original workspace because a reparse point exists at '{path}'. Remove or relocate it, or use a smaller checkout with ordinary NTFS permissions."
+        ),
+        None => "The preview runner could not verify isolation from the original workspace. Use a smaller checkout with ordinary NTFS permissions and no reparse points.".to_owned(),
+    }
+}
+
+fn reparse_snapshot_message(path: Option<&str>) -> String {
+    match path {
+        Some(path) => format!("The workspace copy contains a reparse point at '{path}'."),
+        None => "The workspace copy contains a reparse point.".to_owned(),
+    }
+}
+
 impl Error {
     fn tool_failure(self) -> ToolOutcome {
         use ToolFailureCode::*;
@@ -180,7 +194,8 @@ impl Error {
             Self::Invalid
             | Self::InvalidRevision
             | Self::InvalidStartLine
-            | Self::InvalidSearchPattern => (Some(InvalidArgument), self.to_string()),
+            | Self::InvalidSearchPattern
+            | Self::Text => (Some(InvalidArgument), self.to_string()),
             Self::RevisionMismatch => (Some(RevisionMismatch), self.to_string()),
             Self::EditTextNotFound => (Some(EditTextNotFound), self.to_string()),
             Self::NotADirectory => (Some(NotADirectory), self.to_string()),
@@ -189,7 +204,7 @@ impl Error {
             Self::PreviewMissing => (Some(PreviewMissing), self.to_string()),
             Self::PreviewStale => (Some(PreviewStale), self.to_string()),
             Self::PreviewPathOutsideCopy => (Some(PreviewPathOutsideCopy), self.to_string()),
-            Self::PreviewIsolationUnavailable => {
+            Self::PreviewIsolationUnavailable(_) => {
                 (Some(PreviewIsolationUnavailable), self.to_string())
             }
             Self::FileInUse => (Some(FileInUse), self.to_string()),
@@ -692,7 +707,7 @@ impl ToolRegistry for WorkspaceRun {
             }
             match result {
                 Ok(Ok(outcome)) => outcome,
-                Ok(Err(Error::Denied | Error::ScopeUnavailable | Error::ReparseInSnapshot)) => ToolOutcome::Denied,
+                Ok(Err(Error::Denied | Error::ScopeUnavailable | Error::ReparseInSnapshot(_))) => ToolOutcome::Denied,
                 Ok(Err(Error::Cancelled)) => ToolOutcome::Interrupted { result: None },
                 Ok(Err(Error::CommandInterrupted(result))) => ToolOutcome::Interrupted {
                     result: Some(result),
@@ -1146,7 +1161,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "write_file",
-            "Create a new UTF-8 file or rewrite an existing file directly with a revision from read_file. With a revision, set propose to true to return an unapplied replacement patch. To restore the last deletion in this run, supply the same path and restore_deleted: true instead of content or revision.",
+            "Create a new UTF-8 file or rewrite an existing file directly with a revision from read_file. With a revision, set propose to true to return an unapplied replacement patch. To restore the last deletion in this run, supply the same path and restore_deleted: true instead of content or revision (returns the recreated file's new revision).",
             &[
                 ("path", Text, true),
                 ("content", Text, false),

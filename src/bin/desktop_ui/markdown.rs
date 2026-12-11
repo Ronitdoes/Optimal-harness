@@ -51,7 +51,6 @@ struct Display {
     document: Option<Document>,
     source: SharedString,
     expanded: bool,
-    outline_open: bool,
 }
 
 impl RenderOnce for Markdown {
@@ -83,45 +82,6 @@ impl RenderOnce for Markdown {
         };
         let definitions = &document.definitions;
         let style = markdown_style();
-        if total > 20 && !document.outline.is_empty() {
-            let open = display.outline_open;
-            let outline_state = state.clone();
-            let row = self.row.clone();
-            out = out.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .items_start()
-                    .border_l_1()
-                    .border_color(rgba(LINE))
-                    .pl_2()
-                    .child(
-                        button(format!("{}-outline", self.scope), "Outline")
-                            .ghost()
-                            .small()
-                            .aria_expanded(open)
-                            .on_click(move |_, _, app| {
-                                outline_state.update(app, |display, cx| {
-                                    display.outline_open = !display.outline_open;
-                                    cx.notify();
-                                });
-                                row.invalidate(app);
-                            }),
-                    )
-                    .when(open, |panel| {
-                        panel.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .text_size(px(13.))
-                                .text_color(rgb(MUTED))
-                                .children(document.outline.iter().cloned()),
-                        )
-                    }),
-            );
-        }
         for segment in document.segments(&self.source, visible) {
             out = out.child(match segment {
                 Segment::Prose { offset, text } => {
@@ -173,7 +133,6 @@ impl RenderOnce for Markdown {
 #[derive(Default)]
 struct Document {
     blocks: Vec<Block>,
-    outline: Vec<String>,
     definitions: String,
 }
 
@@ -221,16 +180,6 @@ impl Document {
             let Some(range) = source_range(node) else {
                 continue;
             };
-            if let Node::Heading(heading) = node
-                && heading.depth == 2
-            {
-                let label = heading
-                    .children
-                    .iter()
-                    .map(Node::to_string)
-                    .collect::<String>();
-                document.outline.push(label);
-            }
             let kind = match node {
                 Node::Table(table) => BlockKind::Table(Table::parse(source, table)),
                 Node::Code(code) => BlockKind::Code {
@@ -641,7 +590,6 @@ mod tests {
             .map(|i| format!("## Section {i}\n\n"))
             .collect::<String>();
         let document = Document::parse(&source).unwrap();
-        assert_eq!(document.outline.len(), 300);
         assert_eq!(document.visible_blocks().count(), 300);
         let [Segment::Prose { text: preview, .. }] = document.segments(&source, BLOCK_LIMIT)[..]
         else {
@@ -668,10 +616,9 @@ mod tests {
     }
 
     #[test]
-    fn definitions_are_parser_context_and_outline_labels_are_plain_text() {
+    fn definitions_are_parser_context_across_prose_and_table_segments() {
         let source = "[first][docs]\n\n[docs]: https://example.org\n\n## **Second** section with `code`\n\n| Link |\n|---|\n| [third][docs] |\n\n[end]: https://example.net\n";
         let document = Document::parse(source).unwrap();
-        assert_eq!(document.outline, ["Second section with code"]);
         assert_eq!(document.visible_blocks().count(), 3);
         assert!(document.definitions.contains("[end]: https://example.net"));
         let segments = document.segments(source, 3);

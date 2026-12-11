@@ -141,6 +141,7 @@ impl TerminalScreen {
         self.rows
     }
 
+    #[cfg(test)]
     pub(crate) fn title(&self) -> &str {
         &self.title
     }
@@ -767,8 +768,8 @@ mod pty_windows {
             drop(in_read);
             drop(out_write);
 
-            let writer = unsafe { File::from_raw_handle(in_write.into_raw() as *mut c_void) };
-            let mut reader = unsafe { File::from_raw_handle(out_read.into_raw() as *mut c_void) };
+            let writer = unsafe { File::from_raw_handle(in_write.into_raw()) };
+            let mut reader = unsafe { File::from_raw_handle(out_read.into_raw()) };
 
             thread::Builder::new()
                 .name("optimal-conpty-reader".into())

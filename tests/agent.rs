@@ -1453,6 +1453,69 @@ async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() 
 }
 
 #[tokio::test]
+async fn manage_tasks_reorder_preserves_mixed_completed_and_pending_order() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, TaskStatus};
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "phase": "Mixed",
+                "tasks": [
+                    {"description": "Completed one", "status": "completed"},
+                    {"description": "Completed two", "status": "completed"},
+                    {"description": "Completed three", "status": "completed"},
+                    {"description": "Pending four", "status": "pending"}
+                ]
+            }),
+        )]),
+        mixed_turn(&[(
+            "t2",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "reorder",
+                "task_ids": ["t-1-1-2", "t-1-1-4", "t-1-1-1", "t-1-1-3"]
+            }),
+        )]),
+        Turn::stop("Reordered."),
+        Turn::stop("Reordered."),
+        Turn::stop("Reordered."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Reorder".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+
+    let lists = store.task_lists();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(
+        lists[0]
+            .tasks
+            .iter()
+            .map(|t| (t.id.as_str(), t.status))
+            .collect::<Vec<_>>(),
+        [
+            ("t-1-1-2", TaskStatus::Completed),
+            ("t-1-1-4", TaskStatus::Pending),
+            ("t-1-1-1", TaskStatus::Completed),
+            ("t-1-1-3", TaskStatus::Completed),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn submit_plan_emits_drafting_and_plan_updated_events() {
     use optimal::planning::{PlanStatus, SUBMIT_PLAN_TOOL};
 

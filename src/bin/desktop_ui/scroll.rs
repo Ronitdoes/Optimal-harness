@@ -12,18 +12,59 @@ use std::{
 };
 
 thread_local! {
-    static NESTED_SCROLL_STACK: RefCell<Vec<Vec<Hitbox>>> = const { RefCell::new(Vec::new()) };
+    static NESTED_SCROLL_STACK: RefCell<Vec<Vec<NestedScroll>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone)]
+struct NestedScroll {
+    hitbox: Hitbox,
+    handle: Option<ScrollHandle>,
+}
+
+impl NestedScroll {
+    fn should_handle(&self, delta_y: Pixels, window: &Window) -> bool {
+        self.hitbox.should_handle_scroll(window)
+            && self
+                .handle
+                .as_ref()
+                .is_none_or(|handle| handle_can_scroll_y(handle, delta_y))
+    }
+}
+
+fn handle_can_scroll_y(handle: &ScrollHandle, delta_y: Pixels) -> bool {
+    let max_y = handle.max_offset().y;
+    if max_y <= px(0.5) {
+        return false;
+    }
+    let offset_y = -handle.offset().y;
+    if delta_y > px(0.) {
+        offset_y > px(0.5)
+    } else if delta_y < px(0.) {
+        offset_y < max_y - px(0.5)
+    } else {
+        false
+    }
 }
 
 pub(super) fn isolate(child: impl IntoElement) -> AnyElement {
     IsolateScrollElement {
         child: child.into_any_element(),
+        handle: None,
+    }
+    .into_any_element()
+}
+
+pub(super) fn isolate_scrollable(handle: ScrollHandle, child: impl IntoElement) -> AnyElement {
+    IsolateScrollElement {
+        child: child.into_any_element(),
+        handle: Some(handle),
     }
     .into_any_element()
 }
 
 struct IsolateScrollElement {
     child: AnyElement,
+    handle: Option<ScrollHandle>,
 }
 
 impl Element for IsolateScrollElement {
@@ -60,7 +101,10 @@ impl Element for IsolateScrollElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         NESTED_SCROLL_STACK.with(|stack| {
             if let Some(frame) = stack.borrow_mut().last_mut() {
-                frame.push(hitbox.clone());
+                frame.push(NestedScroll {
+                    hitbox: hitbox.clone(),
+                    handle: self.handle.clone(),
+                });
             }
         });
         self.child.prepaint(window, cx);
@@ -78,9 +122,23 @@ impl Element for IsolateScrollElement {
         cx: &mut App,
     ) {
         let id = hitbox.id;
-        window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && id.should_handle_scroll(window) {
-                cx.stop_propagation();
+        let handle = self.handle.clone();
+        let line_height = window.line_height();
+        let should_stop = Rc::new(std::cell::Cell::new(false));
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            match phase {
+                DispatchPhase::Capture => {
+                    let active = id.should_handle_scroll(window)
+                        && handle.as_ref().is_none_or(|handle| {
+                            handle_can_scroll_y(handle, event.delta.pixel_delta(line_height).y)
+                        });
+                    should_stop.set(active);
+                }
+                DispatchPhase::Bubble => {
+                    if should_stop.get() && id.should_handle_scroll(window) {
+                        cx.stop_propagation();
+                    }
+                }
             }
         });
         self.child.paint(window, cx);
@@ -547,6 +605,14 @@ mod tests {
         middle.update(&moved(104., None));
         assert_eq!(middle.delta, px(0.));
     }
+
+    #[test]
+    fn nested_scroll_isolation_yields_when_empty_or_at_vertical_edges() {
+        let handle = ScrollHandle::new();
+        assert!(!handle_can_scroll_y(&handle, px(-20.)));
+        assert!(!handle_can_scroll_y(&handle, px(20.)));
+        assert!(!handle_can_scroll_y(&handle, px(0.)));
+    }
 }
 
 struct ScrollElement {
@@ -558,7 +624,7 @@ struct ScrollElement {
 
 struct ScrollPrepaint {
     hitbox: Hitbox,
-    nested_hitboxes: Vec<Hitbox>,
+    nested_hitboxes: Vec<NestedScroll>,
 }
 
 impl Element for ScrollElement {
@@ -653,11 +719,12 @@ impl Element for ScrollElement {
         let view = window.current_view();
         let line_height = window.line_height();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            let nested_delta_y = event.delta.pixel_delta(line_height).y;
             if phase != DispatchPhase::Bubble
                 || !id.should_handle_scroll(window)
                 || nested_hitboxes
                     .iter()
-                    .any(|nested| nested.should_handle_scroll(window))
+                    .any(|nested| nested.should_handle(nested_delta_y, window))
             {
                 return;
             }

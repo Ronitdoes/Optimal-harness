@@ -38,7 +38,7 @@ use optimal::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::{
         Arc,
@@ -64,11 +64,9 @@ enum Reply {
     Catalog,
     ProviderOperation,
     ProviderJobs,
-    Artifact(SessionKey),
     Configuration(SessionKey, SessionConfig),
     Workspace(files::Pending),
     History(SessionKey, u64, wire::HistoryCursor),
-    HistoryDetail(u64, i64),
     InlineDiff(u64, i64),
     RunDiffArtifact(SessionKey, i64, String),
     UndoPreview(SessionKey, i64),
@@ -408,6 +406,7 @@ struct Desktop {
     expanded_thinking: BTreeSet<i64>,
     expanded_prompts: BTreeSet<i64>,
     expanded_turns: BTreeSet<i64>,
+    expanded_commands: HashSet<String>,
     copied_prompt: Option<i64>,
     list: ListState,
     transcript_dirty_from: Option<usize>,
@@ -443,6 +442,7 @@ struct Desktop {
     status_loader: Entity<view::StatusLoader>,
     status_shimmer: Entity<view::ShimmerText>,
     drafting_shimmer: Entity<view::ShimmerText>,
+    live_tool_shimmers: HashMap<String, Entity<view::ShimmerText>>,
     task_spinner: Entity<planning::TaskSpinner>,
     focus: FocusScopes,
     files: files::Files,
@@ -640,6 +640,7 @@ impl Desktop {
             expanded_thinking: BTreeSet::new(),
             expanded_prompts: BTreeSet::new(),
             expanded_turns: BTreeSet::new(),
+            expanded_commands: HashSet::new(),
             copied_prompt: None,
             list: Self::conversation_list(),
             transcript_dirty_from: None,
@@ -725,6 +726,7 @@ impl Desktop {
             artifact: None,
             artifact_loading: false,
             expanded_run_summaries: BTreeSet::new(),
+            live_tool_shimmers: HashMap::new(),
             run_summary_scroll: Default::default(),
             undoing_run: None,
             diff_preview: None,
@@ -1578,9 +1580,6 @@ impl Desktop {
             Update::Reply(Reply::History(key, epoch, cursor), result) => {
                 self.apply_history_reply(key, epoch, cursor, *result);
             }
-            Update::Reply(Reply::HistoryDetail(epoch, event_id), result) => {
-                self.apply_detail_reply(epoch, event_id, *result);
-            }
             Update::Reply(Reply::InlineDiff(epoch, event_id), result) => {
                 self.apply_inline_diff(epoch, event_id, *result);
             }
@@ -1765,7 +1764,6 @@ impl Desktop {
                     }
                     Reply::List => self.sessions_loaded = true,
                     Reply::Settings(_) | Reply::Catalog => self.models_loading = false,
-                    Reply::Artifact(_) => self.artifact_loading = false,
                     _ => {}
                 }
                 let sends_prompt = matches!(reply, Reply::Prompt(_) | Reply::Configure(_, _, true));
@@ -1931,9 +1929,6 @@ impl Desktop {
                         self.reasoning_models = reasoning_models;
                         self.context_windows.extend(context_windows);
                     }
-                    (Reply::Artifact(_), Frame::Artifact { text }) => {
-                        self.artifact = Some(text.into())
-                    }
                     _ => (),
                 }
             }
@@ -1984,6 +1979,7 @@ impl Desktop {
     fn has_response_tail(&self) -> bool {
         !self.history_has_newer()
             && (self.transcript.preview.is_some()
+                || !self.transcript.activity.active_tools.is_empty()
                 || (!self.conversation_rows.is_empty()
                     && self.transcript.activity.active
                     && self

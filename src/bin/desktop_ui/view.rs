@@ -30,7 +30,7 @@ use gpui_kit::{
 use optimal::{
     agent::RunState,
     model::{Content, Role, ToolCall},
-    presentation::{StatusTone, diff, tool_status},
+    presentation::{StatusTone, tool_status},
     protocol::desktop::{Request, TranscriptItem},
     tools::Decision,
 };
@@ -1409,10 +1409,15 @@ impl Desktop {
                             )
                         })
                         .when(scrolled_up, |pane| {
+                            let bottom = if layout.stacked && self.visible_run_state().is_some() {
+                                px(46.)
+                            } else {
+                                px(12.)
+                            };
                             pane.child(
                                 div()
                                     .absolute()
-                                    .bottom_3()
+                                    .bottom(bottom)
                                     .left_0()
                                     .right_0()
                                     .flex()
@@ -1455,6 +1460,23 @@ impl Desktop {
                                             ),
                                     ),
                             )
+                        })
+                        .when_some(self.visible_run_state(), |pane, state| {
+                            pane.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(CONVERSATION_WIDTH))
+                                            .child(self.run_status(state, motion.run)),
+                                    ),
+                            )
                         }),
                 )
                 .child(
@@ -1463,9 +1485,6 @@ impl Desktop {
                         .max_w(px(CONVERSATION_WIDTH))
                         .flex_none()
                         .pb_2()
-                        .when_some(self.visible_run_state(), |footer, state| {
-                            footer.child(self.run_status(state, motion.run))
-                        })
                         .when_some(self.pending_approvals_panel(cx), |footer, approvals| {
                             footer.child(approvals)
                         })
@@ -1508,6 +1527,35 @@ impl Desktop {
                 self.transcript.activity.active,
             );
         });
+        let active_tools = &self.transcript.activity.active_tools;
+        self.live_tool_shimmers
+            .retain(|id, _| active_tools.iter().any(|tool| tool.id == *id && is_command_tool(&tool.name)));
+        for tool in active_tools {
+            if !is_command_tool(&tool.name) {
+                continue;
+            }
+            let summary = compact_command_text(&tool.arguments)
+                .map_or_else(|| "Running command".to_owned(), |cmd| format!("Running {cmd}"));
+            let active = self.transcript.activity.active;
+            let entity = self
+                .live_tool_shimmers
+                .entry(tool.id.clone())
+                .or_insert_with(|| {
+                    cx.new(|_| {
+                        ShimmerText::new(
+                            FontWeight::MEDIUM,
+                            px(13.),
+                            px(18.),
+                            MUTED,
+                            TEXT,
+                            MUTED,
+                        )
+                    })
+                });
+            entity.update(cx, |shimmer, _| {
+                shimmer.sync(&summary, active);
+            });
+        }
     }
 
     pub(super) fn visible_run_state(&self) -> Option<RunState> {
@@ -1527,10 +1575,9 @@ impl Desktop {
             .h(px(34.))
             .px(px(12.))
             .rounded(px(11.))
-            .bg(rgba(CARD))
+            .bg(rgba(0x00000000))
             .border_1()
             .border_color(rgba(LINE))
-            .shadow_sm()
             .when(is_active_execution_state(state), |box_| {
                 box_.child(self.status_loader.clone())
             })
@@ -1663,6 +1710,13 @@ impl Desktop {
                     desktop.task_list_card(list, animate_active, &entity)
                 }
                 _ => {
+                    let live_commands: Vec<_> = desktop
+                        .transcript
+                        .activity
+                        .active_tools
+                        .iter()
+                        .filter(|tool| is_command_tool(&tool.name))
+                        .collect();
                     let has_preview = desktop.transcript.preview.as_ref().is_some_and(|preview| {
                         !preview.text.is_empty()
                             || !preview.reasoning.trim().is_empty()
@@ -1670,7 +1724,10 @@ impl Desktop {
                     });
                     div()
                         .w_full()
-                        .when(has_preview, |row| row.py_3())
+                        .when(has_preview || !live_commands.is_empty(), |row| row.py_2())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
                         .when_some(desktop.transcript.preview.as_ref(), |row, preview| {
                             row.when_some(
                                 desktop.thinking(&entity, preview.id, [preview.reasoning.as_str()]),
@@ -1687,6 +1744,88 @@ impl Desktop {
                                 row.child(desktop.drafting_plan_card(draft))
                             })
                         })
+                        .children(live_commands.into_iter().filter_map(|tool| {
+                            let shimmer = desktop.live_tool_shimmers.get(&tool.id)?.clone();
+                            let raw_command = raw_command_text(&tool.arguments)?;
+                            let subdir = command_subdir(&tool.arguments);
+                            let cwd_label =
+                                command_cwd_label(&desktop.workspace_name(), subdir.as_deref());
+                            let expanded = desktop.expanded_commands.contains(&tool.id);
+                            let toggle_id = tool.id.clone();
+                            let handle = entity.clone();
+                            Some(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "live-cmd-toggle-{}",
+                                                        tool.id
+                                                    )))
+                                                    .max_w_full()
+                                                    .min_w_0()
+                                                    .min_h(px(26.))
+                                                    .px(px(6.))
+                                                    .py(px(3.))
+                                                    .rounded(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .cursor_pointer()
+                                                    .hover(|style| style.bg(rgba(NAV_HOVER)))
+                                                    .active(|style| style.bg(rgba(PRESSED)))
+                                                    .tooltip({
+                                                        let tip = raw_command.clone();
+                                                        move |window, app| {
+                                                            Tooltip::new(tip.clone())
+                                                                .build(window, app)
+                                                        }
+                                                    })
+                                                    .on_click(move |_, _, app| {
+                                                        let call_id = toggle_id.clone();
+                                                        handle.update(app, |this, cx| {
+                                                            this.toggle_live_command(call_id);
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .child(shimmer),
+                                                    )
+                                                    .child(
+                                                        icon(
+                                                            if expanded { DOWN } else { RIGHT },
+                                                            13.,
+                                                        )
+                                                        .flex_none()
+                                                        .text_color(rgb(MUTED)),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(expanded, |col| {
+                                        col.child(code_view::command_card(
+                                            SharedString::from(format!("live-cmd-{}", tool.id)),
+                                            cwd_label,
+                                            raw_command,
+                                            String::new(),
+                                            String::new(),
+                                            None,
+                                        ))
+                                    }),
+                            )
+                        }))
                 }
             };
             // Keep the list's scroll surface wide while centering its content.
@@ -1701,7 +1840,11 @@ impl Desktop {
         .min_h_0()
         .w_full()
         .pt_4()
-        .pb_3();
+        .pb(if self.visible_run_state().is_some() {
+            px(44.)
+        } else {
+            px(12.)
+        });
         self.transcript_wheel.transcript(
             list_element,
             self.list.clone(),
@@ -1813,6 +1956,9 @@ impl Desktop {
         end: usize,
         expanded: bool,
     ) -> Div {
+        if expanded {
+            return div().w_full().h(px(2.));
+        }
         let items = &self.transcript.items[first..end];
         let mut thoughts = 0usize;
         let mut calls = 0usize;
@@ -1844,9 +1990,9 @@ impl Desktop {
         div().w_full().flex().flex_col().items_start().py_1().child(
             action_icon(
                 button(("activity-group", id as usize), label).ghost(),
-                if expanded { DOWN } else { RIGHT },
+                RIGHT,
             )
-            .aria_expanded(expanded)
+            .aria_expanded(false)
             .on_click(move |_, _, app| {
                 handle.update(app, |this, cx| {
                     this.toggle_activity_group(id);
@@ -1870,15 +2016,18 @@ impl Desktop {
                 open_tool_detail(entity, row),
             )
         } else {
+            let diff_calls = super::history::diff_result_call_ids(&self.transcript.items);
             let has_text = row
                 .message
                 .content
                 .iter()
                 .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()));
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(2.))
                 .children(
                     row.message
                         .content
@@ -1911,17 +2060,361 @@ impl Desktop {
                         }),
                 )
                 .children(row.message.content.iter().filter_map(|part| match part {
-                    Content::ToolCall(call) => Some(tool_call_row(call)),
+                    Content::ToolCall(call) if !diff_calls.contains(&call.id) => {
+                        let entry =
+                            super::history::paired_tool_entry(&self.transcript.items, &call.id);
+                        Some(self.render_tool_row(entity, row, call, entry))
+                    }
                     _ => None,
                 }))
         };
-        div()
-            .ml_3()
-            .pl_2()
-            .border_l_1()
-            .border_color(rgba(LINE))
-            .pb_1()
-            .child(body)
+        div().w_full().min_w_0().py(px(1.)).child(body)
+    }
+
+    fn render_tool_row(
+        &self,
+        entity: &Entity<Self>,
+        row: &TranscriptItem,
+        call: &ToolCall,
+        entry: Option<(&TranscriptItem, &serde_json::Value)>,
+    ) -> gpui_kit::AnyElement {
+        let paired_item = entry.map(|(item, _)| item);
+        let paired = entry.map(|(_, res)| res);
+        let args = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
+        let status = paired.and_then(|res| res["status"].as_str());
+        let failed = matches!(status, Some("failed" | "denied" | "interrupted"));
+
+        if is_command_tool(&call.name) {
+            let call_id = call.id.clone();
+            let raw_command = args
+                .as_ref()
+                .and_then(|v| v["command"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&call.name)
+                .to_owned();
+            let summary_cmd = compact_inline_text(&raw_command).unwrap_or_else(|| raw_command.clone());
+            let expanded = self.expanded_commands.contains(&call_id);
+            let exit_code = paired
+                .and_then(|res| res["result"]["exit_code"].as_i64())
+                .filter(|code| *code != 0);
+            let badge_note = exit_code
+                .map(|code| format!("exit {code}"))
+                .or_else(|| {
+                    failed
+                        .then_some(status)
+                        .flatten()
+                        .map(|s| s.replace('_', " "))
+                });
+            let handle = entity.clone();
+            let toggle_call_id = call_id.clone();
+            let row_id = row.id;
+
+            let header = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("cmd-toggle-{call_id}")))
+                        .max_w_full()
+                        .min_w_0()
+                        .min_h(px(26.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(NAV_HOVER)))
+                        .active(|style| style.bg(rgba(PRESSED)))
+                        .tooltip({
+                            let tip = raw_command.clone();
+                            move |window, app| Tooltip::new(tip.clone()).build(window, app)
+                        })
+                        .on_click(move |_, _, app| {
+                            let call_id = toggle_call_id.clone();
+                            handle.update(app, |this, cx| {
+                                this.toggle_command(call_id, row_id);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(rgb(MUTED))
+                                .child("Ran"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(rgb(if expanded { TEXT } else { MUTED }))
+                                .child(summary_cmd),
+                        )
+                        .when_some(badge_note, |line, note| {
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(99.))
+                                    .bg(rgba(WARNING_SURFACE))
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .text_color(rgb(if exit_code.is_some() { DANGER } else { GOLD }))
+                                    .child(note),
+                            )
+                        })
+                        .child(
+                            icon(if expanded { DOWN } else { RIGHT }, 13.)
+                                .flex_none()
+                                .text_color(rgb(MUTED)),
+                        ),
+                );
+
+            return div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(header)
+                .when(expanded, |col| {
+                    let subdir = paired
+                        .and_then(|res| res["result"]["working_directory"].as_str())
+                        .map(str::to_owned)
+                        .or_else(|| args.as_ref().and_then(non_root_path));
+                    let cwd_label =
+                        command_cwd_label(&self.workspace_name(), subdir.as_deref());
+                    let archived = paired.is_some_and(|res| res["details_archived"] == true);
+                    let stdout = paired
+                        .and_then(|res| res["result"]["stdout"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let stderr = paired
+                        .and_then(|res| res["result"]["stderr"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let note = if archived {
+                        Some("Command output archived (too large to keep in memory).".to_owned())
+                    } else if let Some(msg) = paired.and_then(|res| res["message"].as_str()) {
+                        Some(msg.to_owned())
+                    } else if let Some(reason) =
+                        paired.and_then(|res| res["result"]["interruption_reason"].as_str())
+                    {
+                        Some(format!("Interrupted ({})", reason.replace('_', " ")))
+                    } else if stdout.is_empty() && stderr.is_empty() {
+                        Some(match exit_code {
+                            Some(code) => format!("Exited with code {code} (no output)"),
+                            None => "(no output)".to_owned(),
+                        })
+                    } else {
+                        None
+                    };
+                    col.child(code_view::command_card(
+                        SharedString::from(format!("cmd-card-{}-{}", row.id, call.id)),
+                        cwd_label,
+                        raw_command,
+                        stdout,
+                        stderr,
+                        note,
+                    ))
+                })
+                .into_any_element();
+        }
+
+        if call.name == "read_file" {
+            let full_path = paired
+                .and_then(|res| res["result"]["path"].as_str())
+                .or_else(|| args.as_ref().and_then(|v| v["path"].as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file")
+                .to_owned();
+            let (_dir, basename) = super::run_summary::split_dir_and_name(&full_path);
+            let range = read_line_range_label(args.as_ref(), paired);
+            return div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tool-read-{}", call.id)))
+                        .max_w_full()
+                        .min_w_0()
+                        .min_h(px(26.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(NAV_HOVER)))
+                        .tooltip({
+                            let tip = full_path.clone();
+                            move |window, app| Tooltip::new(tip.clone()).build(window, app)
+                        })
+                        .on_click(open_tool_detail(entity, paired_item.unwrap_or(row)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(rgb(if failed { DANGER } else { MUTED }))
+                                .child(if failed { "Failed read" } else { "Analyzed" }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child(basename.to_owned()),
+                        )
+                        .when_some(range, |line, range| {
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .text_color(rgb(DIM))
+                                    .child(range),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+
+        if matches!(
+            call.name.as_str(),
+            "edit_file" | "write_file" | "delete_file" | "delete_directory"
+        ) {
+            let full_path = paired
+                .and_then(|res| res["result"]["path"].as_str())
+                .or_else(|| args.as_ref().and_then(|v| v["path"].as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file")
+                .to_owned();
+            let (_dir, basename) = super::run_summary::split_dir_and_name(&full_path);
+            let verb = if call.name.starts_with("delete") {
+                "Deleted"
+            } else {
+                "Edited"
+            };
+            return div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tool-edit-{}", call.id)))
+                        .max_w_full()
+                        .min_w_0()
+                        .min_h(px(26.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .tooltip({
+                            let tip = full_path.clone();
+                            move |window, app| Tooltip::new(tip.clone()).build(window, app)
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(rgb(if failed { DANGER } else { MUTED }))
+                                .child(verb),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child(basename.to_owned()),
+                        )
+                        .when(failed, |row| {
+                            row.when_some(status, |row, status| {
+                                row.child(muted(status.replace('_', " ")).text_size(px(12.)))
+                            })
+                        }),
+                )
+                .into_any_element();
+        }
+
+        if let Some((verb, glyph, primary, context)) = compact_discovery_summary(call, args.as_ref()) {
+            return div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tool-disc-{}", call.id)))
+                        .max_w_full()
+                        .min_w_0()
+                        .min_h(px(26.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(NAV_HOVER)))
+                        .on_click(open_tool_detail(entity, paired_item.unwrap_or(row)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(rgb(if failed { DANGER } else { MUTED }))
+                                .child(verb),
+                        )
+                        .child(icon(glyph, 13.).text_color(rgb(MUTED)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(rgb(TEXT))
+                                .child(primary),
+                        )
+                        .when_some(context, |line, ctx| {
+                            line.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(DIM))
+                                    .child(ctx),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+
+        tool_call_row(call).into_any_element()
     }
 }
 
@@ -2254,6 +2747,99 @@ fn activity_summary(thoughts: usize, tools: usize) -> String {
             if t == 1 { "thought" } else { "thoughts" },
             if c == 1 { "tool call" } else { "tool calls" }
         ),
+    }
+}
+
+fn is_command_tool(name: &str) -> bool {
+    matches!(name, "execute_command" | "inspect_command" | "apply_patch")
+}
+
+fn compact_command_text(arguments: &str) -> Option<String> {
+    let raw = raw_command_text(arguments)?;
+    compact_inline_text(&raw)
+}
+
+fn raw_command_text(arguments: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
+    let raw = value["command"].as_str()?.trim();
+    (!raw.is_empty()).then(|| raw.to_owned())
+}
+
+fn command_subdir(arguments: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
+    non_root_path(&value)
+}
+
+fn command_cwd_label(workspace_name: &str, subdir: Option<&str>) -> String {
+    let sub = subdir
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty() && *dir != ".");
+    match (workspace_name.trim(), sub) {
+        ("", None) => "...".to_owned(),
+        ("", Some(dir)) => format!("...\\{}", dir.replace('/', "\\")),
+        (ws, None) => format!("...\\{ws}"),
+        (ws, Some(dir)) => format!("...\\{ws}\\{}", dir.replace('/', "\\")),
+    }
+}
+
+fn read_line_range_label(
+    args: Option<&serde_json::Value>,
+    paired: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(lines) = paired.and_then(|res| res["result"]["lines"].as_array())
+        && let (Some(first), Some(last)) = (
+            lines.first().and_then(|line| line["number"].as_u64()),
+            lines.last().and_then(|line| line["number"].as_u64()),
+        )
+    {
+        return Some(if first == last {
+            format!("#L{first}")
+        } else {
+            format!("#L{first}-{last}")
+        });
+    }
+    let start = args.and_then(|v| v["start_line"].as_u64()).filter(|n| *n > 0);
+    let count = args.and_then(|v| v["line_count"].as_u64()).filter(|n| *n > 0);
+    match (start, count) {
+        (Some(start), Some(count)) if count > 1 => {
+            Some(format!("#L{start}-{}", start + count - 1))
+        }
+        (Some(start), _) => Some(format!("#L{start}")),
+        _ => None,
+    }
+}
+
+fn compact_discovery_summary(
+    call: &ToolCall,
+    args: Option<&serde_json::Value>,
+) -> Option<(&'static str, &'static str, String, Option<String>)> {
+    let args = args?;
+    match call.name.as_str() {
+        "search" => {
+            let query = args["query"].as_str().and_then(compact_inline_text)?;
+            let path = non_root_path(args).map(|p| format!("in {p}"));
+            Some(("Searched", SEARCH, query, path))
+        }
+        "list_files" => {
+            let path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .unwrap_or(".")
+                .to_owned();
+            Some(("Listed", FOLDER, path, None))
+        }
+        "git_status" | "git_diff" => {
+            let target = args["file"]
+                .as_str()
+                .or_else(|| args["path"].as_str())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .unwrap_or("workspace")
+                .to_owned();
+            Some(("Checked", FILE_DIFF, target, None))
+        }
+        _ => None,
     }
 }
 
@@ -2789,57 +3375,6 @@ fn status_pill(status: &str) -> Div {
         .child(status.replace('_', " "))
 }
 
-fn detail_view(row: &TranscriptItem) -> Div {
-    let mut out = div().flex().flex_col().gap_2();
-    for (part_ix, part) in row.message.content.iter().enumerate() {
-        let Content::ToolResult { result, .. } = part else {
-            continue;
-        };
-        if result["details_archived"] == true {
-            out = out.child("This tool output exceeds the desktop display limit.");
-            continue;
-        }
-        if let Some(status) = result["status"].as_str() {
-            out = out.child(div().flex().items_start().child(status_pill(status)));
-        }
-        if diff::has_cards(result) {
-            out = out.child(diff_view::activity(
-                SharedString::from(format!("detail-diff-{}-{part_ix}", row.id)),
-                result,
-            ));
-        }
-        for (title, name) in [
-            ("Git status", "porcelain"),
-            ("Standard output", "stdout"),
-            ("Standard error", "stderr"),
-        ] {
-            if let Some(text) = result["result"][name]
-                .as_str()
-                .filter(|text| !text.is_empty())
-            {
-                let id = SharedString::from(format!("detail-{}-{part_ix}-{name}", row.id));
-                out = out.child(code_view::output(id, title, text));
-            }
-        }
-        if let Some(exit) = result["result"]["exit_code"].as_i64() {
-            out = out.child(format!("Exit code {exit}"));
-        }
-        if let Some(note) = result["result"]["scope_note"].as_str() {
-            out = out.child(note.to_owned());
-        }
-        if let Some(message) = result["message"].as_str() {
-            out = out.child(message.to_owned());
-        }
-    }
-    out
-}
-
-fn archived_output(row: &TranscriptItem) -> bool {
-    row.message.content.iter().any(|part| {
-        matches!(part, Content::ToolResult { result, .. } if result["details_archived"] == true)
-    })
-}
-
 const PROMPT_MAX_LINES: usize = 6;
 const PROMPT_MAX_CHARS: usize = 420;
 const PROMPT_WRAP_CHARS: usize = 74;
@@ -3062,5 +3597,39 @@ mod tool_call_summary_tests {
         assert!(output.is_command);
 
         assert_eq!(tool_call_summary(&call("execute_command", r#"{"command":"#)), None);
+    }
+
+    #[test]
+    fn read_range_cwd_label_and_command_detection_format_cleanly() {
+        assert!(is_command_tool("execute_command"));
+        assert!(is_command_tool("inspect_command"));
+        assert!(is_command_tool("apply_patch"));
+        assert!(!is_command_tool("read_file"));
+
+        let paired = serde_json::json!({
+            "status": "success",
+            "result": {
+                "path": "src/view.rs",
+                "lines": [
+                    {"number": 2950, "text": "a"},
+                    {"number": 3005, "text": "b"},
+                ]
+            }
+        });
+        assert_eq!(
+            read_line_range_label(None, Some(&paired)).as_deref(),
+            Some("#L2950-3005")
+        );
+        let single_arg = serde_json::json!({"start_line": 42, "line_count": 1});
+        assert_eq!(
+            read_line_range_label(Some(&single_arg), None).as_deref(),
+            Some("#L42")
+        );
+
+        assert_eq!(command_cwd_label("OPTIMAL", None), "...\\OPTIMAL");
+        assert_eq!(
+            command_cwd_label("OPTIMAL", Some("src/bin")),
+            "...\\OPTIMAL\\src\\bin"
+        );
     }
 }

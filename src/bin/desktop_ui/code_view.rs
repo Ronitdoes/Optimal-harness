@@ -1,12 +1,13 @@
 use super::{
     files::{code_highlighter, code_syntaxes, highlight_code_line},
+    scroll,
     theme::*,
 };
-use gpui_kit::base::SelectableText;
+use gpui_kit::base::{Scrollbar, ScrollbarMode, SelectableText};
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    App, ClipboardItem, Div, FontWeight, HighlightStyle, IntoElement, RenderOnce, SharedString,
-    ViewElement, Window, div, prelude::*, px, rgb, rgba,
+    App, ClipboardItem, Div, FontWeight, HighlightStyle, IntoElement, RenderOnce, ScrollHandle,
+    SharedString, ViewElement, Window, div, prelude::*, px, rgb, rgba,
 };
 use std::ops::Range;
 
@@ -597,6 +598,231 @@ impl RenderOnce for CodePanel {
                     .restrict_scroll_to_axis()
                     .child(body),
             )
+    }
+}
+
+pub(super) fn command_card(
+    id: SharedString,
+    cwd_label: String,
+    command: String,
+    stdout: String,
+    stderr: String,
+    note: Option<String>,
+) -> Div {
+    div().w_full().min_w_0().child(CommandCard {
+        id,
+        cwd_label: cwd_label.into(),
+        command: command.into(),
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+        note: note.map(Into::into),
+    })
+}
+
+struct CommandCard {
+    id: SharedString,
+    cwd_label: SharedString,
+    command: SharedString,
+    stdout: SharedString,
+    stderr: SharedString,
+    note: Option<SharedString>,
+}
+
+#[derive(Default)]
+struct CommandDisplay {
+    prompt_key: (SharedString, SharedString),
+    prompt_text: SharedString,
+    prompt_spans: Vec<(Range<usize>, HighlightStyle)>,
+    out_key: (SharedString, SharedString),
+    out_text: SharedString,
+    out_spans: Vec<(Range<usize>, HighlightStyle)>,
+    scroll: ScrollHandle,
+}
+
+impl IntoElement for CommandCard {
+    type Element = ViewElement<Self>;
+
+    fn into_element(self) -> Self::Element {
+        ViewElement::new(self)
+    }
+}
+
+impl RenderOnce for CommandCard {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            cwd_label,
+            command,
+            stdout,
+            stderr,
+            note,
+        } = self;
+        let state = window.use_keyed_state(
+            SharedString::from(format!("{id}-cmd-state")),
+            app,
+            |_, _| CommandDisplay::default(),
+        );
+        let needs_prompt = state.read(app).prompt_key != (cwd_label.clone(), command.clone());
+        let needs_out = state.read(app).out_key != (stdout.clone(), stderr.clone());
+        if needs_prompt || needs_out {
+            state.update(app, |cached, _| {
+                if needs_prompt {
+                    let clean_cmd = command.replace("\r\n", "\n").replace('\t', "  ");
+                    let prefix = if cwd_label.is_empty() {
+                        "$ ".to_owned()
+                    } else {
+                        format!("{cwd_label} $ ")
+                    };
+                    let mut spans = Vec::new();
+                    push_span(&mut spans, 0..prefix.len(), MUTED, None);
+                    let mut base = prefix.len();
+                    for line in clean_cmd.split_inclusive('\n') {
+                        highlight_command_line(
+                            line.trim_end_matches(['\r', '\n']),
+                            base,
+                            &mut spans,
+                        );
+                        base += line.len();
+                    }
+                    cached.prompt_text = format!("{prefix}{clean_cmd}").into();
+                    cached.prompt_spans = spans;
+                    cached.prompt_key = (cwd_label.clone(), command.clone());
+                }
+                if needs_out {
+                    let clean_out = stdout.replace("\r\n", "\n").replace('\t', "    ");
+                    let clean_err = stderr.replace("\r\n", "\n").replace('\t', "    ");
+                    let (combined, spans) = match (clean_out.is_empty(), clean_err.is_empty()) {
+                        (true, true) => (String::new(), Vec::new()),
+                        (false, true) => {
+                            let s = highlights(Some("__output_out"), &clean_out);
+                            (clean_out, s)
+                        }
+                        (true, false) => {
+                            let s = highlights(Some("__output_err"), &clean_err);
+                            (clean_err, s)
+                        }
+                        (false, false) => {
+                            let mut combined = clean_out.clone();
+                            if !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                            let err_offset = combined.len();
+                            combined.push_str(&clean_err);
+                            let mut s = highlights(Some("__output_out"), &clean_out);
+                            for (range, style) in highlights(Some("__output_err"), &clean_err) {
+                                s.push((range.start + err_offset..range.end + err_offset, style));
+                            }
+                            (combined, s)
+                        }
+                    };
+                    cached.out_text = combined.into();
+                    cached.out_spans = spans;
+                    cached.out_key = (stdout.clone(), stderr.clone());
+                    cached.scroll.set_offset(Default::default());
+                }
+            });
+        }
+        let cached = state.read(app);
+        let prompt_text = cached.prompt_text.clone();
+        let prompt_spans = cached.prompt_spans.clone();
+        let out_text = cached.out_text.clone();
+        let out_spans = cached.out_spans.clone();
+        let scroll_handle = cached.scroll.clone();
+        let has_body = !out_text.is_empty() || note.is_some();
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(rgba(PANEL))
+            .border_1()
+            .border_color(rgba(LINE))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_2()
+                    .when(has_body, |bar| bar.border_b_1().border_color(rgba(LINE)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family("Consolas")
+                            .text_size(px(12.5))
+                            .line_height(px(19.))
+                            .text_color(rgb(TEXT))
+                            .child(
+                                SelectableText::new(
+                                    SharedString::from(format!("{id}-cmd")),
+                                    prompt_text,
+                                )
+                                .highlights(prompt_spans),
+                            ),
+                    )
+                    .child(copy(SharedString::from(format!("{id}-copy")), &command)),
+            )
+            .when(has_body, |card| {
+                let scrollable = div()
+                    .id(SharedString::from(format!("{id}-out-scroll")))
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll_handle)
+                    .restrict_scroll_to_axis()
+                    .pl_3()
+                    .pr_4()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(!out_text.is_empty(), |area| {
+                        area.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .font_family("Consolas")
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(rgb(TEXT))
+                                .child(
+                                    SelectableText::new(
+                                        SharedString::from(format!("{id}-out")),
+                                        out_text,
+                                    )
+                                    .highlights(out_spans),
+                                ),
+                        )
+                    })
+                    .when_some(note, |area, note| {
+                        area.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(MUTED))
+                                .child(note),
+                        )
+                    });
+                let viewport = div()
+                    .id(SharedString::from(format!("{id}-out-viewport")))
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .child(scrollable)
+                    .child(
+                        Scrollbar::new(&scroll_handle)
+                            .id(SharedString::from(format!("{id}-out-scrollbar")))
+                            .mode(ScrollbarMode::Always),
+                    );
+                card.child(scroll::isolate_scrollable(scroll_handle, viewport))
+            })
     }
 }
 

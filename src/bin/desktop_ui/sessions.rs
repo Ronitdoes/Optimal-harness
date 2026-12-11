@@ -7,7 +7,11 @@ use optimal::{
     model::{ReasoningSetting, TokenLimits},
     protocol::desktop::{AttachedPrompt, Frame, PromptAttachment, Request},
 };
-use std::{collections::BTreeSet, mem, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    mem,
+    sync::Arc,
+};
 
 pub(super) struct SessionTab {
     pub(super) key: Option<SessionKey>,
@@ -26,6 +30,7 @@ struct SessionView {
     expanded_thinking: BTreeSet<i64>,
     expanded_prompts: BTreeSet<i64>,
     expanded_turns: BTreeSet<i64>,
+    expanded_commands: HashSet<String>,
     list: ListState,
     submitting: bool,
     pending_prompt: Option<(i64, AttachedPrompt, bool)>,
@@ -116,6 +121,7 @@ impl Desktop {
             expanded_thinking: mem::take(&mut self.expanded_thinking),
             expanded_prompts: mem::take(&mut self.expanded_prompts),
             expanded_turns: mem::take(&mut self.expanded_turns),
+            expanded_commands: mem::take(&mut self.expanded_commands),
             list: mem::replace(&mut self.list, Self::conversation_list()),
             submitting: mem::take(&mut self.submitting),
             pending_prompt: self.pending_prompt.take(),
@@ -166,6 +172,7 @@ impl Desktop {
             .retain(|cached| Some(cached) != self.selected.as_ref());
         self.detail_item = None;
         self.inline_diffs = Default::default();
+        self.live_tool_shimmers.clear();
         self.detail_loading = false;
         self.run_summary_scroll.wheel.cancel();
         self.revising_plan = None;
@@ -189,6 +196,7 @@ impl Desktop {
             self.expanded_thinking = saved.expanded_thinking;
             self.expanded_prompts = saved.expanded_prompts;
             self.expanded_turns = saved.expanded_turns;
+            self.expanded_commands = saved.expanded_commands;
             self.list = saved.list;
             self.submitting = saved.submitting;
             self.pending_prompt = saved.pending_prompt;
@@ -269,6 +277,7 @@ impl Desktop {
             saved.expanded_thinking.clear();
             saved.expanded_prompts.retain(|id| *id < 0);
             saved.expanded_turns.clear();
+            saved.expanded_commands.clear();
             saved.list = Self::conversation_list();
             saved.artifact = None;
             saved.artifact_loading = false;
@@ -324,7 +333,6 @@ impl Desktop {
             Reply::Prompt(key)
             | Reply::Configuration(key, _)
             | Reply::Resolve(key)
-            | Reply::Artifact(key)
             | Reply::Control(key)
             | Reply::UndoRun(key, _) => Some(key),
             _ => return false,
@@ -387,10 +395,6 @@ impl Desktop {
                 saved.transcript.pending.remove(id);
                 saved.transcript.latest_decision = Some((*id, *recorded));
             }
-            (Reply::Artifact(_), Ok(Frame::Artifact { text })) => {
-                saved.artifact_loading = false;
-                saved.artifact = Some(text.as_str().into());
-            }
             (
                 Reply::UndoRun(_, run_id),
                 Ok(Frame::RunUndone {
@@ -433,10 +437,6 @@ impl Desktop {
             (Reply::Prompt(_) | Reply::Configure(_, _, true), Err(error)) => {
                 saved.notice = Some(error.message.clone());
                 saved.restore_prompt();
-            }
-            (Reply::Artifact(_), Err(error)) => {
-                saved.artifact_loading = false;
-                saved.notice = Some(error.message.clone());
             }
             (_, Err(error)) => saved.notice = Some(error.message.clone()),
             (Reply::Prompt(_) | Reply::Configure(_, _, true), _) => {
