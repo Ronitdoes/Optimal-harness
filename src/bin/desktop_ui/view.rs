@@ -1575,9 +1575,10 @@ impl Desktop {
             .h(px(34.))
             .px(px(12.))
             .rounded(px(11.))
-            .bg(rgba(0x00000000))
+            .bg(rgba(CARD))
             .border_1()
             .border_color(rgba(LINE))
+            .shadow_sm()
             .when(is_active_execution_state(state), |box_| {
                 box_.child(self.status_loader.clone())
             })
