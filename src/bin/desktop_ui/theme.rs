@@ -27,6 +27,8 @@ pub const INLINE_CODE: u32 = 0x9fd0d8;
 pub const LINK_TEXT: u32 = 0xadd2ff;
 pub const PLAN_LINK: u32 = 0x479eff;
 pub const PLAN_LINK_HOVER: u32 = 0x73b6ff;
+pub const PLAN_BADGE_BG: u32 = 0x479eff14;
+pub const PLAN_BADGE_BORDER: u32 = 0x479eff38;
 pub const TASK_PENDING_TEXT: u32 = 0xd4d4d4;
 pub const TASK_SKIPPED_TEXT: u32 = 0x737373;
 
@@ -54,7 +56,6 @@ pub const REFRESH: &str = "icons/refresh-cw.svg";
 pub const FOLDER: &str = "icons/folder.svg";
 pub const FOLDER_OPEN: &str = "icons/folder-open.svg";
 pub const FILE: &str = "icons/file-text.svg";
-pub const ACTIVITY: &str = "icons/inspector.svg";
 pub const TERMINAL: &str = "icons/square-terminal.svg";
 pub const SHIELD: &str = "icons/settings-2.svg";
 pub const RIGHT: &str = "icons/chevron-right.svg";
@@ -186,6 +187,27 @@ pub fn title(text: impl Into<SharedString>) -> Div {
 
 pub fn dot(color: u32) -> Div {
     div().size(px(6.)).flex_none().rounded_full().bg(rgb(color))
+}
+
+/// Renders a compact tinted Plan-mode status pill used across the composer and transcript.
+pub fn plan_pill(icon_path: &'static str, icon_size: f32, text_size: f32, label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded_full()
+        .bg(rgba(PLAN_BADGE_BG))
+        .border_1()
+        .border_color(rgba(PLAN_BADGE_BORDER))
+        .child(icon(icon_path, icon_size).text_color(rgb(PLAN_LINK)))
+        .child(
+            div()
+                .text_size(px(text_size))
+                .line_height(px(text_size + 4.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(PLAN_LINK))
+                .child(label),
+        )
 }
 
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {

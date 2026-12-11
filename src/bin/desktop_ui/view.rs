@@ -1385,7 +1385,6 @@ impl Desktop {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .max_w(px(CONVERSATION_WIDTH))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -1572,7 +1571,7 @@ impl Desktop {
                     .get(index - desktop.conversation_rows.len()),
                 _ => None,
             };
-            match (message, committed) {
+            let row = match (message, committed) {
                 (
                     _,
                     Some(ConversationRow::TurnSummary {
@@ -1594,7 +1593,7 @@ impl Desktop {
                     }
                 }
                 (Some(row), _) if diff_view::has_cards(row) => {
-                    desktop.inline_diff_row(&entity, row, open_tool_detail(&entity, row))
+                    desktop.inline_diff_row(&entity, row)
                 }
                 (Some(row), _) => {
                     let suppress_thinking = row.run_id.is_some_and(|run_id| {
@@ -1691,13 +1690,18 @@ impl Desktop {
                             })
                         })
                 }
-            }
-            .into_any_element()
+            };
+            // Keep the list's scroll surface wide while centering its content.
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(div().w_full().min_w_0().max_w(px(CONVERSATION_WIDTH)).child(row))
+                .into_any_element()
         })
         .flex_1()
         .min_h_0()
         .w_full()
-        .max_w(px(CONVERSATION_WIDTH))
         .pt_4()
         .pb_3();
         self.transcript_wheel.transcript(
@@ -2036,6 +2040,15 @@ fn transcript_row(
         .flex_col()
         .gap_1()
         .min_w_0()
+        .when(row.message.role == Role::User && row.message.metadata.plan, |body| {
+            body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .pb(px(2.))
+                    .child(plan_pill(PLAN_ICON, 11., 11.5, "Plan").h(px(22.)).px(px(7.))),
+            )
+        })
         .when_some(thinking, |body, thinking| body.child(thinking))
         .when(row.message.is_incomplete(), |body| {
             body.child(muted("Incomplete response").text_color(rgb(GOLD)))
@@ -2127,6 +2140,14 @@ fn transcript_row(
                             let path = result
                                 .pointer("/result/path")
                                 .and_then(|path| path.as_str());
+                            let exit_code = result
+                                .pointer("/result/exit_code")
+                                .and_then(serde_json::Value::as_i64)
+                                .filter(|code| *code != 0);
+                            let working_dir = result
+                                .pointer("/result/working_directory")
+                                .and_then(|dir| dir.as_str())
+                                .filter(|dir| !dir.is_empty() && *dir != ".");
                             Some(
                                 div()
                                     .flex()
@@ -2134,6 +2155,14 @@ fn transcript_row(
                                     .items_center()
                                     .child(status_pill(status))
                                     .when_some(path, |row, path| row.child(muted(path.to_owned())))
+                                    .when_some(exit_code, |row, code| {
+                                        row.child(muted(format!("exit {code}")))
+                                    })
+                                    .when(path.is_none(), |row| {
+                                        row.when_some(working_dir, |row, dir| {
+                                            row.child(muted(format!("in {dir}")))
+                                        })
+                                    })
                                     .into_any_element(),
                             )
                         }
@@ -2230,10 +2259,83 @@ fn activity_summary(thoughts: usize, tools: usize) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ToolCallSummary {
+    primary: String,
+    tooltip: Option<String>,
+    context: Option<String>,
+    is_command: bool,
+}
+
+fn compact_inline_text(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn non_root_path(value: &serde_json::Value) -> Option<String> {
+    value["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty() && *path != ".")
+        .map(str::to_owned)
+}
+
+fn tool_call_summary(call: &ToolCall) -> Option<ToolCallSummary> {
+    let value = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
+    match call.name.as_str() {
+        "execute_command" | "inspect_command" => {
+            let raw = value["command"].as_str()?;
+            let primary = compact_inline_text(raw)?;
+            let trimmed = raw.trim();
+            let tooltip = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            Some(ToolCallSummary {
+                primary,
+                tooltip,
+                context: non_root_path(&value),
+                is_command: true,
+            })
+        }
+        "read_command_output" => {
+            let id = value["command_id"].as_str()?.trim();
+            (!id.is_empty()).then(|| ToolCallSummary {
+                primary: format!("#{id}"),
+                tooltip: None,
+                context: None,
+                is_command: true,
+            })
+        }
+        "search" => {
+            let primary = value["query"]
+                .as_str()
+                .and_then(compact_inline_text)
+                .or_else(|| non_root_path(&value))?;
+            let context = value["query"]
+                .as_str()
+                .and_then(compact_inline_text)
+                .and(non_root_path(&value));
+            Some(ToolCallSummary {
+                primary,
+                tooltip: None,
+                context,
+                is_command: false,
+            })
+        }
+        _ => value["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(|path| ToolCallSummary {
+                primary: path.to_owned(),
+                tooltip: None,
+                context: None,
+                is_command: false,
+            }),
+    }
+}
+
 fn tool_call_row(call: &ToolCall) -> Div {
-    let path = serde_json::from_str::<serde_json::Value>(&call.arguments)
-        .ok()
-        .and_then(|value| value["path"].as_str().map(str::to_owned));
+    let summary = tool_call_summary(call);
+    let call_id = call.id.clone();
     div()
         .flex()
         .items_center()
@@ -2243,15 +2345,27 @@ fn tool_call_row(call: &ToolCall) -> Div {
         .text_color(rgb(DIM))
         .child(icon(TERMINAL, 12.))
         .child(muted(call.name.replace('_', " ")))
-        .when_some(path, |line, path| {
-            line.child(
-                muted(path)
-                    .min_w_0()
-                    .truncate()
-                    .px_1()
-                    .rounded(px(4.))
-                    .bg(rgba(CARD)),
-            )
+        .when_some(summary, |line, summary| {
+            let pill = div()
+                .id(SharedString::from(format!("tool-call-{call_id}")))
+                .min_w_0()
+                .truncate()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(rgba(CARD))
+                .text_color(rgb(if summary.is_command {
+                    INLINE_CODE
+                } else {
+                    MUTED
+                }))
+                .when_some(summary.tooltip, |el, tip| {
+                    el.tooltip(move |window, app| Tooltip::new(tip.clone()).build(window, app))
+                })
+                .child(summary.primary);
+            line.child(pill).when_some(summary.context, |line, context| {
+                line.child(muted(format!("in {context}")).min_w_0().truncate())
+            })
         })
 }
 
@@ -2872,5 +2986,59 @@ mod prompt_preview_tests {
         let at_one = lerp_rgb_hex(MUTED, TEXT, 1.0);
         assert!((at_zero.l - base_hsla.l).abs() < 1e-3);
         assert!((at_one.l - peak_hsla.l).abs() < 1e-3);
+    }
+}
+
+#[cfg(test)]
+mod tool_call_summary_tests {
+    use super::*;
+
+    fn call(name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: "call-1".into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn command_tools_extract_collapsed_command_and_optional_path() {
+        let single = tool_call_summary(&call(
+            "execute_command",
+            r#"{"command":"cargo test --features desktop"}"#,
+        ))
+        .unwrap();
+        assert_eq!(single.primary, "cargo test --features desktop");
+        assert_eq!(single.tooltip.as_deref(), Some("cargo test --features desktop"));
+        assert_eq!(single.context, None);
+        assert!(single.is_command);
+
+        let multiline = tool_call_summary(&call(
+            "inspect_command",
+            r#"{"command":"git status\n  --short","path":"src"}"#,
+        ))
+        .unwrap();
+        assert_eq!(multiline.primary, "git status --short");
+        assert_eq!(multiline.tooltip.as_deref(), Some("git status\n  --short"));
+        assert_eq!(multiline.context.as_deref(), Some("src"));
+        assert!(multiline.is_command);
+    }
+
+    #[test]
+    fn file_search_and_streaming_calls_extract_expected_targets() {
+        let read = tool_call_summary(&call("read_file", r#"{"path":"src/lib.rs"}"#)).unwrap();
+        assert_eq!(read.primary, "src/lib.rs");
+        assert!(!read.is_command);
+
+        let search = tool_call_summary(&call("search", r#"{"query":"tool_call_row","path":"src"}"#)).unwrap();
+        assert_eq!(search.primary, "tool_call_row");
+        assert_eq!(search.context.as_deref(), Some("src"));
+        assert!(!search.is_command);
+
+        let output = tool_call_summary(&call("read_command_output", r#"{"command_id":"cmd-4"}"#)).unwrap();
+        assert_eq!(output.primary, "#cmd-4");
+        assert!(output.is_command);
+
+        assert_eq!(tool_call_summary(&call("execute_command", r#"{"command":"#)), None);
     }
 }

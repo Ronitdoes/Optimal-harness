@@ -49,6 +49,8 @@ pub struct MessageMetadata {
     pub attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -376,4 +378,24 @@ pub trait ModelProvider: Send + Sync {
         request: ModelRequest<'a>,
         emit: &'a mut ModelSink<'_>,
     ) -> BoxFuture<'a, Result<FinishReason, ModelError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_metadata_plan_defaults_false_and_roundtrips() {
+        let legacy: MessageMetadata = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.plan);
+        let serialized_default = serde_json::to_string(&MessageMetadata::default()).unwrap();
+        assert!(!serialized_default.contains("plan"));
+
+        let mut msg = Message::text(Role::User, "draft a plan");
+        msg.metadata.plan = true;
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"plan\":true"));
+        let decoded: Message = serde_json::from_str(&json).unwrap();
+        assert!(decoded.metadata.plan);
+    }
 }

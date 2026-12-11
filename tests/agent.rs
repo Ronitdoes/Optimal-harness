@@ -6,8 +6,8 @@ use optimal::{
     },
     session::{MemorySessionStore, SessionStore, StoreResult},
     tools::{
-        Decision, Field, FieldType, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry,
-        ValidatedCall,
+        Decision, Field, FieldType, ToolDefinition, ToolError, ToolOutcome, ToolPolicy,
+        ToolRegistry, ValidatedCall,
     },
 };
 use serde_json::json;
@@ -484,8 +484,8 @@ async fn validates_every_call_before_authorizing_any() {
         (
             "second",
             r#"{"text":"a","text":"b"}"#,
-            "valid JSON object with unique keys",
-            2,
+            "duplicate key `text`",
+            3,
         ),
         (
             "second",
@@ -500,7 +500,7 @@ async fn validates_every_call_before_authorizing_any() {
             2,
         ),
         ("second", "{}", "required field `text` is missing", 2),
-        ("second", "{", "valid JSON object with unique keys", 2),
+        ("second", "{", "line 1 column 1", 3),
     ] {
         let provider =
             Provider::new((0..attempts).map(|_| Turn::calls(&[("first", ARGS), (id, args)])));
@@ -527,7 +527,7 @@ async fn validates_every_call_before_authorizing_any() {
         assert_eq!(provider.requests.lock().unwrap().len(), attempts);
         let error = report.result.unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");
-        if attempts == 2 {
+        if attempts >= 2 {
             assert!(error.starts_with("Tool `echo` rejected:"), "{error}");
         }
         assert!(!error.contains("bad\nfield"));
@@ -1349,7 +1349,7 @@ async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() 
     );
 
     // Next verify create -> add -> update -> reorder -> second list in one turn, plus
-    // ensuring `RunState::Completed` never auto-completes pending tasks and resets `in_progress` to `pending`.
+    // ensuring `RunState::Completed` closes out remaining `in_progress` tasks as `completed`.
     let tools = PlanningTools::new(Tools::new(Decision::Allow));
     let provider = Provider::new([
         mixed_turn(&[(
@@ -1404,6 +1404,8 @@ async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() 
             ),
         ]),
         Turn::stop("Finished."),
+        Turn::stop("Finished."),
+        Turn::stop("Finished."),
     ]);
 
     let mut store = MemorySessionStore::default();
@@ -1435,13 +1437,18 @@ async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() 
         ]
     );
     assert_eq!(lists[0].tasks[0].description, "Third step revised");
-    assert_eq!(lists[0].tasks[2].failure_reason.as_deref(), Some("Missing fixture"));
+    assert_eq!(
+        lists[0].tasks[2].failure_reason.as_deref(),
+        Some("Missing fixture")
+    );
     assert!(lists[0].tasks[0].created_at_ms > 0);
     assert!(lists[0].tasks[0].updated_at_ms >= lists[0].tasks[0].created_at_ms);
 
-    // Verification task stayed `in_progress` when model stopped; finish() reconciles to `pending`, NOT `completed`.
+    // Verification task stayed `in_progress` across the bounded premature-stop reminders;
+    // when the reminder budget is exhausted, finish_run() leaves it un-ticked (`in_progress`)
+    // instead of falsely stamping it `completed`, so a follow-up `continue` turn sees it open.
     assert_eq!(lists[1].phase.as_deref(), Some("Verification"));
-    assert_eq!(lists[1].tasks[0].status, TaskStatus::Pending);
+    assert_eq!(lists[1].tasks[0].status, TaskStatus::InProgress);
     assert!(tools.inner.dispatches.lock().unwrap().is_empty());
 }
 
@@ -1492,4 +1499,750 @@ async fn submit_plan_emits_drafting_and_plan_updated_events() {
     assert_eq!(store.plans().len(), 1);
     assert_eq!(store.plans()[0].title, "Inline Task Progress Plan");
     assert!(store.plans()[0].content.contains("Implement live tasks."));
+}
+
+#[tokio::test]
+async fn malformed_json_arguments_are_corrected_after_schema_budget_is_spent() {
+    let sentinel = "PRIVATE_PARSE_SENTINEL";
+    let malformed = format!("{{\"path\":\"{sentinel}\"");
+    let provider = Provider::new([
+        Turn::calls_named(
+            "read_file",
+            &[(
+                "schema-bad",
+                &format!("{{\"path\":\"{sentinel}\",\"start_line\":1,\"extra\":true}}"),
+            )],
+        ),
+        Turn::calls_named("read_file", &[("parse-bad", &malformed)]),
+        Turn::calls_named(
+            "read_file",
+            &[("valid", r#"{"path":"README.md","start_line":1}"#)],
+        ),
+        Turn::stop("Read complete."),
+    ]);
+    let tools = Tools::read_fixture();
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Inspect README.md".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(*tools.dispatches.lock().unwrap(), ["valid"]);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let parse_correction = serde_json::to_string(&requests[2]).unwrap();
+    assert!(
+        parse_correction.contains("line 1 column"),
+        "{parse_correction}"
+    );
+    for req in requests.iter() {
+        assert!(!serde_json::to_string(req).unwrap().contains(sentinel));
+    }
+    assert!(
+        !serde_json::to_string(store.history())
+            .unwrap()
+            .contains(sentinel)
+    );
+}
+
+#[tokio::test]
+async fn parse_and_schema_correction_budgets_are_order_independent() {
+    let sentinel = "ORDER_SENTINEL";
+    let provider = Provider::new([
+        Turn::calls_named(
+            "read_file",
+            &[("parse-bad", &format!("{{\"path\":\"{sentinel}\""))],
+        ),
+        Turn::calls_named(
+            "read_file",
+            &[(
+                "schema-bad",
+                &format!("{{\"path\":\"{sentinel}\",\"start_line\":1,\"extra\":1}}"),
+            )],
+        ),
+        Turn::calls_named(
+            "read_file",
+            &[("valid", r#"{"path":"README.md","start_line":1}"#)],
+        ),
+        Turn::stop("Done."),
+    ]);
+    let tools = Tools::read_fixture();
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Inspect README.md".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(*tools.dispatches.lock().unwrap(), ["valid"]);
+    assert_eq!(provider.requests.lock().unwrap().len(), 4);
+    assert!(
+        !serde_json::to_string(store.history())
+            .unwrap()
+            .contains(sentinel)
+    );
+}
+
+#[tokio::test]
+async fn repeated_malformed_json_arguments_fail_without_dispatching() {
+    let sentinel = "EXHAUST_SENTINEL";
+    let malformed = format!("{{\"path\":\"{sentinel}\"");
+    let provider = Provider::new([
+        Turn::calls_named("read_file", &[("bad-1", &malformed)]),
+        Turn::calls_named("read_file", &[("bad-2", &malformed)]),
+        Turn::calls_named("read_file", &[("bad-3", &malformed)]),
+    ]);
+    let tools = Tools::read_fixture();
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Inspect README.md".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Failed);
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    assert_eq!(store.history().len(), 1);
+    let err = report.result.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            RunError::Tool {
+                tool,
+                source: ToolError::InvalidJson { detail }
+            } if tool == "read_file" && detail.starts_with("line 1 column ")
+        ),
+        "{err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains("line 1 column "), "{text}");
+    assert!(!text.contains(sentinel), "{text}");
+}
+
+#[tokio::test]
+async fn premature_stop_with_in_progress_task_continues_and_dispatches_next_turn() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, TaskStatus};
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "phase": "Plan",
+                "tasks": [
+                    {"description": "Write plan file", "status": "in_progress"},
+                    {"description": "Verify links", "status": "pending"}
+                ]
+            }),
+        )]),
+        Turn::stop("I'll write the file next."),
+        mixed_turn(&[(
+            "t2",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "update",
+                "tasks": [
+                    {"id": "t-1-1-1", "status": "completed"},
+                    {"id": "t-1-1-2", "status": "completed"}
+                ]
+            }),
+        )]),
+        Turn::stop("All tasks completed."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Create the plan".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let reminder_req = serde_json::to_string(&requests[2]).unwrap();
+    assert!(reminder_req.contains("2 open task(s) (1 pending, 1 in progress)"));
+    assert!(reminder_req.contains("Write plan file"));
+    assert!(reminder_req.contains("Verify links"));
+    assert!(store.history().iter().any(|msg| msg.role == Role::Assistant
+        && msg.content
+            == [Content::Text {
+                text: "I'll write the file next.".into()
+            }]));
+    assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::Completed);
+    assert_eq!(store.task_lists()[0].tasks[1].status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn premature_stop_with_pending_only_tasks_gates_identically() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, TaskStatus};
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [{"description": "Pending step", "status": "pending"}]
+            }),
+        )]),
+        Turn::stop("Starting now."),
+        mixed_turn(&[(
+            "t2",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "update",
+                "tasks": [{"id": "t-1-1-1", "status": "completed"}]
+            }),
+        )]),
+        Turn::stop("Finished pending step."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Do pending step".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let reminder_req = serde_json::to_string(&requests[2]).unwrap();
+    assert!(reminder_req.contains("1 open task(s) (1 pending, 0 in progress)"));
+    assert!(reminder_req.contains("Pending step"));
+    assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn premature_stop_does_not_gate_when_all_tasks_are_terminal() {
+    use optimal::planning::MANAGE_TASKS_TOOL;
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [
+                    {"description": "Done", "status": "completed"},
+                    {"description": "Not needed", "status": "skipped"},
+                    {"description": "Blocked", "status": "failed", "failure_reason": "N/A"}
+                ]
+            }),
+        )]),
+        Turn::stop("Everything closed."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Run checklist".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn premature_stop_does_not_gate_without_a_task_list() {
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([Turn::stop("Direct answer.")]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Quick question".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(store.history().len(), 2);
+}
+
+#[tokio::test]
+async fn premature_stop_reminders_are_bounded_and_complete_with_final_text() {
+    use optimal::planning::MANAGE_TASKS_TOOL;
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [{"description": "Deferred task", "status": "pending"}]
+            }),
+        )]),
+        Turn::stop("Stop 1."),
+        Turn::stop("Stop 2."),
+        Turn::stop("Final deferred answer."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Work".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(provider.requests.lock().unwrap().len(), 4);
+    assert_eq!(
+        store.history().last().unwrap().content,
+        [Content::Text {
+            text: "Final deferred answer.".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn premature_stop_steering_still_supersedes_without_double_append_or_reminder() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, TaskStatus};
+    use std::sync::atomic::AtomicBool;
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [{"description": "Initial step", "status": "in_progress"}]
+            }),
+        )]),
+        Turn::stop("I'll continue soon."),
+        mixed_turn(&[(
+            "t2",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "update",
+                "tasks": [{"id": "t-1-1-1", "status": "completed"}]
+            }),
+        )]),
+        Turn::stop("Steered completion."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (input, mut queue) = RunQueue::new();
+    let steered = AtomicBool::new(false);
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Start".into()),
+            &CancellationToken::new(),
+            |event| {
+                if matches!(
+                    event,
+                    RunEvent::ModelEnded(ModelOutcome::Finished(FinishReason::Stop))
+                ) && !steered.swap(true, Ordering::Relaxed)
+                {
+                    input
+                        .steering
+                        .try_send("Actually finish up".into())
+                        .unwrap();
+                }
+            },
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let third_req = serde_json::to_string(&requests[2]).unwrap();
+    assert!(third_req.contains("Actually finish up"));
+    assert!(!third_req.contains("Your previous response ended with text only"));
+
+    let premature_count = store
+        .history()
+        .iter()
+        .filter(|msg| {
+            msg.role == Role::Assistant
+                && msg.content
+                    == [Content::Text {
+                        text: "I'll continue soon.".into(),
+                    }]
+        })
+        .count();
+    assert_eq!(premature_count, 1);
+    assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn premature_stop_does_not_gate_when_tools_unavailable_during_length_recovery() {
+    use optimal::planning::MANAGE_TASKS_TOOL;
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let mut truncated = Turn::stop("Truncated answer");
+    truncated.finish = FinishReason::Length;
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [{"description": "Open task", "status": "pending"}]
+            }),
+        )]),
+        truncated,
+        Turn::stop("Short recovery answer."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Work".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [3, 3, 0]);
+}
+
+#[tokio::test]
+async fn premature_stop_cross_run_open_tasks_are_gated_until_closed() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, TaskStatus};
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    // Run 1 creates open tasks and exhausts the 2-reminder budget with 3 consecutive stops.
+    let provider_run1 = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [
+                    {"description": "Step one", "status": "in_progress"},
+                    {"description": "Step two", "status": "pending"}
+                ]
+            }),
+        )]),
+        Turn::stop("Stall 1"),
+        Turn::stop("Stall 2"),
+        Turn::stop("Stall 3"),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report1 = planning_agent(&provider_run1, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Start work".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report1.state, RunState::Completed);
+    // Exhausted budget must not falsely tick `in_progress` as `completed`.
+    assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::InProgress);
+    assert_eq!(store.task_lists()[0].tasks[1].status, TaskStatus::Pending);
+
+    // Run 2 ("continue") emits a premature text-only Stop before closing Run 1's tasks.
+    let provider_run2 = Provider::new([
+        Turn::stop("Continuing now."),
+        mixed_turn(&[(
+            "t2",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "update",
+                "tasks": [
+                    {"id": "t-1-1-1", "status": "completed"},
+                    {"id": "t-1-1-2", "status": "completed"}
+                ]
+            }),
+        )]),
+        Turn::stop("All done after continue."),
+    ]);
+    let report2 = planning_agent(&provider_run2, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("continue".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report2.state, RunState::Completed);
+    let reqs = provider_run2.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let reminder_req = serde_json::to_string(&reqs[1]).unwrap();
+    assert!(reminder_req.contains("An earlier turn's task list (`tl-1-1`)"));
+    assert!(reminder_req.contains("2 open task(s) (1 pending, 1 in progress)"));
+    assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::Completed);
+    assert_eq!(store.task_lists()[0].tasks[1].status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn premature_stop_supersedes_prior_run_when_new_run_creates_own_list() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, TaskStatus};
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+
+    let provider1 = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [{"description": "Abandoned task", "status": "pending"}]
+            }),
+        )]),
+        Turn::stop("Stop 1"),
+        Turn::stop("Stop 2"),
+        Turn::stop("Stop 3"),
+    ]);
+    planning_agent(&provider1, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Old prompt".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .result
+        .unwrap();
+
+    // Run 2 creates its own list and completes it; Run 1's list must not block Run 2.
+    let provider2 = Provider::new([
+        mixed_turn(&[(
+            "t2",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [{"description": "New task", "status": "completed"}]
+            }),
+        )]),
+        Turn::stop("New task done."),
+    ]);
+    let report2 = planning_agent(&provider2, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("New prompt".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report2.state, RunState::Completed);
+    assert_eq!(provider2.requests.lock().unwrap().len(), 2);
+    assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::Pending);
+    assert_eq!(store.task_lists()[1].tasks[0].status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn premature_stop_consecutive_budget_resets_after_tool_progress() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, TaskStatus};
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [{"description": "Long task", "status": "in_progress"}]
+            }),
+        )]),
+        Turn::stop("Slip 1"),
+        Turn::calls(&[("e1", ARGS)]),
+        Turn::stop("Slip 2"),
+        Turn::calls(&[("e2", ARGS)]),
+        Turn::stop("Slip 3 — would have failed under non-resetting budget"),
+        mixed_turn(&[(
+            "t2",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "update",
+                "tasks": [{"id": "t-1-1-1", "status": "completed"}]
+            }),
+        )]),
+        Turn::stop("Truly finished."),
+    ]);
+
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = planning_agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Long task".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(provider.requests.lock().unwrap().len(), 8);
+    assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn empty_text_stop_retries_and_fails_instead_of_completing_blank() {
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+
+    // Recovers when the retry produces actual text.
+    let recovering = Provider::new([Turn::stop(""), Turn::stop("Recovered answer.")]);
+    let report = agent(&recovering, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Hi".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(recovering.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        store.history().last().unwrap().content,
+        [Content::Text {
+            text: "Recovered answer.".into()
+        }]
+    );
+
+    // Fails as Interrupted if empty text persists past retries.
+    let always_empty = Provider::new([Turn::stop("   "), Turn::stop(""), Turn::stop("\n")]);
+    let mut store = MemorySessionStore::default();
+    let report = agent(&always_empty, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Hi".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Interrupted);
+    assert_eq!(always_empty.requests.lock().unwrap().len(), 3);
+    assert_eq!(store.history().len(), 1);
+}
+
+#[tokio::test]
+async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
+    use optimal::planning::{MANAGE_TASKS_TOOL, SUBMIT_PLAN_TOOL};
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+
+    // Plan mode: tool batch ran, then text-only Stop before submit_plan -> nudged.
+    let plan_provider = Provider::new([
+        Turn::calls(&[("inspect", ARGS)]),
+        Turn::stop("Now drafting the plan."),
+        mixed_turn(&[(
+            "p1",
+            SUBMIT_PLAN_TOOL,
+            json!({
+                "title": "Audit Fix",
+                "content": "## Steps\n1. Fix it."
+            }),
+        )]),
+        Turn::stop("Submitted the plan."),
+    ]);
+    let mut plan_runner = planning_agent(&plan_provider, &tools);
+    plan_runner.limits.expect_plan_submission = true;
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = plan_runner
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Plan the fix".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(plan_provider.requests.lock().unwrap().len(), 4);
+    assert_eq!(store.plans().len(), 1);
+
+    // ExecutePlan: text-only Stop on turn 1 before creating task list -> nudged.
+    let exec_provider = Provider::new([
+        Turn::stop("I will now start the approved plan."),
+        mixed_turn(&[(
+            "t1",
+            MANAGE_TASKS_TOOL,
+            json!({
+                "action": "create",
+                "tasks": [{"description": "Apply fix", "status": "completed"}]
+            }),
+        )]),
+        Turn::stop("Approved plan executed."),
+    ]);
+    let mut exec_runner = planning_agent(&exec_provider, &tools);
+    exec_runner.limits.expect_task_list = true;
+    let mut store = MemorySessionStore::default();
+    let report = exec_runner
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Proceed".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(exec_provider.requests.lock().unwrap().len(), 3);
+    assert_eq!(store.task_lists().len(), 1);
 }

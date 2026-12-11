@@ -1249,6 +1249,114 @@ async fn git_view_honors_local_line_endings_and_ignore_rules() {
 }
 
 #[tokio::test]
+async fn git_view_matches_installed_line_endings_before_local_override() {
+    let scratch = scratch();
+    let path = scratch.path();
+    git(path, &["init", "-q"]);
+    let files = [("catalog.json", 66), ("audit.md", 132)];
+    for (file, lines) in files {
+        fs::write(path.join(file), "content in the Git index\n".repeat(lines)).unwrap();
+    }
+    git(path, &["add", "."]);
+    git(path, &["commit", "-qm", "fixture baseline"]);
+    for (file, lines) in files {
+        fs::write(path.join(file), "content in the Git index\r\n".repeat(lines)).unwrap();
+    }
+    let native = Command::new(WorkspacePrograms::discover().git.unwrap())
+        .current_dir(path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    assert!(native.status.success());
+    let run = workspace(path).start_run();
+    let snapshot = result(tool(&run, "git_diff", json!({})).await);
+    assert_eq!(snapshot["porcelain"], String::from_utf8(native.stdout).unwrap());
+    if snapshot["porcelain"] == "" {
+        assert_eq!(snapshot["unstaged"], "");
+    }
+    git(path, &["config", "core.autocrlf", "false"]);
+    let override_result = result(tool(&run, "git_diff", json!({})).await);
+    for (file, _) in files {
+        assert!(override_result["unstaged"].as_str().unwrap().contains(file));
+    }
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn plan_git_diff_keeps_complete_patches_and_can_recover_an_omitted_file() {
+    use crate::presentation::diff::{Source, file_patches, side_by_side_rows};
+
+    let scratch = scratch();
+    let path = scratch.path();
+    git(path, &["init", "-q"]);
+    let files = ["a-keep.txt", "b-staged.txt", "y-over-limit.txt", "z-recover.txt"];
+    for file in files {
+        fs::write(path.join(file), "baseline\n").unwrap();
+    }
+    fs::write(path.join("protected.txt"), "protected baseline\n").unwrap();
+    git(path, &["add", "."]);
+    git(path, &["commit", "-qm", "fixture baseline"]);
+
+    let medium = "ordinary patch content for one line\n".repeat(650);
+    let oversized = medium.repeat(14);
+    fs::write(path.join(files[0]), &medium).unwrap();
+    fs::write(path.join(files[1]), "staged\n").unwrap();
+    git(path, &["add", files[1]]);
+    fs::write(path.join(files[2]), &oversized).unwrap();
+    fs::write(path.join(files[3]), &medium).unwrap();
+    fs::write(path.join("protected.txt"), "protected change\n").unwrap();
+    let index = fs::read(path.join(".git/index")).unwrap();
+
+    let run = Workspace::open_granted(
+        path,
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            full_control: true,
+            protected_paths: vec!["protected.txt".into()],
+        },
+        WorkspacePrograms::discover(),
+        true,
+    )
+    .unwrap()
+    .start_run();
+    let broad = result(tool(&run, "git_diff", json!({})).await);
+    assert_eq!(broad["git_capture"]["unstaged_truncated"], true);
+    assert_eq!(broad["git_capture"]["staged_truncated"], false);
+    assert_eq!(broad["git_capture"]["status_truncated"], false);
+    assert_eq!(broad["git_capture"]["limit_bytes"], 262144);
+    let patches: Vec<_> = file_patches(broad["unstaged"].as_str().unwrap()).collect();
+    assert_eq!(patches.len(), 1);
+    assert!(patches[0].contains(files[0]));
+    assert!(side_by_side_rows(patches[0]).is_ok());
+    assert!(broad["staged"].as_str().unwrap().contains(files[1]));
+    assert!(!broad["porcelain"].as_str().unwrap().contains("protected.txt"));
+    assert!(matches!(
+        tool(&run, "git_diff", json!({"file": "protected.txt"})).await,
+        ToolOutcome::Denied
+    ));
+
+    let recovered = result(tool(&run, "git_diff", json!({"file": files[3]})).await);
+    assert_eq!(recovered["truncated"], false);
+    let wrapped = json!({"result": recovered});
+    let patch = Source::Unstaged.patch(&wrapped).unwrap();
+    assert!(patch.len() > 20 * 1024);
+    assert!(patch.contains(files[3]));
+    assert!(!patch.contains(files[0]));
+    assert!(side_by_side_rows(patch).is_ok());
+
+    let limited = result(tool(&run, "git_diff", json!({"file": files[2]})).await);
+    assert_eq!(limited["git_capture"]["file"], files[2]);
+    assert_eq!(limited["git_capture"]["unstaged_truncated"], true);
+    assert_eq!(limited["unstaged"], "");
+    assert_eq!(fs::read(path.join(".git/index")).unwrap(), index);
+    for (file, contents) in files.into_iter().zip([&*medium, "staged\n", &oversized, &medium]) {
+        assert_eq!(fs::read(path.join(file)).unwrap(), contents.as_bytes());
+    }
+}
+
+#[tokio::test]
 async fn competing_in_place_and_rename_saves_win_and_preview_preserves_bom_and_crlf() {
     let scratch = scratch();
     let workspace = workspace(scratch.path());

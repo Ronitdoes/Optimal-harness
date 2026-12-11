@@ -287,14 +287,6 @@ impl SlashCommand {
             .unwrap_or(("", false));
         Self::matching_token(token, at_start)
     }
-
-    fn is_exact_token(self, token: &str) -> bool {
-        token.trim_end_matches([' ', '\t']) == self.name()
-    }
-
-    fn should_execute(self, token: &str, at_start: bool) -> bool {
-        at_start && (self.is_exact_token(token) || self != Self::Plan)
-    }
 }
 
 #[cfg(test)]
@@ -317,13 +309,6 @@ fn slash_commands_match_standalone_and_inline_plan_tokens() {
         SlashCommand::matching("design /plan then code", 12).next(),
         Some(SlashCommand::Plan)
     );
-    assert!(!SlashCommand::Plan.should_execute("/pl", true));
-    assert!(!SlashCommand::Plan.should_execute("/pla", true));
-    assert!(!SlashCommand::Plan.should_execute("/pla", false));
-    assert!(SlashCommand::Plan.should_execute("/plan", true));
-    assert!(SlashCommand::Plan.should_execute("/plan ", true));
-    assert!(!SlashCommand::Plan.should_execute("/plan", false));
-    assert!(SlashCommand::Models.should_execute("/mo", true));
     for (prompt, cursor) in [
         ("/home/project", 13),
         ("/pl ", 4),
@@ -475,18 +460,28 @@ impl Desktop {
         let Some((start, token, standalone)) = SlashCommand::active_query(text, cursor) else {
             return false;
         };
-        if command.should_execute(token, standalone) {
+        if standalone {
             self.run_slash_command(command, window, cx);
             return true;
         }
-        let suffix = if text[cursor..].starts_with(char::is_whitespace) {
-            ""
+        // Only Plan is offered inline. Keep the prompt and consume the selected token.
+        if self.prompt_locked() || self.transcript.activity.active {
+            self.notice = Some("Finish or stop the active run before changing Plan mode.".into());
+            cx.notify();
+            return true;
+        }
+        let suffix = &text[cursor..];
+        let token_tail = suffix.split_whitespace().next().unwrap_or_default();
+        let end = if !suffix.starts_with(char::is_whitespace)
+            && command.name().strip_prefix(token) == Some(token_tail)
+        {
+            cursor + token_tail.len()
         } else {
-            " "
+            cursor
         };
-        let replacement = format!("{}{}", command.name(), suffix);
-        let updated = format!("{}{}{}", &text[..start], replacement, &text[cursor..]);
-        let next_cursor = start + replacement.len();
+        let updated = format!("{}{}", &text[..start], &text[end..]);
+        let next_cursor = start;
+        self.plan_mode = true;
         self.set_draft_with_cursor(updated, next_cursor, window, cx);
         self.slash_selection = None;
         cx.notify();
@@ -507,12 +502,7 @@ impl Desktop {
         };
         if let Some(index) = selected
             && let Some(command) = SlashCommand::matching(text, cursor).nth(index)
-            && let Some((_, token, at_start)) = SlashCommand::active_query(text, cursor)
         {
-            if command.should_execute(token, at_start) {
-                self.run_slash_command(command, window, cx);
-                return true;
-            }
             return self.complete_slash_command(command, text, cursor, window, cx);
         }
         if let Some(command) = SlashCommand::matching(text, cursor)
@@ -600,7 +590,7 @@ impl Desktop {
                                     .child(div().w(px(81.)).flex_none().child(command.name()))
                                     .child(
                                         muted(if !standalone && command == SlashCommand::Plan {
-                                            "Run this turn in read-only Plan mode"
+                                            "Enter read-only Plan mode"
                                         } else {
                                             command.description(self.plan_mode)
                                         })
@@ -626,6 +616,7 @@ impl Desktop {
     pub(super) fn composer(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let active = self.transcript.activity.active;
         let locked = self.prompt_locked() || self.has_pending_questions();
+        let plan = self.plan_mode;
         let input = self.fields.prompt.read(cx);
         let focused = input.focus_handle(cx).is_focused(window);
         let has_draft = self.draft_has_text || !self.attachments.is_empty();
@@ -721,7 +712,7 @@ impl Desktop {
                     .when(!self.attachments.is_empty(), |composer| {
                         composer.child(self.attachment_chips(cx))
                     })
-                    .when(self.plan_mode, |composer| {
+                    .when(plan, |composer| {
                         composer.child(
                             div().px_3().pt_2().flex().items_center().child(
                                 div()
@@ -732,17 +723,17 @@ impl Desktop {
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(HOVER)))
-                                    .tooltip(move |window, app| {
-                                        Tooltip::new("Plan mode active · Click to exit")
-                                            .build(window, app)
-                                    })
-                                    .when(!(locked || active), |el| {
-                                        el.on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_plan_mode(cx);
-                                            this.focus_prompt(window, cx);
-                                        }))
+                                    .when(self.plan_mode && !(locked || active), |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(rgba(HOVER)))
+                                            .tooltip(|window, app| {
+                                                Tooltip::new("Plan mode active · Click to exit")
+                                                    .build(window, app)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_plan_mode(cx);
+                                                this.focus_prompt(window, cx);
+                                            }))
                                     })
                                     .child(icon(PLAN_ICON, 13.).text_color(rgb(DIM)))
                                     .child(
@@ -762,7 +753,7 @@ impl Desktop {
                             .w_full()
                             .min_h(px(43.))
                             .px_3()
-                            .when(!self.plan_mode, |box_div| box_div.pt_2())
+                            .when(!plan, |box_div| box_div.pt_2())
                             .child(
                                 Textarea::new(&self.fields.prompt)
                                     .appearance(false)
@@ -816,7 +807,22 @@ impl Desktop {
                                     .items_center()
                                     .gap_1()
                                     .flex_none()
-                                    .child(self.permission_picker(compact, cx))
+                                    .when(plan, |bar| {
+                                        bar.child(
+                                            div()
+                                                .id("composer-read-only")
+                                                .tooltip(|window, app| {
+                                                    Tooltip::new("Plan mode is read-only — no file edits or shell commands")
+                                                        .build(window, app)
+                                                })
+                                                .child(
+                                                    plan_pill(SHIELD, 12., 12.5, "Read only")
+                                                        .h(px(26.))
+                                                        .px(px(9.)),
+                                                ),
+                                        )
+                                    })
+                                    .when(!plan, |bar| bar.child(self.permission_picker(compact, cx)))
                                     .when(active && self.draft_has_text && self.attachments.is_empty() && !self.plan_mode, |bar| {
                                         bar.child(
                                             button("steer", "Steer")

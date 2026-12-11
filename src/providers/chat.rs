@@ -948,14 +948,34 @@ impl Chat {
     }
 }
 
+fn parse_tool_input(arguments: &str) -> Value {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        Ok(other) => json!({ "_raw": other }),
+        Err(_) => json!({ "_raw": arguments }),
+    }
+}
+
 fn encode_responses(request: &ModelRequest<'_>, model: &str) -> Result<Value, ModelError> {
     let mut input = Vec::new();
     for message in request.messages {
+        if message.role == Role::Tool {
+            for part in &message.content {
+                if let Content::ToolResult { call_id, result } = part {
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": result.to_string(),
+                    }));
+                }
+            }
+            continue;
+        }
         let role = match message.role {
             Role::System | Role::Developer => "developer",
             Role::User => "user",
             Role::Assistant => "assistant",
-            Role::Tool => "tool",
+            Role::Tool => unreachable!(),
         };
         let mut text = Vec::new();
         for part in &message.content {
@@ -974,10 +994,13 @@ fn encode_responses(request: &ModelRequest<'_>, model: &str) -> Result<Value, Mo
             input.push(json!({"role":role,"content":text}));
         }
         for part in &message.content {
-            match part {
-                Content::ToolCall(call) => input.push(json!({"type":"function_call","name":call.name,"call_id":call.id,"arguments":call.arguments})),
-                Content::ToolResult { call_id, result } => input.push(json!({"type":"function_call_output","call_id":call_id,"output":result.to_string()})),
-                _ => (),
+            if let Content::ToolCall(call) = part {
+                input.push(json!({
+                    "type": "function_call",
+                    "name": call.name,
+                    "call_id": call.id,
+                    "arguments": call.arguments,
+                }));
             }
         }
     }
@@ -1041,7 +1064,7 @@ fn encode_messages(
                     content.push(json!({"type":"image","source":source}));
                 }
                 Content::ToolCall(call) => {
-                    let input: Value = serde_json::from_str(&call.arguments).map_err(|_| ModelError::Request("invalid historical tool arguments"))?;
+                    let input = parse_tool_input(&call.arguments);
                     content.push(json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}));
                 }
                 Content::ToolResult { call_id, result } => content.push(json!({"type":"tool_result","tool_use_id":call_id,"content":result.to_string()})),
@@ -1067,16 +1090,25 @@ fn encode_messages(
     if !system.is_empty() {
         body["system"] = json!(system);
     }
-    if !request.tools.is_empty() && request.tool_choice.is_none() {
+    if !request.tools.is_empty() {
         body["tools"] = json!(request.tools.iter().map(|tool| {
             json!({"name":tool.name,"description":tool.description,"input_schema":tool.schema()})
         }).collect::<Vec<_>>());
+        if let Some(crate::model::ToolChoice::None) = request.tool_choice {
+            body["tool_choice"] = json!({"type":"none"});
+        }
     }
     if let ReasoningSetting::Effort(effort) = request.reasoning {
         body["thinking"] = json!({"type":"adaptive"});
         body["output_config"] = json!({"effort":effort});
     }
     Ok(body)
+}
+
+struct ThinkingBlock {
+    block: Value,
+    thinking: String,
+    signature: String,
 }
 
 #[derive(Default)]
@@ -1086,7 +1118,21 @@ struct NativeStream {
     reason: Option<FinishReason>,
     tools: bool,
     prompt_tokens: u64,
-    thinking: std::collections::BTreeMap<u32, Value>,
+    thinking: std::collections::BTreeMap<u32, ThinkingBlock>,
+}
+
+fn anthropic_input_tokens(usage: &Value) -> Option<u64> {
+    let base = usage["input_tokens"].as_u64();
+    let cache_creation = usage["cache_creation_input_tokens"].as_u64();
+    let cache_read = usage["cache_read_input_tokens"].as_u64();
+    if base.is_none() && cache_creation.is_none() && cache_read.is_none() {
+        return None;
+    }
+    Some(
+        base.unwrap_or(0)
+            .saturating_add(cache_creation.unwrap_or(0))
+            .saturating_add(cache_read.unwrap_or(0)),
+    )
 }
 
 impl NativeStream {
@@ -1097,6 +1143,9 @@ impl NativeStream {
         emit: &mut ModelSink<'_>,
     ) -> Result<(), ModelError> {
         if self.terminal {
+            if matches!(format, Format::Responses) && data.trim() == "[DONE]" {
+                return Ok(());
+            }
             return Err(ModelError::Protocol("data after the terminal event"));
         }
         let event: Value = serde_json::from_str(data)
@@ -1123,9 +1172,7 @@ impl NativeStream {
             }
             (Format::Messages, "message_start") => {
                 self.start(&event["message"]["id"], emit)?;
-                self.prompt_tokens = event["message"]["usage"]["input_tokens"]
-                    .as_u64()
-                    .unwrap_or(0);
+                self.prompt_tokens = anthropic_input_tokens(&event["message"]["usage"]).unwrap_or(0);
             }
             (Format::Responses, "response.output_text.delta") => {
                 text_event(&event["delta"], ModelEvent::TextDelta, emit)?
@@ -1193,7 +1240,16 @@ impl NativeStream {
                     block["type"].as_str(),
                     Some("thinking" | "redacted_thinking")
                 ) {
-                    self.thinking.insert(index(&event["index"])?, block.clone());
+                    let thinking = block["thinking"].as_str().unwrap_or_default().to_owned();
+                    let signature = block["signature"].as_str().unwrap_or_default().to_owned();
+                    self.thinking.insert(
+                        index(&event["index"])?,
+                        ThinkingBlock {
+                            block: block.clone(),
+                            thinking,
+                            signature,
+                        },
+                    );
                 }
             }
             (Format::Messages, "content_block_delta") => {
@@ -1210,11 +1266,11 @@ impl NativeStream {
                             .thinking
                             .get_mut(&index(&event["index"])?)
                             .ok_or(ModelError::Protocol("thinking delta without a block"))?;
-                        let mut current = block[field].as_str().unwrap_or_default().to_owned();
-                        current.push_str(value);
-                        block[field] = json!(current);
                         if thinking {
+                            block.thinking.push_str(value);
                             emit(ModelEvent::ReasoningDelta(value.into()))?;
+                        } else {
+                            block.signature.push_str(value);
                         }
                     }
                     Some("input_json_delta") => {
@@ -1229,20 +1285,29 @@ impl NativeStream {
                 }
             }
             (Format::Messages, "content_block_stop") => {
-                if let Some(block) = self.thinking.remove(&index(&event["index"])?) {
-                    emit(ModelEvent::ContinuationDelta(json!([block])))?;
+                if let Some(mut entry) = self.thinking.remove(&index(&event["index"])?) {
+                    if entry.block["type"] == "thinking" {
+                        entry.block["thinking"] = json!(entry.thinking);
+                        if !entry.signature.is_empty() || entry.block.get("signature").is_some() {
+                            entry.block["signature"] = json!(entry.signature);
+                        }
+                    }
+                    emit(ModelEvent::ContinuationDelta(json!([entry.block])))?;
                 }
             }
             (Format::Messages, "message_delta") => {
-                self.reason = event["delta"]["stop_reason"]
-                    .as_str()
-                    .map(|reason| match reason {
+                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    self.reason = Some(match reason {
                         "end_turn" | "stop_sequence" => FinishReason::Stop,
                         "tool_use" => FinishReason::ToolCalls,
                         "max_tokens" => FinishReason::Length,
                         "refusal" => FinishReason::ContentFilter,
                         other => FinishReason::Unknown(other.into()),
                     });
+                }
+                if let Some(input) = anthropic_input_tokens(&event["usage"]) {
+                    self.prompt_tokens = input;
+                }
                 self.usage(&event["usage"], emit)?;
             }
             (Format::Messages, "message_stop") => self.terminal = true,
@@ -1463,5 +1528,123 @@ mod tests {
         assert_eq!(same["messages"][0]["content"][0]["signature"], "signed");
         let other = encode_messages(&request, "fixture", "another").unwrap();
         assert_eq!(other["messages"][0]["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn messages_usage_includes_anthropic_prompt_cache_tokens() {
+        let mut stream = NativeStream::default();
+        let mut latest_usage = None;
+        let mut sink = |event| {
+            if let ModelEvent::UsageUpdated(usage) = event {
+                latest_usage = Some(usage);
+            }
+            Ok(())
+        };
+        for frame in [
+            r#"{"type":"message_start","message":{"id":"msg_cache","usage":{"input_tokens":5,"cache_creation_input_tokens":1200,"cache_read_input_tokens":45000}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":17}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            stream.push(Format::Messages, frame, &mut sink).unwrap();
+        }
+        assert_eq!(stream.finish().unwrap(), FinishReason::Stop);
+        let usage = latest_usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 46_205);
+        assert_eq!(usage.completion_tokens, 17);
+        assert_eq!(usage.total_tokens, 46_222);
+    }
+
+    #[test]
+    fn responses_ignores_trailing_done_after_completion() {
+        let mut stream = NativeStream::default();
+        let mut sink = |_| Ok(());
+        for frame in [
+            r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"hello"}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+            "[DONE]",
+        ] {
+            stream.push(Format::Responses, frame, &mut sink).unwrap();
+        }
+        assert_eq!(stream.finish().unwrap(), FinishReason::Stop);
+    }
+
+    #[test]
+    fn messages_and_gemini_keep_tools_for_tool_choice_none_and_recover_malformed_args() {
+        let call = crate::model::Message {
+            role: Role::Assistant,
+            content: vec![Content::ToolCall(crate::model::ToolCall {
+                id: "call_bad".into(),
+                name: "read_file".into(),
+                arguments: "{truncated".into(),
+            })],
+            metadata: Default::default(),
+        };
+        let result = crate::model::Message {
+            role: Role::Tool,
+            content: vec![Content::ToolResult {
+                call_id: "call_bad".into(),
+                result: json!({"status": "error"}),
+            }],
+            metadata: Default::default(),
+        };
+        let tools = [crate::tools::ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            fields: Default::default(),
+        }];
+        let messages = [call, result];
+        let request = ModelRequest {
+            model: "fixture",
+            messages: &messages,
+            tools: &tools,
+            tool_choice: Some(crate::model::ToolChoice::None),
+            max_output_tokens: None,
+            reasoning: ReasoningSetting::Auto,
+        };
+        let anthropic = encode_messages(&request, "fixture", "anthropic").unwrap();
+        assert_eq!(anthropic["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(anthropic["tool_choice"]["type"], "none");
+        assert_eq!(
+            anthropic["messages"][0]["content"][0]["input"]["_raw"],
+            "{truncated"
+        );
+        let gemini_body = gemini::encode(&request).unwrap();
+        assert_eq!(
+            gemini_body["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            gemini_body["toolConfig"]["functionCallingConfig"]["mode"],
+            "NONE"
+        );
+        assert_eq!(
+            gemini_body["contents"][0]["parts"][0]["functionCall"]["args"]["_raw"],
+            "{truncated"
+        );
+    }
+
+    #[test]
+    fn messages_usage_only_delta_preserves_prior_stop_reason() {
+        let mut stream = NativeStream::default();
+        let mut sink = |_| Ok(());
+        for frame in [
+            r#"{"type":"message_start","message":{"id":"msg_u","usage":{"input_tokens":10}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":3}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            stream.push(Format::Messages, frame, &mut sink).unwrap();
+        }
+        assert_eq!(stream.finish().unwrap(), FinishReason::Stop);
     }
 }

@@ -129,7 +129,7 @@ fn print_usage() {
         );
         #[cfg(all(windows, feature = "workspace"))]
         println!(
-            "  --wall-time-seconds sets the per-run workspace chat budget (default: 600 seconds)."
+            "  --wall-time-seconds sets an optional per-run workspace chat deadline."
         );
         println!("  --allow-shell enables approved Windows commands with access to live files.");
         println!("  Without --db, manual approvals require an interactive terminal.");

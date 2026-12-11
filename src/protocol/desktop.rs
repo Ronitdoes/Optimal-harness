@@ -15,9 +15,9 @@ pub const REVISION: u16 = 9;
 pub const QUESTION_CONTINUATION_STATUS: &str = "Waiting to resume questions";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_DETAIL_BYTES: usize = 2 * 1024 * 1024;
-pub const DEFAULT_HISTORY_LIMIT: usize = 30;
+pub const DEFAULT_HISTORY_LIMIT: usize = 100;
 pub const MIN_HISTORY_LIMIT: usize = 10;
-pub const MAX_HISTORY_LIMIT: usize = 100;
+pub const MAX_HISTORY_LIMIT: usize = 500;
 pub(crate) const HISTORY_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -373,6 +373,8 @@ pub struct ReasoningDelta {
 pub struct Activity {
     pub state: Option<RunState>,
     pub active: bool,
+    #[serde(default)]
+    pub planning: bool,
     pub status: Option<String>,
 }
 

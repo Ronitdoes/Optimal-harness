@@ -40,31 +40,6 @@ const ADD_WORD_BG: u32 = 0x2ea0433d;
 const REMOVE_WORD_BG: u32 = 0xff7b8738;
 const HUNK_ROW: u32 = 0x202632ff;
 const HUNK_TEXT: u32 = 0x82b4ffff;
-type InspectClick = Rc<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>;
-
-fn inline_inspect_control(id: &str, inspect: InspectClick) -> impl IntoElement {
-    div()
-        .id(SharedString::from(id.to_owned()))
-        .h(px(24.))
-        .px(px(8.))
-        .rounded(px(6.))
-        .bg(rgba(CARD))
-        .border_1()
-        .border_color(rgba(LINE))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .cursor_pointer()
-        .text_size(px(11.5))
-        .line_height(px(14.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(MUTED))
-        .hover(|s| s.bg(rgba(HOVER)).text_color(rgb(TEXT)))
-        .active(|s| s.bg(rgba(PRESSED)))
-        .child(icon(ACTIVITY, 12.).text_color(rgb(MUTED)))
-        .child("Inspect")
-        .on_click(move |event, window, app| inspect(event, window, app))
-}
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct FileKey(Source, usize);
@@ -252,12 +227,10 @@ impl Desktop {
         &self,
         entity: &Entity<Self>,
         item: &TranscriptItem,
-        inspect: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Div {
         let id = item.event_id;
         let detail = self.inline_diffs.details.get(&id);
         let default_cards = Cards::default();
-        let inspect: InspectClick = Rc::new(inspect);
         let parts: Vec<_> = item
             .message
             .content
@@ -268,7 +241,6 @@ impl Desktop {
                 Some((part, result))
             })
             .collect();
-        let single_part = parts.len() == 1;
         div()
             .w_full()
             .min_w_0()
@@ -298,7 +270,6 @@ impl Desktop {
                     active,
                     cards,
                     detail,
-                    single_part.then(|| inspect.clone()),
                     move |action, app| {
                         let _ = desktop.update(app, |this, cx| {
                             if this.generation == epoch {
@@ -309,13 +280,7 @@ impl Desktop {
                     },
                 )
             }))
-            .when(!single_part, |stack| {
-                let inspect = inspect.clone();
-                stack.child(div().flex().justify_end().child(inline_inspect_control(
-                    &format!("inspect-diff-{id}"),
-                    inspect,
-                )))
-            })
+
     }
 }
 
@@ -334,7 +299,6 @@ fn group(
     result: &Value,
     state: &Cards,
     detail: Option<&Detail>,
-    inspect: Option<InspectClick>,
     action: impl Fn(Action, &mut App) + Clone + 'static,
 ) -> Div {
     let summary = diff::summarize(result, state.limit());
@@ -350,15 +314,19 @@ fn group(
             .unwrap_or_default()
     });
     let missing_files = summary.total.saturating_sub(summary.files.len());
-    let single_file = summary.files.len() == 1;
-    let header_inspect = if single_file { inspect.clone() } else { None };
-    let footer_inspect = if !single_file { inspect } else { None };
+    let capture_notice = diff::git_capture_notice(result);
+    let git_snapshot = capture_notice.is_some() || summary.files.iter().any(|file| {
+        matches!(file.source, Source::Staged | Source::Unstaged)
+    });
     div()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
         .gap_2()
+        .when(git_snapshot, |group| {
+            group.child(muted("Workspace Git snapshot"))
+        })
         .children(summary.files.into_iter().map(|file| {
             let key = FileKey(file.source, file.index);
             let open = state.open.contains(&key);
@@ -379,21 +347,14 @@ fn group(
                 file,
                 open,
                 patch,
-                header_inspect.clone(),
                 move |_, _, app| toggle(Action::Toggle(key), app),
             )
             .when(open && patch.is_none() && archived, |card| {
                 card.child(load_status(&id, detail, load))
             })
         }))
-        .when(result["result"]["truncated"] == true, |group| {
-            group.child(muted("Captured Git output was truncated."))
-        })
-        .when_some(footer_inspect, |group, inspect| {
-            group.child(div().flex().justify_end().child(inline_inspect_control(
-                &format!("{scope}-inspect"),
-                inspect,
-            )))
+        .when_some(capture_notice, |group, notice| {
+            group.child(muted(notice))
         })
         .when(missing_files > 0, |group| {
             if archived && state.limit() > FILE_PAGE {
@@ -447,7 +408,6 @@ fn file_card(
     file: FileSummary,
     open: bool,
     patch: Option<&str>,
-    inspect: Option<InspectClick>,
     toggle: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let patch = patch.map(|patch| SharedString::from(patch.to_owned()));
@@ -565,9 +525,6 @@ fn file_card(
                             app.write_to_clipboard(ClipboardItem::new_string(patch.to_string()));
                         }),
                     )
-                })
-                .when_some(inspect, |actions, inspect| {
-                    actions.child(inline_inspect_control(&format!("{id}-inspect"), inspect))
                 }),
         );
     div()
@@ -596,6 +553,7 @@ pub(super) fn activity(scope: SharedString, result: &Value) -> impl IntoElement 
             "staged": result["result"]["staged"],
             "unstaged": result["result"]["unstaged"],
             "truncated": result["result"]["truncated"],
+            "git_capture": result["result"]["git_capture"],
         },
     });
     ViewElement::new(ActivityDiffs { scope, patches })
@@ -609,7 +567,7 @@ struct ActivityDiffs {
 impl RenderOnce for ActivityDiffs {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         let cards = window.use_keyed_state(self.scope.clone(), app, |_, _| Cards::default());
-        group(&self.scope, &self.patches, cards.read(app), None, None, {
+        group(&self.scope, &self.patches, cards.read(app), None, {
             let cards = cards.clone();
             move |action, app| {
                 cards.update(app, |cards, cx| {

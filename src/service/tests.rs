@@ -386,7 +386,9 @@ async fn attached_text_is_durable_and_images_require_a_vision_model() {
         .await
         .unwrap();
     let store = database.attach(&key.session, &key.branch).await.unwrap();
-    assert_eq!(store.history().first(), Some(&prompt.message()));
+    let mut expected = prompt.message();
+    expected.metadata.plan = true;
+    assert_eq!(store.history().first(), Some(&expected));
 }
 
 #[cfg(all(windows, feature = "workspace"))]
@@ -460,6 +462,14 @@ async fn plan_mode_creates_read_only_tools_for_a_full_control_session() {
         )
         .await
         .unwrap();
+    time::timeout(Duration::from_secs(12), async {
+        while service.snapshot(&key).0.active {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    service.start(key.clone(), Start::Retry).await.unwrap();
     service.runs.close();
     time::timeout(Duration::from_secs(12), service.runs.wait())
         .await
@@ -469,7 +479,14 @@ async fn plan_mode_creates_read_only_tools_for_a_full_control_session() {
         Some(RunState::Completed)
     );
     assert!(!workspace.join("optimal-demo.txt").exists());
+    assert!(service.snapshot(&key).0.planning);
     assert_eq!(database.configuration(&key).await.unwrap(), configuration);
+    let store = database.attach(&key.session, &key.branch).await.unwrap();
+    assert!(store.history().first().is_some_and(|msg| msg.metadata.plan));
+    database.fork(&key.session, &key.branch, "plan-copy").await.unwrap();
+    let fork = SessionKey { branch: "plan-copy".into(), ..key };
+    let inherited = database.latest_run_spec(&fork).await.unwrap().unwrap();
+    assert_eq!(inherited.scope["question_plan_mode"], true);
 }
 
 #[tokio::test]

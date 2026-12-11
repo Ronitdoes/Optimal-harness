@@ -301,7 +301,15 @@ impl Source {
             Self::Staged => "staged",
             Self::Unstaged => "unstaged",
         };
-        result["result"][field].as_str().filter(|s| !s.is_empty())
+        let mut patch = result["result"][field].as_str()?;
+        if self != Self::Edit
+            && legacy_git_cutoff(result)
+            && let Some(last) = file_patches(patch).last()
+            && scan(last, |_| {}).is_err()
+        {
+            patch = &patch[..patch.len() - last.len()];
+        }
+        (!patch.is_empty()).then_some(patch)
     }
 }
 
@@ -326,10 +334,47 @@ pub struct Summary {
 }
 
 pub fn has_cards(result: &Value) -> bool {
-    result["patch_summary"]["total"].as_u64().unwrap_or(0) > 0
+    result["result"]["git_capture"].is_object()
+        || legacy_git_cutoff(result)
+        || result["patch_summary"]["total"].as_u64().unwrap_or(0) > 0
         || [Source::Edit, Source::Staged, Source::Unstaged]
             .into_iter()
             .any(|source| source.patch(result).is_some())
+}
+
+fn legacy_git_cutoff(result: &Value) -> bool {
+    let details = &result["result"];
+    details["truncated"] == true
+        && !details["git_capture"].is_object()
+        && (result["legacy_git_truncated"] == true
+            || details["staged"].is_string()
+            || details["unstaged"].is_string()
+            || result["patch_summary"]["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| matches!(file["source"].as_str(), Some("staged" | "unstaged")))
+            }))
+}
+
+pub fn git_capture_notice(result: &Value) -> Option<String> {
+    let capture = &result["result"]["git_capture"];
+    let sections: Vec<_> = [
+        ("status_truncated", "status"),
+        ("staged_truncated", "staged diff"),
+        ("unstaged_truncated", "unstaged diff"),
+    ]
+    .into_iter()
+    .filter_map(|(field, label)| (capture[field] == true).then_some(label))
+    .collect();
+    if sections.is_empty() {
+        return legacy_git_cutoff(result)
+            .then(|| "This Git snapshot contains partial output. Run a new Git diff for the affected file.".into());
+    }
+    let kib = capture["limit_bytes"].as_u64()? / 1024;
+    let sections = sections.join(", ");
+    Some(if let Some(file) = capture["file"].as_str() {
+        format!("Git capture reached {kib} KiB for {file} ({sections}). Only complete output records are shown.")
+    } else {
+        format!("Git capture reached {kib} KiB ({sections}). Only complete output records are shown. Request a Git diff for the affected file to narrow the capture.")
+    })
 }
 
 pub fn summarize(result: &Value, limit: usize) -> Summary {
@@ -368,6 +413,7 @@ pub fn archive(result: &mut Value) {
     if result["details_archived"] == true {
         return;
     }
+    let legacy_git_truncated = legacy_git_cutoff(result);
     let mut summary = summarize(result, FILE_PAGE);
     for file in &mut summary.files {
         if let Some((end, _)) = file.path.char_indices().nth(512) {
@@ -381,10 +427,16 @@ pub fn archive(result: &mut Value) {
         .any(|key| details.get(key).is_some());
     *result = json!({
         "status": result["status"],
-        "result": {"path": details["path"], "edit": details["edit"], "truncated": details["truncated"]},
+        "result": {
+            "path": details["path"], "edit": details["edit"],
+            "truncated": details["truncated"], "git_capture": details["git_capture"],
+        },
         "details_archived": true,
         "details_have_diff": have_diff,
     });
+    if legacy_git_truncated {
+        result["legacy_git_truncated"] = true.into();
+    }
     if summary.total > 0 {
         result["patch_summary"] = json!(summary);
     }
@@ -408,6 +460,30 @@ pub fn file_patches(patch: &str) -> impl Iterator<Item = &str> {
         start = end;
         Some(file)
     })
+}
+
+#[cfg(test)]
+#[test]
+fn archived_git_capture_keeps_section_and_exact_file() {
+    let mut result = json!({"result": {
+        "staged": "", "unstaged": "", "truncated": true,
+        "git_capture": {"limit_bytes": 262144, "staged_truncated": true, "file": "large.txt"},
+    }});
+    let before = git_capture_notice(&result).unwrap();
+    assert!(before.contains("256 KiB for large.txt (staged diff)"));
+    assert!(has_cards(&result));
+    archive(&mut result);
+    assert_eq!(git_capture_notice(&result).as_deref(), Some(before.as_str()));
+    assert!(has_cards(&result));
+
+    let mut legacy = json!({"result": {
+        "truncated": true,
+        "unstaged": "diff --git a/old b/old\n--- a/old\n+++ b/old\n@@ -1 +1 @@\n-old\n",
+    }});
+    assert!(Source::Unstaged.patch(&legacy).is_none());
+    archive(&mut legacy);
+    assert!(git_capture_notice(&legacy).is_some());
+    assert!(has_cards(&legacy));
 }
 
 fn quoted_path(text: &str) -> Option<(String, &str)> {

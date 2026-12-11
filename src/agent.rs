@@ -7,13 +7,13 @@ use crate::{
         ModelProvider, ModelRequest, ReasoningSetting, Role, TokenLimits, ToolCall, ToolChoice,
     },
     planning::{
-        ImplementationPlan, MANAGE_TASKS_TOOL, SUBMIT_PLAN_TOOL, TaskList, compact_plan_result,
-        compact_task_list_result, parse_plan_command, parse_task_command,
+        ImplementationPlan, MANAGE_TASKS_TOOL, OpenTaskSummary, SUBMIT_PLAN_TOOL, TaskList,
+        compact_plan_result, compact_task_list_result, parse_plan_command, parse_task_command,
     },
     questions::{ASK_USER, QuestionForm},
     session::{
-        BatchCall, BoundCall, CallState, CallUpdate, RunSpec, RunStatus, SessionError,
-        SessionStore, ToolBatch, ToolDispatch, tool_message,
+        BatchCall, BoundCall, CallState, CallUpdate, CorrectionKind, PrematureStopGateEvent,
+        RunSpec, RunStatus, SessionError, SessionStore, ToolBatch, ToolDispatch, tool_message,
     },
     tools::{
         Decision, ToolDefinition, ToolError, ToolFailureCode, ToolOutcome, ToolPolicy,
@@ -28,6 +28,15 @@ use tokio_util::sync::CancellationToken;
 
 const WALL_TIME: &str = "wall time";
 const FINAL_ANSWER_GRACE: Duration = Duration::from_secs(45);
+const MAX_PARSE_CORRECTIONS: usize = 2;
+const MAX_PREMATURE_STOP_REMINDERS: usize = 2;
+const MAX_TOTAL_PREMATURE_STOP_REMINDERS: usize = 6;
+const MAX_EMPTY_STOP_RETRIES: usize = 2;
+const MAX_OPEN_TASK_EXAMPLE_BYTES: usize = 160;
+const EMPTY_STOP_INSTRUCTION: &str = concat!(
+    "Your previous response contained no visible text or tool calls. ",
+    "Continue with the required tool call(s) or provide a complete text response."
+);
 const WALL_TIME_WARNING: &str = "The run reached its time limit before a final answer was available. Send a follow-up to resume from the saved conversation.";
 
 enum FinalAnswer {
@@ -73,7 +82,10 @@ pub enum RunEvent<'a> {
         id: i64,
         call: &'a ValidatedCall,
     },
-    QuestionsRequested { id: i64, form: &'a QuestionForm },
+    QuestionsRequested {
+        id: i64,
+        form: &'a QuestionForm,
+    },
     FinalMessage(&'a Message),
     ToolResult {
         call_id: &'a str,
@@ -135,7 +147,12 @@ pub struct RunReport {
 pub struct RunLimits {
     pub tokens: TokenLimits,
     pub reasoning: ReasoningSetting,
+    /// Use `Duration::MAX` to run without an overall deadline.
     pub wall_time: Duration,
+    /// Expect `submit_plan` in this run once investigation tool batches have started.
+    pub expect_plan_submission: bool,
+    /// Expect an execution task list (`manage_tasks`) when starting an approved plan.
+    pub expect_task_list: bool,
 }
 
 impl Default for RunLimits {
@@ -143,7 +160,9 @@ impl Default for RunLimits {
         Self {
             tokens: TokenLimits::default(),
             reasoning: ReasoningSetting::Auto,
-            wall_time: Duration::from_secs(600),
+            wall_time: Duration::MAX,
+            expect_plan_submission: false,
+            expect_task_list: false,
         }
     }
 }
@@ -237,14 +256,12 @@ impl Agent<'_> {
             state: RunState::Idle,
             model_outcome: None,
             emit: &mut emit,
-            fence: RunFence {
-                cancellation: cancellation.child_token(),
-                deadline: Instant::now() + self.limits.wall_time,
-            },
+            fence: RunFence::new(cancellation, self.limits.wall_time),
             reads: ReadProgress::default(),
             partial: None,
             task_start: None,
             reasoning: self.limits.reasoning,
+            premature_stop_exhausted: false,
         };
         let _cancel_on_exit = run.fence.cancellation.clone().drop_guard();
         let mut spec = RunSpec {
@@ -290,7 +307,9 @@ impl Agent<'_> {
                 let saved = if matches!(&result, Err(RunError::SuspendedForUser)) {
                     store.park_questions().await
                 } else {
-                    store.finish(status, message.cloned()).await
+                    store
+                        .finish_run(status, message.cloned(), !run.premature_stop_exhausted)
+                        .await
                 };
                 match saved {
                     Ok(()) => {
@@ -355,6 +374,7 @@ impl Agent<'_> {
             self.provider.allows_provider_selected_output(self.model),
         );
 
+        let mut tool_batches_executed = 0usize;
         if let Some(batch) = resumed {
             run.transition(RunState::ValidatingTools)?;
             let mut resume_tools = tools.to_vec();
@@ -380,7 +400,8 @@ impl Agent<'_> {
                 .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
                 .await
             {
-                Ok(()) | Err(RunError::Limit(WALL_TIME)) => (),
+                Ok(()) => tool_batches_executed += 1,
+                Err(RunError::Limit(WALL_TIME)) => (),
                 Err(error) => return Err(error),
             }
         }
@@ -388,6 +409,10 @@ impl Agent<'_> {
         let mut recovering_length = false;
         let mut length_recovery_used = false;
         let mut tool_correction_used = false;
+        let mut parse_corrections_used = 0usize;
+        let mut empty_stop_retries_used = 0usize;
+        let mut consecutive_premature_stops = 0usize;
+        let mut total_premature_stops = 0usize;
         let mut tool_correction: Option<String> = None;
         loop {
             let wall_time_reached = match run.fence.check() {
@@ -454,7 +479,7 @@ impl Agent<'_> {
             {
                 Ok(turn) => turn,
                 Err(RunError::Limit(WALL_TIME)) => continue,
-                Err(RunError::Limit("context tokens")) if Instant::now() >= run.fence.deadline => {
+                Err(RunError::Limit("context tokens")) if run.fence.expired() => {
                     return self
                         .finish_with_text(store, run, tools, budget, FinalAnswer::Deadline)
                         .await;
@@ -475,16 +500,45 @@ impl Agent<'_> {
                 .collect();
             match reason {
                 FinishReason::Stop if calls.is_empty() => {
-                    if queue.steering.is_empty() {
-                        return Ok(assistant);
+                    if !queue.steering.is_empty() {
+                        store.append(vec![assistant]).await?;
+                        if recovering_length {
+                            recovering_length = false;
+                            run.partial = None;
+                        }
+                        continue;
                     }
-                    store.append(vec![assistant]).await?;
-                    if recovering_length {
-                        recovering_length = false;
-                        run.partial = None;
+                    if !has_visible_text(&assistant) {
+                        if !run.fence.expired() && empty_stop_retries_used < MAX_EMPTY_STOP_RETRIES {
+                            empty_stop_retries_used += 1;
+                            tool_correction = Some(EMPTY_STOP_INSTRUCTION.into());
+                            continue;
+                        }
+                        return Err(if recovering_length {
+                            RunError::Truncated
+                        } else {
+                            ModelError::Interrupted.into()
+                        });
                     }
+                    if let Some(instruction) = self
+                        .evaluate_stop_gate(
+                            store,
+                            run,
+                            &offered_tools,
+                            recovering_length,
+                            tool_batches_executed,
+                            &mut consecutive_premature_stops,
+                            &mut total_premature_stops,
+                        )
+                        .await?
+                    {
+                        store.append(vec![assistant]).await?;
+                        tool_correction = Some(instruction);
+                        continue;
+                    }
+                    return Ok(assistant);
                 }
-                FinishReason::ToolCalls if Instant::now() >= run.fence.deadline => continue,
+                FinishReason::ToolCalls if run.fence.expired() => continue,
                 FinishReason::ToolCalls if calls.is_empty() => {
                     return Err(ModelError::Protocol("tool finish without offered calls").into());
                 }
@@ -492,21 +546,40 @@ impl Agent<'_> {
                 FinishReason::ToolCalls if !queue.steering.is_empty() => continue,
                 FinishReason::ToolCalls if offered_tools.is_empty() => {
                     return self
-                        .finish_with_text(
-                            store,
-                            run,
-                            &[],
-                            budget,
-                            FinalAnswer::NoToolsOffered,
-                        )
+                        .finish_with_text(store, run, &[], budget, FinalAnswer::NoToolsOffered)
                         .await;
                 }
                 FinishReason::ToolCalls => {
                     run.transition(RunState::ValidatingTools)?;
                     let calls = match self.bind_calls(&assistant, &offered_tools) {
                         Ok(calls) => calls,
+                        Err(
+                            error @ RunError::Tool {
+                                source: ToolError::InvalidJson { .. },
+                                ..
+                            },
+                        ) if parse_corrections_used < MAX_PARSE_CORRECTIONS
+                            && store.claim_tool_correction(CorrectionKind::Parse).await? =>
+                        {
+                            parse_corrections_used += 1;
+                            tool_correction = Some(format!(
+                                "The entire previous tool batch was rejected before any approval or execution. \
+                                 {error}. Re-emit the complete tool batch as valid JSON objects using only \
+                                 currently offered tools and fields, or answer with text explaining what could \
+                                 not be verified. Continue from completed tool results and avoid repeating \
+                                 earlier completed actions."
+                            ));
+                            continue;
+                        }
                         Err(error @ RunError::Tool { .. })
-                            if !tool_correction_used && store.claim_tool_correction().await? =>
+                            if !matches!(
+                                error,
+                                RunError::Tool {
+                                    source: ToolError::InvalidJson { .. },
+                                    ..
+                                }
+                            ) && !tool_correction_used
+                                && store.claim_tool_correction(CorrectionKind::Schema).await? =>
                         {
                             tool_correction_used = true;
                             tool_correction = Some(format!(
@@ -524,7 +597,11 @@ impl Agent<'_> {
                         .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
                         .await
                     {
-                        Ok(()) | Err(RunError::Limit(WALL_TIME)) => (),
+                        Ok(()) => {
+                            tool_batches_executed += 1;
+                            consecutive_premature_stops = 0;
+                        }
+                        Err(RunError::Limit(WALL_TIME)) => (),
                         Err(error) => return Err(error),
                     }
                 }
@@ -564,11 +641,13 @@ impl Agent<'_> {
         }
         let (deadline, instruction, fallback) = match final_answer {
             FinalAnswer::Deadline => (
-                run.fence.deadline + FINAL_ANSWER_GRACE,
+                run.fence
+                    .deadline
+                    .and_then(|deadline| deadline.checked_add(FINAL_ANSWER_GRACE)),
                 concat!(
-                "The run has reached its time limit and tools are disabled. ",
-                "Do not call any tools. Answer with text only. Summarize your findings ",
-                "from the conversation and completed tool results, and state what remains unfinished."
+                    "The run has reached its time limit and tools are disabled. ",
+                    "Do not call any tools. Answer with text only. Summarize your findings ",
+                    "from the conversation and completed tool results, and state what remains unfinished."
                 ),
                 WALL_TIME_WARNING,
             ),
@@ -648,6 +727,124 @@ impl Agent<'_> {
         Ok(Message::text(Role::Assistant, fallback))
     }
 
+    async fn evaluate_stop_gate(
+        &self,
+        store: &mut dyn SessionStore,
+        run: &mut Run<'_>,
+        offered_tools: &[ToolDefinition],
+        recovering_length: bool,
+        tool_batches_executed: usize,
+        consecutive: &mut usize,
+        total: &mut usize,
+    ) -> Result<Option<String>, RunError> {
+        let offers_tasks = offered_tools
+            .iter()
+            .any(|tool| tool.name == MANAGE_TASKS_TOOL);
+        let offers_plan = offered_tools
+            .iter()
+            .any(|tool| tool.name == SUBMIT_PLAN_TOOL);
+        let open_tasks = store.current_run_open_tasks().await?;
+        let has_open_tasks = open_tasks.as_ref().is_some_and(|s| s.total() > 0);
+        let missing_plan = self.limits.expect_plan_submission
+            && offers_plan
+            && tool_batches_executed > 0
+            && store.current_run_has_plan().await? == Some(false);
+        let missing_task_list = self.limits.expect_task_list
+            && offers_tasks
+            && tool_batches_executed == 0
+            && store.current_run_has_task_list().await? == Some(false);
+
+        let (pending, in_progress, from_prior_run) = open_tasks.as_ref().map_or(
+            (0, 0, false),
+            |summary| (summary.pending, summary.in_progress, summary.from_prior_run),
+        );
+
+        let make_event = |action: &str, reason: &str, consecutive: usize, total: usize| {
+            PrematureStopGateEvent {
+                action: action.into(),
+                reason: reason.into(),
+                open_pending: pending,
+                open_in_progress: in_progress,
+                from_prior_run,
+                consecutive_reminders: consecutive,
+                total_reminders: total,
+            }
+        };
+
+        if !has_open_tasks && !missing_plan && !missing_task_list {
+            return Ok(None);
+        }
+
+        if recovering_length {
+            store
+                .record_premature_stop_gate(make_event(
+                    "accepted",
+                    "length_recovery",
+                    *consecutive,
+                    *total,
+                ))
+                .await?;
+            return Ok(None);
+        }
+        if run.fence.expired() {
+            store
+                .record_premature_stop_gate(make_event(
+                    "accepted",
+                    "deadline_expired",
+                    *consecutive,
+                    *total,
+                ))
+                .await?;
+            return Ok(None);
+        }
+        if has_open_tasks && !offers_tasks {
+            store
+                .record_premature_stop_gate(make_event(
+                    "accepted",
+                    "tools_unavailable",
+                    *consecutive,
+                    *total,
+                ))
+                .await?;
+            return Ok(None);
+        }
+
+        if *consecutive < MAX_PREMATURE_STOP_REMINDERS
+            && *total < MAX_TOTAL_PREMATURE_STOP_REMINDERS
+        {
+            *consecutive += 1;
+            *total += 1;
+            let (reason, instruction) = if let Some(summary) = open_tasks.filter(|s| s.total() > 0)
+            {
+                let reason = if summary.from_prior_run {
+                    "open_tasks_prior_run"
+                } else {
+                    "open_tasks_current_run"
+                };
+                (reason, premature_stop_instruction(&summary))
+            } else if missing_plan {
+                ("missing_plan_submission", missing_plan_instruction())
+            } else {
+                ("missing_execution_task_list", missing_task_list_instruction())
+            };
+            store
+                .record_premature_stop_gate(make_event("rescued", reason, *consecutive, *total))
+                .await?;
+            return Ok(Some(instruction));
+        }
+
+        run.premature_stop_exhausted = true;
+        store
+            .record_premature_stop_gate(make_event(
+                "accepted",
+                "budget_exhausted",
+                *consecutive,
+                *total,
+            ))
+            .await?;
+        Ok(None)
+    }
+
     fn bind_calls(
         &self,
         assistant: &Message,
@@ -691,19 +888,31 @@ fn status_for(result: &Result<Message, RunError>) -> RunStatus {
 
 struct RunFence {
     cancellation: CancellationToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
 impl RunFence {
+    fn new(cancellation: &CancellationToken, wall_time: Duration) -> Self {
+        Self {
+            cancellation: cancellation.child_token(),
+            deadline: Instant::now().checked_add(wall_time),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     fn check(&self) -> Result<(), RunError> {
         self.check_until(self.deadline)
     }
 
-    fn check_until(&self, deadline: Instant) -> Result<(), RunError> {
+    fn check_until(&self, deadline: Option<Instant>) -> Result<(), RunError> {
         if self.cancellation.is_cancelled() {
             return Err(RunError::Cancelled);
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(RunError::Limit(WALL_TIME));
         }
         Ok(())
@@ -715,19 +924,20 @@ impl RunFence {
 
     async fn wait_until<T>(
         &self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         future: impl Future<Output = T>,
     ) -> Result<T, RunError> {
-        if self.cancellation.is_cancelled() {
-            return Err(RunError::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            return Err(RunError::Limit(WALL_TIME));
-        }
+        self.check_until(deadline)?;
+        let expiry = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             () = self.cancellation.cancelled() => Err(RunError::Cancelled),
-            () = tokio::time::sleep_until(deadline) => Err(RunError::Limit(WALL_TIME)),
+            () = expiry => Err(RunError::Limit(WALL_TIME)),
             output = future => Ok(output),
         }
     }
@@ -742,6 +952,7 @@ struct Run<'a> {
     partial: Option<Message>,
     task_start: Option<usize>,
     reasoning: ReasoningSetting,
+    premature_stop_exhausted: bool,
 }
 
 #[derive(Default)]
@@ -802,7 +1013,7 @@ impl Run<'_> {
         store: &mut dyn SessionStore,
         prompt: &Prompt<'_>,
         budget: Budget,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(Message, FinishReason, Vec<ToolDefinition>), RunError> {
         let mut rejected = None;
         loop {
@@ -865,7 +1076,7 @@ impl Run<'_> {
         request: ModelRequest<'_>,
         mut attempt: ModelAttempt,
         store: &mut dyn SessionStore,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(Message, FinishReason), RunError> {
         self.fence.check_until(deadline)?;
         let preview = store.begin_preview().await?;
@@ -1085,8 +1296,8 @@ impl Run<'_> {
                 result = store.wait_for_question(id) => result?,
             }
         }
-        if let Some(started) = waiting_since {
-            self.fence.deadline += started.elapsed();
+        if let (Some(deadline), Some(started)) = (self.fence.deadline, waiting_since) {
+            self.fence.deadline = deadline.checked_add(started.elapsed());
         }
         let mut failure = None;
         let decisions = match self.authorize(policy, store, &proposal.calls).await {
@@ -1394,6 +1605,99 @@ async fn wait_for_decision(
     }
 }
 
+fn has_visible_text(message: &Message) -> bool {
+    message
+        .content
+        .iter()
+        .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()))
+}
+
+fn sanitize_task_description(description: &str) -> String {
+    let sanitized: String = description
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.len() <= MAX_OPEN_TASK_EXAMPLE_BYTES {
+        return trimmed;
+    }
+    let prefix = &trimmed[..trimmed.floor_char_boundary(MAX_OPEN_TASK_EXAMPLE_BYTES)];
+    format!("{prefix}...")
+}
+
+fn premature_stop_instruction(summary: &OpenTaskSummary) -> String {
+    let mut examples: Vec<String> = summary
+        .examples
+        .iter()
+        .map(|task| {
+            let id_prefix = if task.id.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{} ", sanitize_task_description(&task.id))
+            };
+            format!(
+                "[{id_prefix}{}] \"{}\"",
+                task.status.as_str(),
+                sanitize_task_description(&task.description)
+            )
+        })
+        .collect();
+    let remaining = summary.total().saturating_sub(summary.examples.len());
+    if remaining > 0 {
+        examples.push(format!("(+{remaining} more)"));
+    }
+    let scope_note = match (summary.from_prior_run, &summary.list_id) {
+        (true, Some(list_id)) => format!(
+            "An earlier turn's task list (`{}`) still has {} open task(s) ({} pending, {} in progress): {}.",
+            sanitize_task_description(list_id),
+            summary.total(),
+            summary.pending,
+            summary.in_progress,
+            examples.join(", "),
+        ),
+        (true, None) => format!(
+            "An earlier turn still has {} open task(s) ({} pending, {} in progress): {}.",
+            summary.total(),
+            summary.pending,
+            summary.in_progress,
+            examples.join(", "),
+        ),
+        (false, _) => format!(
+            "The current run still has {} open task(s) ({} pending, {} in progress): {}.",
+            summary.total(),
+            summary.pending,
+            summary.in_progress,
+            examples.join(", "),
+        ),
+    };
+    format!(
+        "Your previous response ended with text only and no tool calls, so the run has not finished. \
+         {scope_note} \
+         Continue now: if your next step is an action, emit it as a tool call in your next response \
+         instead of only announcing it. When a task is done, move it to a terminal status \
+         (`completed`, `failed`, or `skipped`); if a task is blocked or no longer relevant, mark it \
+         `failed`/`skipped` with a reason or use `ask_user`. Only then give your final answer."
+    )
+}
+
+fn missing_plan_instruction() -> String {
+    concat!(
+        "Your previous response ended with text only and no tool calls, so Plan mode has not finished. ",
+        "You have not called `submit_plan` yet. Continue investigating with tools, call `submit_plan` ",
+        "with your complete Markdown implementation plan, or call `ask_user` if you need clarification."
+    )
+    .into()
+}
+
+fn missing_task_list_instruction() -> String {
+    concat!(
+        "Your previous response ended with text only and no tool calls before starting the approved plan. ",
+        "Call `manage_tasks` (`action: \"create\"`) now to create the execution task list and begin ",
+        "executing the plan with tool calls."
+    )
+    .into()
+}
+
 fn transition(
     state: &mut RunState,
     emit: &mut (dyn FnMut(RunEvent<'_>) + Send),
@@ -1436,6 +1740,23 @@ fn check_transition(from: RunState, to: RunState) -> Result<(), RunError> {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn default_run_can_wait_past_ten_minutes_and_still_be_cancelled() {
+        let cancel = CancellationToken::new();
+        let fence = RunFence::new(&cancel, RunLimits::default().wall_time);
+        fence
+            .wait(tokio::time::sleep(Duration::from_secs(660)))
+            .await
+            .unwrap();
+        assert!(!fence.expired());
+        let trigger = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(fence.wait(std::future::pending::<()>()), trigger);
+        assert!(matches!(result, Err(RunError::Cancelled)));
+    }
+
     #[test]
     fn invalid_transition_leaves_the_state_and_event_stream_intact() {
         let mut state = RunState::Idle;
@@ -1452,5 +1773,29 @@ mod tests {
             })
         ));
         assert_eq!(state, RunState::Idle);
+    }
+
+    #[test]
+    fn premature_stop_instruction_sanitizes_and_bounds_task_examples() {
+        use crate::planning::{OpenTask, TaskStatus};
+
+        let long_utf8 = format!("Line1\nLine2\t\x1b[31m {}", "é".repeat(120));
+        let summary = OpenTaskSummary {
+            pending: 8,
+            in_progress: 1,
+            examples: vec![OpenTask {
+                status: TaskStatus::InProgress,
+                description: long_utf8,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let prompt = premature_stop_instruction(&summary);
+        assert!(prompt.contains("9 open task(s) (8 pending, 1 in progress)"));
+        assert!(prompt.contains("[in_progress] \"Line1 Line2 [31m "));
+        assert!(prompt.contains("...\""));
+        assert!(prompt.contains("(+8 more)"));
+        assert!(!prompt.contains('\n'));
+        assert!(!prompt.contains('\x1b'));
     }
 }

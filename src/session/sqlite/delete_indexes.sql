@@ -1,0 +1,14 @@
+CREATE INDEX IF NOT EXISTS events_by_parent ON events(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS desktop_history_by_event ON desktop_history_events(event_id);
+CREATE INDEX IF NOT EXISTS desktop_history_by_origin ON desktop_history_events(origin);
+CREATE INDEX IF NOT EXISTS branches_by_head ON branches(head) WHERE head IS NOT NULL;
+CREATE INDEX IF NOT EXISTS compactions_by_through ON compactions(through_event);
+CREATE INDEX IF NOT EXISTS permissions_by_event ON permissions(event_id);
+CREATE INDEX IF NOT EXISTS batches_by_run ON batches(run_id);
+CREATE INDEX IF NOT EXISTS artifact_refs_by_digest ON artifact_refs(digest);
+CREATE INDEX IF NOT EXISTS run_baselines_by_digest ON run_baselines(digest) WHERE digest IS NOT NULL;
+CREATE INDEX IF NOT EXISTS run_checkpoints_by_session ON run_checkpoints(session_id);
+CREATE INDEX IF NOT EXISTS run_checkpoints_by_artifact ON run_checkpoints(diff_artifact);
+CREATE INDEX IF NOT EXISTS implementation_plans_by_session ON implementation_plans(session_id);
+CREATE INDEX IF NOT EXISTS implementation_plans_by_artifact ON implementation_plans(content_artifact);
+CREATE INDEX IF NOT EXISTS task_lists_by_session ON task_lists(session_id);

@@ -1,6 +1,9 @@
+pub use crate::planning::{OpenTask, OpenTaskSummary};
 use crate::{
     model::{BoxFuture, Message, ModelAttempt, ReasoningSetting},
-    planning::{ImplementationPlan, PlanCommand, TaskCommand, TaskList},
+    planning::{
+        ImplementationPlan, OPEN_TASK_EXAMPLE_LIMIT, PlanCommand, TaskCommand, TaskList, TaskStatus,
+    },
     tools::{Decision, ToolOutcome, ValidatedCall},
 };
 use serde::{Deserialize, Serialize};
@@ -91,6 +94,23 @@ pub struct ToolDispatch {
     pub outcome: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorrectionKind {
+    Schema,
+    Parse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrematureStopGateEvent {
+    pub action: String,
+    pub reason: String,
+    pub open_pending: usize,
+    pub open_in_progress: usize,
+    pub from_prior_run: bool,
+    pub consecutive_reminders: usize,
+    pub total_reminders: usize,
+}
+
 /// One branch's conversation and the journal for its current run.
 pub trait SessionStore: Send {
     fn history(&self) -> &[Message];
@@ -151,7 +171,11 @@ pub trait SessionStore: Send {
     }
 
     fn wait_for_question(&mut self, _id: i64) -> BoxFuture<'_, StoreResult<()>> {
-        Box::pin(async { Err(SessionError("this store does not support user questions".into())) })
+        Box::pin(async {
+            Err(SessionError(
+                "this store does not support user questions".into(),
+            ))
+        })
     }
 
     fn park_questions(&mut self) -> BoxFuture<'_, StoreResult<()>> {
@@ -160,9 +184,19 @@ pub trait SessionStore: Send {
 
     fn finish(
         &mut self,
-        _status: RunStatus,
+        status: RunStatus,
         final_message: Option<Message>,
     ) -> BoxFuture<'_, StoreResult<()>> {
+        self.finish_run(status, final_message, true)
+    }
+
+    fn finish_run(
+        &mut self,
+        _status: RunStatus,
+        final_message: Option<Message>,
+        reconcile_in_progress: bool,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        let _ = reconcile_in_progress;
         match final_message {
             Some(message) => self.append(vec![message]),
             None => Box::pin(async { Ok(()) }),
@@ -173,8 +207,8 @@ pub trait SessionStore: Send {
         Box::pin(async { Ok(()) })
     }
 
-    /// Claim the schema correction so a durable run cannot repeat it after resuming.
-    fn claim_tool_correction(&mut self) -> BoxFuture<'_, StoreResult<bool>> {
+    /// Claim a correction allowance so a durable run cannot exceed its budget after resuming.
+    fn claim_tool_correction(&mut self, _kind: CorrectionKind) -> BoxFuture<'_, StoreResult<bool>> {
         Box::pin(async { Ok(true) })
     }
 
@@ -194,7 +228,11 @@ pub trait SessionStore: Send {
         &mut self,
         _command: TaskCommand,
     ) -> BoxFuture<'_, StoreResult<TaskList>> {
-        Box::pin(async { Err(SessionError("this store does not support task lists".into())) })
+        Box::pin(async {
+            Err(SessionError(
+                "this store does not support task lists".into(),
+            ))
+        })
     }
 
     fn apply_plan_command(
@@ -206,6 +244,31 @@ pub trait SessionStore: Send {
                 "this store does not support implementation plans".into(),
             ))
         })
+    }
+
+    /// Return open (`pending` or `in_progress`) tasks for the active run's planning scope
+    /// (falling back to the branch's latest task list when the active run has none yet), or
+    /// `None` when planning state is unavailable or no run is active.
+    fn current_run_open_tasks(&mut self) -> BoxFuture<'_, StoreResult<Option<OpenTaskSummary>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Return whether the active run has created a task list, or `None` when unsupported/inactive.
+    fn current_run_has_task_list(&mut self) -> BoxFuture<'_, StoreResult<Option<bool>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Return whether the active run has submitted an implementation plan, or `None` when unsupported/inactive.
+    fn current_run_has_plan(&mut self) -> BoxFuture<'_, StoreResult<Option<bool>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Record a structured premature-stop gate decision for diagnostics.
+    fn record_premature_stop_gate(
+        &mut self,
+        _event: PrematureStopGateEvent,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -219,6 +282,7 @@ pub struct MemorySessionStore {
     checkpoint: Option<Checkpoint>,
     task_start: Option<usize>,
     run_id: i64,
+    active_run: bool,
     next_sequence: i64,
     task_lists: Vec<TaskList>,
     plans: Vec<ImplementationPlan>,
@@ -254,6 +318,7 @@ impl SessionStore for MemorySessionStore {
         } else if self.run_id == 0 {
             self.run_id = 1;
         }
+        self.active_run = true;
         Box::pin(async { Ok(None) })
     }
 
@@ -281,7 +346,17 @@ impl SessionStore for MemorySessionStore {
         status: RunStatus,
         final_message: Option<Message>,
     ) -> BoxFuture<'_, StoreResult<()>> {
+        self.finish_run(status, final_message, true)
+    }
+
+    fn finish_run(
+        &mut self,
+        status: RunStatus,
+        final_message: Option<Message>,
+        reconcile_in_progress: bool,
+    ) -> BoxFuture<'_, StoreResult<()>> {
         Box::pin(async move {
+            self.active_run = false;
             if let Some(message) = final_message {
                 self.next_sequence += 1;
                 self.messages.push(message);
@@ -294,10 +369,15 @@ impl SessionStore for MemorySessionStore {
                 let mut changed = false;
                 for task in &mut list.tasks {
                     if task.status == crate::planning::TaskStatus::InProgress {
+                        if status == RunStatus::Completed && !reconcile_in_progress {
+                            continue;
+                        }
                         changed = true;
                         match status {
                             RunStatus::Completed => {
-                                task.status = crate::planning::TaskStatus::Pending;
+                                // Close out the run's own declared steps rather than
+                                // rewinding them to `pending` ("not started").
+                                task.status = crate::planning::TaskStatus::Completed;
                             }
                             RunStatus::Cancelled => {
                                 task.status = crate::planning::TaskStatus::Failed;
@@ -344,10 +424,7 @@ impl SessionStore for MemorySessionStore {
         })
     }
 
-    fn apply_task_command(
-        &mut self,
-        command: TaskCommand,
-    ) -> BoxFuture<'_, StoreResult<TaskList>> {
+    fn apply_task_command(&mut self, command: TaskCommand) -> BoxFuture<'_, StoreResult<TaskList>> {
         Box::pin(async move {
             self.next_sequence += 1;
             let seq = self.next_sequence;
@@ -398,6 +475,89 @@ impl SessionStore for MemorySessionStore {
             Ok(plan)
         })
     }
+
+    fn current_run_open_tasks(&mut self) -> BoxFuture<'_, StoreResult<Option<OpenTaskSummary>>> {
+        Box::pin(async move {
+            if !self.active_run {
+                return Ok(None);
+            }
+            let has_current = self
+                .task_lists
+                .iter()
+                .any(|list| list.run_id == self.run_id);
+            let (target_run, from_prior_run) = if has_current {
+                (self.run_id, false)
+            } else if let Some(prior_run) = self
+                .task_lists
+                .iter()
+                .rev()
+                .filter(|list| list.run_id < self.run_id)
+                .map(|list| list.run_id)
+                .next()
+            {
+                (prior_run, true)
+            } else {
+                return Ok(Some(OpenTaskSummary::default()));
+            };
+            let mut summary = OpenTaskSummary {
+                from_prior_run,
+                ..Default::default()
+            };
+            for list in self
+                .task_lists
+                .iter()
+                .filter(|list| list.run_id == target_run)
+            {
+                for task in &list.tasks {
+                    match task.status {
+                        TaskStatus::Pending => summary.pending += 1,
+                        TaskStatus::InProgress => summary.in_progress += 1,
+                        TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Skipped => {
+                            continue;
+                        }
+                    }
+                    if summary.list_id.is_none() {
+                        summary.list_id = Some(list.id.clone());
+                    }
+                    if summary.examples.len() < OPEN_TASK_EXAMPLE_LIMIT {
+                        summary.examples.push(OpenTask {
+                            id: task.id.clone(),
+                            status: task.status,
+                            description: task.description.clone(),
+                        });
+                    }
+                }
+            }
+            if summary.total() == 0 {
+                summary.from_prior_run = false;
+            }
+            Ok(Some(summary))
+        })
+    }
+
+    fn current_run_has_task_list(&mut self) -> BoxFuture<'_, StoreResult<Option<bool>>> {
+        Box::pin(async move {
+            if !self.active_run {
+                return Ok(None);
+            }
+            Ok(Some(
+                self.task_lists
+                    .iter()
+                    .any(|list| list.run_id == self.run_id),
+            ))
+        })
+    }
+
+    fn current_run_has_plan(&mut self) -> BoxFuture<'_, StoreResult<Option<bool>>> {
+        Box::pin(async move {
+            if !self.active_run {
+                return Ok(None);
+            }
+            Ok(Some(
+                self.plans.iter().any(|plan| plan.run_id == self.run_id),
+            ))
+        })
+    }
 }
 
 pub(crate) fn tool_message(call_id: &str, outcome: &ToolOutcome) -> Message {
@@ -408,5 +568,235 @@ pub(crate) fn tool_message(call_id: &str, outcome: &ToolOutcome) -> Message {
             result: serde_json::to_value(outcome).expect("serializable tool outcome"),
         }],
         metadata: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::Role,
+        planning::{TaskCommand, TaskSpec, TaskStatus},
+    };
+
+    #[tokio::test]
+    async fn completed_run_closes_its_own_in_progress_tasks_in_memory() {
+        let mut store = MemorySessionStore::default();
+        // `begin(false)` advances the run id to 1.
+        store
+            .begin(
+                RunSpec {
+                    provider: "fixture".into(),
+                    model: "local".into(),
+                    scope: serde_json::Value::Null,
+                    reasoning: ReasoningSetting::Auto,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        store
+            .apply_task_command(TaskCommand::Create {
+                phase: None,
+                tasks: vec![
+                    TaskSpec {
+                        description: "Done".into(),
+                        status: TaskStatus::Completed,
+                        failure_reason: None,
+                    },
+                    TaskSpec {
+                        description: "Just finished".into(),
+                        status: TaskStatus::InProgress,
+                        failure_reason: None,
+                    },
+                    TaskSpec {
+                        description: "Queued".into(),
+                        status: TaskStatus::Pending,
+                        failure_reason: None,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        store
+            .finish(
+                RunStatus::Completed,
+                Some(Message::text(Role::Assistant, "Done.")),
+            )
+            .await
+            .unwrap();
+
+        let list = &store.task_lists()[0];
+        assert_eq!(list.tasks[0].status, TaskStatus::Completed);
+        assert_eq!(list.tasks[1].status, TaskStatus::Completed);
+        assert!(list.tasks[1].failure_reason.is_none());
+        assert_eq!(list.tasks[2].status, TaskStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn current_run_open_tasks_counts_filters_caps_and_updates_in_memory() {
+        use crate::planning::{OPEN_TASK_EXAMPLE_LIMIT, TaskPatch};
+
+        let mut store = MemorySessionStore::default();
+        assert_eq!(store.current_run_open_tasks().await.unwrap(), None);
+
+        let run_spec = RunSpec {
+            provider: "fixture".into(),
+            model: "local".into(),
+            scope: serde_json::Value::Null,
+            reasoning: ReasoningSetting::Auto,
+        };
+        store.begin(run_spec.clone(), false).await.unwrap();
+
+        let previous_list = store
+            .apply_task_command(TaskCommand::Create {
+                phase: None,
+                tasks: vec![TaskSpec {
+                    description: "Previous run leftover".into(),
+                    status: TaskStatus::Pending,
+                    failure_reason: None,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(previous_list.run_id, 1);
+        store
+            .finish(
+                RunStatus::Completed,
+                Some(Message::text(Role::Assistant, "First done.")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.current_run_open_tasks().await.unwrap(), None);
+
+        store.begin(run_spec, false).await.unwrap();
+        let mut specs = vec![
+            TaskSpec {
+                description: "Terminal done".into(),
+                status: TaskStatus::Completed,
+                failure_reason: None,
+            },
+            TaskSpec {
+                description: "Terminal failed".into(),
+                status: TaskStatus::Failed,
+                failure_reason: Some("blocked".into()),
+            },
+            TaskSpec {
+                description: "Terminal skipped".into(),
+                status: TaskStatus::Skipped,
+                failure_reason: None,
+            },
+            TaskSpec {
+                description: "Active step".into(),
+                status: TaskStatus::InProgress,
+                failure_reason: None,
+            },
+        ];
+        for i in 1..=9 {
+            specs.push(TaskSpec {
+                description: format!("Pending step {i}"),
+                status: TaskStatus::Pending,
+                failure_reason: None,
+            });
+        }
+        let list = store
+            .apply_task_command(TaskCommand::Create {
+                phase: Some("Execution".into()),
+                tasks: specs,
+            })
+            .await
+            .unwrap();
+
+        let summary = store.current_run_open_tasks().await.unwrap().unwrap();
+        assert_eq!(summary.in_progress, 1);
+        assert_eq!(summary.pending, 9);
+        assert_eq!(summary.total(), 10);
+        assert_eq!(summary.examples.len(), OPEN_TASK_EXAMPLE_LIMIT);
+        assert_eq!(summary.examples[0].status, TaskStatus::InProgress);
+        assert_eq!(summary.examples[0].description, "Active step");
+        assert_eq!(summary.examples[1].description, "Pending step 1");
+        assert_eq!(summary.examples[7].description, "Pending step 7");
+
+        store
+            .apply_task_command(TaskCommand::Update {
+                list_id: Some(list.id.clone()),
+                updates: vec![
+                    TaskPatch {
+                        id: list.tasks[3].id.clone(),
+                        description: None,
+                        status: Some(TaskStatus::Completed),
+                        failure_reason: None,
+                    },
+                    TaskPatch {
+                        id: list.tasks[4].id.clone(),
+                        description: None,
+                        status: Some(TaskStatus::Skipped),
+                        failure_reason: None,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        let after_update = store.current_run_open_tasks().await.unwrap().unwrap();
+        assert_eq!(after_update.in_progress, 0);
+        assert_eq!(after_update.pending, 8);
+        assert_eq!(after_update.total(), 8);
+        assert_eq!(after_update.examples[0].description, "Pending step 2");
+    }
+
+    #[tokio::test]
+    async fn cross_run_open_tasks_fallback_and_non_masking_in_memory() {
+        let mut store = MemorySessionStore::default();
+        let spec = RunSpec {
+            provider: "fixture".into(),
+            model: "local".into(),
+            scope: serde_json::Value::Null,
+            reasoning: ReasoningSetting::Auto,
+        };
+        store.begin(spec.clone(), false).await.unwrap();
+        assert_eq!(store.current_run_has_task_list().await.unwrap(), Some(false));
+        assert_eq!(store.current_run_has_plan().await.unwrap(), Some(false));
+        store
+            .apply_task_command(TaskCommand::Create {
+                phase: None,
+                tasks: vec![
+                    TaskSpec {
+                        description: "Run 1 active".into(),
+                        status: TaskStatus::InProgress,
+                        failure_reason: None,
+                    },
+                    TaskSpec {
+                        description: "Run 1 pending".into(),
+                        status: TaskStatus::Pending,
+                        failure_reason: None,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.current_run_has_task_list().await.unwrap(), Some(true));
+        store
+            .finish_run(
+                RunStatus::Completed,
+                Some(Message::text(Role::Assistant, "Stalled")),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.task_lists()[0].tasks[0].status,
+            TaskStatus::InProgress
+        );
+
+        store.begin(spec, false).await.unwrap();
+        let summary = store.current_run_open_tasks().await.unwrap().unwrap();
+        assert!(summary.from_prior_run);
+        assert_eq!(summary.list_id.as_deref(), Some("tl-1-1"));
+        assert_eq!(summary.in_progress, 1);
+        assert_eq!(summary.pending, 1);
+        assert_eq!(summary.examples[0].id, "t-1-1-1");
     }
 }

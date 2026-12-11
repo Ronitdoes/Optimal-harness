@@ -1,6 +1,6 @@
 use super::*;
-use crate::{model::Content, session::tool_message};
 use crate::questions::{ASK_USER, Answers, QuestionCard, QuestionForm, QuestionStatus};
+use crate::{model::Content, session::tool_message};
 use rusqlite::Transaction;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -19,10 +19,8 @@ struct Run {
 }
 
 fn get_run(db: &Connection, id: i64) -> Result<(Run, String)> {
-    db.query_row(
-        "SELECT branch_id,status FROM runs WHERE id=?",
-        [id],
-        |row| {
+    db.prepare_cached("SELECT branch_id,status FROM runs WHERE id=?")?
+        .query_row([id], |row| {
             Ok((
                 Run {
                     id,
@@ -30,10 +28,9 @@ fn get_run(db: &Connection, id: i64) -> Result<(Run, String)> {
                 },
                 row.get(1)?,
             ))
-        },
-    )
-    .optional()?
-    .ok_or_else(|| error("run was not found"))
+        })
+        .optional()?
+        .ok_or_else(|| error("run was not found"))
 }
 
 fn active(db: &Connection, id: i64) -> Result<Run> {
@@ -46,36 +43,35 @@ fn active(db: &Connection, id: i64) -> Result<Run> {
 }
 
 fn event(db: &Connection, run: Run, kind: &str, payload: &impl Serialize) -> Result<i64> {
-    let sequence: i64 = db.query_row(
-        "UPDATE sessions SET next_sequence=next_sequence+1 WHERE id =
-            (SELECT session_id FROM branches WHERE id=?)
-         RETURNING next_sequence-1",
-        [run.branch],
-        |row| row.get(0),
-    )?;
-    let id = db.query_row(
-        "INSERT INTO events(session_id,run_id,parent_id,sequence,kind,payload)
-         SELECT session_id,?1,head,?2,?3,?4 FROM branches WHERE id=?5 RETURNING id",
-        params![
-            run.id,
-            sequence,
-            kind,
-            serde_json::to_string(payload)?,
-            run.branch
-        ],
-        |row| row.get(0),
-    )?;
-    db.execute(
-        "UPDATE branches SET head=?1 WHERE id=?2",
-        params![id, run.branch],
-    )?;
+    event_raw(db, run, kind, &serde_json::to_string(payload)?)
+}
+
+fn event_raw(db: &Connection, run: Run, kind: &str, payload_json: &str) -> Result<i64> {
+    let sequence: i64 = db
+        .prepare_cached(
+            "UPDATE sessions SET next_sequence=next_sequence+1 WHERE id =
+                (SELECT session_id FROM branches WHERE id=?)
+             RETURNING next_sequence-1",
+        )?
+        .query_row([run.branch], |row| row.get(0))?;
+    let id = db
+        .prepare_cached(
+            "INSERT INTO events(session_id,run_id,parent_id,sequence,kind,payload)
+             SELECT session_id,?1,head,?2,?3,?4 FROM branches WHERE id=?5 RETURNING id",
+        )?
+        .query_row(
+            params![run.id, sequence, kind, payload_json, run.branch],
+            |row| row.get(0),
+        )?;
+    db.prepare_cached("UPDATE branches SET head=?1 WHERE id=?2")?
+        .execute(params![id, run.branch])?;
     Ok(id)
 }
 
 pub(super) fn preview(db: &mut Connection, id: i64) -> Result<i64> {
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
-    let preview = event(&tx, run, "preview_started", &json!({}))?;
+    let preview = event_raw(&tx, run, "preview_started", "{}")?;
     tx.commit()?;
     Ok(preview)
 }
@@ -88,21 +84,46 @@ pub(super) fn model_attempt(db: &mut Connection, id: i64, attempt: &ModelAttempt
     Ok(())
 }
 
-pub(super) fn claim_tool_correction(db: &mut Connection, id: i64) -> Result<bool> {
+pub(super) fn claim_tool_correction(
+    db: &mut Connection,
+    id: i64,
+    kind: CorrectionKind,
+) -> Result<bool> {
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
-    let used = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id =
-          (SELECT session_id FROM branches WHERE id = ?1)
-          AND run_id = ?2 AND kind = 'tool_correction')",
-        params![run.branch, run.id],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !used {
-        event(&tx, run, "tool_correction", &json!({}))?;
-    }
+    let claimed = match kind {
+        CorrectionKind::Schema => {
+            let used = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_by_run_kind_seq
+                      WHERE run_id = ?1 AND kind = 'tool_correction')",
+                )?
+                .query_row([run.id], |row| row.get::<_, bool>(0))?;
+            if !used {
+                event_raw(&tx, run, "tool_correction", "{}")?;
+            }
+            !used
+        }
+        CorrectionKind::Parse => {
+            let used_count = tx
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM (
+                         SELECT 1 FROM events INDEXED BY events_by_run_kind_seq
+                         WHERE run_id = ?1 AND kind = 'tool_parse_correction'
+                         LIMIT 2
+                     )",
+                )?
+                .query_row([run.id], |row| row.get::<_, i64>(0))?;
+            if used_count < 2 {
+                event_raw(&tx, run, "tool_parse_correction", r#"{"kind":"parse"}"#)?;
+                true
+            } else {
+                false
+            }
+        }
+    };
     tx.commit()?;
-    Ok(!used)
+    Ok(claimed)
 }
 
 pub(super) fn tool_dispatch(db: &mut Connection, id: i64, dispatch: &ToolDispatch) -> Result<()> {
@@ -113,13 +134,24 @@ pub(super) fn tool_dispatch(db: &mut Connection, id: i64, dispatch: &ToolDispatc
     Ok(())
 }
 
+pub(super) fn record_premature_stop_gate(
+    db: &mut Connection,
+    id: i64,
+    gate_event: &PrematureStopGateEvent,
+) -> Result<()> {
+    let tx = immediate(db)?;
+    let run = active(&tx, id)?;
+    event(&tx, run, "premature_stop_gate", gate_event)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn messages(db: &Connection, run: Run, messages: &[Message]) -> Result<()> {
     for message in messages {
         let id = event(db, run, "message", message)?;
         if let Some(usage) = &message.metadata.usage {
-            db.execute(
-                "INSERT INTO usage VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![
+            db.prepare_cached("INSERT INTO usage VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
+                .execute(params![
                     id,
                     message.metadata.provider,
                     message.metadata.model,
@@ -128,18 +160,17 @@ fn messages(db: &Connection, run: Run, messages: &[Message]) -> Result<()> {
                     usage.completion_tokens.to_string(),
                     usage.total_tokens.to_string(),
                     usage.cost.as_ref().map(ToString::to_string),
-                ],
-            )?;
+                ])?;
         }
     }
     Ok(())
 }
 
-const BRANCH_TRAIL: &str = "WITH RECURSIVE trail(id,parent_id,kind,payload) AS (
-    SELECT e.id,e.parent_id,e.kind,e.payload FROM events e
+const BRANCH_TRAIL: &str = "WITH RECURSIVE trail(id,parent_id) AS (
+    SELECT e.id,e.parent_id FROM events e
         JOIN branches b ON b.head=e.id WHERE b.id=?1
     UNION ALL
-    SELECT e.id,e.parent_id,e.kind,e.payload FROM events e JOIN trail t ON e.id=t.parent_id
+    SELECT e.id,e.parent_id FROM events e JOIN trail t ON e.id=t.parent_id
 )";
 
 #[derive(Default)]
@@ -150,18 +181,22 @@ pub(super) struct Projection {
 }
 
 pub(super) fn load_branch(db: &Connection, branch: i64) -> Result<Projection> {
-    let mut statement = db.prepare(&format!(
-        "{BRANCH_TRAIL} SELECT kind,payload FROM trail
-         WHERE kind IN ('message','compaction','run_started') ORDER BY id"
-    ))?;
-    let mut rows = statement.query([branch])?;
+    let (session_id, head, branch_count): (i64, Option<i64>, i64) = db
+        .prepare_cached(
+            "SELECT b.session_id, b.head,
+                    (SELECT COUNT(*) FROM branches b2 WHERE b2.session_id = b.session_id)
+             FROM branches b WHERE b.id = ?1",
+        )?
+        .query_row([branch], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let Some(head_id) = head else {
+        return Ok(Projection::default());
+    };
     let mut projection = Projection::default();
     let mut legacy_boundary = true;
-    while let Some(row) = rows.next()? {
-        let (kind, value): (String, String) = (row.get(0)?, row.get(1)?);
-        match kind.as_str() {
+    let mut consume = |kind: &str, value: &str| -> Result<()> {
+        match kind {
             "message" => {
-                let message: Message = serde_json::from_str(&value)?;
+                let message: Message = serde_json::from_str(value)?;
                 if legacy_boundary && message.role == Role::User {
                     projection.task_start = Some(projection.history.len());
                     legacy_boundary = false;
@@ -169,14 +204,14 @@ pub(super) fn load_branch(db: &Connection, branch: i64) -> Result<Projection> {
                 projection.history.push(message);
             }
             "compaction" => {
-                let saved: Checkpoint = serde_json::from_str(&value)?;
+                let saved: Checkpoint = serde_json::from_str(value)?;
                 if saved.through > projection.history.len() {
                     return Err(error("compaction boundary is outside its branch"));
                 }
                 projection.checkpoint = Some(saved);
             }
             "run_started" => {
-                let payload: Value = serde_json::from_str(&value)?;
+                let payload: Value = serde_json::from_str(value)?;
                 legacy_boundary = payload.get("task_start").is_none();
                 if let Some(start) = payload["task_start"].as_u64() {
                     let start =
@@ -189,18 +224,57 @@ pub(super) fn load_branch(db: &Connection, branch: i64) -> Result<Projection> {
             }
             _ => unreachable!("branch projection filters event types"),
         }
+        Ok(())
+    };
+    if branch_count == 1 {
+        let mut statement = db.prepare_cached(
+            "SELECT kind, payload FROM events
+             WHERE session_id = ?1
+               AND sequence <= (SELECT sequence FROM events WHERE id = ?2)
+               AND kind IN ('message','compaction','run_started')
+             ORDER BY sequence",
+        )?;
+        let mut rows = statement.query(params![session_id, head_id])?;
+        while let Some(row) = rows.next()? {
+            let kind = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| error("invalid event kind"))?;
+            let value = row
+                .get_ref(1)?
+                .as_str()
+                .map_err(|_| error("invalid event payload"))?;
+            consume(kind, value)?;
+        }
+    } else {
+        let mut statement = db.prepare_cached(&format!(
+            "{BRANCH_TRAIL} SELECT e.kind,e.payload FROM trail t
+             JOIN events e ON e.id=t.id
+             WHERE e.kind IN ('message','compaction','run_started') ORDER BY e.id"
+        ))?;
+        let mut rows = statement.query([branch])?;
+        while let Some(row) = rows.next()? {
+            let kind = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| error("invalid event kind"))?;
+            let value = row
+                .get_ref(1)?
+                .as_str()
+                .map_err(|_| error("invalid event payload"))?;
+            consume(kind, value)?;
+        }
     }
     Ok(projection)
 }
 
 pub(super) fn replay(db: &Connection, session: &str, after: i64) -> Result<Vec<Event>> {
     let session = db
-        .query_row("SELECT id FROM sessions WHERE name=?", [session], |row| {
-            row.get::<_, i64>(0)
-        })
+        .prepare_cached("SELECT id FROM sessions WHERE name=?")?
+        .query_row([session], |row| row.get::<_, i64>(0))
         .optional()?
         .ok_or_else(|| error("session was not found"))?;
-    let mut statement = db.prepare(
+    let mut statement = db.prepare_cached(
         "SELECT e.id,e.sequence,e.run_id,b.name,e.kind,e.payload FROM events e
         JOIN runs r ON e.run_id=r.id JOIN branches b ON b.id=r.branch_id
         WHERE e.session_id=?1 AND e.sequence>?2 ORDER BY e.sequence",
@@ -231,18 +305,17 @@ pub(super) fn begin(
 ) -> Result<Beginning> {
     let tx = immediate(db)?;
     let previous = tx
-        .query_row(
+        .prepare_cached(
             "SELECT id,status,spec FROM runs WHERE branch_id=?
         ORDER BY id DESC LIMIT 1",
-            [branch],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
+        )?
+        .query_row([branch], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
         .optional()?;
     if let Some((id, state, previous_spec)) = previous {
         if state == "active" {
@@ -251,15 +324,16 @@ pub(super) fn begin(
         if state == "waiting" {
             let run = Run { id, branch };
             if resume && serde_json::from_str::<RunSpec>(&previous_spec)? == spec {
-                tx.execute("UPDATE runs SET status='active' WHERE id=?", [id])?;
-                event(&tx, run, "run_resumed", &json!({}))?;
+                tx.prepare_cached("UPDATE runs SET status='active' WHERE id=?")?
+                    .execute([id])?;
+                event_raw(&tx, run, "run_resumed", "{}")?;
                 let batch =
                     read_batch(&tx, run)?.ok_or_else(|| error("waiting run has no tool batch"))?;
                 let projection = load_branch(&tx, branch)?;
                 tx.commit()?;
                 return Ok((id, Some(batch), projection));
             }
-            end(&tx, run, RunStatus::Cancelled, None)?;
+            end(&tx, run, RunStatus::Cancelled, None, true)?;
             if resume {
                 tx.commit()?;
                 return Err(error(
@@ -273,24 +347,36 @@ pub(super) fn begin(
             ));
         }
     }
-    let id = tx.query_row(
-        "INSERT INTO runs(branch_id,spec,status) VALUES (?1,?2,'active') RETURNING id",
-        params![branch, serde_json::to_string(&spec)?],
-        |row| row.get(0),
-    )?;
+    let id = tx
+        .prepare_cached(
+            "INSERT INTO runs(branch_id,spec,status) VALUES (?1,?2,'active') RETURNING id",
+        )?
+        .query_row(params![branch, serde_json::to_string(&spec)?], |row| {
+            row.get(0)
+        })?;
     if let Some(plan_id) = plan_id {
-        tx.execute(
-            "INSERT OR REPLACE INTO run_plans(run_id, plan_id) VALUES (?1, ?2)",
-            params![id, plan_id],
-        )?;
+        tx.prepare_cached("INSERT OR REPLACE INTO run_plans(run_id, plan_id) VALUES (?1, ?2)")?
+            .execute(params![id, plan_id])?;
     }
     let mut projection = load_branch(&tx, branch)?;
     if !resume {
         projection.task_start = Some(projection.history.len());
     }
-    let mut payload = serde_json::to_value(&spec)?;
-    payload["task_start"] = json!(projection.task_start);
-    event(&tx, Run { id, branch }, "run_started", &payload)?;
+    #[derive(Serialize)]
+    struct RunStartedPayload<'a> {
+        #[serde(flatten)]
+        spec: &'a RunSpec,
+        task_start: Option<usize>,
+    }
+    event(
+        &tx,
+        Run { id, branch },
+        "run_started",
+        &RunStartedPayload {
+            spec: &spec,
+            task_start: projection.task_start,
+        },
+    )?;
     tx.commit()?;
     Ok((id, None, projection))
 }
@@ -310,11 +396,8 @@ pub(super) fn append(db: &mut Connection, id: i64, batch: &[Message]) -> Result<
 
 fn open_batch(db: &Connection, run: Run) -> Result<Option<(i64, String)>> {
     Ok(db
-        .query_row(
-            "SELECT id,assistant FROM batches WHERE run_id=? AND closed=0",
-            [run.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .prepare_cached("SELECT id,assistant FROM batches WHERE run_id=? AND closed=0")?
+        .query_row([run.id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?)
 }
 
@@ -350,7 +433,7 @@ fn from_row(
 }
 
 fn calls(db: &Connection, batch: i64) -> Result<Vec<StoredCall>> {
-    let mut select = db.prepare(
+    let mut select = db.prepare_cached(
         "SELECT id,binding,state,outcome FROM tool_calls WHERE batch_id=? ORDER BY position",
     )?;
     let mut rows = select.query([batch])?;
@@ -410,46 +493,67 @@ pub(super) fn propose(
     }
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
-    let batch = tx.query_row(
-        "INSERT INTO batches(run_id,assistant) VALUES (?1,?2) RETURNING id",
-        params![id, serde_json::to_string(&assistant)?],
-        |row| row.get::<_, i64>(0),
-    )?;
+    let batch = tx
+        .prepare_cached("INSERT INTO batches(run_id,assistant) VALUES (?1,?2) RETURNING id")?
+        .query_row(params![id, serde_json::to_string(&assistant)?], |row| {
+            row.get::<_, i64>(0)
+        })?;
+    #[derive(Serialize)]
+    struct ApprovalPendingPayload<'a> {
+        id: i64,
+        operation: &'a BoundCall,
+    }
     let mut bound_calls = Vec::with_capacity(calls.len());
     for (position, bound) in calls.into_iter().enumerate() {
-        let id = tx.query_row(
-            "INSERT INTO tool_calls(batch_id,position,binding,manual,state)
-            VALUES (?1,?2,?3,?4,'pending') RETURNING id",
-            params![
-                batch,
-                position,
-                serde_json::to_string(&bound)?,
-                bound.manual
-            ],
-            |row| row.get::<_, i64>(0),
-        )?;
+        let id = tx
+            .prepare_cached(
+                "INSERT INTO tool_calls(batch_id,position,binding,manual,state)
+                VALUES (?1,?2,?3,?4,'pending') RETURNING id",
+            )?
+            .query_row(
+                params![
+                    batch,
+                    position,
+                    serde_json::to_string(&bound)?,
+                    bound.manual
+                ],
+                |row| row.get::<_, i64>(0),
+            )?;
         if bound.call.name() == ASK_USER {
-            let sequence = tx.query_row(
-                "SELECT s.next_sequence FROM sessions s JOIN branches b ON b.session_id=s.id WHERE b.id=?",
-                [run.branch], |row| row.get(0),
-            )?;
+            let sequence = tx
+                .prepare_cached(
+                    "SELECT s.next_sequence FROM sessions s JOIN branches b ON b.session_id=s.id WHERE b.id=?",
+                )?
+                .query_row([run.branch], |row| row.get(0))?;
             let card = QuestionCard {
-                id, run_id: run.id, tool_call_id: bound.call.id().into(), created_sequence: sequence,
-                created_at_ms: crate::planning::now_millis(), completed_at_ms: None,
+                id,
+                run_id: run.id,
+                tool_call_id: bound.call.id().into(),
+                created_sequence: sequence,
+                created_at_ms: crate::planning::now_millis(),
+                completed_at_ms: None,
                 form: QuestionForm::from_call(&bound.call).map_err(SessionError)?,
-                status: QuestionStatus::Pending, answers: Answers::new(),
+                status: QuestionStatus::Pending,
+                answers: Answers::new(),
             };
-            tx.execute(
-                "INSERT INTO user_questions VALUES (?1,?2,?3,?4,'pending',?5)",
-                params![id, run.id, run.branch, sequence, serde_json::to_string(&card)?],
-            )?;
+            tx.prepare_cached("INSERT INTO user_questions VALUES (?1,?2,?3,?4,'pending',?5)")?
+                .execute(params![
+                    id,
+                    run.id,
+                    run.branch,
+                    sequence,
+                    serde_json::to_string(&card)?
+                ])?;
             event(&tx, run, "question_updated", &card)?;
         } else {
             event(
                 &tx,
                 run,
                 "approval_pending",
-                &json!({ "id": id, "operation": bound }),
+                &ApprovalPendingPayload {
+                    id,
+                    operation: &bound,
+                },
             )?;
         }
         bound_calls.push(BatchCall {
@@ -465,10 +569,8 @@ pub(super) fn propose(
 }
 
 fn question_state(db: &Connection, run: Run, card: &QuestionCard, status: &str) -> Result<()> {
-    db.execute(
-        "UPDATE user_questions SET status=?1,card=?2 WHERE id=?3",
-        params![status, serde_json::to_string(card)?, card.id],
-    )?;
+    db.prepare_cached("UPDATE user_questions SET status=?1,card=?2 WHERE id=?3")?
+        .execute(params![status, serde_json::to_string(card)?, card.id])?;
     event(db, run, "question_updated", card)?;
     Ok(())
 }
@@ -482,14 +584,15 @@ pub(super) fn answer_question(
 ) -> Result<(QuestionCard, bool)> {
     let tx = immediate(db)?;
     let (card, status, closed): (String, String, bool) = tx
-        .query_row(
+        .prepare_cached(
             "SELECT q.card,r.status,a.closed FROM user_questions q
          JOIN runs r ON r.id=q.run_id JOIN branches b ON b.id=q.branch_id
          JOIN sessions s ON s.id=b.session_id JOIN tool_calls c ON c.id=q.id
          JOIN batches a ON a.id=c.batch_id WHERE q.id=?1 AND s.name=?2 AND b.name=?3",
-            params![id, session, branch],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        )?
+        .query_row(params![id, session, branch], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?
         .ok_or_else(|| error("Question does not belong to this chat."))?;
     let mut card: QuestionCard = serde_json::from_str(&card)?;
@@ -524,11 +627,9 @@ pub(super) fn answer_question(
 }
 
 pub(super) fn question_answered(db: &Connection, run_id: i64, id: i64) -> Result<bool> {
-    let state: String = db.query_row(
-        "SELECT status FROM user_questions WHERE id=?1 AND run_id=?2",
-        params![id, run_id],
-        |row| row.get(0),
-    )?;
+    let state: String = db
+        .prepare_cached("SELECT status FROM user_questions WHERE id=?1 AND run_id=?2")?
+        .query_row(params![id, run_id], |row| row.get(0))?;
     match state.as_str() {
         "pending" => Ok(false),
         "answered" => Ok(true),
@@ -539,13 +640,9 @@ pub(super) fn question_answered(db: &Connection, run_id: i64, id: i64) -> Result
 pub(super) fn park_questions(db: &mut Connection, id: i64) -> Result<()> {
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
-    tx.execute("UPDATE runs SET status='waiting' WHERE id=?", [id])?;
-    event(
-        &tx,
-        run,
-        "run_waiting_for_resume",
-        &json!({"questions": true}),
-    )?;
+    tx.prepare_cached("UPDATE runs SET status='waiting' WHERE id=?")?
+        .execute([id])?;
+    event_raw(&tx, run, "run_waiting_for_resume", r#"{"questions":true}"#)?;
     tx.commit()?;
     Ok(())
 }
@@ -556,13 +653,40 @@ fn dormant_question_run(
     session: &str,
     branch: &str,
 ) -> Result<Option<(i64, String)>> {
-    Ok(db.query_row(
-        "SELECT r.id,r.spec FROM runs r JOIN branches b ON b.id=r.branch_id JOIN sessions s ON s.id=b.session_id
-         WHERE s.name=?1 AND b.name=?2 AND r.status='waiting' AND EXISTS (
-            SELECT 1 FROM user_questions q JOIN tool_calls c ON c.id=q.id
-            JOIN batches a ON a.id=c.batch_id WHERE q.run_id=r.id AND a.closed=0
-         )", params![session,branch], |row| Ok((row.get(0)?,row.get(1)?)),
-    ).optional()?)
+    Ok(db
+        .prepare_cached(
+            "SELECT r.id,r.spec FROM runs r JOIN branches b ON b.id=r.branch_id JOIN sessions s ON s.id=b.session_id
+             WHERE s.name=?1 AND b.name=?2 AND r.status='waiting' AND EXISTS (
+                SELECT 1 FROM user_questions q JOIN tool_calls c ON c.id=q.id
+                JOIN batches a ON a.id=c.batch_id WHERE q.run_id=r.id AND a.closed=0
+             )",
+        )?
+        .query_row(params![session, branch], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?)
+}
+
+#[cfg(feature = "service")]
+pub(super) fn latest_run_spec(
+    db: &Connection,
+    session: &str,
+    branch: &str,
+) -> Result<Option<RunSpec>> {
+    let spec: Option<String> = db
+        .prepare_cached(
+            "SELECT COALESCE(
+                 (SELECT spec FROM runs WHERE branch_id=b.id ORDER BY id DESC LIMIT 1),
+                 inherited.spec
+             )
+             FROM branches b JOIN sessions s ON s.id=b.session_id
+             LEFT JOIN events head ON head.id=b.head
+             LEFT JOIN runs inherited ON inherited.id=head.run_id
+             WHERE s.name=?1 AND b.name=?2",
+        )?
+        .query_row(params![session, branch], |row| row.get(0))
+        .optional()?
+        .flatten();
+    spec.map(|spec| Ok(serde_json::from_str(&spec)?))
+        .transpose()
 }
 
 #[cfg(feature = "service")]
@@ -586,7 +710,7 @@ pub(super) fn cancel_waiting_question_run(
     let (id, _) = dormant_question_run(&tx, session, branch)?
         .ok_or_else(|| error("This chat has no suspended question run."))?;
     let (run, _) = get_run(&tx, id)?;
-    end(&tx, run, RunStatus::Cancelled, None)?;
+    end(&tx, run, RunStatus::Cancelled, None, true)?;
     tx.commit()?;
     Ok(id)
 }
@@ -599,18 +723,27 @@ pub(super) fn question_cards(
     through: i64,
     pending_only: bool,
 ) -> Result<Vec<QuestionCard>> {
-    let mut query = db.prepare_cached(
-        "SELECT card FROM user_questions WHERE branch_id=?1 AND sequence BETWEEN ?2 AND ?3
-         AND (NOT ?4 OR status='pending') ORDER BY sequence",
-    )?;
-    let rows = query.query_map(params![branch, from, through, pending_only], |row| {
+    let mut query = if pending_only {
+        db.prepare_cached(
+            "SELECT card FROM user_questions
+             WHERE branch_id=?1 AND status='pending' AND sequence BETWEEN ?2 AND ?3
+             ORDER BY sequence",
+        )?
+    } else {
+        db.prepare_cached(
+            "SELECT card FROM user_questions
+             WHERE branch_id=?1 AND sequence BETWEEN ?2 AND ?3
+             ORDER BY sequence",
+        )?
+    };
+    let rows = query.query_map(params![branch, from, through], |row| {
         row.get::<_, String>(0)
     })?;
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
 pub(super) fn pending(db: &mut Connection) -> Result<Vec<PendingApproval>> {
-    let mut select = db.prepare(
+    let mut select = db.prepare_cached(
         "SELECT c.id,s.name,b.name,r.id,r.spec,c.binding
         FROM tool_calls c JOIN batches a ON a.id=c.batch_id JOIN runs r ON r.id=a.run_id
         JOIN branches b ON b.id=r.branch_id JOIN sessions s ON s.id=b.session_id
@@ -639,42 +772,43 @@ fn decide(db: &Connection, run: Run, id: i64, decision: Decision) -> Result<Call
         Decision::Allow => ("approved", "allow", CallState::Approved),
         Decision::Deny => ("denied", "deny", CallState::Denied),
     };
-    let changed = db.execute(
-        "UPDATE tool_calls SET state=?1 WHERE id=?2 AND state='pending'",
-        params![state, id],
-    )?;
+    let changed = db
+        .prepare_cached("UPDATE tool_calls SET state=?1 WHERE id=?2 AND state='pending'")?
+        .execute(params![state, id])?;
     if changed != 1 {
         return Err(error("the approval is no longer pending"));
+    }
+    #[derive(Serialize)]
+    struct ApprovalResolvedPayload {
+        id: i64,
+        decision: Decision,
     }
     let audit = event(
         db,
         run,
         "approval_resolved",
-        &json!({ "id": id, "decision": decision }),
+        &ApprovalResolvedPayload { id, decision },
     )?;
-    db.execute(
-        "INSERT INTO permissions(approval_id,decision,event_id) VALUES (?1,?2,?3)",
-        params![id, label, audit],
-    )?;
+    db.prepare_cached("INSERT INTO permissions(approval_id,decision,event_id) VALUES (?1,?2,?3)")?
+        .execute(params![id, label, audit])?;
     Ok(result)
 }
 
 pub(super) fn resolve(db: &mut Connection, id: i64, decision: Decision) -> Result<Decision> {
     let tx = immediate(db)?;
     let row = tx
-        .query_row(
+        .prepare_cached(
             "SELECT a.run_id,c.manual,c.state,a.closed
         FROM tool_calls c JOIN batches a ON a.id=c.batch_id WHERE c.id=?",
-            [id],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, bool>(3)?,
-                ))
-            },
-        )
+        )?
+        .query_row([id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
         .optional()?
         .ok_or_else(|| error("approval was not found"))?;
     let (run, status) = get_run(&tx, row.0)?;
@@ -688,11 +822,8 @@ pub(super) fn resolve(db: &mut Connection, id: i64, decision: Decision) -> Resul
         return Err(error("the approval is stale"));
     }
     let existing = tx
-        .query_row(
-            "SELECT decision FROM permissions WHERE approval_id=?",
-            [id],
-            |row| row.get::<_, String>(0),
-        )
+        .prepare_cached("SELECT decision FROM permissions WHERE approval_id=?")?
+        .query_row([id], |row| row.get::<_, String>(0))
         .optional()?;
     let recorded = if let Some(value) = existing {
         if value == "allow" {
@@ -711,11 +842,13 @@ pub(super) fn resolve(db: &mut Connection, id: i64, decision: Decision) -> Resul
 }
 
 fn change(db: &Connection, run: Run, id: i64, state: &str, kind: &str) -> Result<()> {
-    db.execute(
-        "UPDATE tool_calls SET state=?1 WHERE id=?2",
-        params![state, id],
-    )?;
-    event(db, run, kind, &json!({ "id": id }))?;
+    db.prepare_cached("UPDATE tool_calls SET state=?1 WHERE id=?2")?
+        .execute(params![state, id])?;
+    #[derive(Serialize)]
+    struct IdPayload {
+        id: i64,
+    }
+    event(db, run, kind, &IdPayload { id })?;
     Ok(())
 }
 
@@ -729,12 +862,13 @@ pub(super) fn update(
     let tx = immediate(db)?;
     let run = active(&tx, run_id)?;
     let row = tx
-        .query_row(
+        .prepare_cached(
             "SELECT c.binding,c.state,c.outcome FROM tool_calls c JOIN batches a
         ON a.id=c.batch_id WHERE c.id=?1 AND a.run_id=?2 AND a.closed=0",
-            params![id, run_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        )?
+        .query_row(params![id, run_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?
         .ok_or_else(|| error("operation does not belong to the current batch"))?;
     let call = from_row(id, row.0, row.1, row.2)?;
@@ -800,48 +934,77 @@ fn record(
     context_omitted: bool,
 ) -> Result<()> {
     let encoded = serde_json::to_string(outcome)?;
-    let mut refs = serde_json::Map::new();
-    if let ToolOutcome::Applied { result } | ToolOutcome::Success { result } = outcome
+    let diff_digest = if let ToolOutcome::Applied { result } | ToolOutcome::Success { result } =
+        outcome
         && let Some(patch) = result
             .get("diff")
             .and_then(Value::as_str)
             .filter(|patch| !patch.is_empty())
     {
-        refs.insert("diff".into(), json!(artifact(db, patch.as_bytes())?));
+        Some(artifact(db, patch.as_bytes())?)
+    } else {
+        None
+    };
+    let output_digest = if encoded.len() >= 8192 {
+        Some(artifact(db, encoded.as_bytes())?)
+    } else {
+        None
+    };
+    #[derive(Serialize)]
+    struct ToolRecordedArtifacts<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<&'a str>,
     }
-    if encoded.len() >= 8192 {
-        refs.insert("output".into(), json!(artifact(db, encoded.as_bytes())?));
+    #[derive(Serialize)]
+    struct ToolRecordedPayload<'a> {
+        id: i64,
+        outcome: &'a ToolOutcome,
+        context_omitted: bool,
+        artifacts: ToolRecordedArtifacts<'a>,
     }
     let audit = event(
         db,
         run,
         "tool_recorded",
-        &json!({ "id": id, "outcome": outcome, "context_omitted": context_omitted, "artifacts": refs }),
+        &ToolRecordedPayload {
+            id,
+            outcome,
+            context_omitted,
+            artifacts: ToolRecordedArtifacts {
+                diff: diff_digest.as_deref(),
+                output: output_digest.as_deref(),
+            },
+        },
     )?;
-    for (kind, digest) in refs {
-        db.execute(
-            "INSERT INTO artifact_refs VALUES (?1,?2,?3)",
-            params![audit, kind, digest.as_str()],
-        )?;
+    if let Some(digest) = &diff_digest {
+        db.prepare_cached("INSERT INTO artifact_refs VALUES (?1,?2,?3)")?
+            .execute(params![audit, "diff", digest])?;
+    }
+    if let Some(digest) = &output_digest {
+        db.prepare_cached("INSERT INTO artifact_refs VALUES (?1,?2,?3)")?
+            .execute(params![audit, "output", digest])?;
     }
     let transcript = if context_omitted {
         serde_json::to_string(&ToolOutcome::OutputOmitted)?
     } else {
         encoded
     };
-    db.execute(
-        "UPDATE tool_calls SET state='recorded',outcome=?1 WHERE id=?2",
-        params![transcript, id],
-    )?;
+    db.prepare_cached("UPDATE tool_calls SET state='recorded',outcome=?1 WHERE id=?2")?
+        .execute(params![transcript, id])?;
     Ok(())
 }
 
 pub(super) fn artifact(db: &Connection, bytes: &[u8]) -> Result<String> {
     let digest = format!("{:x}", Sha256::digest(bytes));
-    db.execute(
-        "INSERT OR IGNORE INTO artifacts(digest,bytes) VALUES (?1,?2)",
-        params![digest, bytes],
-    )?;
+    let exists: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM artifacts WHERE digest=?1)")?
+        .query_row([&digest], |row| row.get(0))?;
+    if !exists {
+        db.prepare_cached("INSERT OR IGNORE INTO artifacts(digest,bytes) VALUES (?1,?2)")?
+            .execute(params![&digest, bytes])?;
+    }
     Ok(digest)
 }
 
@@ -869,7 +1032,8 @@ fn close_current(db: &Connection, run: Run, reconcile: bool) -> Result<Vec<Messa
         transcript.push(tool_message(call.bound.call.id(), &outcome));
     }
     messages(db, run, &transcript)?;
-    db.execute("UPDATE batches SET closed=1 WHERE id=?", [batch])?;
+    db.prepare_cached("UPDATE batches SET closed=1 WHERE id=?")?
+        .execute([batch])?;
     Ok(transcript)
 }
 
@@ -884,10 +1048,20 @@ pub(super) fn close(db: &mut Connection, id: i64) -> Result<Vec<Message>> {
     Ok(transcript)
 }
 
-fn end(db: &Connection, run: Run, status: RunStatus, final_message: Option<Message>) -> Result<()> {
+fn end(
+    db: &Connection,
+    run: Run,
+    status: RunStatus,
+    final_message: Option<Message>,
+    reconcile_in_progress: bool,
+) -> Result<()> {
     let pending = {
-        let mut query = db.prepare_cached("SELECT card FROM user_questions WHERE run_id=? AND status='pending'")?;
-        query.query_map([run.id], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+        let mut query = db.prepare_cached(
+            "SELECT card FROM user_questions WHERE run_id=? AND status='pending'",
+        )?;
+        query
+            .query_map([run.id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for card in pending {
         let mut card: QuestionCard = serde_json::from_str(&card)?;
@@ -896,7 +1070,7 @@ fn end(db: &Connection, run: Run, status: RunStatus, final_message: Option<Messa
         question_state(db, run, &card, "cancelled")?;
     }
     close_current(db, run, true)?;
-    reconcile_planning_on_end(db, run, status)?;
+    reconcile_planning_on_end(db, run, status, reconcile_in_progress)?;
     if let Some(message) = final_message {
         messages(db, run, &[message])?;
     }
@@ -907,10 +1081,8 @@ fn end(db: &Connection, run: Run, status: RunStatus, final_message: Option<Messa
         RunStatus::Failed | RunStatus::Truncated => "failed",
         RunStatus::LimitReached => "limit_reached",
     };
-    db.execute(
-        "UPDATE runs SET status=?1 WHERE id=?2",
-        params![label, run.id],
-    )?;
+    db.prepare_cached("UPDATE runs SET status=?1 WHERE id=?2")?
+        .execute(params![label, run.id])?;
     event(db, run, "run_finished", &status)?;
     Ok(())
 }
@@ -920,6 +1092,7 @@ pub(super) fn finish(
     id: i64,
     status: RunStatus,
     final_message: Option<Message>,
+    reconcile_in_progress: bool,
 ) -> Result<Projection> {
     let valid = match (status, &final_message) {
         (RunStatus::Completed, Some(msg)) => msg.role == Role::Assistant,
@@ -938,7 +1111,7 @@ pub(super) fn finish(
     if final_message.is_some() && open_batch(&tx, run)?.is_some() {
         return Err(error("cannot complete a run with an open tool batch"));
     }
-    end(&tx, run, status, final_message)?;
+    end(&tx, run, status, final_message, reconcile_in_progress)?;
     let projection = load_branch(&tx, run.branch)?;
     tx.commit()?;
     Ok(projection)
@@ -952,19 +1125,34 @@ pub(super) fn recover(db: &mut Connection) -> Result<()> {
 }
 
 pub(super) fn recover_branch(db: &Transaction<'_>, branch: Option<i64>) -> Result<()> {
-    let active_runs = {
-        let mut select = db.prepare(
-            "SELECT id,branch_id FROM runs
-             WHERE status='active' AND (?1 IS NULL OR branch_id=?1) ORDER BY id",
-        )?;
-        select
-            .query_map([branch], |row| {
-                Ok(Run {
-                    id: row.get(0)?,
-                    branch: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+    let active_runs = match branch {
+        Some(branch_id) => {
+            let mut select = db.prepare_cached(
+                "SELECT id,branch_id FROM runs
+                 WHERE branch_id=?1 AND status='active' ORDER BY id",
+            )?;
+            select
+                .query_map([branch_id], |row| {
+                    Ok(Run {
+                        id: row.get(0)?,
+                        branch: row.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        None => {
+            let mut select = db.prepare_cached(
+                "SELECT id,branch_id FROM runs WHERE status='active' ORDER BY id",
+            )?;
+            select
+                .query_map([], |row| {
+                    Ok(Run {
+                        id: row.get(0)?,
+                        branch: row.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
     };
     for run in active_runs {
         let stored = match open_batch(db, run)? {
@@ -974,16 +1162,27 @@ pub(super) fn recover_branch(db: &Transaction<'_>, branch: Option<i64>) -> Resul
         let uncertain = stored
             .iter()
             .any(|call| matches!(call.state, CallState::Claimed | CallState::Started));
-        let can_resume = stored
-            .iter()
-            .any(|call| matches!(call.state, CallState::Pending | CallState::Approved)
-                || call.bound.call.name() == ASK_USER && matches!(call.state, CallState::Recorded(_)));
+        let can_resume = stored.iter().any(|call| {
+            matches!(call.state, CallState::Pending | CallState::Approved)
+                || call.bound.call.name() == ASK_USER
+                    && matches!(call.state, CallState::Recorded(_))
+        });
         if can_resume && !uncertain {
-            db.execute("UPDATE runs SET status='waiting' WHERE id=?", [run.id])?;
+            db.prepare_cached("UPDATE runs SET status='waiting' WHERE id=?")?
+                .execute([run.id])?;
             let questions = stored.iter().any(|call| call.bound.call.name() == ASK_USER);
-            event(db, run, "run_waiting_for_resume", &json!({"questions": questions}))?;
+            event_raw(
+                db,
+                run,
+                "run_waiting_for_resume",
+                if questions {
+                    r#"{"questions":true}"#
+                } else {
+                    r#"{"questions":false}"#
+                },
+            )?;
         } else {
-            end(db, run, RunStatus::Interrupted, None)?;
+            end(db, run, RunStatus::Interrupted, None, true)?;
         }
     }
     Ok(())
@@ -995,18 +1194,42 @@ pub(super) fn checkpoint(db: &mut Connection, id: i64, checkpoint: &Checkpoint) 
     }
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
-    let through_id: i64 = tx.query_row(
-        &format!(
-            "{BRANCH_TRAIL} SELECT id FROM trail WHERE kind='message' ORDER BY id LIMIT 1 OFFSET ?2"
-        ),
-        params![run.branch, checkpoint.through - 1],
-        |row| row.get(0),
-    )?;
+    let (session_id, head, branch_count): (i64, Option<i64>, i64) = tx
+        .prepare_cached(
+            "SELECT b.session_id, b.head,
+                    (SELECT COUNT(*) FROM branches b2 WHERE b2.session_id = b.session_id)
+             FROM branches b WHERE b.id = ?1",
+        )?
+        .query_row([run.branch], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    let head_id = head.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let through_id: i64 = if branch_count == 1 {
+        tx.prepare_cached(
+            "SELECT id FROM events
+             WHERE session_id = ?1
+               AND sequence <= (SELECT sequence FROM events WHERE id = ?2)
+               AND kind = 'message'
+             ORDER BY sequence LIMIT 1 OFFSET ?3",
+        )?
+        .query_row(
+            params![session_id, head_id, checkpoint.through - 1],
+            |row| row.get(0),
+        )?
+    } else {
+        tx.prepare_cached(&format!(
+            "{BRANCH_TRAIL} SELECT e.id FROM trail t
+             JOIN events e ON e.id = t.id
+             WHERE e.kind = 'message'
+             ORDER BY e.id LIMIT 1 OFFSET ?2"
+        ))?
+        .query_row(params![run.branch, checkpoint.through - 1], |row| {
+            row.get(0)
+        })?
+    };
     let id = event(&tx, run, "compaction", checkpoint)?;
-    tx.execute(
-        "INSERT INTO compactions VALUES (?1,?2)",
-        params![id, through_id],
-    )?;
+    tx.prepare_cached("INSERT INTO compactions VALUES (?1,?2)")?
+        .execute(params![id, through_id])?;
     tx.commit()?;
     Ok(())
 }
@@ -1021,10 +1244,10 @@ pub(super) fn record_run_baseline(
     let tx = immediate(db)?;
     let digest = bytes.map(|bytes| artifact(&tx, bytes)).transpose()?;
     let existed = i64::from(digest.is_some());
-    tx.execute(
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO run_baselines(run_id,path,existed,digest) VALUES (?1,?2,?3,?4)",
-        params![run_id, path, existed, digest],
-    )?;
+    )?
+    .execute(params![run_id, path, existed, digest])?;
     tx.commit()?;
     Ok(())
 }
@@ -1093,14 +1316,14 @@ pub(super) fn record_run_summary(
         summary.workspace = Some(workspace.clone());
     }
     let event_id = event(&tx, Run { id: run_id, branch }, "run_summary", &summary)?;
-    let seq: i64 = tx.query_row("SELECT sequence FROM events WHERE id=?", [event_id], |r| r.get(0))?;
-    tx.execute(
-        "INSERT INTO artifact_refs VALUES (?1,'run_diff',?2)",
-        params![event_id, digest],
-    )?;
+    let seq: i64 = tx
+        .prepare_cached("SELECT sequence FROM events WHERE id=?")?
+        .query_row([event_id], |r| r.get(0))?;
+    tx.prepare_cached("INSERT INTO artifact_refs VALUES (?1,'run_diff',?2)")?
+        .execute(params![event_id, digest])?;
     let summary_json = serde_json::to_string(&summary)?;
     let undone = i64::from(summary.undone);
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO run_checkpoints(
              run_id, session_id, branch_id, workspace, execution_status,
              summary_json, diff_artifact, undone, created_sequence
@@ -1110,18 +1333,18 @@ pub(super) fn record_run_summary(
              summary_json = excluded.summary_json,
              diff_artifact = excluded.diff_artifact,
              undone = excluded.undone",
-        params![
-            run_id,
-            session_id,
-            branch,
-            workspace,
-            summary.status.as_deref().unwrap_or(&run_status),
-            summary_json,
-            digest,
-            undone,
-            seq,
-        ],
-    )?;
+    )?
+    .execute(params![
+        run_id,
+        session_id,
+        branch,
+        workspace,
+        summary.status.as_deref().unwrap_or(&run_status),
+        summary_json,
+        digest,
+        undone,
+        seq,
+    ])?;
     tx.commit()?;
     Ok(())
 }
@@ -1142,31 +1365,28 @@ pub(super) fn load_run_undo_plan(
     use std::collections::{BTreeMap, HashMap};
 
     let branch: i64 = db
-        .query_row(
+        .prepare_cached(
             "SELECT b.id FROM branches b JOIN sessions s ON s.id = b.session_id
              WHERE s.name = ?1 AND b.name = ?2",
-            params![key.session, key.branch],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![key.session, key.branch], |row| row.get(0))
         .optional()?
         .ok_or_else(|| error("session branch was not found"))?;
     let config_json: String = db
-        .query_row(
+        .prepare_cached(
             "SELECT d.config FROM desktop_sessions d JOIN branches b ON b.session_id = d.session_id
              WHERE b.id = ?1",
-            [branch],
-            |row| row.get(0),
-        )
+        )?
+        .query_row([branch], |row| row.get(0))
         .optional()?
         .ok_or_else(|| error("session configuration was not found"))?;
     let config: SessionConfig = serde_json::from_str(&config_json)?;
 
     let target: Option<(i64, i64)> = db
-        .query_row(
+        .prepare_cached(
             "SELECT created_sequence, undone FROM run_checkpoints WHERE branch_id = ?1 AND run_id = ?2",
-            params![branch, run_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        )?
+        .query_row(params![branch, run_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     let (target_seq, undone) = match target {
         Some(row) => row,
@@ -1189,6 +1409,36 @@ pub(super) fn load_run_undo_plan(
         let json: String = row.get(1)?;
         let summary: RunEditSummary = serde_json::from_str(&json)?;
         chain.push((id, summary));
+    }
+    drop(rows);
+    drop(stmt);
+
+    let chain_ids: Vec<i64> = chain.iter().map(|(cid, _)| *cid).collect();
+    let mut baselines_by_run: HashMap<i64, HashMap<String, Option<Vec<u8>>>> =
+        HashMap::with_capacity(chain_ids.len());
+    if !chain_ids.is_empty() {
+        let chain_ids_json = serde_json::to_string(&chain_ids)?;
+        let mut base_stmt = db.prepare_cached(
+            "SELECT rb.run_id, rb.path, rb.existed, a.bytes
+             FROM run_baselines rb
+             LEFT JOIN artifacts a ON a.digest = rb.digest
+             WHERE rb.run_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut base_rows = base_stmt.query([&chain_ids_json])?;
+        while let Some(row) = base_rows.next()? {
+            let cid: i64 = row.get(0)?;
+            let path: String = row.get(1)?;
+            let existed: i64 = row.get(2)?;
+            let bytes: Option<Vec<u8>> = if existed != 0 {
+                Some(
+                    row.get::<_, Option<Vec<u8>>>(3)?
+                        .ok_or_else(|| error("run baseline artifact is missing"))?,
+                )
+            } else {
+                None
+            };
+            baselines_by_run.entry(cid).or_default().insert(path, bytes);
+        }
     }
 
     struct PathTrack {
@@ -1216,15 +1466,15 @@ pub(super) fn load_run_undo_plan(
             total_added: summary.total_added,
             total_removed: summary.total_removed,
         });
-        let baselines: HashMap<String, Option<Vec<u8>>> =
-            load_run_baselines(db, cid)?.into_iter().collect();
+        let baselines = baselines_by_run.remove(&cid).unwrap_or_default();
 
         for file in &summary.files {
             if file.status == RunFileStatus::Renamed
                 && let Some(old_path) = &file.old_path
             {
                 let old_baseline = baselines.get(old_path).cloned().unwrap_or(None);
-                let old_pre_sha = bytes_sha256_opt(old_baseline.as_deref()).or(file.pre_sha256.clone());
+                let old_pre_sha =
+                    bytes_sha256_opt(old_baseline.as_deref()).or(file.pre_sha256.clone());
                 if let Some(track) = tracks.get_mut(old_path) {
                     if track.expected_next_pre_sha256.is_some() {
                         chain_conflicts.push(UndoConflict {
@@ -1368,33 +1618,35 @@ pub(super) fn record_runs_undone(
 ) -> Result<()> {
     let tx = immediate(db)?;
     let branch: i64 = tx
-        .query_row(
+        .prepare_cached(
             "SELECT b.id FROM branches b JOIN sessions s ON s.id = b.session_id
              WHERE s.name = ?1 AND b.name = ?2",
-            params![key.session, key.branch],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![key.session, key.branch], |row| row.get(0))
         .optional()?
         .ok_or_else(|| error("session branch was not found"))?;
+    #[derive(Serialize)]
+    struct RunUndonePayload {
+        run_id: i64,
+    }
     for &run_id in run_ids {
         let run_branch: i64 = tx
-            .query_row("SELECT branch_id FROM runs WHERE id=?", [run_id], |row| {
-                row.get(0)
-            })
+            .prepare_cached("SELECT branch_id FROM runs WHERE id=?")?
+            .query_row([run_id], |row| row.get(0))
             .optional()?
             .ok_or_else(|| error("run was not found"))?;
         if run_branch != branch {
             return Err(error("run does not belong to this branch"));
         }
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE run_checkpoints SET undone = 1 WHERE run_id = ?1 AND branch_id = ?2",
-            params![run_id, branch],
-        )?;
+        )?
+        .execute(params![run_id, branch])?;
         event(
             &tx,
             Run { id: run_id, branch },
             "run_undone",
-            &json!({ "run_id": run_id }),
+            &RunUndonePayload { run_id },
         )?;
     }
     tx.commit()?;
@@ -1404,18 +1656,21 @@ pub(super) fn record_runs_undone(
 const INLINE_PLAN_EVENT_BYTES: usize = 32 * 1024;
 
 fn branch_session_and_next_sequence(db: &Connection, branch: i64) -> Result<(i64, i64)> {
-    db.query_row(
+    db.prepare_cached(
         "SELECT s.id, s.next_sequence
          FROM branches b JOIN sessions s ON s.id = b.session_id
          WHERE b.id = ?1",
-        [branch],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
+    )?
+    .query_row([branch], |row| Ok((row.get(0)?, row.get(1)?)))
     .optional()?
     .ok_or_else(|| error("branch session was not found"))
 }
 
-fn load_task_list_tx(db: &Connection, branch: i64, list_id: &str) -> Result<crate::planning::TaskList> {
+fn load_task_list_tx(
+    db: &Connection,
+    branch: i64,
+    list_id: &str,
+) -> Result<crate::planning::TaskList> {
     let (run_id, created_sequence, last_sequence, phase, created_at_ms, updated_at_ms): (
         i64,
         i64,
@@ -1424,21 +1679,20 @@ fn load_task_list_tx(db: &Connection, branch: i64, list_id: &str) -> Result<crat
         i64,
         i64,
     ) = db
-        .query_row(
+        .prepare_cached(
             "SELECT run_id, created_sequence, last_sequence, phase, created_at_ms, updated_at_ms
              FROM task_lists WHERE branch_id = ?1 AND id = ?2",
-            params![branch, list_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )
+        )?
+        .query_row(params![branch, list_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
         .optional()?
         .ok_or_else(|| error("task list was not found"))?;
     let mut stmt = db.prepare_cached(
@@ -1490,83 +1744,90 @@ pub(super) fn apply_task_command(
             if tasks.len() > MAX_TASKS_PER_LIST {
                 return Err(error("task list exceeds maximum item count"));
             }
-            let existing_count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM task_lists WHERE branch_id = ?1 AND run_id = ?2",
-                params![run.branch, run.id],
-                |row| row.get(0),
-            )?;
+            let existing_count: i64 = tx
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM task_lists WHERE branch_id = ?1 AND run_id = ?2",
+                )?
+                .query_row(params![run.branch, run.id], |row| row.get(0))?;
             let list_index = existing_count + 1;
             let list_id = format!("tl-{}-{list_index}", run.id);
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO task_lists(id, session_id, branch_id, run_id, created_sequence, last_sequence, phase, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?7)",
-                params![list_id, session_id, run.branch, run.id, next_seq, phase, now],
+            )?
+            .execute(params![list_id, session_id, run.branch, run.id, next_seq, phase, now])?;
+            let mut insert_item = tx.prepare_cached(
+                "INSERT INTO task_items(branch_id, list_id, id, position, description, status, failure_reason, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
             )?;
             for (pos, spec) in tasks.into_iter().enumerate() {
                 let item_id = format!("t-{}-{list_index}-{}", run.id, pos + 1);
-                tx.execute(
-                    "INSERT INTO task_items(branch_id, list_id, id, position, description, status, failure_reason, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-                    params![
-                        run.branch,
-                        list_id,
-                        item_id,
-                        pos as i64,
-                        spec.description,
-                        spec.status.as_str(),
-                        spec.failure_reason,
-                        now
-                    ],
-                )?;
+                insert_item.execute(params![
+                    run.branch,
+                    list_id,
+                    item_id,
+                    pos as i64,
+                    spec.description,
+                    spec.status.as_str(),
+                    spec.failure_reason,
+                    now
+                ])?;
             }
             list_id
         }
         TaskCommand::Add { list_id, tasks } => {
-            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref())?;
+            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref(), false)?;
             let current = load_task_list_tx(&tx, run.branch, &list_id)?;
             if current.tasks.len() + tasks.len() > MAX_TASKS_PER_LIST {
                 return Err(error("task list exceeds maximum item count"));
             }
             let prefix = list_id.replacen("tl-", "t-", 1);
             let mut next_num = current.tasks.len() + 1;
+            let mut insert_item = tx.prepare_cached(
+                "INSERT INTO task_items(branch_id, list_id, id, position, description, status, failure_reason, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            )?;
             for (next_pos, spec) in (current.tasks.len()..).zip(tasks) {
                 let mut item_id = format!("{prefix}-{next_num}");
                 while current.tasks.iter().any(|t| t.id == item_id) {
                     next_num += 1;
                     item_id = format!("{prefix}-{next_num}");
                 }
-                tx.execute(
-                    "INSERT INTO task_items(branch_id, list_id, id, position, description, status, failure_reason, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-                    params![
-                        run.branch,
-                        list_id,
-                        item_id,
-                        next_pos as i64,
-                        spec.description,
-                        spec.status.as_str(),
-                        spec.failure_reason,
-                        now
-                    ],
-                )?;
+                insert_item.execute(params![
+                    run.branch,
+                    list_id,
+                    item_id,
+                    next_pos as i64,
+                    spec.description,
+                    spec.status.as_str(),
+                    spec.failure_reason,
+                    now
+                ])?;
                 next_num += 1;
             }
-            tx.execute(
+            drop(insert_item);
+            tx.prepare_cached(
                 "UPDATE task_lists SET last_sequence = ?1, updated_at_ms = ?2 WHERE branch_id = ?3 AND id = ?4",
-                params![next_seq, now, run.branch, list_id],
-            )?;
+            )?
+            .execute(params![next_seq, now, run.branch, list_id])?;
             list_id
         }
         TaskCommand::Update { list_id, updates } => {
-            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref())?;
+            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref(), true)?;
             let current = load_task_list_tx(&tx, run.branch, &list_id)?;
+            let mut update_item = tx.prepare_cached(
+                "UPDATE task_items SET description = ?1, status = ?2, failure_reason = ?3, updated_at_ms = ?4
+                 WHERE branch_id = ?5 AND list_id = ?6 AND id = ?7",
+            )?;
             for patch in updates {
                 let existing = current
                     .tasks
                     .iter()
                     .find(|t| t.id == patch.id)
                     .ok_or_else(|| error("task id was not found in the active task list"))?;
-                let description = patch.description.unwrap_or_else(|| existing.description.clone());
+                let description = patch
+                    .description
+                    .unwrap_or_else(|| existing.description.clone());
                 let status = patch.status.unwrap_or(existing.status);
                 let failure_reason = if let Some(reason) = patch.failure_reason {
                     Some(reason)
@@ -1575,28 +1836,25 @@ pub(super) fn apply_task_command(
                 } else {
                     existing.failure_reason.clone()
                 };
-                tx.execute(
-                    "UPDATE task_items SET description = ?1, status = ?2, failure_reason = ?3, updated_at_ms = ?4
-                     WHERE branch_id = ?5 AND list_id = ?6 AND id = ?7",
-                    params![
-                        description,
-                        status.as_str(),
-                        failure_reason,
-                        now,
-                        run.branch,
-                        list_id,
-                        patch.id
-                    ],
-                )?;
+                update_item.execute(params![
+                    description,
+                    status.as_str(),
+                    failure_reason,
+                    now,
+                    run.branch,
+                    list_id,
+                    patch.id
+                ])?;
             }
-            tx.execute(
+            drop(update_item);
+            tx.prepare_cached(
                 "UPDATE task_lists SET last_sequence = ?1, updated_at_ms = ?2 WHERE branch_id = ?3 AND id = ?4",
-                params![next_seq, now, run.branch, list_id],
-            )?;
+            )?
+            .execute(params![next_seq, now, run.branch, list_id])?;
             list_id
         }
         TaskCommand::Reorder { list_id, task_ids } => {
-            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref())?;
+            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref(), false)?;
             let current = load_task_list_tx(&tx, run.branch, &list_id)?;
             if task_ids.len() != current.tasks.len()
                 || !task_ids
@@ -1605,17 +1863,18 @@ pub(super) fn apply_task_command(
             {
                 return Err(error("task_ids must contain every task in the target list"));
             }
-            for (pos, task_id) in task_ids.into_iter().enumerate() {
-                tx.execute(
-                    "UPDATE task_items SET position = ?1, updated_at_ms = ?2
-                     WHERE branch_id = ?3 AND list_id = ?4 AND id = ?5",
-                    params![pos as i64, now, run.branch, list_id, task_id],
-                )?;
-            }
-            tx.execute(
-                "UPDATE task_lists SET last_sequence = ?1, updated_at_ms = ?2 WHERE branch_id = ?3 AND id = ?4",
-                params![next_seq, now, run.branch, list_id],
+            let mut update_pos = tx.prepare_cached(
+                "UPDATE task_items SET position = ?1, updated_at_ms = ?2
+                 WHERE branch_id = ?3 AND list_id = ?4 AND id = ?5",
             )?;
+            for (pos, task_id) in task_ids.into_iter().enumerate() {
+                update_pos.execute(params![pos as i64, now, run.branch, list_id, task_id])?;
+            }
+            drop(update_pos);
+            tx.prepare_cached(
+                "UPDATE task_lists SET last_sequence = ?1, updated_at_ms = ?2 WHERE branch_id = ?3 AND id = ?4",
+            )?
+            .execute(params![next_seq, now, run.branch, list_id])?;
             list_id
         }
     };
@@ -1626,32 +1885,190 @@ pub(super) fn apply_task_command(
     Ok(list)
 }
 
-fn resolve_target_list_id(db: &Connection, run: Run, list_id: Option<&str>) -> Result<String> {
+pub(super) fn current_run_open_tasks(
+    db: &Connection,
+    run_id: i64,
+) -> Result<Option<crate::planning::OpenTaskSummary>> {
+    use crate::planning::{OPEN_TASK_EXAMPLE_LIMIT, OpenTask, OpenTaskSummary, TaskStatus};
+
+    let (run, status) = get_run(db, run_id)?;
+    if status != "active" {
+        return Ok(None);
+    }
+
+    let has_current: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM task_lists WHERE branch_id = ?1 AND run_id = ?2)")?
+        .query_row(params![run.branch, run.id], |row| row.get(0))?;
+
+    let (target_run, from_prior_run) = if has_current {
+        (run.id, false)
+    } else {
+        let prior_run: Option<i64> = db
+            .prepare_cached(
+                "SELECT tl.run_id
+                 FROM task_lists tl
+                 WHERE tl.branch_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = tl.run_id AND r.status = 'active')
+                 ORDER BY tl.created_sequence DESC
+                 LIMIT 1",
+            )?
+            .query_row([run.branch], |row| row.get(0))
+            .optional()?;
+        match prior_run {
+            Some(prior) => (prior, true),
+            None => return Ok(Some(OpenTaskSummary::default())),
+        }
+    };
+
+    let mut summary = OpenTaskSummary {
+        from_prior_run,
+        ..Default::default()
+    };
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT ti.status, COUNT(*)
+             FROM task_lists tl
+             JOIN task_items ti ON ti.branch_id = tl.branch_id AND ti.list_id = tl.id
+             WHERE tl.branch_id = ?1 AND tl.run_id = ?2 AND ti.status IN ('pending', 'in_progress')
+             GROUP BY ti.status",
+        )?;
+        let rows = stmt.query_map(params![run.branch, target_run], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (status_str, count) = row?;
+            let count = usize::try_from(count).unwrap_or(usize::MAX);
+            match TaskStatus::parse(&status_str) {
+                Some(TaskStatus::Pending) => summary.pending = count,
+                Some(TaskStatus::InProgress) => summary.in_progress = count,
+                _ => return Err(error("unexpected open task status in SQLite store")),
+            }
+        }
+    }
+
+    if summary.total() > 0 {
+        let mut stmt = db.prepare_cached(
+            "SELECT ti.id, ti.status, ti.description, tl.id
+             FROM task_lists tl
+             JOIN task_items ti ON ti.branch_id = tl.branch_id AND ti.list_id = tl.id
+             WHERE tl.branch_id = ?1 AND tl.run_id = ?2 AND ti.status IN ('pending', 'in_progress')
+             ORDER BY tl.created_sequence ASC, ti.position ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![run.branch, target_run, OPEN_TASK_EXAMPLE_LIMIT as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (id, status_str, description, list_id) = row?;
+            let status = TaskStatus::parse(&status_str)
+                .ok_or_else(|| error("invalid task status in SQLite store"))?;
+            if summary.list_id.is_none() {
+                summary.list_id = Some(list_id);
+            }
+            summary.examples.push(OpenTask {
+                id,
+                status,
+                description,
+            });
+        }
+    } else {
+        summary.from_prior_run = false;
+    }
+
+    Ok(Some(summary))
+}
+
+pub(super) fn current_run_has_task_list(db: &Connection, run_id: i64) -> Result<Option<bool>> {
+    let (run, status) = get_run(db, run_id)?;
+    if status != "active" {
+        return Ok(None);
+    }
+    let has: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM task_lists WHERE branch_id = ?1 AND run_id = ?2)",
+        )?
+        .query_row(params![run.branch, run.id], |row| row.get(0))?;
+    Ok(Some(has))
+}
+
+pub(super) fn current_run_has_plan(db: &Connection, run_id: i64) -> Result<Option<bool>> {
+    let (run, status) = get_run(db, run_id)?;
+    if status != "active" {
+        return Ok(None);
+    }
+    let has: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM implementation_plans WHERE branch_id = ?1 AND run_id = ?2)",
+        )?
+        .query_row(params![run.branch, run.id], |row| row.get(0))?;
+    Ok(Some(has))
+}
+
+fn resolve_target_list_id(
+    db: &Connection,
+    run: Run,
+    list_id: Option<&str>,
+    allow_prior_fallback: bool,
+) -> Result<String> {
     match list_id {
         Some(id) => {
             let owner: Option<i64> = db
-                .query_row(
-                    "SELECT run_id FROM task_lists WHERE branch_id = ?1 AND id = ?2",
-                    params![run.branch, id],
-                    |row| row.get(0),
-                )
+                .prepare_cached("SELECT run_id FROM task_lists WHERE branch_id = ?1 AND id = ?2")?
+                .query_row(params![run.branch, id], |row| row.get(0))
                 .optional()?;
             match owner {
                 Some(owner_run) if owner_run == run.id => Ok(id.to_owned()),
-                Some(_) => Err(error("task list belongs to another turn and cannot be modified")),
+                // An earlier turn's list is a historical record the model may still need to
+                // correct. It stays protected only while its own run is still the active one.
+                Some(owner_run) if !owning_run_is_active(db, owner_run)? => Ok(id.to_owned()),
+                Some(_) => Err(error(
+                    "task list belongs to another turn and cannot be modified",
+                )),
                 None => Err(error("task list was not found")),
             }
         }
-        None => db
-            .query_row(
-                "SELECT id FROM task_lists WHERE branch_id = ?1 AND run_id = ?2
-                 ORDER BY created_sequence DESC LIMIT 1",
-                params![run.branch, run.id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| error("no active task list exists in this turn; create one first")),
+        None => {
+            let current = db
+                .prepare_cached(
+                    "SELECT id FROM task_lists WHERE branch_id = ?1 AND run_id = ?2
+                     ORDER BY created_sequence DESC LIMIT 1",
+                )?
+                .query_row(params![run.branch, run.id], |row| row.get(0))
+                .optional()?;
+            let found = match current {
+                Some(id) => Some(id),
+                None if allow_prior_fallback => db
+                    .prepare_cached(
+                        "SELECT tl.id FROM task_lists tl
+                         WHERE tl.branch_id = ?1
+                           AND NOT EXISTS (
+                               SELECT 1 FROM runs r WHERE r.id = tl.run_id AND r.status = 'active'
+                           )
+                         ORDER BY tl.created_sequence DESC LIMIT 1",
+                    )?
+                    .query_row([run.branch], |row| row.get(0))
+                    .optional()?,
+                None => None,
+            };
+            found.ok_or_else(|| error("no active task list exists in this turn; create one first"))
+        }
     }
+}
+
+fn owning_run_is_active(db: &Connection, run_id: i64) -> Result<bool> {
+    let status: Option<String> = db
+        .prepare_cached("SELECT status FROM runs WHERE id = ?1")?
+        .query_row([run_id], |row| row.get(0))
+        .optional()?;
+    Ok(status.as_deref() == Some("active"))
 }
 
 pub(super) fn apply_plan_command(
@@ -1688,13 +2105,14 @@ pub(super) fn apply_plan_command(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(prior_stmt);
 
-    for (old_id, old_run_id, created_seq, old_title, old_digest, feedback, created_at) in prior_rows {
+    for (old_id, old_run_id, created_seq, old_title, old_digest, feedback, created_at) in prior_rows
+    {
         let (_, seq) = branch_session_and_next_sequence(&tx, run.branch)?;
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE implementation_plans SET status = 'revised', last_sequence = ?1, updated_at_ms = ?2
              WHERE branch_id = ?3 AND id = ?4",
-            params![seq, now, run.branch, old_id],
-        )?;
+        )?
+        .execute(params![seq, now, run.branch, old_id])?;
         let revised = ImplementationPlan {
             id: old_id,
             run_id: old_run_id,
@@ -1714,23 +2132,23 @@ pub(super) fn apply_plan_command(
     let (_, seq) = branch_session_and_next_sequence(&tx, run.branch)?;
     let digest = artifact(&tx, command.content.as_bytes())?;
     let plan_id = format!("plan-{}-{seq}", run.id);
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO implementation_plans(
              id, session_id, branch_id, run_id, created_sequence, last_sequence,
              title, content_artifact, status, feedback, created_at_ms, updated_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, NULL, ?9, ?9)",
-        params![
-            plan_id,
-            session_id,
-            run.branch,
-            run.id,
-            seq,
-            command.title,
-            digest,
-            command.status.as_str(),
-            now
-        ],
-    )?;
+    )?
+    .execute(params![
+        plan_id,
+        session_id,
+        run.branch,
+        run.id,
+        seq,
+        command.title,
+        digest,
+        command.status.as_str(),
+        now
+    ])?;
 
     let inline_content = if command.content.len() <= INLINE_PLAN_EVENT_BYTES {
         command.content.clone()
@@ -1751,10 +2169,8 @@ pub(super) fn apply_plan_command(
         updated_at_ms: now,
     };
     let event_id = event(&tx, run, "plan_updated", &event_plan)?;
-    tx.execute(
-        "INSERT INTO artifact_refs VALUES (?1,'plan_markdown',?2)",
-        params![event_id, digest],
-    )?;
+    tx.prepare_cached("INSERT INTO artifact_refs VALUES (?1,'plan_markdown',?2)")?
+        .execute(params![event_id, digest])?;
     tx.commit()?;
 
     Ok(ImplementationPlan {
@@ -1763,11 +2179,18 @@ pub(super) fn apply_plan_command(
     })
 }
 
-fn reconcile_planning_on_end(db: &Connection, run: Run, status: RunStatus) -> Result<()> {
+fn reconcile_planning_on_end(
+    db: &Connection,
+    run: Run,
+    status: RunStatus,
+    reconcile_in_progress: bool,
+) -> Result<()> {
     use crate::planning::{ImplementationPlan, PlanStatus, TaskStatus, now_millis};
 
     let now = now_millis();
-    let list_ids: Vec<String> = {
+    let list_ids: Vec<String> = if status == RunStatus::Completed && !reconcile_in_progress {
+        Vec::new()
+    } else {
         let mut stmt = db.prepare_cached(
             "SELECT DISTINCT tl.id
              FROM task_lists tl
@@ -1782,23 +2205,31 @@ fn reconcile_planning_on_end(db: &Connection, run: Run, status: RunStatus) -> Re
     for list_id in list_ids {
         let (_, seq) = branch_session_and_next_sequence(db, run.branch)?;
         let (next_status, reason) = match status {
-            RunStatus::Completed => (TaskStatus::Pending, None),
+            // A run that reached a final answer closes out its own declared steps
+            // instead of rewinding them to `pending`, which renders as "not started".
+            RunStatus::Completed => (TaskStatus::Completed, None),
             RunStatus::Cancelled => (TaskStatus::Failed, Some("Execution cancelled")),
             RunStatus::Interrupted => (TaskStatus::Failed, Some("Execution interrupted")),
             RunStatus::Failed => (TaskStatus::Failed, Some("Execution failed")),
             RunStatus::Truncated => (TaskStatus::Failed, Some("Response truncated")),
             RunStatus::LimitReached => (TaskStatus::Failed, Some("Run limit reached")),
         };
-        db.execute(
+        db.prepare_cached(
             "UPDATE task_items SET status = ?1, failure_reason = ?2, updated_at_ms = ?3
              WHERE branch_id = ?4 AND list_id = ?5 AND status = 'in_progress'",
-            params![next_status.as_str(), reason, now, run.branch, list_id],
-        )?;
-        db.execute(
+        )?
+        .execute(params![
+            next_status.as_str(),
+            reason,
+            now,
+            run.branch,
+            list_id
+        ])?;
+        db.prepare_cached(
             "UPDATE task_lists SET last_sequence = ?1, updated_at_ms = ?2
              WHERE branch_id = ?3 AND id = ?4",
-            params![seq, now, run.branch, list_id],
-        )?;
+        )?
+        .execute(params![seq, now, run.branch, list_id])?;
         let list = load_task_list_tx(db, run.branch, &list_id)?;
         event(db, run, "task_list_updated", &list)?;
     }
@@ -1824,11 +2255,11 @@ fn reconcile_planning_on_end(db: &Connection, run: Run, status: RunStatus) -> Re
     for (plan_id, created_seq, title, digest, created_at) in drafting_plans {
         let (_, seq) = branch_session_and_next_sequence(db, run.branch)?;
         let reason = "Drafting interrupted".to_owned();
-        db.execute(
+        db.prepare_cached(
             "UPDATE implementation_plans SET status = 'rejected', feedback = ?1, last_sequence = ?2, updated_at_ms = ?3
              WHERE branch_id = ?4 AND id = ?5",
-            params![reason, seq, now, run.branch, plan_id],
-        )?;
+        )?
+        .execute(params![reason, seq, now, run.branch, plan_id])?;
         let plan = ImplementationPlan {
             id: plan_id,
             run_id: run.id,
@@ -1858,46 +2289,43 @@ pub(super) fn resolve_plan(
 
     let tx = immediate(db)?;
     let branch: i64 = tx
-        .query_row(
+        .prepare_cached(
             "SELECT b.id FROM branches b JOIN sessions s ON s.id = b.session_id
              WHERE s.name = ?1 AND b.name = ?2",
-            params![key.session, key.branch],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![key.session, key.branch], |row| row.get(0))
         .optional()?
         .ok_or_else(|| error("session branch was not found"))?;
     type ApprovalPlanRow = (i64, i64, String, String, String, Option<String>, i64);
     let row: Option<ApprovalPlanRow> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT run_id, created_sequence, title, content_artifact, status, feedback, created_at_ms
              FROM implementation_plans WHERE branch_id = ?1 AND id = ?2",
-            params![branch, plan_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            },
-        )
+        )?
+        .query_row(params![branch, plan_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
         .optional()?;
     let (plan_run_id, created_seq, title, digest, status_str, _old_feedback, created_at) =
         row.ok_or_else(|| error("implementation plan was not found"))?;
     if status_str != PlanStatus::AwaitingApproval.as_str() {
-        return Err(error("this implementation plan is no longer awaiting approval"));
+        return Err(error(
+            "this implementation plan is no longer awaiting approval",
+        ));
     }
 
     // Ensure the event references a run whose branch_id matches `branch` (important for forked branches).
     let local_run_id: i64 = tx
-        .query_row(
-            "SELECT id FROM runs WHERE branch_id = ?1 ORDER BY id DESC LIMIT 1",
-            [branch],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT id FROM runs WHERE branch_id = ?1 ORDER BY id DESC LIMIT 1")?
+        .query_row([branch], |row| row.get(0))
         .optional()?
         .unwrap_or_else(|| {
             tx.query_row(
@@ -1929,18 +2357,18 @@ pub(super) fn resolve_plan(
         }
     };
 
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE implementation_plans SET status = ?1, feedback = ?2, last_sequence = ?3, updated_at_ms = ?4
          WHERE branch_id = ?5 AND id = ?6",
-        params![
-            next_status.as_str(),
-            feedback,
-            seq,
-            now,
-            branch,
-            plan_id
-        ],
-    )?;
+    )?
+    .execute(params![
+        next_status.as_str(),
+        feedback,
+        seq,
+        now,
+        branch,
+        plan_id
+    ])?;
 
     let plan = ImplementationPlan {
         id: plan_id.to_owned(),
@@ -1976,9 +2404,20 @@ pub(super) fn load_plan(
 ) -> Result<crate::planning::ImplementationPlan> {
     use crate::planning::{ImplementationPlan, PlanStatus};
 
-    type StoredPlanRow = (i64, i64, i64, String, String, String, Option<String>, i64, i64, Vec<u8>);
-    let row: Option<StoredPlanRow> =
-        db.query_row(
+    type StoredPlanRow = (
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        Vec<u8>,
+    );
+    let row: Option<StoredPlanRow> = db
+        .prepare_cached(
             "SELECT p.run_id, p.created_sequence, p.last_sequence, p.title, p.content_artifact,
                     p.status, p.feedback, p.created_at_ms, p.updated_at_ms, a.bytes
              FROM implementation_plans p
@@ -1986,22 +2425,21 @@ pub(super) fn load_plan(
              JOIN sessions s ON s.id = b.session_id
              JOIN artifacts a ON a.digest = p.content_artifact
              WHERE s.name = ?1 AND b.name = ?2 AND p.id = ?3",
-            params![key.session, key.branch, plan_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            },
-        )
+        )?
+        .query_row(params![key.session, key.branch, plan_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+            ))
+        })
         .optional()?;
     let (
         run_id,

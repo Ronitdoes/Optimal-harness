@@ -207,6 +207,15 @@ impl Target {
         }
     }
 
+    fn vertical_edge(&self, direction: i8) -> bool {
+        let (offset, max) = self.position();
+        match direction {
+            -1 => offset.y <= px(0.5),
+            1 => max.y - offset.y <= px(0.5),
+            _ => false,
+        }
+    }
+
     fn allows_middle(&self) -> bool {
         !matches!(
             self,
@@ -223,6 +232,19 @@ impl Wheel {
         let mut state = self.0.borrow_mut();
         state.animation = None;
         state.middle = None;
+    }
+
+    fn transcript_intent(&self, list: &ListState, vertical: Pixels) -> i8 {
+        let direction = if vertical > px(0.) {
+            list.pause_following_tail();
+            -1
+        } else if vertical < px(0.) {
+            1
+        } else {
+            return 0;
+        };
+        self.0.borrow_mut().direction = direction;
+        direction
     }
 
     pub(super) fn pane(
@@ -416,6 +438,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wheel_at_a_transcript_boundary_still_signals_history_paging() {
+        let list = ListState::new(0, gpui_kit::ListAlignment::Top, px(0.));
+        list.set_follow_mode(FollowMode::Tail);
+        let target = Target::Transcript(list.clone());
+        let wheel = Wheel::default();
+
+        let earlier = wheel.transcript_intent(&list, px(20.));
+        assert_eq!(earlier, -1);
+        assert!(!list.is_following_tail());
+        assert!(target.vertical_edge(earlier));
+        wheel.cancel();
+        assert_eq!(wheel.0.borrow().direction, earlier);
+
+        let newer = wheel.transcript_intent(&list, px(-20.));
+        assert_eq!(newer, 1);
+        assert!(target.vertical_edge(newer));
+        wheel.cancel();
+        assert_eq!(wheel.0.borrow().direction, newer);
+    }
+
+    #[test]
     fn repeated_wheel_steps_keep_the_remaining_distance() {
         let wheel = Wheel::default();
         let now = Instant::now();
@@ -606,6 +649,7 @@ impl Element for ScrollElement {
         }
         let target = self.target.clone();
         let wheel = self.wheel.clone();
+        let history = self.history.clone();
         let view = window.current_view();
         let line_height = window.line_height();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -621,24 +665,28 @@ impl Element for ScrollElement {
                 cx.notify(view);
             }
             if let Target::Transcript(list) = &target {
-                let y = event.delta.pixel_delta(px(20.)).y;
-                if y < px(0.) {
-                    let (offset, max) = target.position();
-                    if list.is_following_tail() || max.y - offset.y <= px(0.5) {
+                let direction = wheel.transcript_intent(list, event.delta.pixel_delta(px(20.)).y);
+                if direction != 0 {
+                    cx.notify(view);
+                    // A clamped viewport can still have history beyond this page.
+                    // Let the prepaint probe see the input before swallowing it.
+                    if target.vertical_edge(direction) {
                         wheel.cancel();
+                        if let Some((desktop, generation)) = &history {
+                            let _ = desktop.update(cx, |this, cx| {
+                                if this.generation == *generation
+                                    && this.probe_history(direction, true)
+                                {
+                                    cx.notify();
+                                }
+                            });
+                        }
                         cx.stop_propagation();
                         return;
                     }
                 }
-                if y != px(0.) {
-                    wheel.0.borrow_mut().direction = if y > px(0.) { -1 } else { 1 };
-                    if y > px(0.) {
-                        list.pause_following_tail();
-                    }
-                    cx.notify(view);
-                }
             }
-            let Some(delta) = target.wheel_delta(event.delta, line_height) else {
+            let Some(mut delta) = target.wheel_delta(event.delta, line_height) else {
                 wheel.cancel();
                 return;
             };
@@ -648,6 +696,16 @@ impl Element for ScrollElement {
             }
             cx.stop_propagation();
             if delta == Point::default() {
+                return;
+            }
+            if matches!(&target, Target::Transcript(_)) && delta.y < px(0.) {
+                // Move off the tail before another layout can re-engage tail follow.
+                let step = point(px(0.), delta.y.max(px(-12.)));
+                target.advance(step);
+                delta -= step;
+            }
+            if delta == Point::default() {
+                wheel.cancel();
                 return;
             }
             wheel.queue(delta, Instant::now());

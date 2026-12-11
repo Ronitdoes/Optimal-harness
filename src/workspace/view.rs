@@ -9,6 +9,7 @@ use super::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    env,
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
@@ -24,6 +25,8 @@ const MAX_AUDIT_ENTRIES: usize = 262_144;
 const MAX_COPY: u64 = 128 * 1024 * 1024;
 const MAX_COPY_FILE: u64 = 32 * 1024 * 1024;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(15);
+const GIT_CAPTURE_LIMIT: usize = 256 * 1024;
+const GIT_CONFIG_LIMIT: usize = 256 * 1024;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(45);
 const PREVIEW_SETUP_TIMEOUT: Duration = Duration::from_secs(120);
 const HOST_SHELL_TIMEOUT: Duration = Duration::from_secs(240);
@@ -623,6 +626,7 @@ struct PreparedGit {
 fn prepare_git(
     workspace: &WorkspaceInner,
     path: &Relative,
+    file: Option<&Relative>,
     cancel: &CancellationToken,
 ) -> Result<PreparedGit> {
     let binary = workspace
@@ -648,11 +652,37 @@ fn prepare_git(
         }
     }
     let mut remaining = MAX_COPY;
-    let omitted = snapshot(workspace, path, &sandbox, deadline, &mut remaining)?;
-    copy_git_ancestors(workspace, path, &sandbox.work, deadline, &mut remaining)?;
+    let omitted = if let Some(file) = file {
+        let destination = file.join(&sandbox.work);
+        fs::create_dir_all(destination.parent().ok_or(Error::Invalid)?)?;
+        let check = || deadline.check(Error::SetupTimeout("copying the workspace"));
+        match copy_source(workspace, file, &destination, &mut remaining, &check) {
+            Ok(()) => (),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        BTreeSet::new()
+    } else {
+        snapshot(workspace, path, &sandbox, deadline, &mut remaining)?
+    };
+    let target = file.unwrap_or(path);
+    copy_git_ancestors(workspace, target, &sandbox.work, deadline, &mut remaining)?;
     let has_head = git_metadata(workspace, &sandbox.work, cancel, &mut remaining)?;
     let config_copy = sandbox.bin.join("source.config");
-    let mut config = Vec::new();
+    let mut view = Git {
+        sandbox: &sandbox,
+        program: &git,
+        cancel,
+        config: Vec::new(),
+    };
+    for source in installed_git_configs(installed) {
+        deadline.check(Error::SetupTimeout("reading Git configuration"))?;
+        if copy_installed_git_config(workspace, &source, &config_copy)? {
+            let config = view.scoped_config(&config_copy);
+            fs::remove_file(&config_copy)?;
+            view.config.extend(config?);
+        }
+    }
     if copy_optional(
         workspace,
         &Relative::parse(".git/config")?,
@@ -660,31 +690,22 @@ fn prepare_git(
         cancel,
         &mut remaining,
     )? {
-        let view = Git {
-            sandbox: &sandbox,
-            program: &git,
-            cancel,
-            config: Vec::new(),
-        };
-        config = view.scoped_config(&config_copy)?;
+        let config = view.scoped_config(&config_copy);
+        fs::remove_file(&config_copy)?;
+        view.config.extend(config?);
     }
-    let view = Git {
-        sandbox: &sandbox,
-        program: &git,
-        cancel,
-        config: config.clone(),
-    };
     let mut excluded = omitted.clone();
-    let index = view.inspect(&["ls-files", "--stage", "-z"], path)?;
-    exclude(workspace, &index.stdout, &mut excluded)?;
+    let index = view.inspect(&["ls-files", "--stage", "-z"], target)?;
+    exclude(workspace, &index.stdout, file, &mut excluded)?;
     if has_head {
-        let head = view.inspect(&["ls-tree", "--full-tree", "-r", "-z", "HEAD"], path)?;
-        exclude(workspace, &head.stdout, &mut excluded)?;
+        let head = view.inspect(&["ls-tree", "--full-tree", "-r", "-z", "HEAD"], target)?;
+        exclude(workspace, &head.stdout, file, &mut excluded)?;
     }
     let excludes: Vec<_> = excluded
         .into_iter()
         .map(|path| format!(":(top,exclude,literal){path}"))
         .collect();
+    let config = view.config;
     Ok(PreparedGit {
         sandbox,
         program: git,
@@ -695,14 +716,89 @@ fn prepare_git(
     })
 }
 
+fn installed_git_configs(bin: &Path) -> Vec<PathBuf> {
+    let mut configs = Vec::new();
+    if let Some(mingw) = bin.parent()
+        && ["mingw64", "mingw32", "clangarm64"].iter().any(|name| {
+            mingw.file_name().is_some_and(|part| part.eq_ignore_ascii_case(name))
+        })
+        && let Some(installation) = mingw.parent()
+    {
+        configs.push(installation.join("etc/gitconfig"));
+    }
+    let home = env::var_os("HOME").filter(|value| !value.is_empty())
+        .or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from);
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    configs.extend(xdg.map(|root| root.join("git/config")));
+    configs.extend(home.map(|home| home.join(".gitconfig")));
+    configs
+}
+
+fn copy_installed_git_config(
+    workspace: &WorkspaceInner,
+    source: &Path,
+    destination: &Path,
+) -> Result<bool> {
+    if !source.is_absolute() {
+        return Ok(false);
+    }
+    let source = match fs::canonicalize(source) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if workspace.root.contains(&source) || !source.is_file() {
+        return Ok(false);
+    }
+    let mut config = Vec::new();
+    fs::File::open(source)?
+        .take(GIT_CONFIG_LIMIT as u64 + 1)
+        .read_to_end(&mut config)?;
+    if config.len() > GIT_CONFIG_LIMIT {
+        return Err(Error::Git);
+    }
+    fs::write(destination, config)?;
+    Ok(true)
+}
+
+fn captured_patch(output: &Captured) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.truncated
+        && let Some(last) = crate::presentation::diff::file_patches(&text).last()
+    {
+        // A following file header proves the preceding patch ended before the cap.
+        text.truncate(text.len() - last.len());
+    }
+    text
+}
+
 pub(super) fn git(
     workspace: &WorkspaceInner,
     path: &Relative,
     diff: bool,
+    file: Option<&Relative>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    if file.is_some_and(|file| file.text() == ".") {
+        return Err(Error::Invalid);
+    }
+    if let Some(file) = file {
+        let mut parent = file.text();
+        while let Some((directory, _)) = parent.rsplit_once('/') {
+            match snapshot_scope(workspace, &Relative::parse(directory)?) {
+                Ok(_) => break,
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    parent = directory;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let path = snapshot_scope(workspace, path)?;
-    let prepared = prepare_git(workspace, &path, cancel)?;
+    let prepared = prepare_git(workspace, &path, file, cancel)?;
+    let target = file.unwrap_or(&path);
     let view = Git {
         sandbox: &prepared.sandbox,
         program: &prepared.program,
@@ -717,13 +813,26 @@ pub(super) fn git(
             "--no-renames",
             "--ignore-submodules=all",
         ],
-        &path,
+        target,
         &prepared.excludes,
     )?;
+    let porcelain = String::from_utf8_lossy(&status.stdout);
+    let porcelain = if status.truncated {
+        porcelain.rsplit_once('\n').map_or("", |(lines, _)| &porcelain[..lines.len() + 1])
+    } else {
+        &porcelain
+    };
     let mut result = json!({
-        "porcelain": String::from_utf8_lossy(&status.stdout),
+        "porcelain": porcelain,
         "truncated": status.truncated,
         "excluded_directories": prepared.omitted,
+    });
+    let mut capture = json!({
+        "limit_bytes": GIT_CAPTURE_LIMIT,
+        "status_truncated": status.truncated,
+        "staged_truncated": false,
+        "unstaged_truncated": false,
+        "file": file.map(Relative::text),
     });
     if diff {
         let flags = [
@@ -734,13 +843,18 @@ pub(super) fn git(
             "--ignore-submodules=all",
             "--color=never",
         ];
-        let unstaged = view.scoped(&flags, &path, &prepared.excludes)?;
+        let unstaged = view.scoped(&flags, target, &prepared.excludes)?;
         let mut flags = flags.to_vec();
         flags.push("--cached");
-        let staged = view.scoped(&flags, &path, &prepared.excludes)?;
-        result["staged"] = json!(String::from_utf8_lossy(&staged.stdout));
-        result["unstaged"] = json!(String::from_utf8_lossy(&unstaged.stdout));
+        let staged = view.scoped(&flags, target, &prepared.excludes)?;
+        result["staged"] = captured_patch(&staged).into();
+        result["unstaged"] = captured_patch(&unstaged).into();
+        capture["staged_truncated"] = staged.truncated.into();
+        capture["unstaged_truncated"] = unstaged.truncated.into();
         result["truncated"] = json!(status.truncated || staged.truncated || unstaged.truncated);
+    }
+    if result["truncated"] == true {
+        result["git_capture"] = capture;
     }
     Ok(result)
 }
@@ -757,7 +871,7 @@ pub(super) fn git_dirty_paths(
     cancel: &CancellationToken,
 ) -> Result<BTreeSet<String>> {
     let root = Relative::parse(".")?;
-    let prepared = prepare_git(workspace, &root, cancel)?;
+    let prepared = prepare_git(workspace, &root, None, cancel)?;
     let view = Git {
         sandbox: &prepared.sandbox,
         program: &prepared.program,
@@ -773,7 +887,7 @@ pub(super) fn git_post_shell_snapshot(
     cancel: &CancellationToken,
 ) -> Result<std::collections::BTreeMap<String, Option<Vec<u8>>>> {
     let root = Relative::parse(".")?;
-    let prepared = prepare_git(workspace, &root, cancel)?;
+    let prepared = prepare_git(workspace, &root, None, cancel)?;
     let view = Git {
         sandbox: &prepared.sandbox,
         program: &prepared.program,
@@ -962,7 +1076,7 @@ impl Git<'_> {
             command.push(format!(":(top,literal){}", path.text()).into());
         }
         command.extend(excludes.iter().map(OsString::from));
-        self.run(&command, 16 * 1024)
+        self.run(&command, GIT_CAPTURE_LIMIT)
     }
 
     fn blob(&self, spec: &str) -> Result<Option<Vec<u8>>> {
@@ -1012,6 +1126,7 @@ fn git_boolean(value: &str) -> bool {
 fn exclude(
     workspace: &WorkspaceInner,
     records: &[u8],
+    file: Option<&Relative>,
     excluded: &mut BTreeSet<String>,
 ) -> Result<()> {
     for record in records
@@ -1020,7 +1135,8 @@ fn exclude(
     {
         let record = std::str::from_utf8(record).map_err(|_| Error::ScopeUnavailable)?;
         let (metadata, path) = record.split_once('\t').ok_or(Error::Git)?;
-        let scoped = Relative::parse(path).is_ok_and(|path| workspace.allows(&path));
+        let scoped = file.is_none_or(|file| file.text() == path)
+            && Relative::parse(path).is_ok_and(|path| workspace.allows(&path));
         if !scoped || !(metadata.starts_with("100644 ") || metadata.starts_with("100755 ")) {
             excluded.insert(path.to_owned());
         }

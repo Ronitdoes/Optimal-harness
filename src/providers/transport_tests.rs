@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     agent::{Agent, ModelOutcome, RunError, RunEvent, RunLimits, RunQueue, RunState},
-    model::{Content, ModelEvent, ReasoningEffort, ReasoningSetting, Role},
+    model::{Content, Message, ModelEvent, ReasoningEffort, ReasoningSetting, Role},
     session::{MemorySessionStore, SessionStore},
     tools::{
         Decision, Field, FieldType, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry,
@@ -597,6 +597,68 @@ async fn complete_arguments_do_not_dispatch_on_unclean_or_unsupported_finishes()
         assert_eq!(store.history().len(), expected);
         assert_eq!(requests(server).await.len(), if truncated { 2 } else { 1 });
     }
+}
+
+#[tokio::test]
+async fn clean_tool_calls_finish_with_truncated_arguments_characterizes_parse_boundary() {
+    let truncated_args = TOOL_ARGUMENTS.replace(r#"\"sample\"}"#, r#"\"sample\""#);
+    let truncated_sse = format!("{truncated_args}\n{}{DONE}", finish("tool_calls"));
+    let valid_sse = with_arguments(&format!("{}{DONE}", finish("tool_calls")));
+
+    // 1. At the provider layer, clean SSE termination yields FinishReason::ToolCalls
+    //    with the accumulated truncated argument string.
+    let (base, _server) = server(vec![Reply::sse(truncated_sse.clone())]).await;
+    let provider = fixture_router(base, 1);
+    let capabilities = provider.capabilities(TOOL_MODEL).unwrap();
+    let user_msg = [Message::text(Role::User, "Look it up")];
+    let def = CountingTool::new();
+    let mut accumulated = String::new();
+    let finish_reason = provider
+        .stream(
+            ModelRequest {
+                model: TOOL_MODEL,
+                messages: &user_msg,
+                tools: def.definitions(),
+                tool_choice: None,
+                max_output_tokens: capabilities.max_output_tokens,
+                reasoning: ReasoningSetting::Auto,
+            },
+            &mut |event| {
+                if let ModelEvent::ToolArgumentsDelta { delta, .. } = event {
+                    accumulated.push_str(&delta);
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(finish_reason, FinishReason::ToolCalls);
+    assert_eq!(accumulated, "{\"name\":\"sample\"");
+
+    // 2. At the agent layer, clean finish + malformed arguments enters parse correction
+    //    and dispatches once the model re-emits valid JSON.
+    let (base, server) = server(vec![
+        Reply::sse(truncated_sse),
+        Reply::sse(valid_sse),
+        Reply::sse(STOP),
+    ])
+    .await;
+    let provider = fixture_router(base, 1);
+    let tools = CountingTool::new();
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools, TOOL_MODEL)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Look it up".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(tools.dispatches.load(Ordering::Relaxed), 1);
+    assert_eq!(requests(server).await.len(), 3);
 }
 
 #[tokio::test]
@@ -1313,4 +1375,29 @@ async fn streamed_context_rejection_cannot_dispatch_pending_calls_and_is_retried
     assert_eq!(tools.dispatches.load(Ordering::Relaxed), 0);
     let requests = requests(fixture).await;
     assert_eq!(requests[1].body["max_tokens"], 512);
+}
+
+#[tokio::test]
+async fn chat_completions_allows_trailing_usage_chunk_with_null_finish_reason() {
+    let usage_chunk = "data: {\"id\":\"fixture-call\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n";
+    let sse = with_arguments(&format!("{}{usage_chunk}{DONE}", finish("tool_calls")));
+    let (base, _server) = server(vec![Reply::sse(sse)]).await;
+    let provider = fixture_router(base, 1);
+    let user_msg = [Message::text(Role::User, "Look it up")];
+    let def = CountingTool::new();
+    let finish_reason = provider
+        .stream(
+            ModelRequest {
+                model: TOOL_MODEL,
+                messages: &user_msg,
+                tools: def.definitions(),
+                tool_choice: None,
+                max_output_tokens: Some(256),
+                reasoning: ReasoningSetting::Auto,
+            },
+            &mut |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finish_reason, FinishReason::ToolCalls);
 }

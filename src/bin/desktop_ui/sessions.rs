@@ -28,7 +28,7 @@ struct SessionView {
     expanded_turns: BTreeSet<i64>,
     list: ListState,
     submitting: bool,
-    pending_prompt: Option<(i64, AttachedPrompt)>,
+    pending_prompt: Option<(i64, AttachedPrompt, bool)>,
     local_prompts: Vec<TranscriptItem>,
     prepared: Option<(SessionKey, SessionConfig)>,
     workspace: String,
@@ -123,7 +123,7 @@ impl Desktop {
             prepared: self.prepared_draft.take(),
             workspace: self.workspace.clone(),
             model: self.model.clone(),
-            permissions: mem::replace(&mut self.new_permissions, Permissions::ShellOff),
+            permissions: mem::replace(&mut self.new_permissions, Permissions::FullControl),
             tokens: mem::take(&mut self.new_tokens),
             reasoning: mem::take(&mut self.new_reasoning),
             detail: self.detail.take(),
@@ -143,6 +143,9 @@ impl Desktop {
         let outgoing_running = outgoing.submitting
             || outgoing.pending_prompt.is_some()
             || outgoing.transcript.activity.active;
+        if let Some(outgoing_key) = self.selected.clone() {
+            self.sync_session_active(&outgoing_key, outgoing_running);
+        }
         if let Some(tab) = self
             .open_sessions
             .iter_mut()
@@ -154,11 +157,11 @@ impl Desktop {
             }
             tab.saved = Some(outgoing);
         }
-        if outgoing_running {
+        self.selected = key;
+        if outgoing_running || self.any_background_session_active() {
             self.send(Request::List, Reply::List);
             self.ensure_session_poll(cx);
         }
-        self.selected = key;
         self.history_cache
             .retain(|cached| Some(cached) != self.selected.as_ref());
         self.detail_item = None;
@@ -221,11 +224,30 @@ impl Desktop {
     }
 
     fn evict_inactive_history(&mut self) {
-        while self.history_cache.len() > 2 {
+        const MAX_CACHED_TABS: usize = 8;
+        const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
+
+        let total_bytes = |open_sessions: &[SessionTab], cache: &std::collections::VecDeque<SessionKey>| -> usize {
+            cache
+                .iter()
+                .filter_map(|key| {
+                    open_sessions
+                        .iter()
+                        .find(|tab| tab.key.as_ref() == Some(key))
+                        .and_then(|tab| tab.saved.as_ref())
+                })
+                .map(|saved| saved.transcript.items.iter().map(|item| item.bytes).sum::<usize>())
+                .sum()
+        };
+
+        while self.history_cache.len() > MAX_CACHED_TABS
+            || (self.history_cache.len() > 2
+                && total_bytes(&self.open_sessions, &self.history_cache) > MAX_CACHED_BYTES)
+        {
             let key = self
                 .history_cache
                 .pop_front()
-                .expect("cache has more than two windows");
+                .expect("cache has entries to evict");
             let Some(saved) = self
                 .open_sessions
                 .iter_mut()
@@ -330,11 +352,11 @@ impl Desktop {
             (Reply::Configure(key, config, send_draft), Ok(Frame::Accepted)) => {
                 tab.key = Some(key.clone());
                 saved.prepared = Some((key.clone(), config.clone()));
-                saved.permissions = Permissions::ShellOff;
+                saved.permissions = Permissions::FullControl;
                 self.projects.reveal(&config.workspace);
-                if *send_draft && let Some((_, prompt)) = saved.pending_prompt.clone() {
+                if *send_draft && let Some((_, prompt, plan_mode)) = saved.pending_prompt.clone() {
                     saved.submitting = true;
-                    let input = Self::start_prompt(prompt, saved.plan_mode);
+                    let input = Self::start_prompt(prompt, plan_mode);
                     self.send(
                         Request::Start {
                             key: key.clone(),
@@ -467,7 +489,7 @@ impl Desktop {
 
 impl SessionView {
     fn restore_prompt(&mut self) {
-        if let Some((id, mut prompt)) = self.pending_prompt.take()
+        if let Some((id, mut prompt, was_plan)) = self.pending_prompt.take()
             && let Some(index) = self.local_prompts.iter().position(|prompt| prompt.id == id)
         {
             self.local_prompts.remove(index);
@@ -481,6 +503,9 @@ impl SessionView {
                     prompt.text.push_str("\n\n");
                 }
                 prompt.text.push_str(&self.draft);
+            }
+            if was_plan {
+                self.plan_mode = true;
             }
             self.draft = prompt.text;
             self.attachments = prompt.attachments;

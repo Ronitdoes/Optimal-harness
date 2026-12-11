@@ -13,8 +13,7 @@ pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
             match content {
                 Content::Text { text } => parts.push(json!({"text":text})),
                 Content::ToolCall(call) => {
-                    let input: Value = serde_json::from_str(&call.arguments)
-                        .map_err(|_| ModelError::Request("invalid historical tool arguments"))?;
+                    let input = super::parse_tool_input(&call.arguments);
                     parts.push(
                         json!({"toolUse":{"toolUseId":call.id,"name":call.name,"input":input}}),
                     );

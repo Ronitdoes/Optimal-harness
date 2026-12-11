@@ -16,6 +16,7 @@ use std::{
 
 const EDGE: Pixels = px(300.);
 const WINDOW_BYTES: usize = 24 * 1024 * 1024;
+const MAX_RESIDENT_ITEMS: usize = 25_000;
 
 #[derive(Default)]
 pub(super) struct WindowState {
@@ -26,11 +27,13 @@ pub(super) struct WindowState {
     older: bool,
     bytes: usize,
     loading: Option<HistoryCursor>,
+    auto_fill: bool,
     jump: bool,
     retry: Option<Instant>,
     failures: u32,
     direction: i8,
     correction: Option<(usize, Pixels)>,
+    internal_calls: HashSet<String>,
     smoke_anchor: Option<Anchor>,
     smoke_verified: bool,
     smoke_opened_at: Option<Instant>,
@@ -50,6 +53,7 @@ impl WindowState {
     }
     pub(super) fn deactivate(&mut self) {
         self.loading = None;
+        self.auto_fill = false;
         self.jump = false;
         self.retry = None;
         self.failures = 0;
@@ -271,17 +275,36 @@ impl Desktop {
             return false;
         }
         if self.history.jump {
+            self.history.auto_fill = false;
             return self.request_history(HistoryCursor::Latest);
         }
         if let Some(first) = self.transcript.items.first()
             && self.history.older
-            && offset <= EDGE
-            && (self.history.direction < 0
-                || !self.list.is_following_tail() && self.history.direction == 0)
         {
-            return self.request_history(HistoryCursor::Before {
-                sequence: first.sequence,
+            let viewport_height = self.list.viewport_bounds().size.height;
+            let underfilled = viewport_height > px(0.) && end <= EDGE;
+            let split_run_at_start = first.run_id.is_some_and(|run_id| {
+                self.transcript.runs.contains_key(&run_id) && first.message.role != Role::User
             });
+            let near_top = offset <= EDGE || {
+                let top = self.list.logical_scroll_top();
+                top.item_ix == 0 && top.offset_in_item <= EDGE
+            };
+            let manual_up = self.history.direction < 0
+                || (!self.list.is_following_tail() && self.history.direction == 0);
+            if underfilled || split_run_at_start {
+                self.history.auto_fill =
+                    self.list.is_following_tail() && self.history.direction == 0;
+                return self.request_history(HistoryCursor::Before {
+                    sequence: first.sequence,
+                });
+            }
+            if near_top && manual_up {
+                self.history.auto_fill = false;
+                return self.request_history(HistoryCursor::Before {
+                    sequence: first.sequence,
+                });
+            }
         }
         if let Some(last) = self.transcript.items.last()
             && self.history_has_newer()
@@ -289,6 +312,7 @@ impl Desktop {
             && self.history.direction >= 0
             && (self.history.direction > 0 || end > EDGE)
         {
+            self.history.auto_fill = false;
             return self.request_history(HistoryCursor::After {
                 sequence: last.sequence,
             });
@@ -407,8 +431,38 @@ impl Desktop {
                     && (!self.list.is_following_tail() || self.history_has_newer())
                 {
                     self.confirm_page_prompts(&page);
-                    self.history.newest = page.newest;
-                    if has_summaries || had_planning_updates {
+                    let runs = page.runs;
+                    let run_summaries = page.run_summaries;
+                    let task_lists = page.task_lists;
+                    let plans = page.plans;
+                    let questions = page.questions;
+                    let items = page.items;
+                    let newest = page.newest;
+                    self.transcript.runs.extend(runs);
+                    self.transcript.run_summaries.extend(run_summaries);
+                    for list in task_lists {
+                        self.transcript.upsert_task_list(list);
+                    }
+                    for plan in plans {
+                        self.transcript.upsert_plan(plan.clone());
+                        self.sync_plan_preview(&plan);
+                    }
+                    for card in questions {
+                        self.transcript.upsert_question(card);
+                    }
+                    self.history.newest = self.history.newest.max(newest);
+                    let contiguous = !self.history_has_newer()
+                        || items.first().is_some_and(|first| {
+                            self.transcript
+                                .items
+                                .last()
+                                .is_some_and(|last| first.sequence <= last.sequence + 1)
+                        });
+                    if contiguous && !items.is_empty() {
+                        let incoming: Vec<_> =
+                            items.into_iter().map(TranscriptItem::from).collect();
+                        self.merge_items(incoming, false, None);
+                    } else if has_summaries || had_planning_updates {
                         self.rebuild_conversation_rows();
                     } else {
                         self.sync_transcript_list(rows_before, false);
@@ -496,21 +550,32 @@ impl Desktop {
         let last_loaded = self.transcript.items.last().map(|last| last.sequence);
         if !self.history.observe_commit(last_loaded, item.sequence) {
             self.sync_transcript_list(rows_before, false);
-        } else if self.history.bytes + item.bytes > WINDOW_BYTES
-            || self.transcript.items.len() >= self.history_limit * 8
+            return;
+        }
+        record_internal_call_ids(&item, &mut self.history.internal_calls);
+        if self.history.bytes + item.bytes > WINDOW_BYTES {
+            let viewport = self.viewport();
+            archive_heavy_details(
+                &mut self.transcript.items,
+                &mut self.history.bytes,
+                viewport,
+                WINDOW_BYTES.saturating_sub(item.bytes),
+            );
+        }
+        if self.history.bytes + item.bytes > WINDOW_BYTES
+            || self.transcript.items.len() >= MAX_RESIDENT_ITEMS
         {
             self.merge_items(vec![item], false, None);
         } else {
             self.history.bytes += item.bytes;
             let index = self.transcript.items.len();
             self.transcript.items.push(item);
-            let internal_calls = collect_internal_call_ids(&self.transcript.items);
             let header = append_row(
                 &self.transcript.items,
                 index,
                 &mut self.conversation_rows,
                 &HashMap::new(),
-                &internal_calls,
+                &self.history.internal_calls,
             );
             self.sync_transcript_list(rows_before, true);
             if let Some(header) = header.filter(|header| *header < self.list.item_count()) {
@@ -597,6 +662,12 @@ impl Desktop {
         older: bool,
         replace: Option<HistoryCursor>,
     ) {
+        let auto_fill = older && std::mem::take(&mut self.history.auto_fill);
+        if older && !auto_fill {
+            // A collapsed page can fit the viewport and make the list re-engage
+            // tail follow while an explicit older-page request is in flight.
+            self.list.pause_following_tail();
+        }
         let viewport = self.viewport();
         if older
             && !self.history.smoke_verified
@@ -637,14 +708,23 @@ impl Desktop {
             );
         }
         self.history.bytes = items.iter().map(|item| item.bytes).sum();
-        if trim(
-            items,
-            &mut self.history.bytes,
-            self.history_limit * 8,
-            viewport,
-            older,
-        ) {
+        if self.history.bytes > WINDOW_BYTES {
+            archive_heavy_details(items, &mut self.history.bytes, viewport, WINDOW_BYTES);
+        }
+        if (items.len() > MAX_RESIDENT_ITEMS || self.history.bytes > WINDOW_BYTES)
+            && trim(
+                items,
+                &mut self.history.bytes,
+                MAX_RESIDENT_ITEMS,
+                viewport,
+                older,
+            )
+        {
             self.history.older = true;
+        }
+        self.history.internal_calls.clear();
+        for item in items.iter() {
+            record_internal_call_ids(item, &mut self.history.internal_calls);
         }
         self.inline_diffs.retain(items);
         self.expanded_turns
@@ -685,11 +765,17 @@ impl Desktop {
             &self.expanded_turns,
             &groups,
         );
-        let anchor = self.history.bookmark.take().or(viewport.anchor);
-        self.refresh_window(&keys, anchor);
+        let anchor = if auto_fill {
+            self.history.bookmark.take();
+            None
+        } else {
+            self.history.bookmark.take().or(viewport.anchor)
+        };
+        let keep_following = auto_fill || (viewport.following && anchor.is_none());
+        self.refresh_window(&keys, anchor, keep_following);
     }
 
-    fn refresh_window(&mut self, old: &[RowKey], anchor: Option<Anchor>) {
+    fn refresh_window(&mut self, old: &[RowKey], anchor: Option<Anchor>, keep_following: bool) {
         self.transcript_dirty_from = None;
         let new = self.row_keys();
         patch_list(&self.list, old, &new);
@@ -712,9 +798,11 @@ impl Desktop {
                 .unwrap_or_else(|| self.conversation_rows.len().saturating_sub(1));
             self.list.scroll_to(ListOffset {
                 item_ix: index,
-                offset_in_item: anchor.offset,
+                offset_in_item: anchor.offset.max(px(0.)),
             });
-            self.history.correction = Some((index, anchor.offset));
+            self.history.correction = Some((index, anchor.offset.max(px(0.))));
+        } else if keep_following {
+            self.list.set_follow_mode(gpui_kit::FollowMode::Tail);
         }
     }
 
@@ -848,6 +936,7 @@ impl Desktop {
 
     pub(super) fn rebuild_conversation_rows(&mut self) {
         self.flush_transcript_list();
+        let viewport = self.viewport();
         let old = self.row_keys();
         let groups = self.group_members();
         self.conversation_rows = build_conversation_rows(
@@ -858,7 +947,32 @@ impl Desktop {
             &self.expanded_turns,
             &groups,
         );
-        self.refresh_window(&old, None);
+        let anchor = if viewport.following {
+            None
+        } else {
+            viewport.anchor.map(|anchor| {
+                let new = self.row_keys();
+                if new.contains(&anchor.key) {
+                    return anchor;
+                }
+                if let Some(run_id) = self
+                    .transcript
+                    .items
+                    .iter()
+                    .find(|item| item.sequence == anchor.sequence)
+                    .and_then(|item| item.run_id)
+                    && new.contains(&RowKey::Turn(run_id))
+                {
+                    return Anchor {
+                        key: RowKey::Turn(run_id),
+                        sequence: anchor.sequence,
+                        offset: px(0.),
+                    };
+                }
+                anchor
+            })
+        };
+        self.refresh_window(&old, anchor, viewport.following);
     }
 
     pub(super) fn toggle_turn_summary(&mut self, run_id: i64) {
@@ -987,16 +1101,20 @@ fn is_internal_planning_tool(name: &str) -> bool {
     matches!(name, MANAGE_TASKS_TOOL | SUBMIT_PLAN_TOOL | optimal::questions::ASK_USER)
 }
 
-fn collect_internal_call_ids(items: &[TranscriptItem]) -> HashSet<&str> {
+fn record_internal_call_ids(item: &TranscriptItem, ids: &mut HashSet<String>) {
+    for part in &item.message.content {
+        if let Content::ToolCall(call) = part
+            && is_internal_planning_tool(&call.name)
+        {
+            ids.insert(call.id.clone());
+        }
+    }
+}
+
+fn collect_internal_call_ids(items: &[TranscriptItem]) -> HashSet<String> {
     let mut ids = HashSet::new();
     for item in items {
-        for part in &item.message.content {
-            if let Content::ToolCall(call) = part
-                && is_internal_planning_tool(&call.name)
-            {
-                ids.insert(call.id.as_str());
-            }
-        }
+        record_internal_call_ids(item, &mut ids);
     }
     ids
 }
@@ -1189,7 +1307,7 @@ fn append_row(
     index: usize,
     rows: &mut Vec<ConversationRow>,
     groups: &HashMap<i64, (i64, bool)>,
-    internal_calls: &HashSet<&str>,
+    internal_calls: &HashSet<String>,
 ) -> Option<usize> {
     let item = &items[index];
     if item.message.role == Role::User && item.message.metadata.hidden {
@@ -1268,6 +1386,50 @@ fn append_row(
     }
 }
 
+fn archive_item_details(item: &mut TranscriptItem, total_bytes: &mut usize) -> bool {
+    let mut archived_any = false;
+    for block in &mut item.message.content {
+        if let Content::ToolResult { result, .. } = block
+            && result["details_archived"] != true
+        {
+            optimal::presentation::diff::archive(result);
+            archived_any = true;
+        }
+    }
+    if archived_any {
+        let new_bytes = serde_json::to_vec(&item.message)
+            .map_or(item.bytes, |encoded| encoded.len() + 96);
+        if new_bytes < item.bytes {
+            *total_bytes -= item.bytes - new_bytes;
+            item.bytes = new_bytes;
+        }
+    }
+    archived_any
+}
+
+fn archive_heavy_details(
+    items: &mut [TranscriptItem],
+    total_bytes: &mut usize,
+    viewport: Viewport,
+    budget: usize,
+) {
+    let (low, high) = viewport.visible.unwrap_or((i64::MAX, i64::MIN));
+    for item in items.iter_mut() {
+        if *total_bytes <= budget {
+            return;
+        }
+        if item.sequence < low || item.sequence > high {
+            archive_item_details(item, total_bytes);
+        }
+    }
+    for item in items.iter_mut() {
+        if *total_bytes <= budget {
+            return;
+        }
+        archive_item_details(item, total_bytes);
+    }
+}
+
 fn trim(
     items: &mut Vec<TranscriptItem>,
     bytes: &mut usize,
@@ -1283,7 +1445,9 @@ fn trim(
             viewport.following || items[first].sequence < low || viewport.visible.is_none();
         let can_trim_back =
             !viewport.following && (items[end - 1].sequence > high || viewport.visible.is_none());
-        if can_trim_back && (older || !can_trim_front) {
+        // Never discard the newly fetched prefix to keep a collapsed page at
+        // the tail. Otherwise the next upward request repeats the same cursor.
+        if older || can_trim_back && !can_trim_front {
             end -= 1;
             *bytes -= items[end].bytes;
         } else if can_trim_front {
@@ -1465,6 +1629,36 @@ mod tests {
             assert!(items.iter().any(|item| item.sequence == 42));
             assert!(items.iter().any(|item| item.sequence == 50));
         }
+    }
+
+    #[test]
+    fn older_page_advances_even_if_a_collapsed_window_reengages_tail_follow() {
+        let mut items = vec![item(1, 1, Message::text(Role::User, "Earlier prompt"))];
+        items.extend((2..=110).map(|seq| item(seq, 1, Message {
+            role: Role::Tool,
+            metadata: MessageMetadata::default(),
+            content: vec![Content::ToolResult {
+                call_id: format!("tool-{seq}"),
+                result: serde_json::json!({"status": "success"}),
+            }],
+        })));
+        let mut bytes = items.len();
+        let viewport = Viewport {
+            following: true,
+            anchor: None,
+            visible: Some((31, 110)),
+        };
+        assert!(!trim(&mut items, &mut bytes, 80, viewport, true));
+        assert_eq!(items.first().unwrap().sequence, 1);
+        assert_eq!(items.last().unwrap().sequence, 80);
+        let mut rows = Vec::new();
+        for index in 0..items.len() {
+            append_row(&items, index, &mut rows, &HashMap::new(), &HashSet::new());
+        }
+        assert!(matches!(rows.as_slice(), [
+            ConversationRow::Message(0),
+            ConversationRow::Activity { first: 1, end: 80, expanded: false, .. },
+        ]));
     }
 
     #[test]
@@ -1946,5 +2140,49 @@ mod tests {
         assert_eq!(transcript.plans.len(), 1);
         assert_eq!(transcript.plans[0].status, PlanStatus::ProceededWith);
         assert_eq!(transcript.plans[0].content, "# Body");
+    }
+
+    #[test]
+    fn archive_heavy_details_shrinks_offscreen_tool_payloads_without_trimming_items() {
+        let large = "output-line\n".repeat(4_000);
+        let mut items: Vec<_> = (1..=10)
+            .map(|seq| {
+                let message = Message {
+                    role: Role::Tool,
+                    metadata: MessageMetadata::default(),
+                    content: vec![Content::ToolResult {
+                        call_id: format!("call-{seq}"),
+                        result: serde_json::json!({
+                            "status": "success",
+                            "result": { "stdout": large.clone() }
+                        }),
+                    }],
+                };
+                let encoded_len = serde_json::to_vec(&message).unwrap().len() + 96;
+                item(seq, encoded_len, message)
+            })
+            .collect();
+        let mut bytes: usize = items.iter().map(|i| i.bytes).sum();
+        let original_bytes = bytes;
+        let viewport = Viewport {
+            anchor: None,
+            visible: Some((9, 10)),
+            following: true,
+        };
+        archive_heavy_details(&mut items, &mut bytes, viewport, original_bytes / 4);
+        assert_eq!(items.len(), 10);
+        assert!(bytes <= original_bytes / 4);
+        for offscreen in &items[..8] {
+            let Content::ToolResult { result, .. } = &offscreen.message.content[0] else {
+                panic!("expected tool result")
+            };
+            assert_eq!(result["details_archived"], true);
+        }
+        for visible in &items[8..] {
+            let Content::ToolResult { result, .. } = &visible.message.content[0] else {
+                panic!("expected tool result")
+            };
+            assert!(result["details_archived"].is_null());
+        }
     }
 }

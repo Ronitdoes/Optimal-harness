@@ -59,6 +59,67 @@ mod deletion_tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn deleting_a_session_uses_indexed_plans_preserves_checkpoint_artifacts_and_unblocks_reads()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("indexed-delete.sqlite"))
+            .await
+            .unwrap();
+        db.work(|db| {
+            db.execute_batch("
+                INSERT INTO sessions(id,name) VALUES (1,'remove'),(2,'keep');
+                INSERT INTO branches(id,session_id,name) VALUES (1,1,'main'),(2,2,'main');
+                INSERT INTO runs(id,branch_id,spec,status) VALUES (1,1,'{}','completed'),(2,2,'{}','completed'),(3,1,'{}','completed');
+                INSERT INTO events(id,session_id,run_id,sequence,kind,payload) VALUES
+                    (1,1,1,1,'message','{\"role\":\"user\",\"content\":[]}'),
+                    (2,1,1,2,'run_summary','{}'),
+                    (3,2,2,1,'message','{\"role\":\"user\",\"content\":[]}');
+                UPDATE branches SET head=2 WHERE id=1;
+                UPDATE branches SET head=3 WHERE id=2;
+                INSERT INTO artifacts VALUES ('ckpt_shared',x'01'),('ckpt_private',x'02');
+                INSERT INTO run_checkpoints VALUES
+                    (1,1,1,'w','completed','{}','ckpt_shared',0,2),
+                    (3,1,1,'w','completed','{}','ckpt_private',0,2),
+                    (2,2,2,'w','completed','{}','ckpt_shared',0,1);
+            ")?;
+            let plan = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                stmt.query_map([], |row| row.get::<_, String>(3))?
+                    .collect()
+            };
+            let event_plan = plan("DELETE FROM events WHERE session_id=1")?;
+            assert!(
+                !event_plan.iter().any(|node| node.contains("SCAN ")),
+                "unexpected full scan deleting events: {event_plan:?}"
+            );
+            let artifact_plan = plan(
+                "DELETE FROM artifacts WHERE digest='x'
+                 AND NOT EXISTS (SELECT 1 FROM artifact_refs WHERE digest='x')
+                 AND NOT EXISTS (SELECT 1 FROM run_baselines WHERE digest='x')
+                 AND NOT EXISTS (SELECT 1 FROM implementation_plans WHERE content_artifact='x')
+                 AND NOT EXISTS (SELECT 1 FROM run_checkpoints WHERE diff_artifact='x')",
+            )?;
+            assert!(
+                !artifact_plan.iter().any(|node| node.contains("SCAN ")),
+                "unexpected full scan deleting artifacts: {artifact_plan:?}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let entries_before = db.navigation().await.unwrap();
+        assert_eq!(entries_before.len(), 2);
+
+        db.delete_session("remove").await.unwrap();
+        let entries_after = db.navigation().await.unwrap();
+        assert_eq!(entries_after.len(), 1);
+        assert_eq!(entries_after[0].key.session, "keep");
+        assert_eq!(db.artifact("ckpt_shared").await.unwrap(), Some(vec![1]));
+        assert_eq!(db.artifact("ckpt_private").await.unwrap(), None);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -135,6 +196,22 @@ impl Database {
                 .query_row("SELECT id FROM sessions WHERE name=?", [&session], |row| row.get(0))
                 .optional()?;
             let Some(id) = id else { return Ok(()) };
+            let mut candidate_stmt = tx.prepare_cached(
+                "SELECT digest FROM artifact_refs JOIN events ON events.id=artifact_refs.event_id
+                    WHERE events.session_id=?1
+                 UNION
+                 SELECT digest FROM run_baselines JOIN runs ON runs.id=run_baselines.run_id
+                    JOIN branches ON branches.id=runs.branch_id
+                    WHERE branches.session_id=?1 AND digest IS NOT NULL
+                 UNION
+                 SELECT content_artifact FROM implementation_plans WHERE session_id=?1
+                 UNION
+                 SELECT diff_artifact FROM run_checkpoints WHERE session_id=?1",
+            )?;
+            let candidates: Vec<String> = candidate_stmt
+                .query_map([id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(candidate_stmt);
             // A session's events, branch heads and runs can reference each other.
             tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
             for statement in [
@@ -143,25 +220,6 @@ impl Database {
                 "DELETE FROM task_lists WHERE session_id=?1",
                 "DELETE FROM run_plans WHERE run_id IN (SELECT runs.id FROM runs JOIN branches ON branches.id=runs.branch_id WHERE session_id=?1)",
                 "DELETE FROM run_checkpoints WHERE session_id=?1",
-                "DELETE FROM artifacts WHERE (digest IN (
-                    SELECT digest FROM artifact_refs JOIN events ON events.id=artifact_refs.event_id
-                    WHERE session_id=?1
-                ) OR digest IN (
-                    SELECT digest FROM run_baselines JOIN runs ON runs.id=run_baselines.run_id
-                    JOIN branches ON branches.id=runs.branch_id WHERE session_id=?1 AND digest IS NOT NULL
-                ) OR digest IN (
-                    SELECT content_artifact FROM implementation_plans WHERE session_id=?1
-                )) AND NOT EXISTS (
-                    SELECT 1 FROM artifact_refs JOIN events ON events.id=artifact_refs.event_id
-                    WHERE artifact_refs.digest=artifacts.digest AND session_id<>?1
-                ) AND NOT EXISTS (
-                    SELECT 1 FROM run_baselines JOIN runs ON runs.id=run_baselines.run_id
-                    JOIN branches ON branches.id=runs.branch_id
-                    WHERE run_baselines.digest=artifacts.digest AND session_id<>?1
-                ) AND NOT EXISTS (
-                    SELECT 1 FROM implementation_plans
-                    WHERE implementation_plans.content_artifact=artifacts.digest AND session_id<>?1
-                )",
                 "DELETE FROM implementation_plans WHERE session_id=?1",
                 "DELETE FROM run_baselines WHERE run_id IN (
                     SELECT runs.id FROM runs JOIN branches ON branches.id=runs.branch_id WHERE session_id=?1
@@ -193,6 +251,19 @@ impl Database {
             tx.execute("DELETE FROM events WHERE session_id=?", [id])?;
             tx.execute_batch(&guard)?;
             tx.execute("DELETE FROM sessions WHERE id=?", [id])?;
+            if !candidates.is_empty() {
+                let mut delete_artifact = tx.prepare_cached(
+                    "DELETE FROM artifacts
+                     WHERE digest=?1
+                       AND NOT EXISTS (SELECT 1 FROM artifact_refs WHERE digest=?1)
+                       AND NOT EXISTS (SELECT 1 FROM run_baselines WHERE digest=?1)
+                       AND NOT EXISTS (SELECT 1 FROM implementation_plans WHERE content_artifact=?1)
+                       AND NOT EXISTS (SELECT 1 FROM run_checkpoints WHERE diff_artifact=?1)",
+                )?;
+                for digest in candidates {
+                    delete_artifact.execute([&digest])?;
+                }
+            }
             tx.commit()?;
             Ok(())
         })
@@ -224,13 +295,19 @@ impl Database {
                 if saved.workspace != config.workspace {
                     return Err(error("this session already belongs to another workspace"));
                 }
-                if saved != config && tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM user_questions q JOIN runs r ON r.id=q.run_id
+                if saved != config
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM user_questions q JOIN runs r ON r.id=q.run_id
                      JOIN branches b ON b.id=q.branch_id JOIN tool_calls c ON c.id=q.id
                      JOIN batches a ON a.id=c.batch_id WHERE b.session_id=? AND a.closed=0
-                     AND r.status IN ('active','waiting'))", [id], |row| row.get::<_,bool>(0),
-                )? {
-                    return Err(error("Finish or cancel the pending questions before changing chat settings."));
+                     AND r.status IN ('active','waiting'))",
+                        [id],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    return Err(error(
+                        "Finish or cancel the pending questions before changing chat settings.",
+                    ));
                 }
             }
             tx.execute(
@@ -249,21 +326,25 @@ impl Database {
     }
 
     pub async fn navigation(&self) -> Result<Vec<SessionEntry>> {
-        self.work(|db| {
-            let mut query = db.prepare("SELECT s.name,b.name,d.config,
-                CASE WHEN s.name LIKE 'chat-auto-%' THEN (
-                    SELECT substr(json_extract(e.payload,'$.content[0].text'),1,160) FROM events e
-                    WHERE e.session_id=s.id AND e.kind='message' AND json_extract(e.payload,'$.role')='user'
-                    ORDER BY e.sequence LIMIT 1
-                ) END,
-                EXISTS(SELECT 1 FROM runs r WHERE r.branch_id=b.id AND r.status IN ('active','waiting'))
-                FROM sessions s
-                JOIN branches b ON b.session_id=s.id LEFT JOIN desktop_sessions d ON d.session_id=s.id
-                WHERE s.name NOT LIKE 'chat-auto-%' OR EXISTS (
-                    SELECT 1 FROM events e WHERE e.session_id=s.id AND e.kind='message'
-                    AND json_extract(e.payload,'$.role')='user'
-                )
-                ORDER BY s.id DESC, b.id LIMIT 500")?;
+        self.read_work(|db| {
+            let mut query = db.prepare_cached(
+                "SELECT s.name,b.name,d.config,
+                 CASE WHEN s.name LIKE 'chat-auto-%' THEN (
+                     SELECT substr(json_extract(e.payload,'$.content[0].text'),1,160)
+                     FROM events e INDEXED BY events_user_messages_by_session
+                     WHERE e.session_id=s.id AND e.kind='message' AND json_extract(e.payload,'$.role')='user'
+                     ORDER BY e.sequence LIMIT 1
+                 ) END,
+                 EXISTS(SELECT 1 FROM runs r WHERE r.branch_id=b.id AND r.status IN ('active','waiting'))
+                 FROM sessions s
+                 JOIN branches b ON b.session_id=s.id LEFT JOIN desktop_sessions d ON d.session_id=s.id
+                 WHERE s.name NOT LIKE 'chat-auto-%' OR EXISTS (
+                     SELECT 1 FROM events e INDEXED BY events_user_messages_by_session
+                     WHERE e.session_id=s.id AND e.kind='message'
+                     AND json_extract(e.payload,'$.role')='user'
+                 )
+                 ORDER BY s.id DESC, b.id LIMIT 500",
+            )?;
             let mut rows = query.query([])?;
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
@@ -284,14 +365,13 @@ impl Database {
 
     pub async fn configuration(&self, key: &SessionKey) -> Result<SessionConfig> {
         let key = key.clone();
-        self.work(move |db| {
+        self.read_work(move |db| {
             let config: String = db
-                .query_row(
+                .prepare_cached(
                     "SELECT d.config FROM desktop_sessions d JOIN sessions s ON s.id=d.session_id
                 JOIN branches b ON b.session_id=s.id WHERE s.name=?1 AND b.name=?2",
-                    params![key.session, key.branch],
-                    |row| row.get(0),
-                )
+                )?
+                .query_row(params![key.session, key.branch], |row| row.get(0))
                 .optional()?
                 .ok_or_else(|| error("configure this session's workspace and model first"))?;
             Ok(serde_json::from_str(&config)?)
@@ -308,19 +388,18 @@ impl Database {
 
     pub(crate) async fn find_feed_head(&self, key: &SessionKey) -> Result<Option<FeedHead>> {
         let key = key.clone();
-        self.work(move |db| {
+        self.read_work(move |db| {
             Ok(db
-                .query_row(
+                .prepare_cached(
                     "SELECT s.next_sequence-1, b.head FROM sessions s JOIN branches b
                 ON b.session_id=s.id WHERE s.name=?1 AND b.name=?2",
-                    params![key.session, key.branch],
-                    |row| {
-                        Ok(FeedHead {
-                            through: row.get(0)?,
-                            head: row.get(1)?,
-                        })
-                    },
-                )
+                )?
+                .query_row(params![key.session, key.branch], |row| {
+                    Ok(FeedHead {
+                        through: row.get(0)?,
+                        head: row.get(1)?,
+                    })
+                })
                 .optional()?)
         })
         .await
@@ -328,28 +407,65 @@ impl Database {
 
     pub async fn feed_page(&self, session: &str, head: FeedHead, after: i64) -> Result<Vec<Event>> {
         let session = session.to_owned();
-        self.work(move |db| {
-            let mut query = db.prepare(
-                "WITH RECURSIVE trail(id,parent_id,sequence) AS (
-                SELECT events.id,parent_id,sequence FROM events JOIN sessions ON sessions.id=events.session_id
-                    WHERE events.id=?1 AND sequence>?2 AND sessions.name=?3
-                UNION ALL SELECT e.id,e.parent_id,e.sequence FROM events e
-                    JOIN trail t ON e.id=t.parent_id WHERE e.sequence>?2
-                ) SELECT e.id,e.sequence,e.run_id,b.name,e.kind,e.payload
-                  FROM trail t JOIN events e ON e.id=t.id JOIN runs r ON r.id=e.run_id
-                  JOIN branches b ON b.id=r.branch_id ORDER BY e.sequence LIMIT 16",
-            )?;
-            let mut rows = query.query(params![head.head, after, session])?;
+        self.read_work(move |db| {
+            let Some(head_id) = head.head else {
+                return Ok(Vec::new());
+            };
+            let info: Option<(i64, i64)> = db
+                .prepare_cached(
+                    "SELECT s.id, (SELECT COUNT(*) FROM branches b WHERE b.session_id=s.id)
+                     FROM sessions s WHERE s.name=?1",
+                )?
+                .query_row([&session], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let Some((session_id, branch_count)) = info else {
+                return Ok(Vec::new());
+            };
             let mut page = Vec::new();
-            while let Some(row) = rows.next()? {
-                page.push(Event {
+            let collect_row = |row: &rusqlite::Row<'_>| -> Result<Event> {
+                Ok(Event {
                     id: row.get(0)?,
                     sequence: row.get(1)?,
                     run_id: row.get(2)?,
                     branch: row.get(3)?,
                     kind: row.get(4)?,
-                    payload: serde_json::from_str(&row.get::<_, String>(5)?)?,
-                });
+                    payload: serde_json::from_str(
+                        row.get_ref(5)?
+                            .as_str()
+                            .map_err(|_| error("invalid event payload"))?,
+                    )?,
+                })
+            };
+            if branch_count == 1 {
+                let mut query = db.prepare_cached(
+                    "SELECT e.id,e.sequence,e.run_id,b.name,e.kind,e.payload
+                     FROM events e
+                     JOIN runs r ON r.id=e.run_id
+                     JOIN branches b ON b.id=r.branch_id
+                     WHERE e.session_id=?1
+                       AND e.sequence>?2
+                       AND e.sequence<=(SELECT sequence FROM events WHERE id=?3)
+                     ORDER BY e.sequence LIMIT 16",
+                )?;
+                let mut rows = query.query(params![session_id, after, head_id])?;
+                while let Some(row) = rows.next()? {
+                    page.push(collect_row(row)?);
+                }
+            } else {
+                let mut query = db.prepare_cached(
+                    "WITH RECURSIVE trail(id,parent_id,sequence) AS (
+                    SELECT events.id,parent_id,sequence FROM events
+                        WHERE events.id=?1 AND sequence>?2 AND session_id=?3
+                    UNION ALL SELECT e.id,e.parent_id,e.sequence FROM events e
+                        JOIN trail t ON e.id=t.parent_id WHERE e.sequence>?2
+                    ) SELECT e.id,e.sequence,e.run_id,b.name,e.kind,e.payload
+                      FROM trail t JOIN events e ON e.id=t.id JOIN runs r ON r.id=e.run_id
+                      JOIN branches b ON b.id=r.branch_id ORDER BY e.sequence LIMIT 16",
+                )?;
+                let mut rows = query.query(params![head_id, after, session_id])?;
+                while let Some(row) = rows.next()? {
+                    page.push(collect_row(row)?);
+                }
             }
             Ok(page)
         })

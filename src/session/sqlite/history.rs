@@ -21,12 +21,13 @@ fn check_limit(limit: usize) -> Result<()> {
 
 fn find_branch(db: &Connection, key: &SessionKey) -> Result<Option<(i64, i64)>> {
     Ok(db
-        .query_row(
+        .prepare_cached(
             "SELECT b.id,s.next_sequence-1 FROM branches b JOIN sessions s ON s.id=b.session_id
-         WHERE s.name=?1 AND b.name=?2",
-            params![key.session, key.branch],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+             WHERE s.name=?1 AND b.name=?2",
+        )?
+        .query_row(params![key.session, key.branch], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()?)
 }
 
@@ -38,7 +39,7 @@ impl Database {
         limit: usize,
     ) -> Result<Option<HistoryPage>> {
         check_limit(limit)?;
-        self.work(move |db| {
+        self.read_work(move |db| {
             let tx = db.transaction()?;
             find_branch(&tx, &key)?
                 .map(|(branch, _)| page(&tx, branch, cursor, limit))
@@ -54,7 +55,7 @@ impl Database {
         limit: usize,
     ) -> Result<Option<(i64, HistoryPage, HistoryState)>> {
         check_limit(limit)?;
-        self.work(move |db| {
+        self.read_work(move |db| {
             let tx = db.transaction()?;
             let Some((branch, through)) = find_branch(&tx, &key)? else {
                 return Ok(None);
@@ -77,18 +78,19 @@ impl Database {
         sequence: i64,
         event_id: i64,
     ) -> Result<Option<HistoryItem>> {
-        self.work(move |db| {
-            let tx = db.transaction()?;
-            let Some((branch, _)) = find_branch(&tx, &key)? else {
-                return Ok(None);
-            };
-            let row_data: Option<(Option<i64>, String)> = tx
-                .query_row(
-                    "SELECT e.run_id, e.payload FROM desktop_history_events h JOIN events e ON e.id=h.event_id
-                     WHERE h.branch_id=?1 AND h.sequence=?2 AND h.event_id=?3 AND h.kind='message'",
-                    params![branch, sequence, event_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+        self.read_work(move |db| {
+            let row_data: Option<(Option<i64>, String)> = db
+                .prepare_cached(
+                    "SELECT e.run_id, e.payload
+                     FROM sessions s
+                     JOIN branches b ON b.session_id=s.id
+                     JOIN desktop_history_events h ON h.branch_id=b.id
+                     JOIN events e ON e.id=h.event_id
+                     WHERE s.name=?1 AND b.name=?2 AND h.sequence=?3 AND h.event_id=?4 AND h.kind='message'",
+                )?
+                .query_row(params![key.session, key.branch, sequence, event_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()?;
             row_data
                 .map(|(run_id, payload)| project(event_id, sequence, run_id, &payload, false))
@@ -105,19 +107,22 @@ impl Database {
         limit: usize,
     ) -> Result<bool> {
         check_limit(limit)?;
-        self.work(move |db| {
+        self.read_work(move |db| {
             let Some((branch, through)) = find_branch(db, &key)? else {
                 return Ok(true);
             };
             if !(0..=through).contains(&after) {
                 return Ok(true);
             }
-            Ok(db.query_row(
-                "SELECT count(*) FROM (SELECT 1 FROM desktop_history_events
-                 WHERE branch_id=?1 AND sequence>?2 LIMIT ?3)",
-                params![branch, after, 2 * limit + 1],
-                |row| row.get::<_, usize>(0),
-            )? > 2 * limit)
+            Ok(db
+                .prepare_cached(
+                    "SELECT count(*) FROM (SELECT 1 FROM desktop_history_events
+                     WHERE branch_id=?1 AND sequence>?2 LIMIT ?3)",
+                )?
+                .query_row(params![branch, after, 2 * limit + 1], |row| {
+                    row.get::<_, usize>(0)
+                })?
+                > 2 * limit)
         })
         .await
     }
@@ -128,7 +133,7 @@ impl Database {
         after: i64,
         through: i64,
     ) -> Result<Vec<(i64, Option<Frame>)>> {
-        self.work(move |db| {
+        self.read_work(move |db| {
             let Some((branch, _)) = find_branch(db, &key)? else { return Ok(Vec::new()) };
             let mut query = db.prepare_cached(
                 "SELECT h.event_id,h.sequence,h.kind,e.run_id,b.name,
@@ -188,7 +193,10 @@ const LAST: &str = "SELECT sequence,event_id FROM desktop_history_events
     WHERE branch_id=?1 AND kind='message' ORDER BY sequence DESC LIMIT 1";
 
 fn page(db: &Connection, branch: i64, cursor: HistoryCursor, limit: usize) -> Result<HistoryPage> {
-    let newest: Option<i64> = db.query_row(LAST, [branch], |row| row.get(0)).optional()?;
+    let newest: Option<i64> = db
+        .prepare_cached(LAST)?
+        .query_row([branch], |row| row.get(0))
+        .optional()?;
     let Some(last) = newest else {
         return Ok(HistoryPage::default());
     };
@@ -247,12 +255,11 @@ fn page(db: &Connection, branch: i64, cursor: HistoryCursor, limit: usize) -> Re
         });
     let has_older = oldest
         .map(|oldest| {
-            db.query_row(
+            db.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM desktop_history_events
-         WHERE branch_id=?1 AND kind='message' AND sequence<?2)",
-                params![branch, oldest],
-                |row| row.get(0),
-            )
+                 WHERE branch_id=?1 AND kind='message' AND sequence<?2)",
+            )?
+            .query_row(params![branch, oldest], |row| row.get(0))
         })
         .transpose()?
         .unwrap_or(false);
@@ -346,11 +353,16 @@ fn project(
     inline: bool,
 ) -> Result<HistoryItem> {
     let mut message: Message = serde_json::from_str(payload)?;
-    message.metadata.continuation = None;
-    if inline && payload.len() > INLINE_TOOL_BYTES {
+    let had_continuation = message.metadata.continuation.take().is_some();
+    let archived = inline && payload.len() > INLINE_TOOL_BYTES;
+    if archived {
         archive_details(&mut message);
     }
-    let bytes = encoded_size(&message)?;
+    let bytes = if !archived && !had_continuation && payload.len() + 96 <= MAX_ITEM_BYTES {
+        payload.len() + 96
+    } else {
+        encoded_size(&message)?
+    };
     let bytes = if bytes > MAX_ITEM_BYTES {
         archive_details(&mut message);
         message.content.retain_mut(|block| match block {
@@ -383,30 +395,28 @@ fn load_run_summaries(
     run_ids: &std::collections::BTreeSet<i64>,
 ) -> Result<std::collections::BTreeMap<i64, crate::presentation::diff::RunEditSummary>> {
     let mut map = std::collections::BTreeMap::new();
+    if run_ids.is_empty() {
+        return Ok(map);
+    }
+    let ids_json = serde_json::to_string(run_ids)?;
     let mut stmt = db.prepare_cached(
-        "SELECT summary_json, undone, execution_status
+        "SELECT run_id, summary_json, undone, execution_status
          FROM run_checkpoints
-         WHERE branch_id = ?1 AND run_id = ?2",
+         WHERE branch_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
     )?;
-    for &run_id in run_ids {
-        if let Some((payload, undone, status)) = stmt
-            .query_row(params![branch, run_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .optional()?
-        {
-            let mut summary: crate::presentation::diff::RunEditSummary =
-                serde_json::from_str(&payload)?;
-            summary.undone = undone;
-            if summary.status.is_none() {
-                summary.status = Some(status);
-            }
-            map.insert(run_id, summary);
+    let mut rows = stmt.query(params![branch, ids_json])?;
+    while let Some(row) = rows.next()? {
+        let run_id: i64 = row.get(0)?;
+        let payload: String = row.get(1)?;
+        let undone = row.get::<_, i64>(2)? != 0;
+        let status: String = row.get(3)?;
+        let mut summary: crate::presentation::diff::RunEditSummary =
+            serde_json::from_str(&payload)?;
+        summary.undone = undone;
+        if summary.status.is_none() {
+            summary.status = Some(status);
         }
+        map.insert(run_id, summary);
     }
     Ok(map)
 }
@@ -416,19 +426,148 @@ fn run_completions(
     run_ids: &std::collections::BTreeSet<i64>,
 ) -> Result<std::collections::BTreeMap<i64, RunCompletion>> {
     let mut map = std::collections::BTreeMap::new();
-    for &run_id in run_ids {
-        if let Some(info) = run_completion(db, run_id)? {
-            map.insert(run_id, info);
+    if run_ids.is_empty() {
+        return Ok(map);
+    }
+    let ids_json = serde_json::to_string(run_ids)?;
+    let mut timing_stmt = db.prepare_cached(
+        "SELECT r.id, e.kind, CAST(ROUND((julianday(e.created_at) - 2440587.5) * 86400000.0) AS INTEGER)
+         FROM runs r
+         LEFT JOIN events e
+             ON e.run_id = r.id
+             AND e.kind IN ('run_started','run_waiting_for_resume','run_resumed','run_finished')
+         WHERE r.id IN (SELECT value FROM json_each(?1))
+           AND r.status = 'completed'
+         ORDER BY r.id ASC, e.sequence ASC",
+    )?;
+    let mut active_by_run: std::collections::BTreeMap<i64, u64> = std::collections::BTreeMap::new();
+    let mut current_run: Option<i64> = None;
+    let mut segment_start: Option<i64> = None;
+    let mut active_ms = 0u64;
+    let mut timing_rows = timing_stmt.query([&ids_json])?;
+    while let Some(row) = timing_rows.next()? {
+        let run_id: i64 = row.get(0)?;
+        if current_run != Some(run_id) {
+            if let Some(prev) = current_run {
+                active_by_run.insert(prev, active_ms);
+            }
+            current_run = Some(run_id);
+            segment_start = None;
+            active_ms = 0;
+        }
+        let kind: Option<String> = row.get(1)?;
+        let ts_ms: Option<i64> = row.get(2)?;
+        if let (Some(kind), Some(ts_ms)) = (kind, ts_ms) {
+            match kind.as_str() {
+                "run_started" | "run_resumed" => {
+                    if segment_start.is_none() {
+                        segment_start = Some(ts_ms);
+                    }
+                }
+                "run_waiting_for_resume" | "run_finished" => {
+                    if let Some(start) = segment_start.take() {
+                        active_ms =
+                            active_ms.saturating_add(ts_ms.saturating_sub(start).max(0) as u64);
+                    }
+                }
+                _ => {}
+            }
         }
     }
+    if let Some(prev) = current_run {
+        active_by_run.insert(prev, active_ms);
+    }
+    drop(timing_rows);
+    drop(timing_stmt);
+
+    if active_by_run.is_empty() {
+        return Ok(map);
+    }
+
+    let completed_ids: Vec<i64> = active_by_run.keys().copied().collect();
+    let completed_json = serde_json::to_string(&completed_ids)?;
+    let mut msg_stmt = db.prepare_cached(
+        "WITH completed(run_id, final_id) AS (
+             SELECT r.id, (
+                 SELECT e.id
+                 FROM events e INDEXED BY events_by_run_kind_seq
+                 WHERE e.run_id = r.id AND e.kind = 'message'
+                   AND json_extract(e.payload, '$.role') = 'assistant'
+                 ORDER BY e.sequence DESC LIMIT 1
+             )
+             FROM runs r
+             WHERE r.id IN (SELECT value FROM json_each(?1))
+         )
+         SELECT
+             c.run_id,
+             c.final_id,
+             CASE WHEN c.final_id IS NOT NULL THEN EXISTS(
+                 SELECT 1
+                 FROM events e INDEXED BY events_by_run_kind_seq
+                 WHERE e.run_id = c.run_id AND e.kind = 'message'
+                   AND e.id != c.final_id
+                   AND json_extract(e.payload, '$.role') != 'user'
+             ) ELSE 0 END
+         FROM completed c",
+    )?;
+
+    let mut reasoning_event_to_run: std::collections::BTreeMap<i64, i64> =
+        std::collections::BTreeMap::new();
+    let mut msg_rows = msg_stmt.query([&completed_json])?;
+    while let Some(row) = msg_rows.next()? {
+        let run_id: i64 = row.get(0)?;
+        let final_event_id: Option<i64> = row.get(1)?;
+        let prior_non_user: bool = row.get(2)?;
+        let active_ms = active_by_run.get(&run_id).copied().unwrap_or(0);
+        if let Some(final_id) = final_event_id
+            && !prior_non_user
+        {
+            reasoning_event_to_run.insert(final_id, run_id);
+        }
+        map.insert(
+            run_id,
+            RunCompletion {
+                active_ms,
+                final_event_id,
+                has_intermediate: final_event_id.is_some() && prior_non_user,
+            },
+        );
+    }
+    drop(msg_rows);
+    drop(msg_stmt);
+
+    if !reasoning_event_to_run.is_empty() {
+        let event_ids: Vec<i64> = reasoning_event_to_run.keys().copied().collect();
+        let event_ids_json = serde_json::to_string(&event_ids)?;
+        let mut reason_stmt = db.prepare_cached(
+            "SELECT id, payload
+             FROM events
+             WHERE id IN (SELECT value FROM json_each(?1))
+               AND instr(payload, '\"reasoning\"') > 0",
+        )?;
+        let mut reason_rows = reason_stmt.query([&event_ids_json])?;
+        while let Some(row) = reason_rows.next()? {
+            let event_id: i64 = row.get(0)?;
+            let payload: String = row.get(1)?;
+            if serde_json::from_str::<Message>(&payload).is_ok_and(|msg| {
+                msg.content.iter().any(
+                    |part| matches!(part, Content::Reasoning { text } if !text.trim().is_empty()),
+                )
+            }) && let Some(&run_id) = reasoning_event_to_run.get(&event_id)
+                && let Some(info) = map.get_mut(&run_id)
+            {
+                info.has_intermediate = true;
+            }
+        }
+    }
+
     Ok(map)
 }
 
 fn run_completion(db: &Connection, run_id: i64) -> Result<Option<RunCompletion>> {
     let status: Option<String> = db
-        .query_row("SELECT status FROM runs WHERE id=?1", [run_id], |row| {
-            row.get(0)
-        })
+        .prepare_cached("SELECT status FROM runs WHERE id=?1")?
+        .query_row([run_id], |row| row.get(0))
         .optional()?;
     if status.as_deref() != Some("completed") {
         return Ok(None);
@@ -461,38 +600,40 @@ fn run_completion(db: &Connection, run_id: i64) -> Result<Option<RunCompletion>>
         }
     }
 
-    let mut msg_stmt = db.prepare_cached(
-        "SELECT id, json_extract(payload, '$.role'), payload
-         FROM events
-         WHERE run_id=?1 AND kind='message'
-         ORDER BY sequence ASC",
-    )?;
-    let mut msg_rows = msg_stmt.query([run_id])?;
-    let mut messages: Vec<(i64, String, String)> = Vec::new();
-    while let Some(row) = msg_rows.next()? {
-        let id: i64 = row.get(0)?;
-        let role: Option<String> = row.get(1)?;
-        let payload: String = row.get(2)?;
-        messages.push((id, role.unwrap_or_default(), payload));
-    }
-
-    let final_event_id = messages
-        .iter()
-        .rev()
-        .find(|(_, role, _)| role == "assistant")
-        .map(|(id, _, _)| *id);
+    let final_event_id: Option<i64> = db
+        .prepare_cached(
+            "SELECT id
+             FROM events INDEXED BY events_by_run_kind_seq
+             WHERE run_id=?1 AND kind='message'
+               AND json_extract(payload, '$.role') = 'assistant'
+             ORDER BY sequence DESC LIMIT 1",
+        )?
+        .query_row([run_id], |row| row.get(0))
+        .optional()?;
 
     let has_intermediate = match final_event_id {
         Some(final_id) => {
-            let prior_non_user = messages
-                .iter()
-                .any(|(id, role, _)| *id != final_id && role != "user");
+            let prior_non_user: bool = db
+                .prepare_cached(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM events INDEXED BY events_by_run_kind_seq
+                         WHERE run_id=?1 AND kind='message'
+                           AND id != ?2
+                           AND json_extract(payload, '$.role') != 'user'
+                     )",
+                )?
+                .query_row(params![run_id, final_id], |row| row.get(0))?;
             if prior_non_user {
                 true
-            } else if let Some((_, _, payload)) =
-                messages.iter().find(|(id, _, _)| *id == final_id)
+            } else if let Some(payload) = db
+                .prepare_cached(
+                    "SELECT payload FROM events WHERE id=?1 AND instr(payload, '\"reasoning\"') > 0",
+                )?
+                .query_row([final_id], |row| row.get::<_, String>(0))
+                .optional()?
             {
-                serde_json::from_str::<Message>(payload).is_ok_and(|msg| {
+                serde_json::from_str::<Message>(&payload).is_ok_and(|msg| {
                     msg.content.iter().any(|part| {
                         matches!(part, Content::Reasoning { text } if !text.trim().is_empty())
                     })
@@ -540,26 +681,27 @@ fn state(db: &Connection, branch: i64) -> Result<HistoryState> {
         pending_questions: journal::question_cards(db, branch, 0, i64::MAX, true)?,
         ..HistoryState::default()
     };
-    let last_run: Option<(i64, Option<String>)> = db.query_row(
-        "SELECT id,json_extract(spec,'$.model') FROM runs WHERE branch_id=? ORDER BY id DESC LIMIT 1",
-        [branch], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
+    let last_run: Option<(i64, Option<String>)> = db
+        .prepare_cached(
+            "SELECT id,json_extract(spec,'$.model') FROM runs WHERE branch_id=? ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([branch], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
     if let Some((run, model)) = last_run {
         state.run_model = model;
         if let Some((payload, undone, status)) = db
-            .query_row(
+            .prepare_cached(
                 "SELECT summary_json, undone, execution_status
                  FROM run_checkpoints
                  WHERE branch_id = ?1 AND run_id = ?2",
-                params![branch, run],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)? != 0,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
+            )?
+            .query_row(params![branch, run], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .optional()?
         {
             let mut summary: crate::presentation::diff::RunEditSummary =
@@ -594,52 +736,91 @@ fn state(db: &Connection, branch: i64) -> Result<HistoryState> {
             );
         }
     }
-    let local = |summary| -> Result<Option<(String, String, Option<String>)>> {
-        Ok(db.query_row(
-            "SELECT h.kind,e.payload,json_extract(r.spec,'$.model') FROM desktop_history_events h
-             JOIN events e ON e.id=h.event_id JOIN runs r ON r.id=e.run_id
-             WHERE h.branch_id=?1 AND h.origin=?1 AND h.summary=?2 ORDER BY h.sequence DESC LIMIT 1",
-            params![branch, summary], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?)
-    };
-    if let Some((kind, payload, _)) = local("status")? {
-        state.durable_status = match kind.as_str() {
-            "run_finished" => serde_json::from_str::<Value>(&payload)?
-                .as_str()
-                .map(str::to_owned),
-            "run_waiting_for_resume" => Some(if serde_json::from_str::<Value>(&payload)?["questions"] == true {
-                crate::protocol::desktop::QUESTION_CONTINUATION_STATUS
-            } else {
-                "Waiting for approval or Continue"
-            }.into()),
-            _ => Some("running".into()),
-        };
-    }
-    if let Some((_, payload, model)) = local("context")? {
-        state.prompt_context = PromptContext::from_attempt(&serde_json::from_str(&payload)?, model);
-    }
-    if let Some((_, payload, _)) = local("decision")? {
-        #[derive(Deserialize)]
-        struct Recorded {
-            id: i64,
-            decision: Decision,
+    let mut local_stmt = db.prepare_cached(
+        "SELECT tag, kind, payload, model FROM (
+             SELECT 'status' AS tag, h.kind, e.payload, NULL AS model
+             FROM desktop_history_events h JOIN events e ON e.id=h.event_id
+             WHERE h.branch_id=?1 AND h.origin=?1 AND h.summary='status'
+             ORDER BY h.sequence DESC LIMIT 1
+         )
+         UNION ALL
+         SELECT tag, kind, payload, model FROM (
+             SELECT 'context' AS tag, h.kind, e.payload, json_extract(r.spec,'$.model') AS model
+             FROM desktop_history_events h JOIN events e ON e.id=h.event_id JOIN runs r ON r.id=e.run_id
+             WHERE h.branch_id=?1 AND h.origin=?1 AND h.summary='context'
+             ORDER BY h.sequence DESC LIMIT 1
+         )
+         UNION ALL
+         SELECT tag, kind, payload, model FROM (
+             SELECT 'decision' AS tag, h.kind, e.payload, NULL AS model
+             FROM desktop_history_events h JOIN events e ON e.id=h.event_id
+             WHERE h.branch_id=?1 AND h.origin=?1 AND h.summary='decision'
+             ORDER BY h.sequence DESC LIMIT 1
+         )",
+    )?;
+    let mut local_rows = local_stmt.query([branch])?;
+    while let Some(row) = local_rows.next()? {
+        let tag: String = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let payload: String = row.get(2)?;
+        let model: Option<String> = row.get(3)?;
+        match tag.as_str() {
+            "status" => {
+                state.durable_status = match kind.as_str() {
+                    "run_finished" => serde_json::from_str::<Value>(&payload)?
+                        .as_str()
+                        .map(str::to_owned),
+                    "run_waiting_for_resume" => Some(
+                        if serde_json::from_str::<Value>(&payload)?["questions"] == true {
+                            crate::protocol::desktop::QUESTION_CONTINUATION_STATUS
+                        } else {
+                            "Waiting for approval or Continue"
+                        }
+                        .into(),
+                    ),
+                    _ => Some("running".into()),
+                };
+            }
+            "context" => {
+                state.prompt_context =
+                    PromptContext::from_attempt(&serde_json::from_str(&payload)?, model);
+            }
+            "decision" => {
+                #[derive(Deserialize)]
+                struct Recorded {
+                    id: i64,
+                    decision: Decision,
+                }
+                let decision: Recorded = serde_json::from_str(&payload)?;
+                state.latest_decision = Some((decision.id, decision.decision));
+            }
+            _ => {}
         }
-        let decision: Recorded = serde_json::from_str(&payload)?;
-        state.latest_decision = Some((decision.id, decision.decision));
     }
-    state.latest_diff = db.query_row(
-        "SELECT sequence,event_id FROM desktop_history_events WHERE branch_id=? AND summary='diff_message'
-         ORDER BY sequence DESC LIMIT 1", [branch], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
-    state.diff_artifact = db.query_row(
-        "SELECT json_extract(e.payload,'$.artifacts.diff') FROM desktop_history_events h JOIN events e ON e.id=h.event_id
-         WHERE h.branch_id=? AND h.summary='diff_artifact' ORDER BY h.sequence DESC LIMIT 1",
-        [branch], |row| row.get(0),
-    ).optional()?;
-    state.retired_preview = db.query_row(
-        "SELECT retired FROM desktop_history_events WHERE branch_id=? AND retired IS NOT NULL ORDER BY retired DESC LIMIT 1",
-        [branch], |row| row.get(0),
-    ).optional()?.unwrap_or_default();
+    let (diff_seq, diff_event_id, diff_artifact, retired_preview): (
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+    ) = db
+        .prepare_cached(
+            "SELECT
+                 (SELECT sequence FROM desktop_history_events
+                  WHERE branch_id=?1 AND summary='diff_message' ORDER BY sequence DESC LIMIT 1),
+                 (SELECT event_id FROM desktop_history_events
+                  WHERE branch_id=?1 AND summary='diff_message' ORDER BY sequence DESC LIMIT 1),
+                 (SELECT json_extract(e.payload,'$.artifacts.diff')
+                  FROM desktop_history_events h JOIN events e ON e.id=h.event_id
+                  WHERE h.branch_id=?1 AND h.summary='diff_artifact' ORDER BY h.sequence DESC LIMIT 1),
+                 (SELECT retired FROM desktop_history_events
+                  WHERE branch_id=?1 AND retired IS NOT NULL ORDER BY retired DESC LIMIT 1)",
+        )?
+        .query_row([branch], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+    state.latest_diff = diff_seq.zip(diff_event_id);
+    state.diff_artifact = diff_artifact;
+    state.retired_preview = retired_preview.unwrap_or_default();
     state.active_plan = load_active_plan(db, branch)?;
     Ok(state)
 }
@@ -655,48 +836,46 @@ fn load_task_lists_in_range(
     if min_seq > max_seq {
         return Ok(Vec::new());
     }
-    let mut list_stmt = db.prepare_cached(
-        "SELECT id, run_id, created_sequence, last_sequence, phase, created_at_ms, updated_at_ms
-         FROM task_lists
-         WHERE branch_id = ?1 AND created_sequence >= ?2 AND created_sequence <= ?3
-         ORDER BY created_sequence ASC",
+    let mut stmt = db.prepare_cached(
+        "SELECT tl.id, tl.run_id, tl.created_sequence, tl.last_sequence, tl.phase,
+                tl.created_at_ms, tl.updated_at_ms,
+                ti.id, ti.position, ti.description, ti.status, ti.failure_reason,
+                ti.created_at_ms, ti.updated_at_ms
+         FROM task_lists tl
+         LEFT JOIN task_items ti ON ti.branch_id = tl.branch_id AND ti.list_id = tl.id
+         WHERE tl.branch_id = ?1 AND tl.created_sequence >= ?2 AND tl.created_sequence <= ?3
+         ORDER BY tl.created_sequence ASC, ti.position ASC",
     )?;
-    let mut item_stmt = db.prepare_cached(
-        "SELECT id, position, description, status, failure_reason, created_at_ms, updated_at_ms
-         FROM task_items
-         WHERE branch_id = ?1 AND list_id = ?2
-         ORDER BY position ASC",
-    )?;
-    let mut rows = list_stmt.query(params![branch, min_seq, max_seq])?;
-    let mut lists = Vec::new();
+    let mut rows = stmt.query(params![branch, min_seq, max_seq])?;
+    let mut lists: Vec<TaskList> = Vec::new();
     while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let mut item_rows = item_stmt.query(params![branch, id])?;
-        let mut tasks = Vec::new();
-        while let Some(item) = item_rows.next()? {
-            let status_str: String = item.get(3)?;
-            let status = TaskStatus::parse(&status_str)
-                .ok_or_else(|| error("invalid stored task status"))?;
-            tasks.push(TaskItem {
-                id: item.get(0)?,
-                position: usize::try_from(item.get::<_, i64>(1)?).unwrap_or(0),
-                description: item.get(2)?,
-                status,
-                failure_reason: item.get(4)?,
-                created_at_ms: item.get(5)?,
-                updated_at_ms: item.get(6)?,
+        let list_id: String = row.get(0)?;
+        if lists.last().is_none_or(|last| last.id != list_id) {
+            lists.push(TaskList {
+                id: list_id,
+                run_id: row.get(1)?,
+                created_sequence: row.get(2)?,
+                last_sequence: row.get(3)?,
+                phase: row.get(4)?,
+                created_at_ms: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+                tasks: Vec::new(),
             });
         }
-        lists.push(TaskList {
-            id,
-            run_id: row.get(1)?,
-            created_sequence: row.get(2)?,
-            last_sequence: row.get(3)?,
-            phase: row.get(4)?,
-            created_at_ms: row.get(5)?,
-            updated_at_ms: row.get(6)?,
-            tasks,
-        });
+        if let Some(item_id) = row.get::<_, Option<String>>(7)? {
+            let status_str: String = row.get(10)?;
+            let status = TaskStatus::parse(&status_str)
+                .ok_or_else(|| error("invalid stored task status"))?;
+            lists.last_mut().expect("pushed list").tasks.push(TaskItem {
+                id: item_id,
+                position: usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                description: row.get(9)?,
+                status,
+                failure_reason: row.get(11)?,
+                created_at_ms: row.get(12)?,
+                updated_at_ms: row.get(13)?,
+            });
+        }
     }
     Ok(lists)
 }
@@ -748,29 +927,28 @@ fn load_active_plan(
 ) -> Result<Option<crate::planning::ImplementationPlan>> {
     use crate::planning::{ImplementationPlan, PlanStatus};
 
-    db.query_row(
+    db.prepare_cached(
         "SELECT id, run_id, created_sequence, last_sequence, title, content_artifact,
                 status, feedback, created_at_ms, updated_at_ms
-         FROM implementation_plans
+         FROM implementation_plans INDEXED BY implementation_plans_awaiting
          WHERE branch_id = ?1 AND status = 'awaiting_approval'
          ORDER BY created_sequence DESC LIMIT 1",
-        [branch],
-        |row| {
-            let status_str: String = row.get(6)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                status_str,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, i64>(9)?,
-            ))
-        },
-    )
+    )?
+    .query_row([branch], |row| {
+        let status_str: String = row.get(6)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            status_str,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+        ))
+    })
     .optional()?
     .map(
         |(

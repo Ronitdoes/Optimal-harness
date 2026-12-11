@@ -77,6 +77,7 @@ struct RunJob {
     lease: Arc<File>,
     configuration: SessionConfig,
     input: Start,
+    planning: bool,
     queue: RunQueue,
     cancellation: CancellationToken,
     accepted: Option<oneshot::Sender<std::result::Result<(), String>>>,
@@ -309,10 +310,18 @@ impl Service {
                     let mut change = self.session_changes.lock().await;
                     let _lease = self.database.share_execution(&mut change).await?;
                     #[cfg(all(windows, feature = "workspace"))]
-                    let configuration = self.database.configuration(&key).await?;
+                    let planning = self.database.waiting_question_run(&key).await?
+                        .is_some_and(|(_, spec)| spec.scope["question_plan_mode"] == true);
+                    #[cfg(all(windows, feature = "workspace"))]
+                    let configuration = if planning {
+                        None
+                    } else {
+                        Some(self.database.configuration(&key).await?)
+                    };
                     let run_id = self.database.cancel_waiting_question_run(&key).await?;
                     #[cfg(all(windows, feature = "workspace"))]
-                    if let Ok((_, Some(tracker))) =
+                    if let Some(configuration) = configuration
+                        && let Ok((_, Some(tracker))) =
                         backend::tools_with_tracker(&configuration, self.database.path(), None, true).await
                     {
                         self.finalize_edits(&tracker, &configuration, run_id, Some("cancelled")).await;
@@ -341,6 +350,10 @@ impl Service {
             }
             Request::Steer { key, text } => {
                 check_prompt(&text)?;
+                ensure!(
+                    !wire::parse_prompt_directives(&text).plan,
+                    "Finish or stop the active run before sending a planning prompt."
+                );
                 let live = self.live.lock().expect("service live state");
                 ensure!(
                     !live.branches.get(&key).is_some_and(|b| b.activity.state == Some(RunState::WaitingForUser)),
@@ -684,6 +697,12 @@ impl Service {
         if waiting.is_some() {
             ensure!(matches!(input, Start::Continue), "Answer or cancel the suspended questions before starting another run.");
         }
+        let planning = match &input {
+            Start::Plan { .. } | Start::Attached { plan: true, .. } => true,
+            Start::Continue | Start::Retry => self.database.latest_run_spec(&key).await?
+                .is_some_and(|spec| spec.scope["question_plan_mode"] == true),
+            _ => false,
+        };
         let cancellation = CancellationToken::new();
         let (controls, queue) = RunQueue::new();
         {
@@ -692,6 +711,7 @@ impl Service {
             *branch = LiveBranch {
                 activity: Activity {
                     active: true,
+                    planning,
                     state: Some(RunState::Idle),
                     status: None,
                 },
@@ -710,6 +730,7 @@ impl Service {
             lease,
             configuration,
             input,
+            planning,
             queue,
             cancellation,
             accepted: Some(accepted),
@@ -750,11 +771,13 @@ impl Service {
             lease,
             configuration: config,
             input,
+            planning,
             queue,
             cancellation,
             accepted,
             ..
         } = job;
+        let planning = *planning;
         let provider = tokio::select! {
             () = cancellation.cancelled() => bail!("run cancelled"),
             provider = backend::provider(self.demo, &config.provider, &config.model) => provider?,
@@ -779,13 +802,14 @@ impl Service {
             as Arc<dyn crate::workspace::BaselineRecorder>);
         #[cfg(not(all(windows, feature = "workspace")))]
         let recorder = None;
-        let planning = matches!(input, Start::Plan { .. } | Start::Attached { plan: true, .. })
-            || (matches!(input, Start::Continue)
-                && self.database.waiting_question_run(key).await?
-                    .is_some_and(|(_, spec)| spec.scope["question_plan_mode"] == true));
         let execute_plan = match &input {
             Start::ExecutePlan { plan_id } => {
-                Some(self.database.load_plan(key.clone(), plan_id.clone()).await?)
+                let plan = self.database.load_plan(key.clone(), plan_id.clone()).await?;
+                ensure!(
+                    plan.status == crate::planning::PlanStatus::ProceededWith,
+                    "Approve this plan before starting implementation."
+                );
+                Some(plan)
             }
             Start::Continue => {
                 if let Some(plan_id) = self.database.suspended_plan_id(key.clone()).await? {
@@ -812,10 +836,19 @@ impl Service {
             .with_run_observer(run_id_slot)
             .with_plan(execute_plan.as_ref().map(|plan| plan.id.clone()));
         let prompt = match input {
-            Start::Prompt { text } | Start::Plan { text } => {
+            Start::Prompt { text } => {
                 Some(Message::text(Role::User, std::mem::take(text)))
             }
-            Start::Attached { prompt, .. } => Some(prompt.message()),
+            Start::Plan { text } => {
+                let mut msg = Message::text(Role::User, std::mem::take(text));
+                msg.metadata.plan = true;
+                Some(msg)
+            }
+            Start::Attached { prompt, plan } => {
+                let mut msg = prompt.message();
+                msg.metadata.plan = *plan;
+                Some(msg)
+            }
             Start::ExecutePlan { .. } => {
                 let plan = execute_plan.as_ref().expect("loaded approved plan");
                 let mut msg = Message::text(
@@ -862,7 +895,7 @@ impl Service {
                 "the results, share one short sentence about what you found. If another batch ",
                 "is needed, you may combine the finding and next step in the same sentence. ",
                 "Only share discoveries, blockers, or meaningful next steps. Skip narration of routine reads. ",
-                "For multi-step tasks, use `manage_tasks` to create a structured task list and update task statuses (`in_progress`, `completed`, `failed`, `skipped`) as you work. ",
+                "For multi-step tasks, use `manage_tasks` to create a structured task list and update task statuses (`in_progress`, `completed`, `failed`, `skipped`) as you work. Before writing your final answer, move every remaining task to a terminal status (completed, failed, or skipped) instead of leaving it in_progress (mark obsolete tasks skipped). A text-only response ends the run. If you announce a next action, include the corresponding tool call in the same response; never send an announcement-only message as a substitute for the tool call. ",
                 "Group independent tool calls in one batch. Use only tools offered on the current request. ",
                 "For workspace surveys, use filename search when available. If it is truncated, narrow its path ",
                 "or use the available listing and reading tools. For edits, use revision-checked tools. ",
@@ -886,7 +919,7 @@ impl Service {
                     "The user approved the following implementation plan:\n\n# {}\n\n{}\n\n\
                      Immediately create an execution task list using `manage_tasks` (`action: \"create\"`) \
                      reflecting the plan steps, mark the first task `in_progress`, and execute the plan \
-                     step by step while keeping task statuses updated in real time.",
+                     step by step while keeping task statuses updated in real time. Before writing your final answer, close every remaining task with a terminal status: completed, failed, or skipped. A text-only response ends the run. If you announce a next action, include the corresponding tool call in the same response; never send an announcement-only message as a substitute for the tool call.",
                     plan.title, plan.content
                 ),
             ));
@@ -913,6 +946,8 @@ impl Service {
             limits: RunLimits {
                 tokens: config.tokens.clone(),
                 reasoning: config.reasoning,
+                expect_plan_submission: planning,
+                expect_task_list: execute_plan.is_some(),
                 ..RunLimits::default()
             },
         };
@@ -991,7 +1026,7 @@ impl Service {
             })
             .await;
         #[cfg(all(windows, feature = "workspace"))]
-        if let (Some(tracker), Some(run_id)) = (tracker, store.last_run_id()) {
+        if !planning && let (Some(tracker), Some(run_id)) = (tracker, store.last_run_id()) {
             let execution_status = match &result.result {
                 Ok(()) => "completed",
                 Err(RunError::Cancelled) => "cancelled",

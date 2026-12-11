@@ -13,6 +13,7 @@ pub const MAX_TASKS_PER_LIST: usize = 64;
 pub const MAX_TASK_DESCRIPTION_BYTES: usize = 1024;
 pub const MAX_PLAN_TITLE_BYTES: usize = 256;
 pub const MAX_PLAN_CONTENT_BYTES: usize = 512 * 1024;
+pub const OPEN_TASK_EXAMPLE_LIMIT: usize = 8;
 
 const TASK_ACTIONS: &[&str] = &["create", "add", "update", "reorder"];
 const TASK_STATUSES: &[&str] = &["pending", "in_progress", "completed", "failed", "skipped"];
@@ -34,9 +35,10 @@ pub fn now_millis() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
+    #[default]
     Pending,
     InProgress,
     Completed,
@@ -91,6 +93,30 @@ pub struct TaskList {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub tasks: Vec<TaskItem>,
+}
+
+/// One open (`pending` or `in_progress`) task in the active planning scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenTask {
+    pub id: String,
+    pub status: TaskStatus,
+    pub description: String,
+}
+
+/// Summary of open tasks in the active branch planning scope, used to gate premature `Stop` turns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenTaskSummary {
+    pub list_id: Option<String>,
+    pub from_prior_run: bool,
+    pub pending: usize,
+    pub in_progress: usize,
+    pub examples: Vec<OpenTask>,
+}
+
+impl OpenTaskSummary {
+    pub fn total(&self) -> usize {
+        self.pending + self.in_progress
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -512,7 +538,7 @@ pub fn apply_task_command_in_memory(
             Ok(list)
         }
         TaskCommand::Add { list_id, tasks } => {
-            let list = target_list_mut(lists, run_id, list_id.as_deref())?;
+            let list = target_list_mut(lists, run_id, list_id.as_deref(), false)?;
             if list.tasks.len() + tasks.len() > MAX_TASKS_PER_LIST {
                 return Err(format!("task list exceeds {MAX_TASKS_PER_LIST} items"));
             }
@@ -540,7 +566,7 @@ pub fn apply_task_command_in_memory(
             Ok(list.clone())
         }
         TaskCommand::Update { list_id, updates } => {
-            let list = target_list_mut(lists, run_id, list_id.as_deref())?;
+            let list = target_list_mut(lists, run_id, list_id.as_deref(), true)?;
             for patch in updates {
                 let item = list
                     .tasks
@@ -566,7 +592,7 @@ pub fn apply_task_command_in_memory(
             Ok(list.clone())
         }
         TaskCommand::Reorder { list_id, task_ids } => {
-            let list = target_list_mut(lists, run_id, list_id.as_deref())?;
+            let list = target_list_mut(lists, run_id, list_id.as_deref(), false)?;
             if task_ids.len() != list.tasks.len() {
                 return Err(format!(
                     "`task_ids` must list all {} tasks in `{}`",
@@ -598,6 +624,7 @@ fn target_list_mut<'a>(
     lists: &'a mut [TaskList],
     run_id: i64,
     list_id: Option<&str>,
+    allow_prior_fallback: bool,
 ) -> Result<&'a mut TaskList, String> {
     match list_id {
         Some(id) => {
@@ -605,18 +632,27 @@ fn target_list_mut<'a>(
                 .iter_mut()
                 .find(|l| l.id == id)
                 .ok_or_else(|| format!("task list `{id}` was not found"))?;
-            if list.run_id != run_id {
+            // An earlier turn's list is a historical record the model may still need to
+            // correct. The memory store serves one run at a time, so a smaller `run_id`
+            // always means that run has ended; only a later turn's list is out of reach.
+            if list.run_id > run_id {
                 return Err(format!(
-                    "task list `{id}` belongs to an earlier turn and cannot be modified"
+                    "task list `{id}` belongs to a later turn and cannot be modified"
                 ));
             }
             Ok(list)
         }
-        None => lists
-            .iter_mut()
-            .rev()
-            .find(|l| l.run_id == run_id)
-            .ok_or_else(|| "no active task list exists in this turn; create one first".into()),
+        None => {
+            let current_pos = lists.iter().rposition(|l| l.run_id == run_id);
+            let target_pos = current_pos.or_else(|| {
+                allow_prior_fallback
+                    .then(|| lists.iter().rposition(|l| l.run_id < run_id))
+                    .flatten()
+            });
+            target_pos
+                .map(|idx| &mut lists[idx])
+                .ok_or_else(|| "no active task list exists in this turn; create one first".into())
+        }
     }
 }
 
@@ -847,10 +883,11 @@ mod tests {
         assert_eq!(reordered.tasks[0].id, "t-10-1-3");
         assert_eq!(reordered.tasks[0].position, 0);
 
-        // Stale turn isolation: run 11 cannot mutate run 10's task list.
-        let cross_turn = apply_task_command_in_memory(
+        // Cross-turn isolation: a later turn cannot mutate run 10's list, but a
+        // finished earlier turn's list may still be corrected afterwards.
+        let later_turn = apply_task_command_in_memory(
             &mut lists,
-            11,
+            9,
             5,
             TaskCommand::Add {
                 list_id: Some("tl-10-1".into()),
@@ -861,7 +898,24 @@ mod tests {
                 }],
             },
         );
-        assert!(cross_turn.is_err());
+        assert!(later_turn.is_err());
+
+        let corrected = apply_task_command_in_memory(
+            &mut lists,
+            11,
+            6,
+            TaskCommand::Update {
+                list_id: Some("tl-10-1".into()),
+                updates: vec![TaskPatch {
+                    id: "t-10-1-2".into(),
+                    description: None,
+                    status: Some(TaskStatus::Completed),
+                    failure_reason: None,
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(corrected.tasks[1].status, TaskStatus::Completed);
     }
 
     #[test]

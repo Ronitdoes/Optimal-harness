@@ -180,10 +180,11 @@ struct FocusScopes {
     preview: FocusHandle,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Permissions {
     ShellOff,
     ShellOn,
+    #[default]
     FullControl,
 }
 
@@ -193,6 +194,47 @@ impl Permissions {
         config.allow_write = has_workspace;
         config.allow_shell = has_workspace && self != Self::ShellOff;
         config.full_control = has_workspace && self == Self::FullControl;
+    }
+}
+
+fn set_session_entry_active(entries: &mut [SessionEntry], key: &SessionKey, active: bool) {
+    if let Some(entry) = entries.iter_mut().find(|entry| &entry.key == key) {
+        entry.active = active;
+    }
+}
+
+#[cfg(test)]
+mod session_activity_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_stale_active_flag_updates_matching_session_entry() {
+        let target = SessionKey {
+            session: "audit".into(),
+            branch: "main".into(),
+        };
+        let other = SessionKey {
+            session: "other".into(),
+            branch: "main".into(),
+        };
+        let mut entries = vec![
+            SessionEntry {
+                key: target.clone(),
+                config: None,
+                title: Some("deeply audit the harness".into()),
+                active: true,
+            },
+            SessionEntry {
+                key: other.clone(),
+                config: None,
+                title: Some("other".into()),
+                active: true,
+            },
+        ];
+
+        set_session_entry_active(&mut entries, &target, false);
+        assert!(!entries[0].active);
+        assert!(entries[1].active);
     }
 }
 
@@ -224,6 +266,9 @@ mod permission_tests {
             assert_eq!(config.full_control, full_control);
         }
         assert_eq!(config.protected, ["private.txt"]);
+        Permissions::default().apply(&mut config);
+        assert!(config.allow_write && config.allow_shell && config.full_control);
+        assert!(Permissions::default() == Permissions::FullControl);
         config.workspace.clear();
         Permissions::FullControl.apply(&mut config);
         assert!(!config.allow_write && !config.allow_shell && !config.full_control);
@@ -379,8 +424,7 @@ struct Desktop {
     feed_notice: Option<String>,
     service_ready: Option<bool>,
     submitting: bool,
-    pending_prompt: Option<(i64, AttachedPrompt)>,
-    pending_prompt_plan: bool,
+    pending_prompt: Option<(i64, AttachedPrompt, bool)>,
     local_prompts: Vec<TranscriptItem>,
     next_local_prompt: i64,
     model_picker_open: bool,
@@ -613,13 +657,12 @@ impl Desktop {
             service_ready: None,
             submitting: false,
             pending_prompt: None,
-            pending_prompt_plan: false,
             local_prompts: Vec::new(),
             next_local_prompt: -1,
             model_picker_open: false,
             model_picker_focus: None,
             token_limits_open: false,
-            new_permissions: Permissions::ShellOff,
+            new_permissions: Permissions::FullControl,
             new_tokens: TokenLimits::default(),
             new_reasoning: ReasoningSetting::Auto,
             sessions_open: true,
@@ -789,7 +832,13 @@ impl Desktop {
         }
     }
 
-    fn forget_session(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn forget_session(
+        &mut self,
+        session: &str,
+        refresh_list: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.history_cache.retain(|key| key.session != session);
         self.history_bookmarks
             .retain(|(key, _)| key.session != session);
@@ -834,7 +883,9 @@ impl Desktop {
             }
             self.reveal_prompt(window, cx);
         }
-        self.send(Request::List, Reply::List);
+        if refresh_list {
+            self.send(Request::List, Reply::List);
+        }
     }
 
     fn populate(&mut self) {
@@ -935,15 +986,17 @@ impl Desktop {
             text: directives.text,
             attachments: std::mem::take(&mut self.attachments),
         };
-        self.pending_prompt = Some((id, prompt.clone()));
-        self.pending_prompt_plan = plan_turn;
+        self.pending_prompt = Some((id, prompt.clone(), plan_turn));
+        self.plan_mode = false;
+        let mut message = prompt.message();
+        message.metadata.plan = plan_turn;
         self.local_prompts.push(TranscriptItem {
             id,
             event_id: id,
             sequence: self.transcript.cursor,
             run_id: None,
             bytes: 0,
-            message: prompt.message(),
+            message,
         });
         self.motion.show_prompt(id);
         self.sync_transcript_list(self.conversation_rows.len(), false);
@@ -998,8 +1051,7 @@ impl Desktop {
     }
 
     fn restore_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was_plan = std::mem::take(&mut self.pending_prompt_plan);
-        if let Some((id, mut prompt)) = self.pending_prompt.take()
+        if let Some((id, mut prompt, was_plan)) = self.pending_prompt.take()
             && let Some(index) = self.local_prompts.iter().position(|prompt| prompt.id == id)
         {
             self.local_prompts.remove(index);
@@ -1013,11 +1065,8 @@ impl Desktop {
                 }
                 prompt.text.push_str(&draft);
             }
-            if was_plan && !self.plan_mode {
-                if !prompt.text.is_empty() {
-                    prompt.text.push(' ');
-                }
-                prompt.text.push_str("/plan");
+            if was_plan {
+                self.plan_mode = true;
             }
             self.attachments = prompt.attachments;
             self.set_draft(prompt.text, window, cx);
@@ -1569,7 +1618,7 @@ impl Desktop {
             Update::Feed(epoch, frame) if epoch == self.generation => match *frame {
                 Frame::SessionUnavailable => {
                     if let Some(key) = self.selected.clone() {
-                        self.forget_session(&key.session, window, cx);
+                        self.forget_session(&key.session, true, window, cx);
                     }
                 }
                 Frame::Error { message } => {
@@ -1588,6 +1637,10 @@ impl Desktop {
                     let rows_before = self.conversation_rows.len();
                     match self.apply_feed_frame(frame) {
                         Ok(()) => {
+                            if let Some(selected) = self.selected.clone() {
+                                let running = self.is_session_running(&selected);
+                                self.sync_session_active(&selected, running);
+                            }
                             if let Some(summary) = &self.transcript.latest_run_summary {
                                 if summary.undone
                                     && self
@@ -1756,11 +1809,13 @@ impl Desktop {
                 }
                 match (reply, frame) {
                     (Reply::DeleteSession(session), Frame::Accepted) => {
-                        self.forget_session(&session, window, cx);
+                        self.forget_session(&session, false, window, cx);
                     }
                     (Reply::List, Frame::Sessions { mut entries }) => {
                         entries.retain(|entry| {
-                            !entry.key.session.starts_with("chat-auto-") || entry.title.is_some()
+                            !self.deleting_sessions.contains(&entry.key.session)
+                                && (!entry.key.session.starts_with("chat-auto-")
+                                    || entry.title.is_some())
                         });
                         self.sync_background_activity(&entries);
                         self.sessions = entries;
@@ -1811,7 +1866,7 @@ impl Desktop {
                     }
                     (Reply::Configure(key, configuration, send_draft), Frame::Accepted) => {
                         self.model_picker_open = false;
-                        self.new_permissions = Permissions::ShellOff;
+                        self.new_permissions = Permissions::FullControl;
                         self.projects.reveal(&configuration.workspace);
                         self.prepared_draft = Some((key.clone(), configuration));
                         if let Some(tab) =
@@ -1823,8 +1878,7 @@ impl Desktop {
                         }
                         self.selected = Some(key.clone());
                         self.connect_session(window, cx);
-                        if send_draft && let Some((_, prompt)) = self.pending_prompt.clone() {
-                            let plan_mode = self.plan_mode || self.pending_prompt_plan;
+                        if send_draft && let Some((_, prompt, plan_mode)) = self.pending_prompt.clone() {
                             self.send_prompt_with_plan(key, prompt, plan_mode, cx);
                         }
                     }
@@ -1847,7 +1901,6 @@ impl Desktop {
                     }
                     (Reply::Prompt(key), Frame::Accepted) => {
                         self.pending_prompt = None;
-                        self.pending_prompt_plan = false;
                         if key.session.starts_with("chat-auto-") {
                             self.send(Request::List, Reply::List);
                         }
@@ -1886,6 +1939,10 @@ impl Desktop {
             }
             _ => (),
         }
+    }
+
+    pub(super) fn sync_session_active(&mut self, key: &SessionKey, active: bool) {
+        set_session_entry_active(&mut self.sessions, key, active);
     }
 
     pub(super) fn is_session_running(&self, key: &SessionKey) -> bool {
@@ -1973,7 +2030,7 @@ impl Desktop {
         self.submit(window, cx);
         self.flush_transcript_list();
         if !self.fields.prompt.read(cx).value().is_empty()
-            || self.pending_prompt.as_ref().is_none_or(|(id, pending)| {
+            || self.pending_prompt.as_ref().is_none_or(|(id, pending, _)| {
                 pending.text != text
                     || self
                         .local_prompts

@@ -42,8 +42,7 @@ pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
                 }
                 Content::ToolCall(call) => {
                     call_names.insert(call.id.as_str(), call.name.as_str());
-                    let args: Value = serde_json::from_str(&call.arguments)
-                        .map_err(|_| ModelError::Request("invalid historical tool arguments"))?;
+                    let args = super::parse_tool_input(&call.arguments);
                     let mut part = json!({"functionCall":{"name":call.name,"args":args}});
                     if let Some(signature) = signed_calls
                         .into_iter()
@@ -104,10 +103,13 @@ pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
     if let Some(thinking) = thinking {
         body["generationConfig"]["thinkingConfig"] = thinking;
     }
-    if !request.tools.is_empty() && request.tool_choice.is_none() {
+    if !request.tools.is_empty() {
         body["tools"] = json!([{"functionDeclarations":request.tools.iter().map(|tool| {
             json!({"name":tool.name,"description":tool.description,"parametersJsonSchema":tool.schema()})
         }).collect::<Vec<_>>()}]);
+        if let Some(crate::model::ToolChoice::None) = request.tool_choice {
+            body["toolConfig"] = json!({"functionCallingConfig":{"mode":"NONE"}});
+        }
     }
     Ok(body)
 }
@@ -144,10 +146,12 @@ impl Stream {
                 request_id: self.response.clone(),
             })?;
         }
+        let mut blocked = false;
         if frame["promptFeedback"]["blockReason"].is_string() {
             self.finish = Some(FinishReason::ContentFilter);
+            blocked = true;
         }
-        if let Some(candidates) = frame["candidates"].as_array() {
+        if !blocked && let Some(candidates) = frame["candidates"].as_array() {
             if candidates.len() > 1 {
                 return Err(ModelError::Protocol("multiple Gemini candidates"));
             }
@@ -257,4 +261,22 @@ fn uuid_prefix() -> u128 {
             .as_nanos()
     });
     *PREFIX
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_feedback_block_with_candidates_yields_content_filter() {
+        let mut stream = Stream::default();
+        let mut sink = |_| Ok(());
+        stream
+            .push(
+                r#"{"responseId":"g1","promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"content":{"parts":[]}}]}"#,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(stream.finish(&mut sink).unwrap(), FinishReason::ContentFilter);
+    }
 }

@@ -35,13 +35,15 @@ cargo run --locked --no-default-features --features openrouter -- chat '<model-i
 
 The CLI streams text to standard output. After a successful run, the next quoted prompt starts a follow-up run with the same in-memory history. Ctrl+C cancels the current chat run. Models whose catalog entries advertise `tools` receive the `add` and `multiply` tools. Their schemas use closed objects with scalar fields. [OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties)
 
-The runtime limits model turns, tool calls, response bytes, elapsed time and estimated context size. A caller can resume a session by invoking `Agent::run` with the same store and no new prompt. Steering queued while a tool proposal streams can supersede that proposal before approval. Steering received later applies at the next model request.
+The runtime limits model turns, tool calls, response bytes, and estimated context size. Runs have no overall time limit by default. Individual tools can have their own timeouts. A caller can resume a session by invoking `Agent::run` with the same store and no new prompt. Steering queued while a tool proposal streams can supersede that proposal before approval. Steering received later applies at the next model request.
 
-If the run deadline expires during context preparation, the engine uses its final-answer window with tools disabled. Invalid run-state transitions return a typed error with the source and destination states.
+If a caller explicitly sets a run deadline and it expires during context preparation, the engine uses its final-answer window with tools disabled. Invalid run-state transitions return a typed error with the source and destination states.
 
 Streaming providers accept up to 32 MiB of response body per request, including frame metadata and comments. Exceeding that limit fails the response before the agent can dispatch any proposed tools.
 
-A clean tool-call response with invalid arguments gets one correction attempt per run. The model receives the tool and field error together with the same schema and earlier completed results. Every call in the new batch must validate before approval or execution. Repeated validation failures appear in the run notice.
+A clean tool-call response with invalid arguments uses split per-run correction budgets: one schema correction (unknown tool, unknown field, wrong type, invalid value, missing field, invalid arguments, or Plan-mode shell restriction) and up to two JSON-parse corrections (malformed, truncated, non-object, or duplicate-key arguments). Both allowances are durable across suspension and reopening for SQLite-backed runs. On rejection, the model receives the tool error (with line/column or sanitized duplicate-key detail for parse errors, never raw argument values) together with the same schema and earlier completed results. Every call in the new batch must validate before approval or execution. Repeated failures past either allowance return the typed validation error with zero dispatches from the rejected batch and appear in the run notice.
+
+When a run has open (`pending` or `in_progress`) tasks and `manage_tasks` is offered, a text-only `Stop` turn without queued steering is not immediately accepted as the final answer. Instead, up to two times per `Agent::run` invocation, the engine appends the intermediate text to history, sends a one-turn continuation reminder listing the open task counts and sanitized examples, and lets the model continue with tool calls or close its tasks. During length recovery or when `manage_tasks` is unavailable, text-only `Stop` completes normally.
 
 ## Verification
 

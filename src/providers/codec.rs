@@ -399,8 +399,12 @@ impl StreamCodec {
             None => None,
         };
         if let Some(finish) = &self.finish {
-            // OpenRouter repeats the finish reason in its content-free usage chunk.
-            if has_usage && !choice.delta.has_payload() && reason.as_ref() == Some(finish) {
+            // OpenRouter and compatible gateways may send a content-free trailing usage chunk
+            // with either a repeated finish reason or a null finish reason.
+            if has_usage
+                && !choice.delta.has_payload()
+                && (reason.is_none() || reason.as_ref() == Some(finish))
+            {
                 return Ok(());
             }
             return Err(ModelError::Protocol("unexpected choice after finish"));

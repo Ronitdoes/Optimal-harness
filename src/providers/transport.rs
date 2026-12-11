@@ -33,7 +33,7 @@ impl GatewayClient {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(45));
+            .read_timeout(Duration::from_secs(90));
         if !https_only {
             builder = builder.no_proxy();
         }

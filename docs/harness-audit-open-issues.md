@@ -16,6 +16,8 @@
 | 7 | Root search can bypass a failed ACL audit | High | Fixed | `src/workspace/view.rs`, `src/workspace/view/audit.rs` |
 | 8 | Strict desktop Clippy gate is red | Medium | Fixed | `src/protocol/desktop.rs`, `src/session/sqlite/journal.rs`, desktop history UI and tests |
 | 9 | Plan mode lacks a read-only command tool | Product | Fixed | `src/service/backend.rs`, `src/workspace.rs` |
+| 10 | Malformed tool-argument JSON aborted runs after schema-correction exhaustion | Medium | Fixed | `src/tools.rs`, `src/agent.rs`, `src/session.rs`, `src/session/sqlite.rs`, `src/session/sqlite/journal.rs` |
+| 11 | Text-only `Stop` ends runs that still have open tasks | Medium | Fixed | `src/agent.rs`, `src/planning.rs`, `src/session.rs`, `src/session/sqlite.rs`, `src/session/sqlite/journal.rs`, `src/service.rs` |
 
 ## Fix follow-up
 
@@ -417,3 +419,36 @@ Findings 1–5 were already closed at filing. The audit originally recommended t
 **A note on this document's own reliability.** Four edits to this file were rejected as `revision_mismatch` while it was being written, because another writer modified it concurrently. One status-table edit survived; the rest had to be re-applied against a fresh revision. That is finding 6 reproducing in real time, which is why the Verification section retains its superseded numbers instead of overwriting them.
 
 Items 1 and 2 are prerequisites for trusting any claim in this repository. Items 3–4 are the product change. Item 5 is an owner action.
+
+---
+
+## 10. Malformed tool-argument JSON aborted runs after schema-correction exhaustion (Fixed)
+
+**Severity:** medium · `src/tools.rs:209-220,255-297`, `src/agent.rs:394-395,519-559`, `src/session.rs:97-101,190-192`, `src/session/sqlite.rs:873-879`, `src/session/sqlite/journal.rs:87-127`
+
+**Observed failure:** `Tool \`read_file\` rejected: tool arguments must be a valid JSON object with unique keys` while `read_file` was offered in Plan mode.
+
+**Root cause:** `ToolDefinition::validate` discarded `serde_json::Error` details into the unit variant `ToolError::InvalidJson`, and `Agent::run_turns` + SQLite `claim_tool_correction` enforced a single shared one-shot `tool_correction` budget per run. Any earlier schema correction exhausted the budget so a later malformed-JSON batch aborted the run immediately instead of letting the model re-emit valid JSON.
+
+**Fix:**
+- Replaced `ToolError::InvalidJson` with `ToolError::InvalidJson { detail: String }`, capturing position-only parse locations (`line X column Y`) or sanitized duplicate keys (`duplicate key \`<name>\`` via `diagnostic_name`) using `ArgumentsSeed` (`DeserializeSeed`), without ever echoing raw model-supplied argument bytes.
+- Split `SessionStore::claim_tool_correction` by `CorrectionKind` (`Schema` limit `1` via `tool_correction`; `Parse` limit `2` via `tool_parse_correction`, reusing existing schema v11 `events` without a schema migration).
+- Updated `Agent::run_turns` to maintain independent local and durable budgets (`tool_correction_used` and `parse_corrections_used`, capped at `2`) and return typed `RunError::Tool` with zero approvals/dispatches upon exhaustion.
+- Added unit, agent regression, SQLite durability, and OpenRouter SSE characterization tests. Note: re-resolve cited line numbers before editing these files in future passes (per finding 6).
+
+---
+
+## 11. Text-only `Stop` ends runs that still have open tasks (Fixed)
+
+**Severity:** medium · `src/agent.rs:32-33,396,483-508,1452-1493`, `src/planning.rs:16,97-116`, `src/session.rs:230-232,427-459`, `src/session/sqlite.rs:925-935`, `src/session/sqlite/journal.rs:1869-1929`, `src/service.rs:898,922`
+
+**Observed failure:** When a model replied with a commentary-only `FinishReason::Stop` turn (for example, announcing `"I'll write the plan file now"`) and emitted zero tool calls while tasks remained `pending` or `in_progress`, `Agent::run_turns` accepted the turn as final and ended the run, requiring manual user follow-up (`"continue"`). Run finalization then reconciled abandoned `in_progress` tasks to `completed`, masking the incomplete work.
+
+**Root cause:** `Agent::run_turns` previously checked only `FinishReason::Stop`, `calls.is_empty()`, and `queue.steering.is_empty()` before returning `Ok(assistant)`. `SessionStore` exposed no trait-level query for the current run's open tasks (`MemorySessionStore::task_lists` was inherent-only and `SqliteSessionStore::projection` did not retain task lists).
+
+**Fix:**
+- Added `OpenTask`, `OpenTaskSummary`, and `OPEN_TASK_EXAMPLE_LIMIT` (`8`) in `src/planning.rs` (re-exported in `src/session.rs`), plus `SessionStore::current_run_open_tasks` defaulting to `Ok(None)` so non-planning stores keep their existing behavior.
+- Implemented `current_run_open_tasks` for `MemorySessionStore` and `SqliteSessionStore` (`journal::current_run_open_tasks`), scoped strictly to the active run (`run_id`) with deterministic `created_sequence, position` ordering and no SQLite schema migration (`SCHEMA_VERSION` remains `11`).
+- Added a bounded completion gate (`MAX_PREMATURE_STOP_REMINDERS = 2`) in `Agent::run_turns` when steering is empty, `!recovering_length`, `!run.fence.expired()`, and `manage_tasks` is offered. On open tasks, the intermediate assistant text is appended to history and a sanitized, 160-byte-bounded continuation reminder is injected via `tool_correction`; once exhausted, the run still completes with the model's final text.
+- Strengthened `src/service.rs` guidance to note that text-only turns end the run and action announcements must include their tool calls.
+- Added memory-store, SQLite-store, sanitization, and seven `premature_stop_*` agent regression tests (and updated `manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle` to provide three `Stop` turns so post-budget `finish()` reconciliation remains covered). Note: re-resolve cited line numbers before editing these files in future passes (per finding 6).

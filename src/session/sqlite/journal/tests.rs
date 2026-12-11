@@ -115,7 +115,7 @@ async fn forced_exit_fixture() {
             .work(move |db| {
                 let tx = immediate(db)?;
                 let run = active(&tx, id)?;
-                end(&tx, run, RunStatus::Completed, Some(answer()))?;
+                end(&tx, run, RunStatus::Completed, Some(answer()), true)?;
                 std::process::exit(86);
             })
             .await
@@ -459,8 +459,36 @@ async fn tool_correction_is_claimed_once_across_suspension_and_reopen() {
     let path = scratch.path().join("correction.sqlite");
     let (database, mut store) = setup(&path).await;
     store.begin(spec(), false).await.unwrap();
-    assert!(store.claim_tool_correction().await.unwrap());
-    assert!(!store.claim_tool_correction().await.unwrap());
+    assert!(
+        store
+            .claim_tool_correction(CorrectionKind::Schema)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_tool_correction(CorrectionKind::Schema)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .claim_tool_correction(CorrectionKind::Parse)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .claim_tool_correction(CorrectionKind::Parse)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_tool_correction(CorrectionKind::Parse)
+            .await
+            .unwrap()
+    );
     store
         .propose(assistant_call(), vec![bound("exact.txt")])
         .await
@@ -470,7 +498,18 @@ async fn tool_correction_is_claimed_once_across_suspension_and_reopen() {
     let reopened = Database::open(&path).await.unwrap();
     let mut store = reopened.attach(SESSION, "main").await.unwrap();
     assert!(store.begin(spec(), true).await.unwrap().is_some());
-    assert!(!store.claim_tool_correction().await.unwrap());
+    assert!(
+        !store
+            .claim_tool_correction(CorrectionKind::Schema)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_tool_correction(CorrectionKind::Parse)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -966,7 +1005,12 @@ async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_dele
 
     // Deleting session cleans up plans and task tables cleanly.
     reopened.delete_session(SESSION).await.unwrap();
-    assert!(reopened.load_plan(sk("main"), plan1.id.clone()).await.is_err());
+    assert!(
+        reopened
+            .load_plan(sk("main"), plan1.id.clone())
+            .await
+            .is_err()
+    );
 }
 
 #[cfg(feature = "service")]
@@ -1083,4 +1127,345 @@ async fn interrupted_and_cancelled_runs_reconcile_active_tasks_and_draft_plans()
         .find(|l| l.id == crashed_list.id)
         .unwrap();
     assert_eq!(list_after.tasks[0].status, TaskStatus::Failed);
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn completed_run_closes_its_own_in_progress_tasks() {
+    use crate::planning::{TaskCommand, TaskSpec, TaskStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("completed.db");
+    let db = Database::open(&path).await.unwrap();
+
+    let mut branch = db.attach(SESSION, "main").await.unwrap();
+    branch.begin(spec(), false).await.unwrap();
+    branch
+        .append(vec![Message::text(Role::User, "Finish the run")])
+        .await
+        .unwrap();
+    let list = branch
+        .apply_task_command(TaskCommand::Create {
+            phase: None,
+            tasks: vec![
+                TaskSpec {
+                    description: "Done task".into(),
+                    status: TaskStatus::Completed,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Just finished".into(),
+                    status: TaskStatus::InProgress,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Queued task".into(),
+                    status: TaskStatus::Pending,
+                    failure_reason: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    branch
+        .finish(RunStatus::Completed, Some(answer()))
+        .await
+        .unwrap();
+    drop(branch);
+
+    let page = db
+        .history(
+            SessionKey {
+                session: SESSION.into(),
+                branch: "main".into(),
+            },
+            crate::protocol::desktop::HistoryCursor::Latest,
+            20,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = page
+        .task_lists
+        .iter()
+        .find(|l| l.id == list.id)
+        .expect("task list preserved");
+    // A completed run must not rewind its own finished step to `pending` ("not started").
+    assert_eq!(saved.tasks[0].status, TaskStatus::Completed);
+    assert_eq!(saved.tasks[1].status, TaskStatus::Completed);
+    assert!(saved.tasks[1].failure_reason.is_none());
+    assert_eq!(saved.tasks[2].status, TaskStatus::Pending);
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn a_later_run_can_correct_a_finished_runs_task_list() {
+    use crate::planning::{TaskCommand, TaskPatch, TaskSpec, TaskStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ownership.db");
+    let db = Database::open(&path).await.unwrap();
+
+    let mut first = db.attach(SESSION, "main").await.unwrap();
+    first.begin(spec(), false).await.unwrap();
+    first
+        .append(vec![Message::text(Role::User, "First turn")])
+        .await
+        .unwrap();
+    let list = first
+        .apply_task_command(TaskCommand::Create {
+            phase: None,
+            tasks: vec![TaskSpec {
+                description: "Investigate".into(),
+                status: TaskStatus::InProgress,
+                failure_reason: None,
+            }],
+        })
+        .await
+        .unwrap();
+    first
+        .finish(RunStatus::Completed, Some(answer()))
+        .await
+        .unwrap();
+    drop(first);
+
+    let mut second = db.attach(SESSION, "main").await.unwrap();
+    second.begin(spec(), false).await.unwrap();
+    second
+        .append(vec![Message::text(Role::User, "Correct the tick")])
+        .await
+        .unwrap();
+    let corrected = second
+        .apply_task_command(TaskCommand::Update {
+            list_id: Some(list.id.clone()),
+            updates: vec![TaskPatch {
+                id: list.tasks[0].id.clone(),
+                description: None,
+                status: Some(TaskStatus::Pending),
+                failure_reason: None,
+            }],
+        })
+        .await
+        .expect("a finished run's list stays correctable from a later turn");
+    assert_eq!(corrected.tasks[0].status, TaskStatus::Pending);
+}
+
+#[tokio::test]
+async fn current_run_open_tasks_counts_filters_caps_and_updates_in_sqlite() {
+    use crate::planning::{OPEN_TASK_EXAMPLE_LIMIT, TaskCommand, TaskPatch, TaskSpec, TaskStatus};
+
+    let dir = crate::test_scratch();
+    let path = dir.path().join("open-tasks.db");
+    let db = Database::open(&path).await.unwrap();
+
+    let mut store = db.attach(SESSION, "main").await.unwrap();
+    assert_eq!(store.current_run_open_tasks().await.unwrap(), None);
+
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "Run 1")])
+        .await
+        .unwrap();
+    store
+        .apply_task_command(TaskCommand::Create {
+            phase: None,
+            tasks: vec![TaskSpec {
+                description: "Leftover from run 1".into(),
+                status: TaskStatus::Pending,
+                failure_reason: None,
+            }],
+        })
+        .await
+        .unwrap();
+    store
+        .finish(RunStatus::Completed, Some(answer()))
+        .await
+        .unwrap();
+    assert_eq!(store.current_run_open_tasks().await.unwrap(), None);
+
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "Run 2")])
+        .await
+        .unwrap();
+    let list_one = store
+        .apply_task_command(TaskCommand::Create {
+            phase: Some("Phase A".into()),
+            tasks: vec![
+                TaskSpec {
+                    description: "Already finished".into(),
+                    status: TaskStatus::Completed,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Failed earlier".into(),
+                    status: TaskStatus::Failed,
+                    failure_reason: Some("missing".into()),
+                },
+                TaskSpec {
+                    description: "Skipped earlier".into(),
+                    status: TaskStatus::Skipped,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "In progress step".into(),
+                    status: TaskStatus::InProgress,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Pending A".into(),
+                    status: TaskStatus::Pending,
+                    failure_reason: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    let extra_specs = (1..=8)
+        .map(|i| TaskSpec {
+            description: format!("Pending B{i}"),
+            status: TaskStatus::Pending,
+            failure_reason: None,
+        })
+        .collect();
+    store
+        .apply_task_command(TaskCommand::Create {
+            phase: Some("Phase B".into()),
+            tasks: extra_specs,
+        })
+        .await
+        .unwrap();
+
+    let summary = store.current_run_open_tasks().await.unwrap().unwrap();
+    assert_eq!(summary.in_progress, 1);
+    assert_eq!(summary.pending, 9);
+    assert_eq!(summary.total(), 10);
+    assert_eq!(summary.examples.len(), OPEN_TASK_EXAMPLE_LIMIT);
+    assert_eq!(summary.examples[0].status, TaskStatus::InProgress);
+    assert_eq!(summary.examples[0].description, "In progress step");
+    assert_eq!(summary.examples[1].description, "Pending A");
+    assert_eq!(summary.examples[2].description, "Pending B1");
+    assert_eq!(summary.examples[7].description, "Pending B6");
+
+    store
+        .apply_task_command(TaskCommand::Update {
+            list_id: Some(list_one.id.clone()),
+            updates: vec![
+                TaskPatch {
+                    id: list_one.tasks[3].id.clone(),
+                    description: None,
+                    status: Some(TaskStatus::Completed),
+                    failure_reason: None,
+                },
+                TaskPatch {
+                    id: list_one.tasks[4].id.clone(),
+                    description: None,
+                    status: Some(TaskStatus::Skipped),
+                    failure_reason: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    let updated = store.current_run_open_tasks().await.unwrap().unwrap();
+    assert_eq!(updated.in_progress, 0);
+    assert_eq!(updated.pending, 8);
+    assert_eq!(updated.total(), 8);
+    assert_eq!(updated.examples[0].description, "Pending B1");
+}
+
+#[tokio::test]
+async fn cross_run_open_tasks_fallback_non_masking_and_gate_events_in_sqlite() {
+    use crate::planning::{TaskCommand, TaskPatch, TaskSpec, TaskStatus};
+
+    let dir = crate::test_scratch();
+    let path = dir.path().join("cross-run-open-tasks.db");
+    let db = Database::open(&path).await.unwrap();
+
+    let mut store = db.attach(SESSION, "main").await.unwrap();
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "Run 1")])
+        .await
+        .unwrap();
+    assert_eq!(store.current_run_has_task_list().await.unwrap(), Some(false));
+    assert_eq!(store.current_run_has_plan().await.unwrap(), Some(false));
+    let list = store
+        .apply_task_command(TaskCommand::Create {
+            phase: None,
+            tasks: vec![
+                TaskSpec {
+                    description: "In progress prior".into(),
+                    status: TaskStatus::InProgress,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Pending prior".into(),
+                    status: TaskStatus::Pending,
+                    failure_reason: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.current_run_has_task_list().await.unwrap(), Some(true));
+    store
+        .record_premature_stop_gate(PrematureStopGateEvent {
+            action: "accepted".into(),
+            reason: "budget_exhausted".into(),
+            open_pending: 1,
+            open_in_progress: 1,
+            from_prior_run: false,
+            consecutive_reminders: 2,
+            total_reminders: 2,
+        })
+        .await
+        .unwrap();
+    store
+        .finish_run(RunStatus::Completed, Some(answer()), false)
+        .await
+        .unwrap();
+
+    // Run 2 starts without its own list: it must see Run 1's still-open tasks (including InProgress).
+    store.begin(spec(), false).await.unwrap();
+    let summary = store.current_run_open_tasks().await.unwrap().unwrap();
+    assert!(summary.from_prior_run);
+    assert_eq!(summary.list_id.as_deref(), Some(list.id.as_str()));
+    assert_eq!(summary.in_progress, 1);
+    assert_eq!(summary.pending, 1);
+    assert_eq!(summary.examples[0].id, list.tasks[0].id);
+
+    // Updating without specifying `list_id` falls back to Run 1's finished list.
+    store
+        .apply_task_command(TaskCommand::Update {
+            list_id: None,
+            updates: vec![
+                TaskPatch {
+                    id: list.tasks[0].id.clone(),
+                    description: None,
+                    status: Some(TaskStatus::Completed),
+                    failure_reason: None,
+                },
+                TaskPatch {
+                    id: list.tasks[1].id.clone(),
+                    description: None,
+                    status: Some(TaskStatus::Completed),
+                    failure_reason: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let cleared = store.current_run_open_tasks().await.unwrap().unwrap();
+    assert_eq!(cleared.total(), 0);
+    assert!(!cleared.from_prior_run);
+
+    let events = db.replay(SESSION, 0).await.unwrap();
+    assert!(events.iter().any(|e| {
+        e.kind == "premature_stop_gate"
+            && e.payload["action"] == "accepted"
+            && e.payload["reason"] == "budget_exhausted"
+    }));
 }

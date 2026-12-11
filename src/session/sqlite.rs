@@ -14,16 +14,17 @@ use super::*;
 use crate::model::Role;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
+    collections::VecDeque,
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicI64, Ordering},
     },
     thread,
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 #[cfg(feature = "service")]
 use std::sync::Weak;
@@ -56,10 +57,13 @@ pub(crate) struct RunUndoPlan {
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 type Result<T> = StoreResult<T>;
 const APPLICATION_ID: i64 = 0x4f50_544d;
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 11;
+const READ_WORKERS: usize = 4;
+const STATEMENT_CACHE_CAPACITY: usize = 128;
 
 #[derive(Clone)]
 pub struct Database {
+    read_pool: Arc<ReadPool>,
     worker: Arc<Worker>,
     path: PathBuf,
     question_updates: Arc<tokio::sync::Notify>,
@@ -76,6 +80,34 @@ impl Drop for Worker {
         // before the final client releases the database file.
         drop(self.jobs.take());
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct ReadQueueState {
+    pending: VecDeque<Job>,
+    closed: bool,
+}
+
+struct ReadQueue {
+    state: Mutex<ReadQueueState>,
+    wake: Condvar,
+}
+
+struct ReadPool {
+    queue: Arc<ReadQueue>,
+    permits: Arc<Semaphore>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for ReadPool {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.queue.state.lock() {
+            state.closed = true;
+        }
+        self.queue.wake.notify_all();
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
@@ -128,6 +160,7 @@ impl Database {
                             while let Some(job) = worker.blocking_recv() {
                                 job(&mut db);
                             }
+                            let _ = db.execute_batch("PRAGMA optimize;");
                         }
                     }
                     Err(reason) => {
@@ -140,12 +173,70 @@ impl Database {
             jobs: Some(jobs),
             thread: Some(thread),
         });
+        let path = response
+            .await
+            .map_err(|_| error("SQLite worker stopped"))??;
+        let queue = Arc::new(ReadQueue {
+            state: Mutex::new(ReadQueueState {
+                pending: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let mut read_threads = Vec::with_capacity(READ_WORKERS);
+        let mut read_ready_rx = Vec::with_capacity(READ_WORKERS);
+        for index in 0..READ_WORKERS {
+            let read_path = path.clone();
+            let worker_queue = Arc::clone(&queue);
+            let (read_ready, read_response) = oneshot::channel();
+            read_ready_rx.push(read_response);
+            let handle = thread::Builder::new()
+                .name(format!("optimal-sqlite-reader-{index}"))
+                .spawn(move || match connect_read_only(&read_path) {
+                    Ok(mut db) => {
+                        if read_ready.send(Ok(())).is_ok() {
+                            loop {
+                                let job = {
+                                    let mut state = worker_queue
+                                        .state
+                                        .lock()
+                                        .expect("SQLite read queue poisoned");
+                                    while state.pending.is_empty() && !state.closed {
+                                        state = worker_queue
+                                            .wake
+                                            .wait(state)
+                                            .expect("SQLite read queue poisoned");
+                                    }
+                                    match state.pending.pop_front() {
+                                        Some(job) => job,
+                                        None => break,
+                                    }
+                                };
+                                job(&mut db);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        let _ = read_ready.send(Err(reason));
+                    }
+                })
+                .map_err(|_| error("could not start the SQLite read worker"))?;
+            read_threads.push(handle);
+        }
+        let read_pool = Arc::new(ReadPool {
+            queue,
+            permits: Arc::new(Semaphore::new(32)),
+            threads: read_threads,
+        });
+        for rx in read_ready_rx {
+            rx.await
+                .map_err(|_| error("SQLite read worker stopped"))??;
+        }
         Ok(Self {
+            read_pool,
             worker,
             question_updates: Arc::default(),
-            path: response
-                .await
-                .map_err(|_| error("SQLite worker stopped"))??,
+            path,
         })
     }
 
@@ -153,8 +244,46 @@ impl Database {
         &self,
         run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        Self::dispatch(&self.worker, run).await
+    }
+
+    async fn read_work<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _permit = self
+            .read_pool
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| error("SQLite read worker stopped"))?;
         let (reply, response) = oneshot::channel();
-        self.worker
+        {
+            let mut state = self
+                .read_pool
+                .queue
+                .state
+                .lock()
+                .map_err(|_| error("SQLite read worker stopped"))?;
+            if state.closed {
+                return Err(error("SQLite read worker stopped"));
+            }
+            state.pending.push_back(Box::new(move |db| {
+                let _ = reply.send(run(db));
+            }));
+        }
+        self.read_pool.queue.wake.notify_one();
+        response
+            .await
+            .map_err(|_| error("SQLite read worker stopped"))?
+    }
+
+    async fn dispatch<T: Send + 'static>(
+        worker: &Worker,
+        run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (reply, response) = oneshot::channel();
+        worker
             .jobs
             .as_ref()
             .expect("live SQLite worker channel")
@@ -240,15 +369,13 @@ impl Database {
                     journal::recover(db)?;
                 }
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO sessions(name) VALUES (?)",
-                    [&session],
-                )?;
-                tx.execute(
+                tx.prepare_cached("INSERT OR IGNORE INTO sessions(name) VALUES (?)")?
+                    .execute([&session])?;
+                tx.prepare_cached(
                     "INSERT OR IGNORE INTO branches(session_id,name)
                 SELECT id,'main' FROM sessions WHERE name=?",
-                    [&session],
-                )?;
+                )?
+                .execute([&session])?;
                 let branch = branch_id(&tx, &session, &name)?;
                 if !recover_all {
                     // The service has reserved this branch. Other branches may be running.
@@ -286,7 +413,7 @@ impl Database {
             return Err(error("the replay cursor must be nonnegative"));
         }
         let session = session.to_owned();
-        self.work(move |db| journal::replay(db, &session, after))
+        self.read_work(move |db| journal::replay(db, &session, after))
             .await
     }
 
@@ -296,36 +423,36 @@ impl Database {
         self.work(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let source = branch_id(&tx, &session, &from)?;
-            let destination: i64 = tx.query_row(
-                "INSERT INTO branches(session_id,name,head)
+            let destination: i64 = tx
+                .prepare_cached(
+                    "INSERT INTO branches(session_id,name,head)
                 SELECT session_id,?1,head FROM branches WHERE id=?2 RETURNING id",
-                params![branch, source],
-                |row| row.get(0),
-            )?;
-            tx.execute(
+                )?
+                .query_row(params![branch, source], |row| row.get(0))?;
+            tx.prepare_cached(
                 "INSERT INTO desktop_history_events
                 SELECT ?1,sequence,event_id,kind,origin,summary,retired
                 FROM desktop_history_events WHERE branch_id=?2",
-                params![destination, source],
-            )?;
-            tx.execute(
+            )?
+            .execute(params![destination, source])?;
+            tx.prepare_cached(
                 "INSERT INTO implementation_plans
                 SELECT id,session_id,?1,run_id,created_sequence,last_sequence,title,content_artifact,status,feedback,created_at_ms,updated_at_ms
                 FROM implementation_plans WHERE branch_id=?2",
-                params![destination, source],
-            )?;
-            tx.execute(
+            )?
+            .execute(params![destination, source])?;
+            tx.prepare_cached(
                 "INSERT INTO task_lists
                 SELECT id,session_id,?1,run_id,created_sequence,last_sequence,phase,created_at_ms,updated_at_ms
                 FROM task_lists WHERE branch_id=?2",
-                params![destination, source],
-            )?;
-            tx.execute(
+            )?
+            .execute(params![destination, source])?;
+            tx.prepare_cached(
                 "INSERT INTO task_items
                 SELECT ?1,list_id,id,position,description,status,failure_reason,created_at_ms,updated_at_ms
                 FROM task_items WHERE branch_id=?2",
-                params![destination, source],
-            )?;
+            )?
+            .execute(params![destination, source])?;
             tx.commit()?;
             Ok(())
         })
@@ -333,7 +460,7 @@ impl Database {
     }
 
     pub async fn pending(&self) -> Result<Vec<PendingApproval>> {
-        self.work(journal::pending).await
+        self.read_work(journal::pending).await
     }
 
     pub async fn resolve(&self, id: i64, decision: Decision) -> Result<Decision> {
@@ -359,12 +486,19 @@ impl Database {
     }
 
     #[cfg(feature = "service")]
+    pub(crate) async fn latest_run_spec(&self, key: &SessionKey) -> Result<Option<RunSpec>> {
+        let key = key.clone();
+        self.read_work(move |db| journal::latest_run_spec(db, &key.session, &key.branch))
+            .await
+    }
+
+    #[cfg(feature = "service")]
     pub(crate) async fn waiting_question_run(
         &self,
         key: &SessionKey,
     ) -> Result<Option<(i64, RunSpec)>> {
         let key = key.clone();
-        self.work(move |db| journal::waiting_question_run(db, &key.session, &key.branch))
+        self.read_work(move |db| journal::waiting_question_run(db, &key.session, &key.branch))
             .await
     }
 
@@ -377,13 +511,10 @@ impl Database {
 
     pub async fn artifact(&self, digest: &str) -> Result<Option<Vec<u8>>> {
         let digest = digest.to_owned();
-        self.work(move |db| {
+        self.read_work(move |db| {
             Ok(db
-                .query_row(
-                    "SELECT bytes FROM artifacts WHERE digest=?",
-                    [digest],
-                    |row| row.get(0),
-                )
+                .prepare_cached("SELECT bytes FROM artifacts WHERE digest=?")?
+                .query_row([digest], |row| row.get(0))
                 .optional()?)
         })
         .await
@@ -400,12 +531,13 @@ impl Database {
         job: crate::providers::ProviderJob,
     ) -> Result<()> {
         self.work(move |db| {
-            let changed = db.execute(
-                "INSERT INTO provider_jobs(provider, model, job, status) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(provider, job) DO UPDATE SET status=excluded.status
-                 WHERE model=excluded.model",
-                params![job.provider, job.model, job.id, job.status],
-            )?;
+            let changed = db
+                .prepare_cached(
+                    "INSERT INTO provider_jobs(provider, model, job, status) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(provider, job) DO UPDATE SET status=excluded.status
+                     WHERE model=excluded.model",
+                )?
+                .execute(params![job.provider, job.model, job.id, job.status])?;
             if changed != 1 {
                 return Err(error("the provider job belongs to a different model"));
             }
@@ -416,8 +548,8 @@ impl Database {
 
     #[cfg(feature = "service")]
     pub(crate) async fn provider_jobs(&self) -> Result<Vec<crate::providers::ProviderJob>> {
-        self.work(|db| {
-            let mut sql = db.prepare("SELECT provider, model, job, status FROM provider_jobs ORDER BY rowid DESC LIMIT 100")?;
+        self.read_work(|db| {
+            let mut sql = db.prepare_cached("SELECT provider, model, job, status FROM provider_jobs ORDER BY rowid DESC LIMIT 100")?;
             let rows = sql.query_map([], |row| {
                 Ok(crate::providers::ProviderJob { provider: row.get(0)?, model: row.get(1)?, id: row.get(2)?, status: row.get(3)? })
             })?;
@@ -431,13 +563,10 @@ impl Database {
         provider: String,
         job: String,
     ) -> Result<Option<String>> {
-        self.work(move |db| {
+        self.read_work(move |db| {
             Ok(db
-                .query_row(
-                    "SELECT model FROM provider_jobs WHERE provider=?1 AND job=?2",
-                    params![provider, job],
-                    |row| row.get(0),
-                )
+                .prepare_cached("SELECT model FROM provider_jobs WHERE provider=?1 AND job=?2")?
+                .query_row(params![provider, job], |row| row.get(0))
                 .optional()?)
         })
         .await
@@ -455,7 +584,7 @@ impl Database {
 
     #[cfg(feature = "service")]
     pub(crate) async fn load_run_baselines(&self, run_id: i64) -> Result<RunBaselines> {
-        self.work(move |db| journal::load_run_baselines(db, run_id))
+        self.read_work(move |db| journal::load_run_baselines(db, run_id))
             .await
     }
 
@@ -476,16 +605,12 @@ impl Database {
         key: SessionKey,
         run_id: i64,
     ) -> Result<RunUndoPlan> {
-        self.work(move |db| journal::load_run_undo_plan(db, &key, run_id))
+        self.read_work(move |db| journal::load_run_undo_plan(db, &key, run_id))
             .await
     }
 
     #[cfg(feature = "service")]
-    pub(crate) async fn record_run_undone(
-        &self,
-        key: SessionKey,
-        run_ids: Vec<i64>,
-    ) -> Result<()> {
+    pub(crate) async fn record_run_undone(&self, key: SessionKey, run_ids: Vec<i64>) -> Result<()> {
         self.work(move |db| journal::record_runs_undone(db, &key, &run_ids))
             .await
     }
@@ -507,15 +632,15 @@ impl Database {
         key: SessionKey,
         plan_id: String,
     ) -> Result<crate::planning::ImplementationPlan> {
-        self.work(move |db| journal::load_plan(db, &key, &plan_id))
+        self.read_work(move |db| journal::load_plan(db, &key, &plan_id))
             .await
     }
 
     #[cfg(feature = "service")]
     pub(crate) async fn suspended_plan_id(&self, key: SessionKey) -> Result<Option<String>> {
-        self.work(move |db| {
+        self.read_work(move |db| {
             Ok(db
-                .query_row(
+                .prepare_cached(
                     "SELECT rp.plan_id
                      FROM run_plans rp
                      JOIN runs r ON r.id = rp.run_id
@@ -523,9 +648,8 @@ impl Database {
                      JOIN sessions s ON s.id = b.session_id
                      WHERE s.name = ?1 AND b.name = ?2 AND r.status = 'waiting'
                      ORDER BY r.id DESC LIMIT 1",
-                    params![key.session, key.branch],
-                    |row| row.get(0),
-                )
+                )?
+                .query_row(params![key.session, key.branch], |row| row.get(0))
                 .optional()?)
         })
         .await
@@ -601,11 +725,8 @@ impl SessionStore for SqliteSessionStore {
             let branch = self.branch;
             self.work(move |db| {
                 let spec = db
-                    .query_row(
-                        "SELECT spec FROM runs WHERE branch_id=? AND status='waiting'",
-                        [branch],
-                        |row| row.get::<_, String>(0),
-                    )
+                    .prepare_cached("SELECT spec FROM runs WHERE branch_id=? AND status='waiting'")?
+                    .query_row([branch], |row| row.get::<_, String>(0))
                     .optional()?;
                 Ok(spec.as_deref().map(serde_json::from_str).transpose()?)
             })
@@ -726,10 +847,21 @@ impl SessionStore for SqliteSessionStore {
         status: RunStatus,
         final_message: Option<Message>,
     ) -> BoxFuture<'_, Result<()>> {
+        self.finish_run(status, final_message, true)
+    }
+
+    fn finish_run(
+        &mut self,
+        status: RunStatus,
+        final_message: Option<Message>,
+        reconcile_in_progress: bool,
+    ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let run = self.run()?;
             let projection = self
-                .work(move |db| journal::finish(db, run, status, final_message))
+                .work(move |db| {
+                    journal::finish(db, run, status, final_message, reconcile_in_progress)
+                })
                 .await?;
             self.run = None;
             self.projection = projection;
@@ -749,10 +881,10 @@ impl SessionStore for SqliteSessionStore {
         })
     }
 
-    fn claim_tool_correction(&mut self) -> BoxFuture<'_, Result<bool>> {
+    fn claim_tool_correction(&mut self, kind: CorrectionKind) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
             let run = self.run()?;
-            self.work(move |db| journal::claim_tool_correction(db, run))
+            self.work(move |db| journal::claim_tool_correction(db, run, kind))
                 .await
         })
     }
@@ -800,6 +932,49 @@ impl SessionStore for SqliteSessionStore {
                 .await
         })
     }
+
+    fn current_run_open_tasks(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Option<crate::planning::OpenTaskSummary>>> {
+        Box::pin(async move {
+            let Some(run) = self.run else {
+                return Ok(None);
+            };
+            self.work(move |db| journal::current_run_open_tasks(db, run))
+                .await
+        })
+    }
+
+    fn current_run_has_task_list(&mut self) -> BoxFuture<'_, Result<Option<bool>>> {
+        Box::pin(async move {
+            let Some(run) = self.run else {
+                return Ok(None);
+            };
+            self.work(move |db| journal::current_run_has_task_list(db, run))
+                .await
+        })
+    }
+
+    fn current_run_has_plan(&mut self) -> BoxFuture<'_, Result<Option<bool>>> {
+        Box::pin(async move {
+            let Some(run) = self.run else {
+                return Ok(None);
+            };
+            self.work(move |db| journal::current_run_has_plan(db, run))
+                .await
+        })
+    }
+
+    fn record_premature_stop_gate(
+        &mut self,
+        gate_event: PrematureStopGateEvent,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::record_premature_stop_gate(db, run, &gate_event))
+                .await
+        })
+    }
 }
 
 fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
@@ -829,7 +1004,28 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
     };
     let mut db = Connection::open_with_flags(path, flags)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    let initial_version =
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    let initial_app = db.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?;
+    if !matches!(
+        (initial_app, initial_version),
+        (0, 0) | (APPLICATION_ID, 1..=SCHEMA_VERSION)
+    ) {
+        return Err(error("unsupported SQLite session schema version"));
+    }
+    let mode = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
+    if mode != "wal" {
+        return Err(error("SQLite could not enable WAL"));
+    }
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-65536;
+         PRAGMA mmap_size=268435456;
+         PRAGMA wal_autocheckpoint=1000;",
+    )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
     let application = tx.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?;
@@ -889,11 +1085,28 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
         tx.execute_batch(include_str!("sqlite/questions.sql"))?;
         tx.pragma_update(None, "user_version", 9)?;
     }
-    tx.commit()?;
-    let mode = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
-    if mode != "wal" {
-        return Err(error("SQLite could not enable WAL"));
+    if version < 10 {
+        tx.execute_batch(include_str!("sqlite/delete_indexes.sql"))?;
+        tx.pragma_update(None, "user_version", 10)?;
     }
+    if version < 11 {
+        tx.execute_batch(include_str!("sqlite/opt_v11.sql"))?;
+        tx.pragma_update(None, "user_version", 11)?;
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
+fn connect_read_only(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    db.execute_batch(
+        "PRAGMA query_only=ON;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-32768;
+         PRAGMA mmap_size=268435456;",
+    )?;
     Ok(db)
 }
 
@@ -907,12 +1120,11 @@ fn validate_name(value: &str) -> Result<()> {
 }
 
 fn branch_id(db: &Connection, session: &str, branch: &str) -> Result<i64> {
-    db.query_row(
+    db.prepare_cached(
         "SELECT branches.id FROM branches JOIN sessions ON sessions.id=branches.session_id
         WHERE sessions.name=?1 AND branches.name=?2",
-        params![session, branch],
-        |row| row.get(0),
-    )
+    )?
+    .query_row(params![session, branch], |row| row.get(0))
     .optional()?
     .ok_or_else(|| error("session branch was not found"))
 }

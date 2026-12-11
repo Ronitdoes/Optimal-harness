@@ -750,7 +750,16 @@ impl Desktop {
                             }))
                             .child(button("confirm-delete-chat", "Delete chat").danger().small().on_click(move |_, window, app| {
                                 let _ = view.update(app, |this, cx| {
-                                    if this.deleting_sessions.insert(session.clone()) {
+                                    let running = this.sessions.iter().any(|entry| {
+                                        entry.key.session == session
+                                            && this.is_session_running(&entry.key)
+                                    });
+                                    if running {
+                                        this.notice =
+                                            Some("Stop this chat's run before deleting it.".into());
+                                        cx.notify();
+                                    } else if this.deleting_sessions.insert(session.clone()) {
+                                        this.forget_session(&session, false, window, cx);
                                         this.send(
                                             Request::DeleteSession { session: session.clone() },
                                             Reply::DeleteSession(session.clone()),

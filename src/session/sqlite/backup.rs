@@ -41,6 +41,7 @@ fn snapshot(source: &Path, destination: &Path) -> Result<()> {
     let staged = tempfile::NamedTempFile::new_in(parent)
         .map_err(|_| error("could not stage a backup in the destination directory"))?;
     let mut copy = Connection::open_with_flags(staged.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    copy.execute_batch("PRAGMA synchronous=OFF; PRAGMA cache_size=-32768;")?;
     const COPY_TIMEOUT: Duration = Duration::from_secs(30);
     {
         let backup = Backup::new(&source, &mut copy)?;
@@ -51,7 +52,7 @@ fn snapshot(source: &Path, destination: &Path) -> Result<()> {
                     "database backup timed out. Stop the service and retry.",
                 ));
             }
-            match backup.step(256)? {
+            match backup.step(1024)? {
                 StepResult::Done => break,
                 StepResult::More => (),
                 _ => thread::sleep(Duration::from_millis(20)),

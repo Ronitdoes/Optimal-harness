@@ -306,7 +306,7 @@ fn compact(
         let available = target - pad(required);
         let mut saved = Checkpoint {
             through,
-            summary: summarize(&history[..through], task_start, (available / 3).min(512)),
+            summary: summarize(&history[..through], task_start, (available / 3).min(4096)),
         };
         let summary_cost = summary_message(&saved).map_or(0, |m| self::cost(&m, prompt));
         let input = if pad(required + summary_cost) <= target {
@@ -763,7 +763,7 @@ fn summarize(history: &[Message], task_start: usize, budget_tokens: u64) -> Stri
             };
             let cap = (remaining_tokens as usize * 4)
                 .saturating_sub(label.len() + 4)
-                .min(180);
+                .min(480);
             if cap < 16 {
                 break;
             }

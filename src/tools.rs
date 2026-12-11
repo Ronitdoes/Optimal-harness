@@ -1,5 +1,8 @@
 use crate::model::{BoxFuture, ToolCall};
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed},
+};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, fmt};
 use tokio_util::sync::CancellationToken;
@@ -204,8 +207,17 @@ impl ToolDefinition {
     }
 
     pub(crate) fn validate(&self, call: &ToolCall) -> Result<ValidatedCall, ToolError> {
-        let Arguments(arguments) =
-            serde_json::from_str(&call.arguments).map_err(|_| ToolError::InvalidJson)?;
+        let mut duplicate_key = None;
+        let mut de = serde_json::Deserializer::from_str(&call.arguments);
+        let Arguments(arguments) = ArgumentsSeed(&mut duplicate_key)
+            .deserialize(&mut de)
+            .and_then(|parsed| de.end().map(|()| parsed))
+            .map_err(|error| ToolError::InvalidJson {
+                detail: match duplicate_key.take() {
+                    Some(key) => format!("duplicate key `{key}`"),
+                    None => format!("line {} column {}", error.line(), error.column()),
+                },
+            })?;
         for (name, value) in &arguments {
             let field = self
                 .fields
@@ -240,10 +252,17 @@ pub(crate) fn diagnostic_name(name: &str) -> String {
 
 struct Arguments(Map<String, Value>);
 
-impl<'de> Deserialize<'de> for Arguments {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ArgumentVisitor;
-        impl<'de> de::Visitor<'de> for ArgumentVisitor {
+struct ArgumentsSeed<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for ArgumentsSeed<'_> {
+    type Value = Arguments;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct ArgumentVisitor<'a>(&'a mut Option<String>);
+        impl<'de> de::Visitor<'de> for ArgumentVisitor<'_> {
             type Value = Arguments;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -252,15 +271,17 @@ impl<'de> Deserialize<'de> for Arguments {
 
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Arguments, A::Error> {
                 let mut arguments = Map::new();
-                while let Some((key, value)) = map.next_entry()? {
-                    if arguments.insert(key, value).is_some() {
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    if arguments.contains_key(&key) {
+                        *self.0 = Some(diagnostic_name(&key));
                         return Err(de::Error::custom("duplicate argument"));
                     }
+                    arguments.insert(key, value);
                 }
                 Ok(Arguments(arguments))
             }
         }
-        deserializer.deserialize_map(ArgumentVisitor)
+        deserializer.deserialize_map(ArgumentVisitor(self.0))
     }
 }
 
@@ -268,10 +289,12 @@ impl<'de> Deserialize<'de> for Arguments {
 pub enum ToolError {
     #[error("tool was not offered to the model")]
     UnknownTool,
-    #[error("Plan mode keeps the live workspace read-only. Use inspect_command if offered. To run commands against the live workspace, exit Plan mode and select a permission setting with shell access.")]
+    #[error(
+        "Plan mode keeps the live workspace read-only. Use inspect_command if offered. To run commands against the live workspace, exit Plan mode and select a permission setting with shell access."
+    )]
     PlanShellRestricted,
-    #[error("tool arguments must be a valid JSON object with unique keys")]
-    InvalidJson,
+    #[error("tool arguments in this turn were not a valid JSON object with unique keys ({detail})")]
+    InvalidJson { detail: String },
     #[error("unknown field `{0}`")]
     UnknownField(String),
     #[error("field `{name}` must be a JSON {expected}")]
@@ -418,5 +441,95 @@ pub trait ToolRegistry: Send + Sync {
     /// A cooperative registry can return effects that committed just as a run stopped.
     fn awaits_cancellation(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_definition() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            fields: [(
+                "path".into(),
+                Field {
+                    kind: FieldType::String,
+                    required: true,
+                },
+            )]
+            .into(),
+        }
+    }
+
+    fn call_with(arguments: &str) -> ToolCall {
+        ToolCall {
+            id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn invalid_json_reports_safe_position_and_sanitized_duplicate_keys() {
+        let def = read_definition();
+        let sentinel = "PRIVATE_SENTINEL_VALUE";
+
+        let truncated = def
+            .validate(&call_with(&format!("{{\"path\":\"{sentinel}\"")))
+            .unwrap_err();
+        assert!(
+            matches!(&truncated, ToolError::InvalidJson { detail } if detail == "line 1 column 32"),
+            "{truncated:?}"
+        );
+        assert!(!truncated.to_string().contains(sentinel));
+
+        let trailing = def
+            .validate(&call_with(&format!("{{\"path\":\"{sentinel}\"}} trailing")))
+            .unwrap_err();
+        assert!(
+            matches!(&trailing, ToolError::InvalidJson { detail } if detail.starts_with("line 1 column ")),
+            "{trailing:?}"
+        );
+        assert!(!trailing.to_string().contains(sentinel));
+        assert!(!trailing.to_string().contains("trailing"));
+
+        let duplicate = def
+            .validate(&call_with(&format!(
+                "{{\"path\":\"{sentinel}\",\"path\":\"other\"}}"
+            )))
+            .unwrap_err();
+        assert!(
+            matches!(&duplicate, ToolError::InvalidJson { detail } if detail == "duplicate key `path`"),
+            "{duplicate:?}"
+        );
+        assert!(!duplicate.to_string().contains(sentinel));
+
+        for non_object in [
+            format!("[\"{sentinel}\"]"),
+            "null".into(),
+            format!("\"{sentinel}\""),
+        ] {
+            let err = def.validate(&call_with(&non_object)).unwrap_err();
+            assert!(
+                matches!(&err, ToolError::InvalidJson { detail } if detail.starts_with("line 1 column ")),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains(sentinel));
+        }
+
+        let long_key = "k".repeat(65);
+        for unsafe_key in [long_key.as_str(), "bad\\nkey", "secret key"] {
+            let raw = format!("{{\"{unsafe_key}\":\"{sentinel}\",\"{unsafe_key}\":\"two\"}}");
+            let err = def.validate(&call_with(&raw)).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                matches!(&err, ToolError::InvalidJson { detail } if detail == "duplicate key `<invalid name>`"),
+                "{err:?}"
+            );
+            assert!(!text.contains(unsafe_key), "{text}");
+            assert!(!text.contains(sentinel), "{text}");
+        }
     }
 }

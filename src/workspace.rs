@@ -865,7 +865,7 @@ enum Operation<'a> {
     DeleteDirectory(Relative),
     Shell(Relative, &'a str, bool, view::ShellOptions),
     InspectCommand(Relative, &'a str, view::ShellOptions),
-    Git(Relative, bool),
+    Git(Relative, bool, Option<Relative>),
     CommandOutput(&'a str, output::Stream, usize, usize),
 }
 
@@ -977,8 +977,14 @@ impl<'a> Operation<'a> {
                 };
                 Ok(Self::Shell(folder()?, command, use_preview, options))
             }
-            "git_status" => Ok(Self::Git(folder()?, false)),
-            "git_diff" => Ok(Self::Git(folder()?, true)),
+            "git_status" => Ok(Self::Git(folder()?, false, None)),
+            "git_diff" => {
+                let file = string("file").map(|file| workspace.scoped(file)).transpose()?;
+                if file.is_some() && string("path").is_some() {
+                    return Err(Error::Invalid);
+                }
+                Ok(Self::Git(folder()?, true, file))
+            }
             "inspect_command" if workspace.inspection_shell => {
                 let command = required("command")?;
                 if command.is_empty() || command.contains('\0') {
@@ -1117,7 +1123,7 @@ impl<'a> Operation<'a> {
                 let captured = view::inspect_command(workspace, &path, command, options, cancel)?;
                 record_command(mutation, captured, None)
             }
-            Self::Git(path, diff) => view::git(workspace, &path, diff, cancel),
+            Self::Git(path, diff, file) => view::git(workspace, &path, diff, file.as_ref(), cancel),
             Self::CommandOutput(reference, stream, offset, max_bytes) => mutation
                 .lock()
                 .expect("workspace mutation state")
@@ -1237,8 +1243,8 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "git_diff",
-            "Show staged and unstaged patches and untracked status. Set path to limit the view to a workspace directory.",
-            &[("path", Text, false)],
+            "Show staged and unstaged patches and untracked status. Use path for a workspace directory or file for one exact workspace-relative file. If a directory result reaches the capture limit, request the relevant file directly.",
+            &[("path", Text, false), ("file", Text, false)],
         ),
         (
             "read_command_output",

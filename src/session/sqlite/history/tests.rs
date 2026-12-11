@@ -337,7 +337,13 @@ async fn desktop_history_reloads_archived_output_by_event_id() {
         assert_eq!(summary.total, 1);
         assert_eq!(summary.files[0].source, Source::Staged);
         assert_eq!(summary.files[0].path, "fixture.rs");
-        assert_eq!(summary.files[0].counts, Some(Counts { added: 1, removed: 1 }));
+        assert_eq!(
+            summary.files[0].counts,
+            Some(Counts {
+                added: 1,
+                removed: 1
+            })
+        );
         assert!(Source::Staged.patch(result).is_none());
     }
     assert_eq!(state.latest_diff, Some((item.sequence, item.event_id)));
@@ -519,7 +525,8 @@ async fn version_five_run_baselines_and_summaries_clean_up_on_session_delete() {
     db.delete_session("cleanup").await.unwrap();
     db.work(|db| {
         assert_eq!(
-            db.query_row("SELECT COUNT(*) FROM run_baselines", [], |r| r.get::<_, i64>(0))?,
+            db.query_row("SELECT COUNT(*) FROM run_baselines", [], |r| r
+                .get::<_, i64>(0))?,
             0
         );
         assert_eq!(
@@ -533,7 +540,8 @@ async fn version_five_run_baselines_and_summaries_clean_up_on_session_delete() {
 }
 
 #[tokio::test]
-async fn run_completion_computes_active_duration_excluding_approval_wait_and_detects_intermediate_work() {
+async fn run_completion_computes_active_duration_excluding_approval_wait_and_detects_intermediate_work()
+ {
     let scratch = crate::test_scratch();
     let db = Database::open(scratch.path().join("timings.sqlite"))
         .await
@@ -731,9 +739,15 @@ async fn history_pagination_preserves_plans_and_task_lists_with_final_states() {
     );
     assert_eq!(latest_page.task_lists.len(), 2);
     assert_eq!(latest_page.task_lists[0].id, list1.id);
-    assert_eq!(latest_page.task_lists[0].tasks[0].status, TaskStatus::Completed);
+    assert_eq!(
+        latest_page.task_lists[0].tasks[0].status,
+        TaskStatus::Completed
+    );
     assert_eq!(latest_page.task_lists[1].id, list2.id);
-    assert_eq!(latest_page.task_lists[1].tasks[0].status, TaskStatus::Skipped);
+    assert_eq!(
+        latest_page.task_lists[1].tasks[0].status,
+        TaskStatus::Skipped
+    );
 
     // Lazy older-page load anchored right before Run 2 must still return Run 1's plan & task list.
     let split_seq = latest_page
@@ -756,4 +770,255 @@ async fn history_pagination_preserves_plans_and_task_lists_with_final_states() {
     assert!(older_page.plans.iter().any(|p| p.id == plan1.id));
     assert!(older_page.task_lists.iter().any(|l| l.id == list1.id));
     assert!(!older_page.task_lists.iter().any(|l| l.id == list2.id));
+}
+
+#[tokio::test]
+async fn v11_query_plans_use_targeted_indexes_without_full_scans() {
+    let scratch = crate::test_scratch();
+    let db = Database::open(scratch.path().join("plans-v11.sqlite"))
+        .await
+        .unwrap();
+    seed(&db, &key("idx", "main"), 50, true).await;
+
+    let (nav_plan, msg_plan, plan_lookup, question_plan, correction_plan) = db
+        .work(|db| {
+            let plan = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                stmt.query_map([], |row| row.get::<_, String>(3))?
+                    .collect()
+            };
+            Ok((
+                plan(
+                    "SELECT substr(json_extract(e.payload,'$.content[0].text'),1,160)
+                     FROM events e INDEXED BY events_user_messages_by_session
+                     WHERE e.session_id=1 AND e.kind='message' AND json_extract(e.payload,'$.role')='user'
+                     ORDER BY e.sequence LIMIT 1",
+                )?,
+                plan(
+                    "SELECT e.run_id, e.id, json_extract(e.payload, '$.role')
+                     FROM events e INDEXED BY events_by_run_kind_seq
+                     WHERE e.run_id IN (1) AND e.kind = 'message'
+                     ORDER BY e.run_id ASC, e.sequence ASC",
+                )?,
+                plan(
+                    "SELECT id FROM implementation_plans INDEXED BY implementation_plans_awaiting
+                     WHERE branch_id = 1 AND status = 'awaiting_approval'
+                     ORDER BY created_sequence DESC LIMIT 1",
+                )?,
+                plan(
+                    "SELECT card FROM user_questions
+                     WHERE branch_id=1 AND status='pending' AND sequence BETWEEN 0 AND 100
+                     ORDER BY sequence",
+                )?,
+                plan(
+                    "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_by_run_kind_seq
+                     WHERE run_id = 1 AND kind = 'tool_correction')",
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        nav_plan
+            .iter()
+            .any(|node| node.contains("events_user_messages_by_session")),
+        "{nav_plan:?}"
+    );
+    assert!(
+        msg_plan
+            .iter()
+            .any(|node| node.contains("events_by_run_kind_seq")),
+        "{msg_plan:?}"
+    );
+    assert!(
+        plan_lookup
+            .iter()
+            .any(|node| node.contains("implementation_plans_awaiting")),
+        "{plan_lookup:?}"
+    );
+    assert!(
+        question_plan
+            .iter()
+            .any(|node| node.contains("user_questions_pending_branch")),
+        "{question_plan:?}"
+    );
+    assert!(
+        correction_plan
+            .iter()
+            .any(|node| node.contains("COVERING INDEX events_by_run_kind_seq")),
+        "{correction_plan:?}"
+    );
+}
+
+#[tokio::test]
+async fn v10_to_v11_migration_preserves_history_trigger_classifications() {
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("upgrade-v10.sqlite");
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("../schema.sql")).unwrap();
+        db.pragma_update(None, "application_id", super::APPLICATION_ID)
+            .unwrap();
+        db.execute_batch(include_str!("../desktop.sql")).unwrap();
+        db.execute_batch(include_str!("../history.sql")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE provider_jobs (
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                job TEXT NOT NULL,
+                status TEXT NOT NULL,
+                PRIMARY KEY (provider, job)
+            );",
+        )
+        .unwrap();
+        db.execute_batch(include_str!("../run_edits.sql")).unwrap();
+        db.execute_batch(include_str!("../run_timings.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("../run_checkpoints.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("../planning.sql")).unwrap();
+        db.execute_batch(include_str!("../questions.sql")).unwrap();
+        db.execute_batch(include_str!("../delete_indexes.sql"))
+            .unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
+    }
+
+    let db = Database::open_existing(&path).await.unwrap();
+    let key = key("v11-trigger", "main");
+    let mut store = db.attach(&key.session, &key.branch).await.unwrap();
+    store
+        .begin(
+            RunSpec {
+                provider: "fixture".into(),
+                model: "local".into(),
+                scope: Value::Null,
+                reasoning: Default::default(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .record_tool_dispatch(ToolDispatch {
+            position: 0,
+            duration_ms: 5,
+            outcome: "ok",
+        })
+        .await
+        .unwrap();
+    let mut streamed = Message::text(Role::Assistant, "Streamed");
+    streamed.metadata.stream_id = Some(42);
+    let diff_msg = Message {
+        role: Role::Tool,
+        metadata: MessageMetadata::default(),
+        content: vec![Content::ToolResult {
+            call_id: "c1".into(),
+            result: serde_json::json!({"status": "applied", "result": {"diff": "+x"}}),
+        }],
+    };
+    store.append(vec![streamed, diff_msg]).await.unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "Done")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    db.work(|db| {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, 11);
+        let dispatch_rows: i64 = db.query_row(
+            "SELECT COUNT(*) FROM desktop_history_events WHERE kind='tool_dispatch'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(dispatch_rows, 0);
+        let mismatched: i64 = db.query_row(
+            "SELECT COUNT(*) FROM desktop_history_events h
+             JOIN desktop_history_source s ON s.id = h.event_id
+             WHERE h.summary IS NOT s.summary OR h.retired IS NOT s.retired",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(mismatched, 0);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn run_completions_handles_unicode_whitespace_reasoning_and_concurrent_reads() {
+    let scratch = crate::test_scratch();
+    let db = Database::open(scratch.path().join("concurrent-reads.sqlite"))
+        .await
+        .unwrap();
+    let session_key = key("unicode-reason", "main");
+    let (run_blank, run_real) = db
+        .work(|db| {
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO sessions(name,next_sequence) VALUES ('unicode-reason',7)", [])?;
+            let session = tx.last_insert_rowid();
+            tx.execute("INSERT INTO branches(session_id,name) VALUES (?1,'main')", [session])?;
+            let branch = tx.last_insert_rowid();
+
+            // Run 1: Unicode NBSP-only reasoning should NOT count as intermediate work.
+            tx.execute("INSERT INTO runs(branch_id,spec,status) VALUES (?1,'{\"model\":\"m\"}','completed')", [branch])?;
+            let run1 = tx.last_insert_rowid();
+            let mut blank_msg = Message::text(Role::Assistant, "Direct");
+            blank_msg.content.push(Content::Reasoning { text: "\u{00A0}\u{2003}".into() });
+            tx.execute(
+                "INSERT INTO events(session_id,run_id,parent_id,sequence,kind,payload,created_at) VALUES
+                 (?1,?2,NULL,1,'message',?3,'2026-12-03T10:00:00.000Z'),
+                 (?1,?2,1,2,'message',?4,'2026-12-03T10:00:01.000Z')",
+                params![
+                    session,
+                    run1,
+                    serde_json::to_string(&Message::text(Role::User, "Q1"))?,
+                    serde_json::to_string(&blank_msg)?,
+                ],
+            )?;
+
+            // Run 2: Non-empty reasoning SHOULD count as intermediate work.
+            tx.execute("INSERT INTO runs(branch_id,spec,status) VALUES (?1,'{\"model\":\"m\"}','completed')", [branch])?;
+            let run2 = tx.last_insert_rowid();
+            let mut real_msg = Message::text(Role::Assistant, "Thoughtful");
+            real_msg.content.push(Content::Reasoning { text: "step 1".into() });
+            tx.execute(
+                "INSERT INTO events(session_id,run_id,parent_id,sequence,kind,payload,created_at) VALUES
+                 (?1,?2,2,3,'message',?3,'2026-12-03T10:01:00.000Z'),
+                 (?1,?2,3,4,'message',?4,'2026-12-03T10:01:02.000Z')",
+                params![
+                    session,
+                    run2,
+                    serde_json::to_string(&Message::text(Role::User, "Q2"))?,
+                    serde_json::to_string(&real_msg)?,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE branches SET head=(SELECT id FROM events WHERE session_id=?1 AND sequence=4) WHERE id=?2",
+                params![session, branch],
+            )?;
+            tx.commit()?;
+            Ok((run1, run2))
+        })
+        .await
+        .unwrap();
+
+    // Exercise concurrent reads across the multi-reader pool simultaneously.
+    let (r1, r2, r3, r4) = tokio::join!(
+        db.history(session_key.clone(), HistoryCursor::Latest, 30),
+        db.history_snapshot(session_key.clone(), None, 30),
+        db.navigation(),
+        db.replay(&session_key.session, 0),
+    );
+    let page = r1.unwrap().unwrap();
+    assert!(!page.runs.get(&run_blank).unwrap().has_intermediate);
+    assert!(page.runs.get(&run_real).unwrap().has_intermediate);
+    assert_eq!(r2.unwrap().unwrap().1.items.len(), 4);
+    assert_eq!(r3.unwrap().len(), 1);
+    assert_eq!(r4.unwrap().len(), 4);
 }
