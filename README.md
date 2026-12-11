@@ -6,11 +6,11 @@ Optimal is a local-first coding agent for Windows with a desktop app and a Rust 
 
 ## Install on Windows
 
-1. Download **optimal-0.1.0-windows-x64-setup.exe** and its SHA-256 file from [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases/latest).
+1. Download **optimal-0.1.1-windows-x64-setup.exe** and its SHA-256 file from [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases/latest).
 2. Check the download with PowerShell. The hash should match the value in the SHA-256 file.
 
    ```powershell
-   Get-FileHash .\optimal-0.1.0-windows-x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\optimal-0.1.1-windows-x64-setup.exe -Algorithm SHA256
    ```
 
 3. Run Setup and open **Optimal** from the Start menu. Enter **/connect** in the prompt to connect a provider, then use **/models** to choose a model.

@@ -9,7 +9,7 @@ gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 
 [package]
 name = "optimal"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 default-run = "optimal"
