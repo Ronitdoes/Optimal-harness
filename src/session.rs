@@ -757,7 +757,10 @@ mod tests {
             reasoning: ReasoningSetting::Auto,
         };
         store.begin(spec.clone(), false).await.unwrap();
-        assert_eq!(store.current_run_has_task_list().await.unwrap(), Some(false));
+        assert_eq!(
+            store.current_run_has_task_list().await.unwrap(),
+            Some(false)
+        );
         assert_eq!(store.current_run_has_plan().await.unwrap(), Some(false));
         store
             .apply_task_command(TaskCommand::Create {

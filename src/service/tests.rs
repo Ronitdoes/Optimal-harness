@@ -415,11 +415,22 @@ async fn plan_mode_creates_read_only_tools_for_a_full_control_session() {
         .collect();
     assert_eq!(
         names,
-        ["read_file", "list_files", "search", "inspect_command", "git_status", "git_diff", "read_command_output"]
+        [
+            "read_file",
+            "list_files",
+            "search",
+            "inspect_command",
+            "git_status",
+            "git_diff",
+            "read_command_output"
+        ]
     );
     assert_eq!(planning.approval_scope()["write"], false);
     assert_eq!(planning.approval_scope()["shell"], false);
-    assert_eq!(planning.approval_scope()["shell_execution"], "isolated_read_only");
+    assert_eq!(
+        planning.approval_scope()["shell_execution"],
+        "isolated_read_only"
+    );
     let normal = backend::tools(&configuration, &db).await.unwrap();
     assert_eq!(normal.approval_scope()["write"], true);
     assert_eq!(normal.approval_scope()["shell"], true);
@@ -483,8 +494,14 @@ async fn plan_mode_creates_read_only_tools_for_a_full_control_session() {
     assert_eq!(database.configuration(&key).await.unwrap(), configuration);
     let store = database.attach(&key.session, &key.branch).await.unwrap();
     assert!(store.history().first().is_some_and(|msg| msg.metadata.plan));
-    database.fork(&key.session, &key.branch, "plan-copy").await.unwrap();
-    let fork = SessionKey { branch: "plan-copy".into(), ..key };
+    database
+        .fork(&key.session, &key.branch, "plan-copy")
+        .await
+        .unwrap();
+    let fork = SessionKey {
+        branch: "plan-copy".into(),
+        ..key
+    };
     let inherited = database.latest_run_spec(&fork).await.unwrap().unwrap();
     assert_eq!(inherited.scope["question_plan_mode"], true);
 }
@@ -2359,10 +2376,7 @@ async fn service_run_summary_persists_through_window_start_and_undo_restores_wor
     assert!(!loaded.undone);
 
     let reply = service
-        .request(Request::UndoRun {
-            key: key(),
-            run_id,
-        })
+        .request(Request::UndoRun { key: key(), run_id })
         .await
         .unwrap();
     assert!(matches!(
@@ -2382,10 +2396,7 @@ async fn service_run_summary_persists_through_window_start_and_undo_restores_wor
     assert!(state_after.latest_run_summary.unwrap().undone);
     assert!(
         service
-            .request(Request::UndoRun {
-                key: key(),
-                run_id,
-            })
+            .request(Request::UndoRun { key: key(), run_id })
             .await
             .is_err()
     );
@@ -2582,7 +2593,10 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
     // History page exposes all three checkpoints cleanly.
     let (_, page, _) = db.history_snapshot(key(), None, 30).await.unwrap().unwrap();
     assert_eq!(page.run_summaries.len(), 3);
-    assert_eq!(page.run_summaries[&run3].status.as_deref(), Some("cancelled"));
+    assert_eq!(
+        page.run_summaries[&run3].status.as_deref(),
+        Some("cancelled")
+    );
 
     // UndoPreview on Turn 2 lists Turn 3 and Turn 2 and detects external modifications.
     std::fs::write(workspace.join("main.rs"), "user manual change\n").unwrap();
@@ -2616,8 +2630,14 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
             reverted_run_ids,
         } if id == run2 && reverted_run_ids == vec![run3, run2]
     ));
-    assert_eq!(std::fs::read_to_string(workspace.join("main.rs")).unwrap(), "v1\n");
-    assert_eq!(std::fs::read_to_string(workspace.join("config.rs")).unwrap(), "c1\n");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("main.rs")).unwrap(),
+        "v1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("config.rs")).unwrap(),
+        "c1\n"
+    );
     assert!(!workspace.join("tools.rs").exists());
     assert!(!workspace.join("memory.rs").exists());
 

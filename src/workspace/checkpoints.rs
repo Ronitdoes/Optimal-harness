@@ -173,13 +173,12 @@ fn file_stamp(meta: &fs::Metadata) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Capture an index (plus policy-bounded baselines) of non-ignored workspace files before a
-/// shell command executes so mutations can be tracked even in workspaces without `.git`.
-pub(super) fn capture_workspace_manifest(
+fn walk_manifest_files(
     workspace: &WorkspaceInner,
     cancel: &CancellationToken,
-) -> Result<BTreeMap<String, PreShellEntry>> {
-    let mut manifest = BTreeMap::new();
+    mut visit: impl FnMut(&str, &Relative, &fs::DirEntry),
+) -> Result<()> {
+    let mut ignore_rules = super::view::IgnoreRules::new(workspace);
     let mut queue = VecDeque::from([PathBuf::from(workspace.root.display_name())]);
     let mut seen_entries = 0usize;
 
@@ -195,7 +194,7 @@ pub(super) fn capture_workspace_manifest(
         for entry in children {
             seen_entries += 1;
             if seen_entries > MAX_WALK_ENTRIES {
-                return Ok(manifest);
+                return Ok(());
             }
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -212,7 +211,16 @@ pub(super) fn capture_workspace_manifest(
             }
             let path = entry.path();
             if kind.is_dir() {
-                if !is_ignored_walk_dir(name_str) {
+                if is_ignored_walk_dir(name_str) {
+                    continue;
+                }
+                let Ok(Some(rel_str)) = workspace.root.relative_name(&path) else {
+                    continue;
+                };
+                let Ok(rel) = workspace.scoped(&rel_str) else {
+                    continue;
+                };
+                if !ignore_rules.ignored(&rel, true).unwrap_or(false) {
                     queue.push_back(path);
                 }
                 continue;
@@ -226,22 +234,38 @@ pub(super) fn capture_workspace_manifest(
             let Ok(rel) = workspace.scoped(&rel_str) else {
                 continue;
             };
-            let Ok(meta) = entry.metadata() else {
+            if ignore_rules.ignored(&rel, false).unwrap_or(false) {
                 continue;
-            };
-            let Ok(snapshot) = read_snapshot(&workspace.root, &rel) else {
-                continue;
-            };
-            manifest.insert(
-                rel_str,
-                PreShellEntry {
-                    len: meta.len(),
-                    modified_nanos: file_stamp(&meta),
-                    snapshot,
-                },
-            );
+            }
+            visit(&rel_str, &rel, &entry);
         }
     }
+    Ok(())
+}
+
+/// Capture an index (plus policy-bounded baselines) of non-ignored workspace files before a
+/// shell command executes so mutations can be tracked across both Git and non-Git workspaces.
+pub(super) fn capture_workspace_manifest(
+    workspace: &WorkspaceInner,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, PreShellEntry>> {
+    let mut manifest = BTreeMap::new();
+    walk_manifest_files(workspace, cancel, |rel_str, rel, entry| {
+        let Ok(meta) = entry.metadata() else {
+            return;
+        };
+        let Ok(snapshot) = read_snapshot(&workspace.root, rel) else {
+            return;
+        };
+        manifest.insert(
+            rel_str.to_owned(),
+            PreShellEntry {
+                len: meta.len(),
+                modified_nanos: file_stamp(&meta),
+                snapshot,
+            },
+        );
+    })?;
     Ok(manifest)
 }
 
@@ -254,57 +278,14 @@ pub(super) fn collect_manifest_baselines(
     cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, Option<Vec<u8>>>> {
     let mut post_files = BTreeMap::new();
-    let mut queue = VecDeque::from([PathBuf::from(workspace.root.display_name())]);
-    let mut seen_entries = 0usize;
-
-    while let Some(dir) = queue.pop_front() {
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+    walk_manifest_files(workspace, cancel, |rel_str, _rel, entry| {
+        if already_tracked.contains(rel_str) {
+            return;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<_> = entries.flatten().collect();
-        children.sort_by_key(|e| e.file_name());
-        for entry in children {
-            seen_entries += 1;
-            if seen_entries > MAX_WALK_ENTRIES {
-                break;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if is_sensitive_component(name_str) {
-                continue;
-            }
-            let path = entry.path();
-            if kind.is_dir() {
-                if !is_ignored_walk_dir(name_str) {
-                    queue.push_back(path);
-                }
-                continue;
-            }
-            if !kind.is_file() {
-                continue;
-            }
-            let Ok(Some(rel_str)) = workspace.root.relative_name(&path) else {
-                continue;
-            };
-            if already_tracked.contains(&rel_str) {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata() {
-                post_files.insert(rel_str, (meta.len(), file_stamp(&meta)));
-            }
+        if let Ok(meta) = entry.metadata() {
+            post_files.insert(rel_str.to_owned(), (meta.len(), file_stamp(&meta)));
         }
-    }
+    })?;
 
     let mut discovered = BTreeMap::new();
     for (path, (post_len, post_stamp)) in &post_files {
@@ -739,6 +720,9 @@ mod tests {
     fn non_git_manifest_tracks_create_modify_delete_and_rename() {
         let temp = tempdir().unwrap();
         let root = temp.path();
+        fs::write(root.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join("ignored_dir/build.txt"), "pre\n").unwrap();
         fs::write(root.join("keep.txt"), "user pre-existing\n").unwrap();
         fs::write(root.join("move_me.rs"), "pub fn renamed() -> i32 { 1 }\n").unwrap();
         fs::write(root.join("drop_me.txt"), "bye\n").unwrap();
@@ -750,16 +734,21 @@ mod tests {
         let pre = capture_workspace_manifest(&workspace.0, &cancel).unwrap();
         assert!(pre.contains_key("keep.txt"));
         assert!(!pre.contains_key(".env"));
+        assert!(!pre.contains_key("ignored_dir/build.txt"));
 
         fs::write(root.join("keep.txt"), "user pre-existing\nagent edit\n").unwrap();
         fs::remove_file(root.join("drop_me.txt")).unwrap();
         fs::rename(root.join("move_me.rs"), root.join("moved.rs")).unwrap();
         fs::write(root.join("added.md"), "# Created\n").unwrap();
+        fs::write(root.join("ignored_dir/new_artifact.txt"), "noise\n").unwrap();
+        fs::write(root.join("debug.log"), "trace\n").unwrap();
         fs::write(root.join(".env"), "SECRET=456\n").unwrap();
 
         let baselines =
             collect_manifest_baselines(&workspace.0, &pre, &BTreeSet::new(), &cancel).unwrap();
         assert!(!baselines.contains_key(".env"));
+        assert!(!baselines.contains_key("ignored_dir/new_artifact.txt"));
+        assert!(!baselines.contains_key("debug.log"));
         assert!(baselines.contains_key("keep.txt"));
         assert!(baselines.contains_key("drop_me.txt"));
         assert!(baselines.contains_key("move_me.rs"));

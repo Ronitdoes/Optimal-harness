@@ -380,8 +380,7 @@ pub fn parse_task_command(call: &ValidatedCall) -> Result<TaskCommand, String> {
                     .get("status")
                     .and_then(Value::as_str)
                     .map(|s| {
-                        TaskStatus::parse(s)
-                            .ok_or_else(|| format!("invalid task status `{s}`"))
+                        TaskStatus::parse(s).ok_or_else(|| format!("invalid task status `{s}`"))
                     })
                     .transpose()?;
                 let failure_reason = optional_non_empty(obj.get("failure_reason"))?;

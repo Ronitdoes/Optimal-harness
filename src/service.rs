@@ -81,6 +81,7 @@ struct RunJob {
     queue: RunQueue,
     cancellation: CancellationToken,
     accepted: Option<oneshot::Sender<std::result::Result<(), String>>>,
+    terminal_state: Option<RunState>,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -302,15 +303,23 @@ impl Service {
                 self.start_job(key, Start::Continue, Some(run_id)).await?;
             }
             Request::Stop { key } => {
-                let cancellation = self.live.lock().expect("service live state")
-                    .controls(&key).ok().map(|control| control.cancellation.clone());
+                let cancellation = self
+                    .live
+                    .lock()
+                    .expect("service live state")
+                    .controls(&key)
+                    .ok()
+                    .map(|control| control.cancellation.clone());
                 if let Some(cancellation) = cancellation {
                     cancellation.cancel();
                 } else {
                     let mut change = self.session_changes.lock().await;
                     let _lease = self.database.share_execution(&mut change).await?;
                     #[cfg(all(windows, feature = "workspace"))]
-                    let planning = self.database.waiting_question_run(&key).await?
+                    let planning = self
+                        .database
+                        .waiting_question_run(&key)
+                        .await?
                         .is_some_and(|(_, spec)| spec.scope["question_plan_mode"] == true);
                     #[cfg(all(windows, feature = "workspace"))]
                     let configuration = if planning {
@@ -321,10 +330,22 @@ impl Service {
                     let run_id = self.database.cancel_waiting_question_run(&key).await?;
                     #[cfg(all(windows, feature = "workspace"))]
                     if let Some(configuration) = configuration
-                        && let Ok((_, Some(tracker))) =
-                        backend::tools_with_tracker(&configuration, self.database.path(), None, true).await
+                        && let Ok((_, Some(tracker))) = backend::tools_with_tracker(
+                            &configuration,
+                            self.database.path(),
+                            None,
+                            true,
+                        )
+                        .await
                     {
-                        self.finalize_edits(&tracker, &configuration, run_id, Some("cancelled")).await;
+                        self.finalize_edits(
+                            &tracker,
+                            &configuration,
+                            run_id,
+                            Some("cancelled"),
+                            true,
+                        )
+                            .await;
                     }
                     #[cfg(not(all(windows, feature = "workspace")))]
                     let _ = run_id;
@@ -332,15 +353,35 @@ impl Service {
             }
             Request::AnswerQuestions { key, id, answers } => {
                 let mut change = self.session_changes.lock().await;
-                ensure!(!self.live.lock().expect("service live state").stopping, "The Optimal service is shutting down.");
+                ensure!(
+                    !self.live.lock().expect("service live state").stopping,
+                    "The Optimal service is shutting down."
+                );
                 let lease = self.database.share_execution(&mut change).await?;
-                let (card, dormant) = self.database.answer_question(&key.session, &key.branch, id, answers).await?;
+                let (card, dormant) = self
+                    .database
+                    .answer_question(&key.session, &key.branch, id, answers)
+                    .await?;
                 drop(change);
                 let resume_error = if dormant {
-                    match self.start_job(key.clone(), Start::Continue, Some(card.run_id)).await {
+                    match self
+                        .start_job(key.clone(), Start::Continue, Some(card.run_id))
+                        .await
+                    {
                         Ok(()) => None,
-                        Err(_) if self.live.lock().expect("service live state").controls(&key).is_ok() => None,
-                        Err(error) => Some(format!("Answers saved. Could not resume the run: {error}")),
+                        Err(_)
+                            if self
+                                .live
+                                .lock()
+                                .expect("service live state")
+                                .controls(&key)
+                                .is_ok() =>
+                        {
+                            None
+                        }
+                        Err(error) => {
+                            Some(format!("Answers saved. Could not resume the run: {error}"))
+                        }
                     }
                 } else {
                     None
@@ -356,7 +397,10 @@ impl Service {
                 );
                 let live = self.live.lock().expect("service live state");
                 ensure!(
-                    !live.branches.get(&key).is_some_and(|b| b.activity.state == Some(RunState::WaitingForUser)),
+                    !live
+                        .branches
+                        .get(&key)
+                        .is_some_and(|b| b.activity.state == Some(RunState::WaitingForUser)),
                     "Answer the pending questions before sending another message."
                 );
                 live.controls(&key)?
@@ -549,7 +593,10 @@ impl Service {
                         "Stop the active run before undoing workspace changes."
                     );
                 }
-                let plan = self.database.load_run_undo_plan(key.clone(), run_id).await?;
+                let plan = self
+                    .database
+                    .load_run_undo_plan(key.clone(), run_id)
+                    .await?;
                 if let Some(first) = plan.chain_conflicts.first() {
                     anyhow::bail!("Cannot undo '{}': {}", first.path, first.reason);
                 }
@@ -605,8 +652,13 @@ impl Service {
                             updated.title,
                             feedback.trim()
                         );
-                        self.start(key, Start::Plan { text: revision_prompt })
-                            .await?;
+                        self.start(
+                            key,
+                            Start::Plan {
+                                text: revision_prompt,
+                            },
+                        )
+                        .await?;
                     }
                     crate::planning::PlanAction::Reject { .. } => {}
                 }
@@ -625,8 +677,10 @@ impl Service {
         let _change = self.session_changes.lock().await;
         let mut live = self.live.lock().expect("service live state");
         ensure!(
-            live.branches.values().all(|branch| branch.controls.is_none()
-                || branch.activity.state == Some(RunState::WaitingForUser)),
+            live.branches
+                .values()
+                .all(|branch| branch.controls.is_none()
+                    || branch.activity.state == Some(RunState::WaitingForUser)),
             "The service has active runs. Finish or stop them before shutting down."
         );
         live.stopping = true;
@@ -642,7 +696,12 @@ impl Service {
         self.start_job(key, input, None).await
     }
 
-    async fn start_job(&self, key: SessionKey, mut input: Start, expected_question_run: Option<i64>) -> Result<()> {
+    async fn start_job(
+        &self,
+        key: SessionKey,
+        mut input: Start,
+        expected_question_run: Option<i64>,
+    ) -> Result<()> {
         match &mut input {
             Start::Prompt { text } => {
                 let directives = wire::parse_prompt_directives(text);
@@ -691,15 +750,25 @@ impl Service {
         let lease = self.database.share_execution(&mut change).await?;
         let waiting = self.database.waiting_question_run(&key).await?;
         if let Some(run_id) = expected_question_run {
-            ensure!(waiting.as_ref().is_some_and(|(waiting_id, _)| *waiting_id == run_id),
-                "This question run is no longer waiting to resume.");
+            ensure!(
+                waiting
+                    .as_ref()
+                    .is_some_and(|(waiting_id, _)| *waiting_id == run_id),
+                "This question run is no longer waiting to resume."
+            );
         }
         if waiting.is_some() {
-            ensure!(matches!(input, Start::Continue), "Answer or cancel the suspended questions before starting another run.");
+            ensure!(
+                matches!(input, Start::Continue),
+                "Answer or cancel the suspended questions before starting another run."
+            );
         }
         let planning = match &input {
             Start::Plan { .. } | Start::Attached { plan: true, .. } => true,
-            Start::Continue | Start::Retry => self.database.latest_run_spec(&key).await?
+            Start::Continue | Start::Retry => self
+                .database
+                .latest_run_spec(&key)
+                .await?
                 .is_some_and(|spec| spec.scope["question_plan_mode"] == true),
             _ => false,
         };
@@ -734,6 +803,7 @@ impl Service {
             queue,
             cancellation,
             accepted: Some(accepted),
+            terminal_state: None,
             _slot: slot,
         };
         self.runs.spawn(async move {
@@ -744,6 +814,9 @@ impl Service {
             live.controls = None;
             live.preview = None;
             live.activity.active = false;
+            if let Some(state) = job.terminal_state {
+                live.activity.state = Some(state);
+            }
             if let Err(error) = result {
                 if live.activity.state == Some(RunState::Idle) {
                     live.activity.state = Some(if job.cancellation.is_cancelled() {
@@ -775,9 +848,11 @@ impl Service {
             queue,
             cancellation,
             accepted,
+            terminal_state,
             ..
         } = job;
         let planning = *planning;
+        let may_have_prior_baselines = matches!(input, Start::Continue | Start::Retry);
         let provider = tokio::select! {
             () = cancellation.cancelled() => bail!("run cancelled"),
             provider = backend::provider(self.demo, &config.provider, &config.model) => provider?,
@@ -787,9 +862,10 @@ impl Service {
             .context("the configured model is unavailable")?;
         if let Start::Attached { prompt, .. } = &input {
             ensure!(
-                capabilities.accepts_images() || !prompt.attachments.iter().any(|attachment| {
-                    matches!(attachment.content, wire::AttachmentContent::Image(_))
-                }),
+                capabilities.accepts_images()
+                    || !prompt.attachments.iter().any(|attachment| {
+                        matches!(attachment.content, wire::AttachmentContent::Image(_))
+                    }),
                 "The selected model does not accept images. Choose an image-capable model or remove the images."
             );
         }
@@ -798,13 +874,15 @@ impl Service {
         let recorder = Some(Arc::new(ServiceBaselineRecorder {
             database: self.database.clone(),
             run_id: Arc::clone(&run_id_slot),
-        })
-            as Arc<dyn crate::workspace::BaselineRecorder>);
+        }) as Arc<dyn crate::workspace::BaselineRecorder>);
         #[cfg(not(all(windows, feature = "workspace")))]
         let recorder = None;
         let execute_plan = match &input {
             Start::ExecutePlan { plan_id } => {
-                let plan = self.database.load_plan(key.clone(), plan_id.clone()).await?;
+                let plan = self
+                    .database
+                    .load_plan(key.clone(), plan_id.clone())
+                    .await?;
                 ensure!(
                     plan.status == crate::planning::PlanStatus::ProceededWith,
                     "Approve this plan before starting implementation."
@@ -836,9 +914,7 @@ impl Service {
             .with_run_observer(run_id_slot)
             .with_plan(execute_plan.as_ref().map(|plan| plan.id.clone()));
         let prompt = match input {
-            Start::Prompt { text } => {
-                Some(Message::text(Role::User, std::mem::take(text)))
-            }
+            Start::Prompt { text } => Some(Message::text(Role::User, std::mem::take(text))),
             Start::Plan { text } => {
                 let mut msg = Message::text(Role::User, std::mem::take(text));
                 msg.metadata.plan = true;
@@ -853,7 +929,10 @@ impl Service {
                 let plan = execute_plan.as_ref().expect("loaded approved plan");
                 let mut msg = Message::text(
                     Role::User,
-                    format!("Proceed with the approved implementation plan: {}", plan.title),
+                    format!(
+                        "Proceed with the approved implementation plan: {}",
+                        plan.title
+                    ),
                 );
                 msg.metadata.hidden = true;
                 Some(msg)
@@ -957,7 +1036,9 @@ impl Service {
                 let live = live.branches.get_mut(key).expect("active branch");
                 match event {
                     RunEvent::State(state) => {
-                        live.activity.state = Some(state);
+                        if !is_terminal_run_state(state) {
+                            live.activity.state = Some(state);
+                        }
                         if state == RunState::WaitingForUser {
                             live.preview = None;
                         }
@@ -1036,10 +1117,12 @@ impl Service {
                 Err(_) => "failed",
             };
             let terminal = (result.state != RunState::WaitingForUser).then_some(execution_status);
-            self.finalize_edits(&tracker, config, run_id, terminal).await;
+            self.finalize_edits(&tracker, config, run_id, terminal, may_have_prior_baselines)
+                .await;
         }
         #[cfg(not(all(windows, feature = "workspace")))]
-        let _ = (tracker, store.last_run_id());
+        let _ = (tracker, store.last_run_id(), may_have_prior_baselines);
+        *terminal_state = Some(result.state);
         if result.state == RunState::WaitingForUser {
             return Ok(());
         }
@@ -1054,7 +1137,11 @@ impl Service {
         config: &SessionConfig,
         run_id: i64,
         terminal: Option<&str>,
+        may_have_prior_baselines: bool,
     ) {
+        if !may_have_prior_baselines && !tracker.has_pending_work() {
+            return;
+        }
         let prior = self
             .database
             .load_run_baselines(run_id)
@@ -1303,11 +1390,7 @@ struct ServiceBaselineRecorder {
 
 #[cfg(all(windows, feature = "workspace"))]
 impl crate::workspace::BaselineRecorder for ServiceBaselineRecorder {
-    fn record(
-        &self,
-        path: String,
-        baseline: Option<Vec<u8>>,
-    ) -> crate::model::BoxFuture<'_, ()> {
+    fn record(&self, path: String, baseline: Option<Vec<u8>>) -> crate::model::BoxFuture<'_, ()> {
         let database = self.database.clone();
         let run_id = self.run_id.load(Ordering::Acquire);
         Box::pin(async move {
@@ -1316,6 +1399,17 @@ impl crate::workspace::BaselineRecorder for ServiceBaselineRecorder {
             }
         })
     }
+}
+
+fn is_terminal_run_state(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::Completed
+            | RunState::Cancelled
+            | RunState::Interrupted
+            | RunState::Failed
+            | RunState::LimitReached
+    )
 }
 
 fn check_prompt(text: &str) -> Result<()> {

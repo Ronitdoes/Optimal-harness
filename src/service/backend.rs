@@ -67,7 +67,10 @@ pub(super) type Tracker = crate::workspace::RunEditTracker;
 pub(super) type Tracker = ();
 
 #[cfg(all(windows, feature = "workspace"))]
-fn build_grant(config: &SessionConfig, database: &Path) -> Result<crate::workspace::WorkspaceGrant> {
+fn build_grant(
+    config: &SessionConfig,
+    database: &Path,
+) -> Result<crate::workspace::WorkspaceGrant> {
     let path = Path::new(&config.workspace);
     let mut grant = crate::workspace::WorkspaceGrant {
         allow_write: config.allow_write,
@@ -80,7 +83,8 @@ fn build_grant(config: &SessionConfig, database: &Path) -> Result<crate::workspa
 }
 
 #[cfg(all(windows, feature = "workspace"))]
-pub(super) type BaselineRecorderOpt = Option<std::sync::Arc<dyn crate::workspace::BaselineRecorder>>;
+pub(super) type BaselineRecorderOpt =
+    Option<std::sync::Arc<dyn crate::workspace::BaselineRecorder>>;
 #[cfg(not(all(windows, feature = "workspace")))]
 pub(super) type BaselineRecorderOpt = Option<()>;
 
@@ -155,9 +159,12 @@ pub(super) async fn preview_undo_run(
     {
         let grant = build_grant(config, database)?;
         let entries = to_cascade_entries(items);
-        let conflicts =
-            crate::workspace::preview_undo_conflicts(config.workspace.clone().into(), grant, entries)
-                .await?;
+        let conflicts = crate::workspace::preview_undo_conflicts(
+            config.workspace.clone().into(),
+            grant,
+            entries,
+        )
+        .await?;
         Ok(conflicts
             .into_iter()
             .map(|c| crate::protocol::desktop::UndoConflict {
@@ -562,13 +569,22 @@ impl ModelProvider for Demo {
             emit(ModelEvent::Started { request_id: None })?;
             #[cfg(test)]
             if request.messages.last().is_some_and(|message| {
-                message.role == Role::User && matches!(message.content.as_slice(),
+                message.role == Role::User
+                    && matches!(message.content.as_slice(),
                     [Content::Text { text }] if text == "Exercise native clarification")
             }) {
-                emit(ModelEvent::ToolCallStarted { index: 0, id: "task-sibling".into(), name: "manage_tasks".into() })?;
+                emit(ModelEvent::ToolCallStarted {
+                    index: 0,
+                    id: "task-sibling".into(),
+                    name: "manage_tasks".into(),
+                })?;
                 emit(ModelEvent::ToolArgumentsDelta { index: 0, delta:
                     r#"{"action":"create","tasks":[{"description":"Proceed after clarification"}]}"#.into() })?;
-                emit(ModelEvent::ToolCallStarted { index: 1, id: "clarification-fixture".into(), name: "ask_user".into() })?;
+                emit(ModelEvent::ToolCallStarted {
+                    index: 1,
+                    id: "clarification-fixture".into(),
+                    name: "ask_user".into(),
+                })?;
                 emit(ModelEvent::ToolArgumentsDelta { index: 1, delta: r#"{
                     "questions":[{"id":"goal","title":"What is the goal?","kind":"free_text","required":true},
                     {"id":"notes","title":"Any notes?","kind":"free_text","required":false}]

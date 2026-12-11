@@ -1,6 +1,8 @@
 mod audit;
 mod search;
 
+pub(super) use search::IgnoreRules;
+
 use super::{
     AUDIT_STAGE, Error, Result, SubprocessDeadline, WorkspaceInner, check_cancel, output,
     paths::{self, Relative},
@@ -620,7 +622,6 @@ struct PreparedGit {
     config: Vec<OsString>,
     excludes: Vec<String>,
     omitted: BTreeSet<String>,
-    has_head: bool,
 }
 
 fn prepare_git(
@@ -712,7 +713,6 @@ fn prepare_git(
         config,
         excludes,
         omitted,
-        has_head,
     })
 }
 
@@ -859,94 +859,6 @@ pub(super) fn git(
     Ok(result)
 }
 
-pub(super) fn has_git_repo(workspace: &WorkspaceInner) -> bool {
-    workspace.programs.git.is_some()
-        && Relative::parse(".git")
-            .ok()
-            .is_some_and(|git_dir| workspace.root.directory(&git_dir).is_ok())
-}
-
-pub(super) fn git_dirty_paths(
-    workspace: &WorkspaceInner,
-    cancel: &CancellationToken,
-) -> Result<BTreeSet<String>> {
-    let root = Relative::parse(".")?;
-    let prepared = prepare_git(workspace, &root, None, cancel)?;
-    let view = Git {
-        sandbox: &prepared.sandbox,
-        program: &prepared.program,
-        cancel,
-        config: prepared.config,
-    };
-    parse_porcelain_z(&view, &prepared.excludes)
-}
-
-pub(super) fn git_post_shell_snapshot(
-    workspace: &WorkspaceInner,
-    already_tracked: &BTreeSet<String>,
-    cancel: &CancellationToken,
-) -> Result<std::collections::BTreeMap<String, Option<Vec<u8>>>> {
-    let root = Relative::parse(".")?;
-    let prepared = prepare_git(workspace, &root, None, cancel)?;
-    let view = Git {
-        sandbox: &prepared.sandbox,
-        program: &prepared.program,
-        cancel,
-        config: prepared.config,
-    };
-    let dirty = parse_porcelain_z(&view, &prepared.excludes)?;
-    let mut baselines = std::collections::BTreeMap::new();
-    for path in dirty {
-        if already_tracked.contains(&path) {
-            continue;
-        }
-        let baseline = if prepared.has_head {
-            view.blob(&format!("HEAD:{path}"))?
-        } else {
-            None
-        };
-        baselines.insert(path, baseline);
-    }
-    Ok(baselines)
-}
-
-fn parse_porcelain_z(
-    view: &Git<'_>,
-    excludes: &[String],
-) -> Result<BTreeSet<String>> {
-    let mut command = arguments(&[
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--no-renames",
-        "--ignore-submodules=all",
-    ]);
-    command.push("--".into());
-    command.extend(excludes.iter().map(OsString::from));
-    let output = view.run(&command, 1024 * 1024)?;
-    let mut paths = BTreeSet::new();
-    for record in output
-        .stdout
-        .split(|&byte| byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let Ok(text) = std::str::from_utf8(record) else {
-            continue;
-        };
-        let Some(path) = text.get(3..) else {
-            continue;
-        };
-        if let Ok(rel) = Relative::parse(path)
-            && !rel.text().is_empty()
-            && rel.text() != "."
-        {
-            paths.insert(rel.text().to_owned());
-        }
-    }
-    Ok(paths)
-}
-
 fn copy_git_ancestors(
     workspace: &WorkspaceInner,
     scope: &Relative,
@@ -1077,42 +989,6 @@ impl Git<'_> {
         }
         command.extend(excludes.iter().map(OsString::from));
         self.run(&command, GIT_CAPTURE_LIMIT)
-    }
-
-    fn blob(&self, spec: &str) -> Result<Option<Vec<u8>>> {
-        let mut command = arguments(&[
-            "--no-pager",
-            "--no-replace-objects",
-            "--git-dir=.git",
-            "--work-tree=.",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.quotePath=true",
-            "-c",
-            "core.filemode=false",
-        ]);
-        command.extend_from_slice(&self.config);
-        command.extend([OsString::from("cat-file"), OsString::from("-p"), OsString::from(spec)]);
-        let output = self.sandbox.run(
-            self.program,
-            Arguments::Argv(&command),
-            GIT_ENV,
-            self.cancel,
-            VIEW_TIMEOUT,
-            super::paths::MAX_FILE,
-        )?;
-        if output.truncated {
-            return Err(Error::OutputLimit {
-                operation: "Git object inspection",
-                limit: super::paths::MAX_FILE,
-            });
-        }
-        if output.code == Some(0) {
-            Ok(Some(output.stdout))
-        } else {
-            Ok(None)
-        }
     }
 }
 

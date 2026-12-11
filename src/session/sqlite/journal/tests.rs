@@ -1390,7 +1390,10 @@ async fn cross_run_open_tasks_fallback_non_masking_and_gate_events_in_sqlite() {
         .append(vec![Message::text(Role::User, "Run 1")])
         .await
         .unwrap();
-    assert_eq!(store.current_run_has_task_list().await.unwrap(), Some(false));
+    assert_eq!(
+        store.current_run_has_task_list().await.unwrap(),
+        Some(false)
+    );
     assert_eq!(store.current_run_has_plan().await.unwrap(), Some(false));
     let list = store
         .apply_task_command(TaskCommand::Create {

@@ -44,6 +44,13 @@ enum FinalAnswer {
     NoToolsOffered,
 }
 
+#[derive(Default)]
+struct StopGateState {
+    tool_batches_executed: usize,
+    consecutive_reminders: usize,
+    total_reminders: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
@@ -374,7 +381,7 @@ impl Agent<'_> {
             self.provider.allows_provider_selected_output(self.model),
         );
 
-        let mut tool_batches_executed = 0usize;
+        let mut gate = StopGateState::default();
         if let Some(batch) = resumed {
             run.transition(RunState::ValidatingTools)?;
             let mut resume_tools = tools.to_vec();
@@ -400,7 +407,7 @@ impl Agent<'_> {
                 .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
                 .await
             {
-                Ok(()) => tool_batches_executed += 1,
+                Ok(()) => gate.tool_batches_executed += 1,
                 Err(RunError::Limit(WALL_TIME)) => (),
                 Err(error) => return Err(error),
             }
@@ -411,8 +418,6 @@ impl Agent<'_> {
         let mut tool_correction_used = false;
         let mut parse_corrections_used = 0usize;
         let mut empty_stop_retries_used = 0usize;
-        let mut consecutive_premature_stops = 0usize;
-        let mut total_premature_stops = 0usize;
         let mut tool_correction: Option<String> = None;
         loop {
             let wall_time_reached = match run.fence.check() {
@@ -509,7 +514,8 @@ impl Agent<'_> {
                         continue;
                     }
                     if !has_visible_text(&assistant) {
-                        if !run.fence.expired() && empty_stop_retries_used < MAX_EMPTY_STOP_RETRIES {
+                        if !run.fence.expired() && empty_stop_retries_used < MAX_EMPTY_STOP_RETRIES
+                        {
                             empty_stop_retries_used += 1;
                             tool_correction = Some(EMPTY_STOP_INSTRUCTION.into());
                             continue;
@@ -526,9 +532,7 @@ impl Agent<'_> {
                             run,
                             &offered_tools,
                             recovering_length,
-                            tool_batches_executed,
-                            &mut consecutive_premature_stops,
-                            &mut total_premature_stops,
+                            &mut gate,
                         )
                         .await?
                     {
@@ -598,8 +602,8 @@ impl Agent<'_> {
                         .await
                     {
                         Ok(()) => {
-                            tool_batches_executed += 1;
-                            consecutive_premature_stops = 0;
+                            gate.tool_batches_executed += 1;
+                            gate.consecutive_reminders = 0;
                         }
                         Err(RunError::Limit(WALL_TIME)) => (),
                         Err(error) => return Err(error),
@@ -733,9 +737,7 @@ impl Agent<'_> {
         run: &mut Run<'_>,
         offered_tools: &[ToolDefinition],
         recovering_length: bool,
-        tool_batches_executed: usize,
-        consecutive: &mut usize,
-        total: &mut usize,
+        gate: &mut StopGateState,
     ) -> Result<Option<String>, RunError> {
         let offers_tasks = offered_tools
             .iter()
@@ -747,20 +749,20 @@ impl Agent<'_> {
         let has_open_tasks = open_tasks.as_ref().is_some_and(|s| s.total() > 0);
         let missing_plan = self.limits.expect_plan_submission
             && offers_plan
-            && tool_batches_executed > 0
+            && gate.tool_batches_executed > 0
             && store.current_run_has_plan().await? == Some(false);
         let missing_task_list = self.limits.expect_task_list
             && offers_tasks
-            && tool_batches_executed == 0
+            && gate.tool_batches_executed == 0
             && store.current_run_has_task_list().await? == Some(false);
 
-        let (pending, in_progress, from_prior_run) = open_tasks.as_ref().map_or(
-            (0, 0, false),
-            |summary| (summary.pending, summary.in_progress, summary.from_prior_run),
-        );
+        let (pending, in_progress, from_prior_run) =
+            open_tasks.as_ref().map_or((0, 0, false), |summary| {
+                (summary.pending, summary.in_progress, summary.from_prior_run)
+            });
 
-        let make_event = |action: &str, reason: &str, consecutive: usize, total: usize| {
-            PrematureStopGateEvent {
+        let make_event =
+            |action: &str, reason: &str, consecutive: usize, total: usize| PrematureStopGateEvent {
                 action: action.into(),
                 reason: reason.into(),
                 open_pending: pending,
@@ -768,8 +770,7 @@ impl Agent<'_> {
                 from_prior_run,
                 consecutive_reminders: consecutive,
                 total_reminders: total,
-            }
-        };
+            };
 
         if !has_open_tasks && !missing_plan && !missing_task_list {
             return Ok(None);
@@ -780,8 +781,8 @@ impl Agent<'_> {
                 .record_premature_stop_gate(make_event(
                     "accepted",
                     "length_recovery",
-                    *consecutive,
-                    *total,
+                    gate.consecutive_reminders,
+                    gate.total_reminders,
                 ))
                 .await?;
             return Ok(None);
@@ -791,8 +792,8 @@ impl Agent<'_> {
                 .record_premature_stop_gate(make_event(
                     "accepted",
                     "deadline_expired",
-                    *consecutive,
-                    *total,
+                    gate.consecutive_reminders,
+                    gate.total_reminders,
                 ))
                 .await?;
             return Ok(None);
@@ -802,18 +803,18 @@ impl Agent<'_> {
                 .record_premature_stop_gate(make_event(
                     "accepted",
                     "tools_unavailable",
-                    *consecutive,
-                    *total,
+                    gate.consecutive_reminders,
+                    gate.total_reminders,
                 ))
                 .await?;
             return Ok(None);
         }
 
-        if *consecutive < MAX_PREMATURE_STOP_REMINDERS
-            && *total < MAX_TOTAL_PREMATURE_STOP_REMINDERS
+        if gate.consecutive_reminders < MAX_PREMATURE_STOP_REMINDERS
+            && gate.total_reminders < MAX_TOTAL_PREMATURE_STOP_REMINDERS
         {
-            *consecutive += 1;
-            *total += 1;
+            gate.consecutive_reminders += 1;
+            gate.total_reminders += 1;
             let (reason, instruction) = if let Some(summary) = open_tasks.filter(|s| s.total() > 0)
             {
                 let reason = if summary.from_prior_run {
@@ -825,10 +826,18 @@ impl Agent<'_> {
             } else if missing_plan {
                 ("missing_plan_submission", missing_plan_instruction())
             } else {
-                ("missing_execution_task_list", missing_task_list_instruction())
+                (
+                    "missing_execution_task_list",
+                    missing_task_list_instruction(),
+                )
             };
             store
-                .record_premature_stop_gate(make_event("rescued", reason, *consecutive, *total))
+                .record_premature_stop_gate(make_event(
+                    "rescued",
+                    reason,
+                    gate.consecutive_reminders,
+                    gate.total_reminders,
+                ))
                 .await?;
             return Ok(Some(instruction));
         }
@@ -838,8 +847,8 @@ impl Agent<'_> {
             .record_premature_stop_gate(make_event(
                 "accepted",
                 "budget_exhausted",
-                *consecutive,
-                *total,
+                gate.consecutive_reminders,
+                gate.total_reminders,
             ))
             .await?;
         Ok(None)

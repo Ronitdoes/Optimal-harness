@@ -1993,7 +1993,10 @@ async fn premature_stop_cross_run_open_tasks_are_gated_until_closed() {
         .await;
     assert_eq!(report1.state, RunState::Completed);
     // Exhausted budget must not falsely tick `in_progress` as `completed`.
-    assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::InProgress);
+    assert_eq!(
+        store.task_lists()[0].tasks[0].status,
+        TaskStatus::InProgress
+    );
     assert_eq!(store.task_lists()[0].tasks[1].status, TaskStatus::Pending);
 
     // Run 2 ("continue") emits a premature text-only Stop before closing Run 1's tasks.

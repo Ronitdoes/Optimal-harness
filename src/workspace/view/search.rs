@@ -26,10 +26,7 @@ pub(super) fn internal(
         remaining: MAX_COPY,
         skipped_large_file: false,
     };
-    let mut rules = IgnoreRules {
-        workspace,
-        directories: BTreeMap::new(),
-    };
+    let mut rules = IgnoreRules::new(workspace);
     let mut entries = 0;
     let mut skipped_reparse_entries = 0;
     let result = match workspace.root.directory(path) {
@@ -146,7 +143,7 @@ impl Search<'_> {
     }
 }
 
-struct IgnoreRules<'a> {
+pub(in crate::workspace) struct IgnoreRules<'a> {
     workspace: &'a WorkspaceInner,
     directories: BTreeMap<String, Vec<Rule>>,
 }
@@ -158,8 +155,15 @@ struct Rule {
     negate: bool,
 }
 
-impl IgnoreRules<'_> {
-    fn ignored(&mut self, path: &Relative, is_dir: bool) -> Result<bool> {
+impl<'a> IgnoreRules<'a> {
+    pub(in crate::workspace) fn new(workspace: &'a WorkspaceInner) -> Self {
+        Self {
+            workspace,
+            directories: BTreeMap::new(),
+        }
+    }
+
+    pub(in crate::workspace) fn ignored(&mut self, path: &Relative, is_dir: bool) -> Result<bool> {
         let text = path.text();
         let basename = text.rsplit('/').next().unwrap_or(text);
         let mut ignored = false;

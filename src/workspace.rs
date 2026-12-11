@@ -401,6 +401,11 @@ pub struct RunEditTracker {
 }
 
 impl RunEditTracker {
+    pub fn has_pending_work(&self) -> bool {
+        let state = self.mutation.lock().expect("workspace mutation state");
+        state.shell_ran || !state.baselines.is_empty()
+    }
+
     pub async fn finalize(
         &self,
         prior_baselines: Vec<(String, Option<Vec<u8>>)>,
@@ -415,17 +420,10 @@ impl RunEditTracker {
         let mutation = self.mutation.clone();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
-            let (
-                mut all_baselines,
-                pre_shell_dirty,
-                pre_shell_manifest,
-                shell_ran,
-                omitted_baselines,
-            ) = {
+            let (mut all_baselines, pre_shell_manifest, shell_ran, omitted_baselines) = {
                 let state = mutation.lock().expect("workspace mutation state");
                 (
                     state.baselines.clone(),
-                    state.pre_shell_dirty.clone(),
                     state.pre_shell_manifest.clone(),
                     state.shell_ran,
                     state.omitted_baselines.clone(),
@@ -435,31 +433,14 @@ impl RunEditTracker {
                 all_baselines.insert(path, baseline);
             }
             let mut discovered_baselines = Vec::new();
-            if shell_ran {
-                let mut already_tracked = pre_shell_dirty.unwrap_or_default();
-                already_tracked.extend(all_baselines.keys().cloned());
-                if view::has_git_repo(&workspace)
-                    && let Ok(extra) =
-                        view::git_post_shell_snapshot(&workspace, &already_tracked, &cancel)
-                {
-                    for (path, baseline) in extra {
-                        already_tracked.insert(path.clone());
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            all_baselines.entry(path)
-                        {
-                            discovered_baselines.push((slot.key().clone(), baseline.clone()));
-                            slot.insert(baseline);
-                        }
-                    }
-                }
-                if let Some(pre_manifest) = &pre_shell_manifest
-                    && let Ok(extra) = checkpoints::collect_manifest_baselines(
-                        &workspace,
-                        pre_manifest,
-                        &already_tracked,
-                        &cancel,
-                    )
-                {
+            if shell_ran && let Some(pre_manifest) = &pre_shell_manifest {
+                let already_tracked: BTreeSet<String> = all_baselines.keys().cloned().collect();
+                if let Ok(extra) = checkpoints::collect_manifest_baselines(
+                    &workspace,
+                    pre_manifest,
+                    &already_tracked,
+                    &cancel,
+                ) {
                     for (path, baseline) in extra {
                         if let std::collections::btree_map::Entry::Vacant(slot) =
                             all_baselines.entry(path)
@@ -648,7 +629,6 @@ impl ToolRegistry for WorkspaceRun {
                 let operation = Operation::parse(&workspace, &call)?;
                 check_cancel(&cancel)?;
                 if operation.mutates() {
-                    let mut pre_shell_paths = None;
                     let mut pre_shell_manifest = None;
                     let needs_pre_shell = matches!(operation, Operation::Shell(_, _, false, _))
                         && !mutation
@@ -656,12 +636,8 @@ impl ToolRegistry for WorkspaceRun {
                             .expect("workspace mutation state")
                             .shell_ran;
                     if needs_pre_shell {
-                        if view::has_git_repo(&workspace) {
-                            pre_shell_paths = view::git_dirty_paths(&workspace, &cancel).ok();
-                        } else {
-                            pre_shell_manifest =
-                                checkpoints::capture_workspace_manifest(&workspace, &cancel).ok();
-                        }
+                        pre_shell_manifest =
+                            checkpoints::capture_workspace_manifest(&workspace, &cancel).ok();
                     }
                     let mut state = mutation.lock().expect("workspace mutation state");
                     state.acquire(&workspace.root)?;
@@ -674,14 +650,6 @@ impl ToolRegistry for WorkspaceRun {
                         }
                         Operation::Shell(_, _, false, _) => {
                             state.shell_ran = true;
-                            if let Some(dirty) = pre_shell_paths {
-                                for path in &dirty {
-                                    if let Ok(rel) = workspace.scoped(path) {
-                                        state.capture_baseline(&workspace.root, &rel);
-                                    }
-                                }
-                                state.pre_shell_dirty = Some(dirty);
-                            }
                             if pre_shell_manifest.is_some() {
                                 state.pre_shell_manifest = pre_shell_manifest;
                             }
@@ -767,7 +735,6 @@ struct Mutation {
     baselines: BTreeMap<String, Option<Vec<u8>>>,
     omitted_baselines: BTreeSet<String>,
     pending_baselines: Vec<(String, Option<Vec<u8>>)>,
-    pre_shell_dirty: Option<BTreeSet<String>>,
     pre_shell_manifest: Option<BTreeMap<String, checkpoints::PreShellEntry>>,
     shell_ran: bool,
 }

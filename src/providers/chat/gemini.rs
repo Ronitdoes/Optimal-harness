@@ -277,6 +277,9 @@ mod tests {
                 &mut sink,
             )
             .unwrap();
-        assert_eq!(stream.finish(&mut sink).unwrap(), FinishReason::ContentFilter);
+        assert_eq!(
+            stream.finish(&mut sink).unwrap(),
+            FinishReason::ContentFilter
+        );
     }
 }

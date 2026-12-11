@@ -1172,7 +1172,8 @@ impl NativeStream {
             }
             (Format::Messages, "message_start") => {
                 self.start(&event["message"]["id"], emit)?;
-                self.prompt_tokens = anthropic_input_tokens(&event["message"]["usage"]).unwrap_or(0);
+                self.prompt_tokens =
+                    anthropic_input_tokens(&event["message"]["usage"]).unwrap_or(0);
             }
             (Format::Responses, "response.output_text.delta") => {
                 text_event(&event["delta"], ModelEvent::TextDelta, emit)?

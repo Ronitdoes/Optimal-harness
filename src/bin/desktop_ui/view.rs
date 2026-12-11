@@ -1511,13 +1511,11 @@ impl Desktop {
     }
 
     pub(super) fn visible_run_state(&self) -> Option<RunState> {
-        if self.has_pending_questions() {
-            return Some(RunState::WaitingForUser);
-        }
-        self.transcript
-            .activity
-            .state
-            .filter(|state| self.transcript.activity.active && *state != RunState::Idle)
+        visible_activity_state(
+            self.has_pending_questions(),
+            self.transcript.activity.active,
+            self.transcript.activity.state,
+        )
     }
 
     pub(super) fn status_box(&self, state: RunState) -> Div {
@@ -1533,7 +1531,7 @@ impl Desktop {
             .border_1()
             .border_color(rgba(LINE))
             .shadow_sm()
-            .when(state != RunState::WaitingForUser, |box_| {
+            .when(is_active_execution_state(state), |box_| {
                 box_.child(self.status_loader.clone())
             })
             .child(div().min_w_0().overflow_hidden().child(self.status_shimmer.clone()))
@@ -2734,6 +2732,17 @@ fn resolve_approval(
     }
 }
 
+fn visible_activity_state(
+    has_pending_questions: bool,
+    active: bool,
+    state: Option<RunState>,
+) -> Option<RunState> {
+    if has_pending_questions {
+        return Some(RunState::WaitingForUser);
+    }
+    state.filter(|state| active && is_active_execution_state(*state))
+}
+
 fn state_label(state: RunState) -> &'static str {
     match state {
         RunState::Idle => "",
@@ -2975,7 +2984,20 @@ mod prompt_preview_tests {
             RunState::LimitReached,
         ] {
             assert!(!is_active_execution_state(inactive_or_paused));
+            assert_eq!(visible_activity_state(false, true, Some(inactive_or_paused)), None);
         }
+        assert_eq!(
+            visible_activity_state(true, true, Some(RunState::Completed)),
+            Some(RunState::WaitingForUser)
+        );
+        assert_eq!(
+            visible_activity_state(false, true, Some(RunState::StreamingResponse)),
+            Some(RunState::StreamingResponse)
+        );
+        assert_eq!(
+            visible_activity_state(false, false, Some(RunState::StreamingResponse)),
+            None
+        );
     }
 
     #[test]

@@ -1897,7 +1897,9 @@ pub(super) fn current_run_open_tasks(
     }
 
     let has_current: bool = db
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM task_lists WHERE branch_id = ?1 AND run_id = ?2)")?
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM task_lists WHERE branch_id = ?1 AND run_id = ?2)",
+        )?
         .query_row(params![run.branch, run.id], |row| row.get(0))?;
 
     let (target_run, from_prior_run) = if has_current {
