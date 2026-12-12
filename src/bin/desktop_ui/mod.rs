@@ -442,6 +442,7 @@ struct Desktop {
     status_loader: Entity<view::StatusLoader>,
     status_shimmer: Entity<view::ShimmerText>,
     drafting_shimmer: Entity<view::ShimmerText>,
+    thinking_shimmer: Entity<view::ShimmerText>,
     live_tool_shimmers: HashMap<String, Entity<view::ShimmerText>>,
     task_spinner: Entity<planning::TaskSpinner>,
     focus: FocusScopes,
@@ -689,6 +690,16 @@ impl Desktop {
                     FontWeight::NORMAL,
                     px(13.5),
                     px(19.),
+                    theme::MUTED,
+                    theme::TEXT,
+                    theme::MUTED,
+                )
+            }),
+            thinking_shimmer: cx.new(|_| {
+                view::ShimmerText::new(
+                    FontWeight::MEDIUM,
+                    px(theme::UI_FONT_SIZE),
+                    px(20.),
                     theme::MUTED,
                     theme::TEXT,
                     theme::MUTED,

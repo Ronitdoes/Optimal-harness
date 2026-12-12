@@ -1527,6 +1527,15 @@ impl Desktop {
                 self.transcript.activity.active,
             );
         });
+        let thinking_active = self.transcript.activity.active
+            && self.transcript.preview.as_ref().is_some_and(|preview| {
+                !preview.reasoning.trim().is_empty()
+                    && preview.text.is_empty()
+                    && preview.plan_draft.is_none()
+            });
+        self.thinking_shimmer.update(cx, |shimmer, _| {
+            shimmer.sync("Thinking", thinking_active);
+        });
         let active_tools = &self.transcript.activity.active_tools;
         self.live_tool_shimmers
             .retain(|id, _| active_tools.iter().any(|tool| tool.id == *id && is_command_tool(&tool.name)));
@@ -1866,7 +1875,27 @@ impl Desktop {
             .peekable();
         text.peek()?;
         let expanded = self.expanded_thinking.contains(&id);
+        let is_live_thinking = self.transcript.activity.active
+            && self.transcript.preview.as_ref().is_some_and(|preview| {
+                preview.id == id && preview.text.is_empty() && preview.plan_draft.is_none()
+            });
         let handle = entity.clone();
+        let chevron = if expanded { DOWN } else { RIGHT };
+        let toggle = if is_live_thinking {
+            Button::new(("thinking", id as usize))
+                .ghost()
+                .accessibility_label("Thinking")
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(self.thinking_shimmer.clone())
+                        .child(icon(chevron, 14.).text_color(rgb(MUTED))),
+                )
+        } else {
+            action_icon(button(("thinking", id as usize), "Thinking").ghost(), chevron)
+        };
         Some(
             div()
                 .w_full()
@@ -1875,20 +1904,17 @@ impl Desktop {
                 .items_start()
                 .pb_2()
                 .child(
-                    action_icon(
-                        button(("thinking", id as usize), "Thinking").ghost(),
-                        if expanded { DOWN } else { RIGHT },
-                    )
-                    .aria_expanded(expanded)
-                    .on_click(move |_, _, app| {
-                        handle.update(app, |this, cx| {
-                            if !this.expanded_thinking.remove(&id) {
-                                this.expanded_thinking.insert(id);
-                            }
-                            this.remeasure_message(id);
-                            cx.notify();
-                        });
-                    }),
+                    toggle
+                        .aria_expanded(expanded)
+                        .on_click(move |_, _, app| {
+                            handle.update(app, |this, cx| {
+                                if !this.expanded_thinking.remove(&id) {
+                                    this.expanded_thinking.insert(id);
+                                }
+                                this.remeasure_message(id);
+                                cx.notify();
+                            });
+                        }),
                 )
                 .when(expanded, |panel| {
                     panel.child(
