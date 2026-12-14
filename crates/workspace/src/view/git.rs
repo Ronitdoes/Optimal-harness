@@ -497,7 +497,13 @@ fn git_metadata(
     fs::create_dir_all(dot_git.join("refs/heads"))?;
     let source = |name: &str| Relative::parse(&format!(".git/{name}"));
     for file in ["info/exclude", "info/attributes"] {
-        copy_optional(workspace, &source(file)?, &dot_git.join(file), deadline, remaining)?;
+        copy_optional(
+            workspace,
+            &source(file)?,
+            &dot_git.join(file),
+            deadline,
+            remaining,
+        )?;
     }
     let head_path = source("HEAD")?;
     copy_git_file(
@@ -644,8 +650,12 @@ mod tests {
             .set_len(oversized)
             .unwrap();
 
-        let ws = Workspace::open(root, WorkspaceGrant::default(), WorkspacePrograms::default())
-            .unwrap();
+        let ws = Workspace::open(
+            root,
+            WorkspaceGrant::default(),
+            WorkspacePrograms::default(),
+        )
+        .unwrap();
         let cancel = CancellationToken::new();
         let deadline = SubprocessDeadline::new(&cancel, Duration::from_secs(15));
         let dest = dir.path().join("copied.pack");

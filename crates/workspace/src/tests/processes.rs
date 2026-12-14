@@ -300,8 +300,11 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
     // Self-termination diagnostic note check
     assert!(runner::self_termination_note("taskkill /F /IM node.exe", Some(u32::MAX)).is_some());
     assert!(
-        runner::self_termination_note("wmic process where \"CommandLine like '%x%'\" call terminate", Some(u32::MAX))
-            .is_some()
+        runner::self_termination_note(
+            "wmic process where \"CommandLine like '%x%'\" call terminate",
+            Some(u32::MAX)
+        )
+        .is_some()
     );
     assert!(runner::self_termination_note("echo ok", Some(0)).is_none());
 
@@ -335,5 +338,8 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(saw_after_delay, "multi-line bg_process did not finish cleanly");
+    assert!(
+        saw_after_delay,
+        "multi-line bg_process did not finish cleanly"
+    );
 }

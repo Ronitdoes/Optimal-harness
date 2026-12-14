@@ -315,11 +315,7 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
         "Python 3.13.5 (tags/v3.13.5)\r\n"
     );
     let mut mixed_odd = b"Python 3.13.5\r\n".to_vec(); // 15 bytes (odd offset)
-    mixed_odd.extend(
-        "DONE\r\n"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes),
-    );
+    mixed_odd.extend("DONE\r\n".encode_utf16().flat_map(u16::to_le_bytes));
     assert_eq!(
         runner::decode_shell_output(&mixed_odd, true, false),
         "Python 3.13.5\r\nDONE\r\n"

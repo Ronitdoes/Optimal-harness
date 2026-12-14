@@ -54,7 +54,8 @@ pub(super) fn retry_delay(error: &ModelError, attempt: u32, attempts: u32) -> Op
     if attempt >= attempts || attempt >= CHAT_ATTEMPTS {
         return None;
     }
-    let delay = Duration::from_millis(500u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(6)));
+    let delay =
+        Duration::from_millis(500u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(6)));
     match error {
         ModelError::Transport | ModelError::Interrupted => Some(delay),
         ModelError::Http {
