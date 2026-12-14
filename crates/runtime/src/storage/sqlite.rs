@@ -1,0 +1,1169 @@
+//! SQLite storage on a bounded, dedicated blocking worker.
+
+mod backup;
+#[cfg(feature = "service")]
+mod feed;
+#[cfg(feature = "service")]
+mod history;
+mod journal;
+pub use backup::backup_database;
+#[cfg(feature = "service")]
+pub use feed::{FeedHead, SessionConfig, SessionEntry, SessionKey};
+
+use optimal_core::{
+    model::{BoxFuture, Message, ModelAttempt},
+    tools::{Decision, ToolOutcome, ValidatedCall},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use optimal_core::model::Role;
+use optimal_core::session::*;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::{
+    collections::VecDeque,
+    fs::{File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+#[cfg(feature = "service")]
+use std::sync::Weak;
+
+#[cfg(feature = "service")]
+pub(crate) type RunBaselines = Vec<(String, Option<Vec<u8>>)>;
+
+#[cfg(feature = "service")]
+pub(crate) struct CascadeRestoreItem {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub action: String,
+    pub added: usize,
+    pub removed: usize,
+    pub expected_current_sha256: Option<String>,
+    pub target_baseline: Option<Vec<u8>>,
+    pub snapshot_omitted: bool,
+}
+
+#[cfg(feature = "service")]
+pub(crate) struct RunUndoPlan {
+    pub config: SessionConfig,
+    pub target_run_id: i64,
+    pub reverted_run_ids: Vec<i64>,
+    pub turns: Vec<crate::protocol::desktop::UndoTurnInfo>,
+    pub items: Vec<CascadeRestoreItem>,
+    pub chain_conflicts: Vec<crate::protocol::desktop::UndoConflict>,
+}
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StorageError(pub String);
+type Result<T> = std::result::Result<T, StorageError>;
+
+fn store_future<'a, T: Send + 'a>(
+    future: impl Future<Output = Result<T>> + Send + 'a,
+) -> BoxFuture<'a, StoreResult<T>> {
+    Box::pin(async move { future.await.map_err(|err| SessionError(err.0)) })
+}
+
+const APPLICATION_ID: i64 = 0x4f50_544d;
+const SCHEMA_VERSION: i64 = 11;
+const READ_WORKERS: usize = 4;
+const STATEMENT_CACHE_CAPACITY: usize = 128;
+
+#[derive(Clone)]
+pub struct Database {
+    read_pool: Arc<ReadPool>,
+    worker: Arc<Worker>,
+    path: PathBuf,
+    question_updates: Arc<tokio::sync::Notify>,
+}
+
+struct Worker {
+    jobs: Option<mpsc::Sender<Job>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Closing the channel drains queued jobs and closes the WAL connection
+        // before the final client releases the database file.
+        drop(self.jobs.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct ReadQueueState {
+    pending: VecDeque<Job>,
+    closed: bool,
+}
+
+struct ReadQueue {
+    state: Mutex<ReadQueueState>,
+    wake: Condvar,
+}
+
+struct ReadPool {
+    queue: Arc<ReadQueue>,
+    permits: Arc<Semaphore>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for ReadPool {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.queue.state.lock() {
+            state.closed = true;
+        }
+        self.queue.wake.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Event {
+    pub id: i64,
+    pub sequence: i64,
+    pub run_id: Option<i64>,
+    pub branch: String,
+    pub kind: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub id: i64,
+    pub session: String,
+    pub branch: String,
+    pub run_id: i64,
+    pub scope: Value,
+    pub call: ValidatedCall,
+}
+
+impl Database {
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path.as_ref(), true).await
+    }
+
+    pub async fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path.as_ref(), false).await
+    }
+
+    async fn open_with(path: &Path, create: bool) -> Result<Self> {
+        let path = path.to_owned();
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            return Err(error("a durable SQLite file path is required"));
+        }
+        let (jobs, mut worker) = mpsc::channel::<Job>(32);
+        let (ready, response) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name("optimal-sqlite".into())
+            .spawn(move || {
+                let db = database_path(&path, create)
+                    .and_then(|path| Ok((connect(&path, create)?, path)));
+                match db {
+                    Ok((mut db, path)) => {
+                        if ready.send(Ok(path)).is_ok() {
+                            while let Some(job) = worker.blocking_recv() {
+                                job(&mut db);
+                            }
+                            let _ = db.execute_batch("PRAGMA optimize;");
+                        }
+                    }
+                    Err(reason) => {
+                        let _ = ready.send(Err(reason));
+                    }
+                }
+            })
+            .map_err(|_| error("could not start the SQLite worker"))?;
+        let worker = Arc::new(Worker {
+            jobs: Some(jobs),
+            thread: Some(thread),
+        });
+        let path = response
+            .await
+            .map_err(|_| error("SQLite worker stopped"))??;
+        let queue = Arc::new(ReadQueue {
+            state: Mutex::new(ReadQueueState {
+                pending: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let mut read_threads = Vec::with_capacity(READ_WORKERS);
+        let mut read_ready_rx = Vec::with_capacity(READ_WORKERS);
+        for index in 0..READ_WORKERS {
+            let read_path = path.clone();
+            let worker_queue = Arc::clone(&queue);
+            let (read_ready, read_response) = oneshot::channel();
+            read_ready_rx.push(read_response);
+            let handle = thread::Builder::new()
+                .name(format!("optimal-sqlite-reader-{index}"))
+                .spawn(move || match connect_read_only(&read_path) {
+                    Ok(mut db) => {
+                        if read_ready.send(Ok(())).is_ok() {
+                            loop {
+                                let job = {
+                                    let mut state = worker_queue
+                                        .state
+                                        .lock()
+                                        .expect("SQLite read queue poisoned");
+                                    while state.pending.is_empty() && !state.closed {
+                                        state = worker_queue
+                                            .wake
+                                            .wait(state)
+                                            .expect("SQLite read queue poisoned");
+                                    }
+                                    match state.pending.pop_front() {
+                                        Some(job) => job,
+                                        None => break,
+                                    }
+                                };
+                                job(&mut db);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        let _ = read_ready.send(Err(reason));
+                    }
+                })
+                .map_err(|_| error("could not start the SQLite read worker"))?;
+            read_threads.push(handle);
+        }
+        let read_pool = Arc::new(ReadPool {
+            queue,
+            permits: Arc::new(Semaphore::new(32)),
+            threads: read_threads,
+        });
+        for rx in read_ready_rx {
+            rx.await
+                .map_err(|_| error("SQLite read worker stopped"))??;
+        }
+        Ok(Self {
+            read_pool,
+            worker,
+            question_updates: Arc::default(),
+            path,
+        })
+    }
+
+    async fn work<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        Self::dispatch(&self.worker, run).await
+    }
+
+    async fn read_work<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _permit = self
+            .read_pool
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| error("SQLite read worker stopped"))?;
+        let (reply, response) = oneshot::channel();
+        {
+            let mut state = self
+                .read_pool
+                .queue
+                .state
+                .lock()
+                .map_err(|_| error("SQLite read worker stopped"))?;
+            if state.closed {
+                return Err(error("SQLite read worker stopped"));
+            }
+            state.pending.push_back(Box::new(move |db| {
+                let _ = reply.send(run(db));
+            }));
+        }
+        self.read_pool.queue.wake.notify_one();
+        response
+            .await
+            .map_err(|_| error("SQLite read worker stopped"))?
+    }
+
+    async fn dispatch<T: Send + 'static>(
+        worker: &Worker,
+        run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (reply, response) = oneshot::channel();
+        worker
+            .jobs
+            .as_ref()
+            .expect("live SQLite worker channel")
+            .send(Box::new(move |db| {
+                let _ = reply.send(run(db));
+            }))
+            .await
+            .map_err(|_| error("SQLite worker stopped"))?;
+        response.await.map_err(|_| error("SQLite worker stopped"))?
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn take_owner(&self) -> Result<File> {
+        let mut lock = self.path.clone().into_os_string();
+        lock.push(".runner.lock");
+        tokio::task::spawn_blocking(move || {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock)
+                .map_err(|_| error("could not open the database run lock"))?;
+            file.try_lock()
+                .map_err(|_| error("another client owns run execution for this database"))?;
+            Ok(file)
+        })
+        .await
+        .map_err(|_| error("could not acquire the database run lock"))?
+    }
+
+    /// This lease serializes live execution and crash reconciliation across processes.
+    /// Approval replies and replay use their own connections without the execution lease.
+    pub async fn attach(&self, session: &str, branch: &str) -> Result<SqliteSessionStore> {
+        validate_name(session)?;
+        validate_name(branch)?;
+        let lease = Arc::new(self.take_owner().await?);
+        self.attach_with_lease(session, branch, lease, true).await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn share_execution(&self, shared: &mut Weak<File>) -> Result<Arc<File>> {
+        if let Some(lease) = shared.upgrade() {
+            return Ok(lease);
+        }
+        let lease = Arc::new(self.take_owner().await?);
+        let worker_lease = Arc::clone(&lease);
+        self.work(move |db| {
+            let _lease = worker_lease;
+            journal::recover(db)
+        })
+        .await?;
+        *shared = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn attach_service(
+        &self,
+        session: &str,
+        branch: &str,
+        lease: Arc<File>,
+    ) -> Result<SqliteSessionStore> {
+        self.attach_with_lease(session, branch, lease, false).await
+    }
+
+    async fn attach_with_lease(
+        &self,
+        session: &str,
+        branch: &str,
+        lease: Arc<File>,
+        recover_all: bool,
+    ) -> Result<SqliteSessionStore> {
+        let worker_lease = Arc::clone(&lease);
+        let (session, name) = (session.to_owned(), branch.to_owned());
+        let (branch, projection) = self
+            .work(move |db| {
+                let _lease = worker_lease;
+                if recover_all {
+                    journal::recover(db)?;
+                }
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.prepare_cached("INSERT OR IGNORE INTO sessions(name) VALUES (?)")?
+                    .execute([&session])?;
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO branches(session_id,name)
+                SELECT id,'main' FROM sessions WHERE name=?",
+                )?
+                .execute([&session])?;
+                let branch = branch_id(&tx, &session, &name)?;
+                if !recover_all {
+                    // The service has reserved this branch. Other branches may be running.
+                    journal::recover_branch(&tx, Some(branch))?;
+                }
+                let projection = journal::load_branch(&tx, branch)?;
+                tx.commit()?;
+                Ok((branch, projection))
+            })
+            .await?;
+        Ok(SqliteSessionStore {
+            database: self.clone(),
+            branch,
+            run: None,
+            last_run: None,
+            previews: false,
+            projection,
+            lease,
+            run_observer: None,
+            plan_id: None,
+        })
+    }
+
+    pub async fn recover(&self) -> Result<()> {
+        let lease = self.take_owner().await?;
+        self.work(move |db| {
+            let _lease = lease;
+            journal::recover(db)
+        })
+        .await
+    }
+
+    pub async fn replay(&self, session: &str, after: i64) -> Result<Vec<Event>> {
+        if after < 0 {
+            return Err(error("the replay cursor must be nonnegative"));
+        }
+        let session = session.to_owned();
+        self.read_work(move |db| journal::replay(db, &session, after))
+            .await
+    }
+
+    pub async fn fork(&self, session: &str, from: &str, branch: &str) -> Result<()> {
+        validate_name(branch)?;
+        let (session, from, branch) = (session.to_owned(), from.to_owned(), branch.to_owned());
+        self.work(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let source = branch_id(&tx, &session, &from)?;
+            let destination: i64 = tx
+                .prepare_cached(
+                    "INSERT INTO branches(session_id,name,head)
+                SELECT session_id,?1,head FROM branches WHERE id=?2 RETURNING id",
+                )?
+                .query_row(params![branch, source], |row| row.get(0))?;
+            tx.prepare_cached(
+                "INSERT INTO desktop_history_events
+                SELECT ?1,sequence,event_id,kind,origin,summary,retired
+                FROM desktop_history_events WHERE branch_id=?2",
+            )?
+            .execute(params![destination, source])?;
+            tx.prepare_cached(
+                "INSERT INTO implementation_plans
+                SELECT id,session_id,?1,run_id,created_sequence,last_sequence,title,content_artifact,status,feedback,created_at_ms,updated_at_ms
+                FROM implementation_plans WHERE branch_id=?2",
+            )?
+            .execute(params![destination, source])?;
+            tx.prepare_cached(
+                "INSERT INTO task_lists
+                SELECT id,session_id,?1,run_id,created_sequence,last_sequence,phase,created_at_ms,updated_at_ms
+                FROM task_lists WHERE branch_id=?2",
+            )?
+            .execute(params![destination, source])?;
+            tx.prepare_cached(
+                "INSERT INTO task_items
+                SELECT ?1,list_id,id,position,description,status,failure_reason,created_at_ms,updated_at_ms
+                FROM task_items WHERE branch_id=?2",
+            )?
+            .execute(params![destination, source])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn pending(&self) -> Result<Vec<PendingApproval>> {
+        self.read_work(journal::pending).await
+    }
+
+    pub async fn resolve(&self, id: i64, decision: Decision) -> Result<Decision> {
+        self.work(move |db| journal::resolve(db, id, decision))
+            .await
+    }
+
+    pub async fn answer_question(
+        &self,
+        session: &str,
+        branch: &str,
+        id: i64,
+        answers: optimal_core::questions::Answers,
+    ) -> Result<(optimal_core::questions::QuestionCard, bool)> {
+        let (session, branch) = (session.to_owned(), branch.to_owned());
+        let updates = self.question_updates.clone();
+        self.work(move |db| {
+            let answer = journal::answer_question(db, &session, &branch, id, answers)?;
+            updates.notify_waiters();
+            Ok(answer)
+        })
+        .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn latest_run_spec(&self, key: &SessionKey) -> Result<Option<RunSpec>> {
+        let key = key.clone();
+        self.read_work(move |db| journal::latest_run_spec(db, &key.session, &key.branch))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn waiting_question_run(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<(i64, RunSpec)>> {
+        let key = key.clone();
+        self.read_work(move |db| journal::waiting_question_run(db, &key.session, &key.branch))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn cancel_waiting_question_run(&self, key: &SessionKey) -> Result<i64> {
+        let key = key.clone();
+        self.work(move |db| journal::cancel_waiting_question_run(db, &key.session, &key.branch))
+            .await
+    }
+
+    pub async fn artifact(&self, digest: &str) -> Result<Option<Vec<u8>>> {
+        let digest = digest.to_owned();
+        self.read_work(move |db| {
+            Ok(db
+                .prepare_cached("SELECT bytes FROM artifacts WHERE digest=?")?
+                .query_row([digest], |row| row.get(0))
+                .optional()?)
+        })
+        .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn store_artifact(&self, bytes: Vec<u8>) -> Result<String> {
+        self.work(move |db| journal::artifact(db, &bytes)).await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_provider_job(
+        &self,
+        job: optimal_providers::ProviderJob,
+    ) -> Result<()> {
+        self.work(move |db| {
+            let changed = db
+                .prepare_cached(
+                    "INSERT INTO provider_jobs(provider, model, job, status) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(provider, job) DO UPDATE SET status=excluded.status
+                     WHERE model=excluded.model",
+                )?
+                .execute(params![job.provider, job.model, job.id, job.status])?;
+            if changed != 1 {
+                return Err(error("the provider job belongs to a different model"));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn provider_jobs(&self) -> Result<Vec<optimal_providers::ProviderJob>> {
+        self.read_work(|db| {
+            let mut sql = db.prepare_cached("SELECT provider, model, job, status FROM provider_jobs ORDER BY rowid DESC LIMIT 100")?;
+            let rows = sql.query_map([], |row| {
+                Ok(optimal_providers::ProviderJob { provider: row.get(0)?, model: row.get(1)?, id: row.get(2)?, status: row.get(3)? })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }).await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn provider_job_model(
+        &self,
+        provider: String,
+        job: String,
+    ) -> Result<Option<String>> {
+        self.read_work(move |db| {
+            Ok(db
+                .prepare_cached("SELECT model FROM provider_jobs WHERE provider=?1 AND job=?2")?
+                .query_row(params![provider, job], |row| row.get(0))
+                .optional()?)
+        })
+        .await
+    }
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_run_baseline(
+        &self,
+        run_id: i64,
+        path: String,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.work(move |db| journal::record_run_baseline(db, run_id, &path, bytes.as_deref()))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn load_run_baselines(&self, run_id: i64) -> Result<RunBaselines> {
+        self.read_work(move |db| journal::load_run_baselines(db, run_id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_run_summary(
+        &self,
+        run_id: i64,
+        summary: optimal_core::presentation::diff::RunEditSummary,
+        combined_diff: String,
+    ) -> Result<()> {
+        self.work(move |db| journal::record_run_summary(db, run_id, summary, &combined_diff))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn load_run_undo_plan(
+        &self,
+        key: SessionKey,
+        run_id: i64,
+    ) -> Result<RunUndoPlan> {
+        self.read_work(move |db| journal::load_run_undo_plan(db, &key, run_id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_run_undone(&self, key: SessionKey, run_ids: Vec<i64>) -> Result<()> {
+        self.work(move |db| journal::record_runs_undone(db, &key, &run_ids))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn resolve_plan(
+        &self,
+        key: SessionKey,
+        plan_id: String,
+        action: optimal_core::planning::PlanAction,
+    ) -> Result<optimal_core::planning::ImplementationPlan> {
+        self.work(move |db| journal::resolve_plan(db, &key, &plan_id, &action))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn load_plan(
+        &self,
+        key: SessionKey,
+        plan_id: String,
+    ) -> Result<optimal_core::planning::ImplementationPlan> {
+        self.read_work(move |db| journal::load_plan(db, &key, &plan_id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn suspended_plan_id(&self, key: SessionKey) -> Result<Option<String>> {
+        self.read_work(move |db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT rp.plan_id
+                     FROM run_plans rp
+                     JOIN runs r ON r.id = rp.run_id
+                     JOIN branches b ON b.id = r.branch_id
+                     JOIN sessions s ON s.id = b.session_id
+                     WHERE s.name = ?1 AND b.name = ?2 AND r.status = 'waiting'
+                     ORDER BY r.id DESC LIMIT 1",
+                )?
+                .query_row(params![key.session, key.branch], |row| row.get(0))
+                .optional()?)
+        })
+        .await
+    }
+}
+
+pub struct SqliteSessionStore {
+    database: Database,
+    branch: i64,
+    run: Option<i64>,
+    last_run: Option<i64>,
+    previews: bool,
+    projection: journal::Projection,
+    lease: Arc<File>,
+    run_observer: Option<Arc<AtomicI64>>,
+    plan_id: Option<String>,
+}
+
+impl SqliteSessionStore {
+    pub fn with_previews(mut self) -> Self {
+        self.previews = true;
+        self
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn with_run_observer(mut self, observer: Arc<AtomicI64>) -> Self {
+        self.run_observer = Some(observer);
+        self
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn with_plan(mut self, plan_id: Option<String>) -> Self {
+        self.plan_id = plan_id;
+        self
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn last_run_id(&self) -> Option<i64> {
+        self.run.or(self.last_run)
+    }
+    fn run(&self) -> Result<i64> {
+        self.run
+            .ok_or_else(|| error("there is no current SQLite run"))
+    }
+
+    async fn work<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let lease = Arc::clone(&self.lease);
+        self.database
+            .work(move |db| {
+                let _lease = lease;
+                run(db)
+            })
+            .await
+    }
+}
+
+impl SessionStore for SqliteSessionStore {
+    fn history(&self) -> &[Message] {
+        &self.projection.history
+    }
+    fn task_start(&self) -> Option<usize> {
+        self.projection.task_start
+    }
+    fn is_durable(&self) -> bool {
+        true
+    }
+
+    fn suspended_spec(&mut self) -> BoxFuture<'_, StoreResult<Option<RunSpec>>> {
+        store_future(async move {
+            let branch = self.branch;
+            self.work(move |db| {
+                let spec = db
+                    .prepare_cached("SELECT spec FROM runs WHERE branch_id=? AND status='waiting'")?
+                    .query_row([branch], |row| row.get::<_, String>(0))
+                    .optional()?;
+                Ok(spec.as_deref().map(serde_json::from_str).transpose()?)
+            })
+            .await
+        })
+    }
+
+    fn begin_preview(&mut self) -> BoxFuture<'_, StoreResult<Option<i64>>> {
+        store_future(async move {
+            if !self.previews {
+                return Ok(None);
+            }
+            let run = self.run()?;
+            self.work(move |db| journal::preview(db, run).map(Some))
+                .await
+        })
+    }
+
+    fn append(&mut self, messages: Vec<Message>) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            let stored = self
+                .work(move |db| {
+                    journal::append(db, run, &messages)?;
+                    Ok(messages)
+                })
+                .await?;
+            self.projection.history.extend(stored);
+            Ok(())
+        })
+    }
+
+    fn begin(
+        &mut self,
+        spec: RunSpec,
+        resume: bool,
+    ) -> BoxFuture<'_, StoreResult<Option<ToolBatch>>> {
+        store_future(async move {
+            if self.run.is_some() {
+                return Err(error("this branch already has an active run"));
+            }
+            let branch = self.branch;
+            let plan_id = self.plan_id.clone();
+            let (run, batch, projection) = self
+                .work(move |db| journal::begin(db, branch, spec, resume, plan_id.as_deref()))
+                .await?;
+            self.run = Some(run);
+            self.last_run = Some(run);
+            if let Some(observer) = &self.run_observer {
+                observer.store(run, Ordering::Release);
+            }
+            self.projection = projection;
+            Ok(batch)
+        })
+    }
+
+    fn propose(
+        &mut self,
+        assistant: Message,
+        calls: Vec<BoundCall>,
+    ) -> BoxFuture<'_, StoreResult<ToolBatch>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::propose(db, run, assistant, calls))
+                .await
+        })
+    }
+
+    fn call(
+        &mut self,
+        id: i64,
+        bound: BoundCall,
+        update: CallUpdate,
+    ) -> BoxFuture<'_, StoreResult<CallState>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::update(db, run, id, bound, update))
+                .await
+        })
+    }
+
+    fn close_batch(&mut self, _messages: Vec<Message>) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            let stored = self.work(move |db| journal::close(db, run)).await?;
+            self.projection.history.extend(stored);
+            Ok(())
+        })
+    }
+
+    fn wait_for_question(&mut self, id: i64) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            let updates = self.database.question_updates.clone();
+            loop {
+                let changed = updates.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self
+                    .work(move |db| journal::question_answered(db, run, id))
+                    .await?
+                {
+                    return Ok(());
+                }
+                changed.await;
+            }
+        })
+    }
+
+    fn park_questions(&mut self) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::park_questions(db, run))
+                .await?;
+            self.run = None;
+            Ok(())
+        })
+    }
+
+    fn finish(
+        &mut self,
+        status: RunStatus,
+        final_message: Option<Message>,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        self.finish_run(status, final_message, true)
+    }
+
+    fn finish_run(
+        &mut self,
+        status: RunStatus,
+        final_message: Option<Message>,
+        reconcile_in_progress: bool,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            let projection = self
+                .work(move |db| {
+                    journal::finish(db, run, status, final_message, reconcile_in_progress)
+                })
+                .await?;
+            self.run = None;
+            self.projection = projection;
+            Ok(())
+        })
+    }
+
+    fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.projection.checkpoint.as_ref()
+    }
+
+    fn record_model_attempt(&mut self, attempt: ModelAttempt) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::model_attempt(db, run, &attempt))
+                .await
+        })
+    }
+
+    fn claim_tool_correction(&mut self, kind: CorrectionKind) -> BoxFuture<'_, StoreResult<bool>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::claim_tool_correction(db, run, kind))
+                .await
+        })
+    }
+
+    fn record_tool_dispatch(&mut self, dispatch: ToolDispatch) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::tool_dispatch(db, run, &dispatch))
+                .await
+        })
+    }
+
+    fn save_checkpoint(&mut self, checkpoint: Checkpoint) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            let saved = self
+                .work(move |db| {
+                    journal::checkpoint(db, run, &checkpoint)?;
+                    Ok(checkpoint)
+                })
+                .await?;
+            self.projection.checkpoint = Some(saved);
+            Ok(())
+        })
+    }
+
+    fn apply_task_command(
+        &mut self,
+        command: optimal_core::planning::TaskCommand,
+    ) -> BoxFuture<'_, StoreResult<optimal_core::planning::TaskList>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::apply_task_command(db, run, command))
+                .await
+        })
+    }
+
+    fn apply_plan_command(
+        &mut self,
+        command: optimal_core::planning::PlanCommand,
+    ) -> BoxFuture<'_, StoreResult<optimal_core::planning::ImplementationPlan>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::apply_plan_command(db, run, command))
+                .await
+        })
+    }
+
+    fn current_run_open_tasks(
+        &mut self,
+    ) -> BoxFuture<'_, StoreResult<Option<optimal_core::planning::OpenTaskSummary>>> {
+        store_future(async move {
+            let Some(run) = self.run else {
+                return Ok(None);
+            };
+            self.work(move |db| journal::current_run_open_tasks(db, run))
+                .await
+        })
+    }
+
+    fn current_run_has_task_list(&mut self) -> BoxFuture<'_, StoreResult<Option<bool>>> {
+        store_future(async move {
+            let Some(run) = self.run else {
+                return Ok(None);
+            };
+            self.work(move |db| journal::current_run_has_task_list(db, run))
+                .await
+        })
+    }
+
+    fn current_run_has_plan(&mut self) -> BoxFuture<'_, StoreResult<Option<bool>>> {
+        store_future(async move {
+            let Some(run) = self.run else {
+                return Ok(None);
+            };
+            self.work(move |db| journal::current_run_has_plan(db, run))
+                .await
+        })
+    }
+
+    fn record_premature_stop_gate(
+        &mut self,
+        gate_event: PrematureStopGateEvent,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::record_premature_stop_gate(db, run, &gate_event))
+                .await
+        })
+    }
+}
+
+fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(reason) if reason.kind() == std::io::ErrorKind::NotFound && create => {
+            let name = path
+                .file_name()
+                .ok_or_else(|| error("a database file name is required"))?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            Ok(std::fs::canonicalize(parent)
+                .map_err(|_| error("could not resolve the database directory"))?
+                .join(name))
+        }
+        Err(_) => Err(error("could not resolve the database path")),
+    }
+}
+
+fn connect(path: &Path, create: bool) -> Result<Connection> {
+    let flags = if create {
+        OpenFlags::default()
+    } else {
+        OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE
+    };
+    let mut db = Connection::open_with_flags(path, flags)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    let initial_version =
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    let initial_app = db.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?;
+    if !matches!(
+        (initial_app, initial_version),
+        (0, 0) | (APPLICATION_ID, 1..=SCHEMA_VERSION)
+    ) {
+        return Err(error("unsupported SQLite session schema version"));
+    }
+    let mode = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
+    if mode != "wal" {
+        return Err(error("SQLite could not enable WAL"));
+    }
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-65536;
+         PRAGMA mmap_size=268435456;
+         PRAGMA wal_autocheckpoint=1000;",
+    )?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    let application = tx.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?;
+    match (application, version) {
+        (0, 0)
+            if create
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )? =>
+        {
+            tx.execute_batch(include_str!("sqlite/migrations/schema.sql"))?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        (APPLICATION_ID, 1..=SCHEMA_VERSION) => (),
+        _ => return Err(error("unsupported SQLite session schema version")),
+    }
+    if version < 2 {
+        tx.execute_batch(include_str!("sqlite/migrations/desktop.sql"))?;
+        tx.pragma_update(None, "user_version", 2)?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("sqlite/migrations/history.sql"))?;
+        tx.pragma_update(None, "user_version", 3)?;
+    }
+    if version < 4 {
+        tx.execute_batch(
+            "CREATE TABLE provider_jobs (
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            job TEXT NOT NULL,
+            status TEXT NOT NULL,
+            PRIMARY KEY (provider, job)
+        );",
+        )?;
+        tx.pragma_update(None, "user_version", 4)?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("sqlite/migrations/run_edits.sql"))?;
+        tx.pragma_update(None, "user_version", 5)?;
+    }
+    if version < 6 {
+        tx.execute_batch(include_str!("sqlite/migrations/run_timings.sql"))?;
+        tx.pragma_update(None, "user_version", 6)?;
+    }
+    if version < 7 {
+        tx.execute_batch(include_str!("sqlite/migrations/run_checkpoints.sql"))?;
+        tx.pragma_update(None, "user_version", 7)?;
+    }
+    if version < 8 {
+        tx.execute_batch(include_str!("sqlite/migrations/planning.sql"))?;
+        tx.pragma_update(None, "user_version", 8)?;
+    }
+    if version < 9 {
+        tx.execute_batch(include_str!("sqlite/migrations/questions.sql"))?;
+        tx.pragma_update(None, "user_version", 9)?;
+    }
+    if version < 10 {
+        tx.execute_batch(include_str!("sqlite/migrations/delete_indexes.sql"))?;
+        tx.pragma_update(None, "user_version", 10)?;
+    }
+    if version < 11 {
+        tx.execute_batch(include_str!("sqlite/migrations/opt_v11.sql"))?;
+        tx.pragma_update(None, "user_version", 11)?;
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
+fn connect_read_only(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    db.execute_batch(
+        "PRAGMA query_only=ON;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-32768;
+         PRAGMA mmap_size=268435456;",
+    )?;
+    Ok(db)
+}
+
+fn validate_name(value: &str) -> Result<()> {
+    if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(error(
+            "session and branch names must be 1 to 128 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn branch_id(db: &Connection, session: &str, branch: &str) -> Result<i64> {
+    db.prepare_cached(
+        "SELECT branches.id FROM branches JOIN sessions ON sessions.id=branches.session_id
+        WHERE sessions.name=?1 AND branches.name=?2",
+    )?
+    .query_row(params![session, branch], |row| row.get(0))
+    .optional()?
+    .ok_or_else(|| error("session branch was not found"))
+}
+
+fn error(message: &str) -> StorageError {
+    StorageError(message.into())
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(value: rusqlite::Error) -> Self {
+        // Diagnostic details can contain SQL parameters or local paths.
+        let code = value.sqlite_error_code();
+        Self(format!("SQLite operation failed ({code:?})"))
+    }
+}
+
+impl From<serde_json::Error> for StorageError {
+    fn from(_: serde_json::Error) -> Self {
+        error("invalid session journal payload")
+    }
+}

@@ -9,7 +9,7 @@ For the per-user Windows installer, upgrades, and troubleshooting, see [Phase 5]
 Build the Windows GPUI client and headless service with the [Phase 0 Windows build setup](phase-0.md).
 
 ~~~powershell
-cargo build --locked --features desktop --bins
+cargo build --locked -p optimal-cli -p optimal-desktop --features optimal-cli/service --bins
 .\target\debug\optimal-desktop.exe
 ~~~
 
@@ -62,7 +62,7 @@ Deploy the desktop and service binaries together and restart a separately runnin
 Run tests with the desktop feature enabled.
 
 ~~~powershell
-cargo test --locked --features desktop --all-targets
+cargo test -p optimal-runtime --locked --features desktop --all-targets
 ~~~
 
 For the native smoke checks, start a fresh offline service with a scratch SQLite path and create a separate empty scratch workspace. Run the desktop commands from the other terminal using the same instance name.
@@ -79,9 +79,9 @@ For the native smoke checks, start a fresh offline service with a scratch SQLite
 
 The first check renders streamed previews and reads the committed answer. The second closes the desktop while its write approval is pending. The third opens two new GPUI windows, races the decisions and checks that both render the same result. The offline approval fixture may create `optimal-demo.txt` inside the supplied scratch workspace when approval wins.
 
-For the long-history smoke, set `OPTIMAL_PHASE4_NATIVE_HISTORY` to the path of a fresh scratch database and run `cargo test --locked --features desktop native_history_fixture`. Start the offline service on that database and use `--stress-smoke` on the desktop. The fixture seeds 2,200 messages with Markdown, reasoning, and large tool receipts. It also includes a proposed edit, an applied edit, and archived Git changes for checking the diff viewer. Set `OPTIMAL_PHASE4_HISTORY_MESSAGES` to change the fixture size. The smoke scrolls up to load an older page, checks anchor drift and viewport rendering, then streams a response while requesting another page.
+For the long-history smoke, set `OPTIMAL_PHASE4_NATIVE_HISTORY` to the path of a fresh scratch database and run `cargo test -p optimal-runtime --locked --features desktop native_history_fixture`. Start the offline service on that database and use `--stress-smoke` on the desktop. The fixture seeds 2,200 messages with Markdown, reasoning, and large tool receipts. It also includes a proposed edit, an applied edit, and archived Git changes for checking the diff viewer. Set `OPTIMAL_PHASE4_HISTORY_MESSAGES` to change the fixture size. The smoke scrolls up to load an older page, checks anchor drift and viewport rendering, then streams a response while requesting another page.
 
-Run the history benchmark with `cargo test --locked --features desktop --lib benchmark_desktop_history_open -- --ignored --nocapture`. It compares the legacy recursive replay and the indexed snapshot on the same databases and reports opening time, query time, and encoded payload sizes.
+Run the history benchmark with `cargo test -p optimal-runtime --locked --features desktop --lib benchmark_desktop_history_open -- --ignored --nocapture`. It compares the legacy recursive replay and the indexed snapshot on the same databases and reports opening time, query time, and encoded payload sizes.
 
 The integration tests and native desktop smoke checks passed on Windows x64.
 
@@ -120,7 +120,7 @@ In the native Windows smoke with 10,000 seeded messages, the desktop opened the 
 
 ### Implementation files
 
-- SQLite migration, keyset queries, and branch lifecycle. [SQLite store](../src/session/sqlite.rs), [history index](../src/session/sqlite/history.sql), [history queries](../src/session/sqlite/history.rs), [session feed](../src/session/sqlite/feed.rs)
-- Initial snapshots, history requests, and live delivery. [Service](../src/service.rs), [desktop protocol](../src/protocol/desktop.rs)
-- History windows, scroll anchors, tab retention, and rendering. [History controller](../src/bin/desktop_ui/history.rs), [desktop controller](../src/bin/desktop_ui/mod.rs), [sessions](../src/bin/desktop_ui/sessions.rs), [scrolling](../src/bin/desktop_ui/scroll.rs), [transcript view](../src/bin/desktop_ui/view.rs), [Markdown](../src/bin/desktop_ui/markdown.rs), [code panels](../src/bin/desktop_ui/code_view.rs)
-- Storage and feed regressions, fixture seeding, and benchmarks. [History tests](../src/session/sqlite/history/tests.rs), [service tests](../src/service/tests.rs)
+- SQLite migration, keyset queries, and branch lifecycle. [SQLite store](../crates/runtime/src/storage/sqlite.rs), [history index](../crates/runtime/src/storage/sqlite/migrations/history.sql), [history queries](../crates/runtime/src/storage/sqlite/history.rs), [session feed](../crates/runtime/src/storage/sqlite/feed.rs)
+- Initial snapshots, history requests, and live delivery. [Service](../crates/runtime/src/service/mod.rs), [desktop protocol](../crates/runtime/src/protocol/desktop.rs)
+- History windows, scroll anchors, tab retention, and rendering. [History controller](../apps/desktop/src/features/history/mod.rs), [desktop controller](../apps/desktop/src/app/mod.rs), [sessions](../apps/desktop/src/features/sessions/mod.rs), [scrolling](../apps/desktop/src/components/scroll.rs), [transcript view](../apps/desktop/src/layout/shell.rs), [Markdown](../apps/desktop/src/rendering/markdown.rs), [code panels](../apps/desktop/src/rendering/code.rs)
+- Storage and feed regressions, fixture seeding, and benchmarks. [History tests](../crates/runtime/src/storage/sqlite/history/tests/mod.rs), [service tests](../crates/runtime/src/service/tests/mod.rs)

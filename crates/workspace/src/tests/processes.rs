@@ -1,0 +1,339 @@
+use super::*;
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+};
+
+#[test]
+fn bg_http_fixture() {
+    let Some(port_file) = std::env::var_os("OPTIMAL_BG_PORT_FILE") else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(port_file, port.to_string()).unwrap();
+
+    for stream in listener.incoming().flatten() {
+        let mut stream = stream;
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        if req.starts_with("GET /health ") {
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        } else if req.starts_with("POST /echo ") {
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        } else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    }
+}
+
+#[test]
+fn bg_exit_fixture() {
+    let Some(marker) = std::env::var_os("OPTIMAL_BG_EXIT_MARKER") else {
+        return;
+    };
+    println!("EXITING_SOON {marker:?}");
+    std::process::exit(42);
+}
+
+#[tokio::test]
+async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_work() {
+    let scratch = scratch();
+    let root = scratch.path();
+    let port_file = root.join("server.port");
+    let body_file = root.join("payload.json");
+    fs::write(&body_file, r#"{"productId":"p1","qty":2}"#).unwrap();
+
+    let processes = ProcessRegistry::new();
+    let grant = WorkspaceGrant {
+        allow_write: true,
+        allow_shell: true,
+        full_control: true,
+        protected_paths: vec!["protected.txt".into()],
+    };
+    let ws1 = Workspace::open_with_processes(
+        root,
+        grant.clone(),
+        WorkspacePrograms::discover(|_| false),
+        false,
+        processes.clone(),
+    )
+    .unwrap();
+    let run1 = ws1.start_run();
+
+    let exe = std::env::current_exe().unwrap();
+    let cmd = format!(
+        "set OPTIMAL_BG_PORT_FILE={}&& \"{}\" --exact tests::processes::bg_http_fixture --nocapture",
+        port_file.display(),
+        exe.display()
+    );
+    let started = result(
+        tool(
+            &run1,
+            "bg_process",
+            json!({
+                "action": "start",
+                "command": cmd,
+            }),
+        )
+        .await,
+    );
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["status"], "running");
+
+    // Wait for port file to appear, then wait_for HTTP /health
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !port_file.is_file() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let port: u16 = fs::read_to_string(&port_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let ready = result(
+        tool(
+            &run1,
+            "wait_for",
+            json!({
+                "kind": "http",
+                "url": format!("http://127.0.0.1:{port}/health"),
+                "session_id": session_id,
+                "timeout_ms": 10_000,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(ready["ready"], true);
+
+    // Finish run 1 and verify process survives into run 2 using the same ProcessRegistry.
+    run1.finish_run().await;
+    let ws2 = Workspace::open_with_processes(
+        root,
+        grant,
+        WorkspacePrograms::discover(|_| false),
+        false,
+        processes.clone(),
+    )
+    .unwrap();
+    let run2 = ws2.start_run();
+
+    let list = result(tool(&run2, "bg_process", json!({"action": "list"})).await);
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["status"], "running");
+    assert!(
+        sessions[0]["listening_ports"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(port)),
+        "{list}"
+    );
+
+    let owner = result(
+        tool(
+            &run2,
+            "bg_process",
+            json!({"action": "port_owner", "port": port}),
+        )
+        .await,
+    );
+    assert_eq!(owner["in_use"], true);
+    assert_eq!(owner["owners"][0]["session_id"], session_id);
+
+    // Inline JSON body via http_request (no shell quoting loss)
+    let post_inline = result(
+        tool(
+            &run2,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("http://127.0.0.1:{port}/echo"),
+                "headers": r#"{"Content-Type":"application/json"}"#,
+                "body": r#"{"hello":"world","dollar":"$1"}"#,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(post_inline["status_code"], 200);
+    assert_eq!(post_inline["body"], r#"{"hello":"world","dollar":"$1"}"#);
+
+    // File-backed JSON body
+    let post_file = result(
+        tool(
+            &run2,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("http://127.0.0.1:{port}/echo"),
+                "body_file": "payload.json",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(post_file["status_code"], 200);
+    assert_eq!(post_file["body"], r#"{"productId":"p1","qty":2}"#);
+
+    let stopped = result(
+        tool(
+            &run2,
+            "bg_process",
+            json!({"action": "stop", "session_id": session_id}),
+        )
+        .await,
+    );
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(stopped["status"], "exited");
+}
+
+#[tokio::test]
+async fn bg_process_conpty_and_wait_for_early_exit_work() {
+    let scratch = scratch();
+    let root = scratch.path();
+    let run = workspace(root).start_run();
+
+    // ConPTY interactive shell write + logs
+    let started = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({
+                "action": "start",
+                "command": "cmd.exe",
+                "pty": true,
+            }),
+        )
+        .await,
+    );
+    let pty_id = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["pty"], true);
+    let _ = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({
+                "action": "write",
+                "session_id": pty_id,
+                "input": "echo CONPTY_PING_99",
+            }),
+        )
+        .await,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let logs = result(
+            tool(
+                &run,
+                "bg_process",
+                json!({"action": "logs", "session_id": pty_id}),
+            )
+            .await,
+        );
+        if logs["text"].as_str().unwrap().contains("CONPTY_PING_99") {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(found, "ConPTY output did not contain expected marker");
+    let _ = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({"action": "stop", "session_id": pty_id}),
+        )
+        .await,
+    );
+
+    // wait_for exits early if watched session dies
+    let exe = std::env::current_exe().unwrap();
+    let die_cmd = format!(
+        "set OPTIMAL_BG_EXIT_MARKER=yes&& \"{}\" --exact tests::processes::bg_exit_fixture --nocapture",
+        exe.display()
+    );
+    let dying = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({"action": "start", "command": die_cmd}),
+        )
+        .await,
+    );
+    let dying_id = dying["session_id"].as_str().unwrap().to_owned();
+    let wait_res = tool(
+        &run,
+        "wait_for",
+        json!({
+            "kind": "port",
+            "port": 59999,
+            "session_id": dying_id,
+            "timeout_ms": 10_000,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            wait_res,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::ScopeUnavailable),
+                ref message
+            } if message.contains("exited with code Some(42)")
+        ),
+        "{wait_res:?}"
+    );
+
+    // Self-termination diagnostic note check
+    assert!(runner::self_termination_note("taskkill /F /IM node.exe", Some(u32::MAX)).is_some());
+    assert!(
+        runner::self_termination_note("wmic process where \"CommandLine like '%x%'\" call terminate", Some(u32::MAX))
+            .is_some()
+    );
+    assert!(runner::self_termination_note("echo ok", Some(0)).is_none());
+
+    // Multi-line bg_process script survives past 2s without losing its staged .cmd file.
+    let multiline = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({
+                "action": "start",
+                "command": "ping -n 4 127.0.0.1 >nul\necho AFTER_DELAY_OK",
+            }),
+        )
+        .await,
+    );
+    let multi_id = multiline["session_id"].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_after_delay = false;
+    while Instant::now() < deadline {
+        let logs = result(
+            tool(
+                &run,
+                "bg_process",
+                json!({"action": "logs", "session_id": multi_id}),
+            )
+            .await,
+        );
+        if logs["text"].as_str().unwrap().contains("AFTER_DELAY_OK") {
+            saw_after_delay = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_after_delay, "multi-line bg_process did not finish cleanly");
+}

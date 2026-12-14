@@ -1,0 +1,27 @@
+mod menus;
+mod render;
+mod ripple;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use ripple::PromptRipple;
+
+use crate::app::{Desktop, Permissions, SessionKey, attachments, theme::*};
+use gpui_kit::component::{
+    Disableable, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    input::{Input, Textarea},
+    menu::{DropdownMenu, PopupMenuItem},
+    popover::Popover,
+    tooltip::Tooltip,
+};
+use gpui_kit::{
+    Anchor, AnyElement, Bounds, Context, Div, Focusable, FontWeight, IntoElement, Keystroke,
+    MouseButton, PathBuilder, Render, SharedString, Window, canvas, div, fill, point, prelude::*,
+    px, relative, rgb, rgba, size,
+};
+use optimal_core::model::{ReasoningCapabilities, ReasoningEffort, ReasoningSetting};
+use optimal_runtime::protocol::desktop::PromptContext;
+use std::{
+    cell::RefCell, collections::BTreeMap, f32::consts::TAU, path::Path, rc::Rc, time::Instant,
+};

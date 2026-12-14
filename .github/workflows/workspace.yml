@@ -1,0 +1,11 @@
+name: Rust workspace
+on: [push, pull_request]
+jobs:
+  boundaries:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+      - run: cargo fmt --all --check
+      - run: ./scripts/check-boundaries.ps1
+      - run: cargo test --locked -p optimal-core -p optimal-providers

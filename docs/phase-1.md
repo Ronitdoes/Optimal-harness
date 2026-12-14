@@ -7,7 +7,7 @@
 Run the CLI with the deterministic provider and in-memory session.
 
 ```powershell
-cargo run --locked --no-default-features -- demo
+cargo run -p optimal-cli --locked --no-default-features -- demo
 ```
 
 The provider requests multiplication and then addition. It uses both tool results to answer `There are 27 pencils.` The build excludes Reqwest, SQLite and GPUI.
@@ -22,15 +22,15 @@ optimal models --provider '<provider-id>'
 optimal chat --provider '<provider-id>' '<model-id>' 'Reply with OK.'
 ```
 
-The bundled model catalog works offline, while `optimal chat` tests the actual connection. If both the desktop and CLI fail, check the provider endpoint and network settings. Restart the desktop and its service after changing the service environment. [Bundled catalog](../src/providers/catalog.json) · [Service restart](phase-5.md#upgrade-and-recover)
+The bundled model catalog works offline, while `optimal chat` tests the actual connection. If both the desktop and CLI fail, check the provider endpoint and network settings. Restart the desktop and its service after changing the service environment. [Bundled catalog](../crates/providers/assets/catalog.json) · [Service restart](phase-5.md#upgrade-and-recover)
 
 ## OpenRouter CLI
 
 Set `OPENROUTER_API_KEY` in the CLI environment, then choose a model ID from the catalog.
 
 ```powershell
-cargo run --locked --no-default-features --features openrouter -- models
-cargo run --locked --no-default-features --features openrouter -- chat '<model-id>' 'What is 6 times 4 plus 3?' 'Explain the calculation.'
+cargo run -p optimal-cli --locked --no-default-features --features openrouter -- models
+cargo run -p optimal-cli --locked --no-default-features --features openrouter -- chat '<model-id>' 'What is 6 times 4 plus 3?' 'Explain the calculation.'
 ```
 
 The CLI streams text to standard output. After a successful run, the next quoted prompt starts a follow-up run with the same in-memory history. Ctrl+C cancels the current chat run. Models whose catalog entries advertise `tools` receive the `add` and `multiply` tools. Their schemas use closed objects with scalar fields. [OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties)
@@ -48,8 +48,8 @@ When a run has open (`pending` or `in_progress`) tasks and `manage_tasks` is off
 ## Verification
 
 ```powershell
-cargo test --locked --no-default-features
-cargo test --locked --no-default-features --features openrouter
+cargo test -p optimal-core --locked
+cargo test -p optimal-providers --locked --no-default-features
 ```
 
 | Check | Expected result |

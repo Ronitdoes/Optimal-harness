@@ -1,0 +1,25 @@
+[package]
+name = "optimal-integration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dev-dependencies]
+optimal-core = { workspace = true, features = ["test-support"] }
+optimal-providers = { workspace = true, features = ["test-support"] }
+optimal-runtime = { workspace = true, features = ["persistence"] }
+optimal-workspace = { workspace = true, features = ["persistence"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-util.workspace = true
+
+[[test]]
+name = "agent"
+path = "agent/mod.rs"
+
+[[test]]
+name = "persistence"
+path = "persistence.rs"

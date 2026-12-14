@@ -8,7 +8,9 @@ The workspace has one package with a GPUI-independent protocol library, a CLI, a
 
 Run the native harness qualification suites on the Windows host, where the tests can create AppContainer profiles and Job Objects. Ordinary shell commands can use the [installed Windows toolchain](phase-2.md#installed-windows-runtimes).
 
-Install Rustup and put the 64-bit compiler before any older MinGW installations on `PATH`. The Windows reference build uses w64devkit 2.11.0 for the C dependencies and native build tools. The Rust toolchain is selected by `rust-toolchain.toml`. `Cargo.lock` pins `gpui-kit` 0.11.0 and `gpui-pre` 0.3.14. The Windows backend builds from `vendor/gpui-pre-windows`, which contains the startup callback fix. [w64devkit 2.11.0](https://github.com/skeeto/w64devkit/releases/tag/v2.11.0)
+Install Rustup and put the 64-bit compiler before any older MinGW installations on `PATH`. The Windows reference build uses [w64devkit 2.11.0](https://github.com/skeeto/w64devkit/releases/tag/v2.11.0) for C dependencies and native build tools. The Rust toolchain is selected by `rust-toolchain.toml`. Both debug and release desktop builds compile Direct3D shaders. Install the Windows SDK and set `GPUI_FXC_PATH` to the full path of its x64 `fxc.exe` if automatic detection fails.
+
+The desktop uses [Zed GPUI 0.3.0](https://github.com/zed-industries/gpui/tree/fec8316f3b2a38c5b6b5c75c4b19c287a7114b04) and [GPUI Kit 1.0.0](https://github.com/longbridge/gpui-kit/tree/244df25c7d591918fe74535de7020fdd9e19c98f). Cargo fetches both Git revisions on the first build. Kit’s `gpui-pre` feature selects the official GPUI runtime. The upstream Windows backend defers power notifications to the foreground executor.
 
 ```powershell
 rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
@@ -32,19 +34,19 @@ if ((gcc.exe -print-file-name=libktmw32.a) -eq 'libktmw32.a') {
     }
     $env:LIBRARY_PATH = $imports.FullName
 }
-cargo build --locked --features desktop
+cargo build --locked -p optimal-cli -p optimal-desktop --features optimal-cli/service
 
-cargo run --locked -- events
-cargo run --locked -- http
-cargo run --locked -- sqlite
-cargo run --locked -- files
-cargo run --locked -- isolation
-cargo run --locked --features desktop --bin optimal-desktop -- --smoke
+cargo run -p optimal-cli --locked -- events
+cargo run -p optimal-cli --locked -- http
+cargo run -p optimal-cli --locked -- sqlite
+cargo run -p optimal-cli --locked -- files
+cargo run -p optimal-cli --locked -- isolation
+cargo run -p optimal-desktop --locked -- --smoke
 ```
 
 Run the desktop command without `--smoke` to keep the window open. Click **Check responsiveness** while progress is streaming. Smoke mode verifies that the window renders multiple times while receiving events, checks the final sequence and exits automatically. Use a Windows session with a display and a working Direct3D driver. For the installed release build, see [Phase 5](phase-5.md#build-and-install).
 
-The SQLite, filesystem and isolation probes accept a scratch parent as an optional argument. They create temporary files below that directory, which defaults to the current working directory. Choose a parent on the filesystem under evaluation. Use the debug build for the desktop check. GPUI's release build requires the Windows SDK shader compiler.
+The SQLite, filesystem and isolation probes accept a scratch parent as an optional argument. They create temporary files below that directory, which defaults to the current working directory. Choose a parent on the filesystem under evaluation. Use the debug build for the desktop check.
 
 ## What each probe checks
 

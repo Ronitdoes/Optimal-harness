@@ -1,0 +1,380 @@
+use super::*;
+
+pub(in crate::storage::sqlite) fn pending(db: &mut Connection) -> Result<Vec<PendingApproval>> {
+    let mut select = db.prepare_cached(
+        "SELECT c.id,s.name,b.name,r.id,r.spec,c.binding
+        FROM tool_calls c JOIN batches a ON a.id=c.batch_id JOIN runs r ON r.id=a.run_id
+        JOIN branches b ON b.id=r.branch_id JOIN sessions s ON s.id=b.session_id
+        WHERE c.manual=1 AND c.state='pending' AND a.closed=0 AND r.status IN ('active','waiting')
+        ORDER BY c.id",
+    )?;
+    let mut rows = select.query([])?;
+    let mut approvals = Vec::new();
+    while let Some(row) = rows.next()? {
+        let spec: RunSpec = serde_json::from_str(&row.get::<_, String>(4)?)?;
+        let bound: BoundCall = serde_json::from_str(&row.get::<_, String>(5)?)?;
+        approvals.push(PendingApproval {
+            id: row.get(0)?,
+            session: row.get(1)?,
+            branch: row.get(2)?,
+            run_id: row.get(3)?,
+            scope: spec.scope,
+            call: bound.call,
+        });
+    }
+    Ok(approvals)
+}
+
+pub(super) fn decide(db: &Connection, run: Run, id: i64, decision: Decision) -> Result<CallState> {
+    let (state, label, result) = match decision {
+        Decision::Allow => ("approved", "allow", CallState::Approved),
+        Decision::Deny => ("denied", "deny", CallState::Denied),
+    };
+    let changed = db
+        .prepare_cached("UPDATE tool_calls SET state=?1 WHERE id=?2 AND state='pending'")?
+        .execute(params![state, id])?;
+    if changed != 1 {
+        return Err(error("the approval is no longer pending"));
+    }
+    #[derive(Serialize)]
+    struct ApprovalResolvedPayload {
+        id: i64,
+        decision: Decision,
+    }
+    let audit = event(
+        db,
+        run,
+        "approval_resolved",
+        &ApprovalResolvedPayload { id, decision },
+    )?;
+    db.prepare_cached("INSERT INTO permissions(approval_id,decision,event_id) VALUES (?1,?2,?3)")?
+        .execute(params![id, label, audit])?;
+    Ok(result)
+}
+
+pub(in crate::storage::sqlite) fn resolve(
+    db: &mut Connection,
+    id: i64,
+    decision: Decision,
+) -> Result<Decision> {
+    let tx = immediate(db)?;
+    let row = tx
+        .prepare_cached(
+            "SELECT a.run_id,c.manual,c.state,a.closed
+        FROM tool_calls c JOIN batches a ON a.id=c.batch_id WHERE c.id=?",
+        )?
+        .query_row([id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .optional()?
+        .ok_or_else(|| error("approval was not found"))?;
+    let (run, status) = get_run(&tx, row.0)?;
+    if !row.1
+        || row.2 == "invalidated"
+        || matches!(
+            status.as_str(),
+            "cancelled" | "interrupted" | "failed" | "limit_reached"
+        )
+    {
+        return Err(error("the approval is stale"));
+    }
+    let existing = tx
+        .prepare_cached("SELECT decision FROM permissions WHERE approval_id=?")?
+        .query_row([id], |row| row.get::<_, String>(0))
+        .optional()?;
+    let recorded = if let Some(value) = existing {
+        if value == "allow" {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        }
+    } else if row.2 == "pending" && !row.3 && matches!(status.as_str(), "active" | "waiting") {
+        decide(&tx, run, id, decision)?;
+        decision
+    } else {
+        return Err(error("the approval is stale"));
+    };
+    tx.commit()?;
+    Ok(recorded)
+}
+
+pub(super) fn change(db: &Connection, run: Run, id: i64, state: &str, kind: &str) -> Result<()> {
+    db.prepare_cached("UPDATE tool_calls SET state=?1 WHERE id=?2")?
+        .execute(params![state, id])?;
+    #[derive(Serialize)]
+    struct IdPayload {
+        id: i64,
+    }
+    event(db, run, kind, &IdPayload { id })?;
+    Ok(())
+}
+
+pub(in crate::storage::sqlite) fn update(
+    db: &mut Connection,
+    run_id: i64,
+    id: i64,
+    bound: BoundCall,
+    update: CallUpdate,
+) -> Result<CallState> {
+    let tx = immediate(db)?;
+    let run = active(&tx, run_id)?;
+    let row = tx
+        .prepare_cached(
+            "SELECT c.binding,c.state,c.outcome FROM tool_calls c JOIN batches a
+        ON a.id=c.batch_id WHERE c.id=?1 AND a.run_id=?2 AND a.closed=0",
+        )?
+        .query_row(params![id, run_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?
+        .ok_or_else(|| error("operation does not belong to the current batch"))?;
+    let call = from_row(id, row.0, row.1, row.2)?;
+    if call.bound != bound {
+        if matches!(call.state, CallState::Pending | CallState::Approved) {
+            change(&tx, run, id, "invalidated", "approval_invalidated")?;
+            tx.commit()?;
+        }
+        return Err(error("operation no longer matches its approval binding"));
+    }
+    let state = match (update, call.state) {
+        (CallUpdate::Inspect, state) => state,
+        (CallUpdate::Decide(decision), CallState::Pending)
+            if !bound.manual || decision == Decision::Deny =>
+        {
+            decide(&tx, run, id, decision)?
+        }
+        (
+            CallUpdate::Decide(_),
+            state @ (CallState::Approved | CallState::Denied | CallState::Invalidated),
+        ) => state,
+        (CallUpdate::Invalidate, CallState::Pending | CallState::Approved) => {
+            change(&tx, run, id, "invalidated", "approval_invalidated")?;
+            CallState::Invalidated
+        }
+        (
+            CallUpdate::Invalidate,
+            state @ (CallState::Denied | CallState::Invalidated | CallState::Recorded(_)),
+        ) => state,
+        (CallUpdate::Claim, CallState::Approved) => {
+            change(&tx, run, id, "claimed", "dispatch_claimed")?;
+            CallState::Claimed
+        }
+        (CallUpdate::Start, CallState::Claimed) => {
+            change(&tx, run, id, "started", "dispatch_started")?;
+            CallState::Started
+        }
+        (
+            CallUpdate::Record {
+                outcome,
+                context_omitted,
+            },
+            CallState::Claimed | CallState::Started,
+        ) => {
+            record(&tx, run, id, &outcome, context_omitted)?;
+            CallState::Recorded(if context_omitted {
+                ToolOutcome::OutputOmitted
+            } else {
+                outcome
+            })
+        }
+        _ => return Err(error("invalid or already performed dispatch transition")),
+    };
+    tx.commit()?;
+    Ok(state)
+}
+
+pub(super) fn record(
+    db: &Connection,
+    run: Run,
+    id: i64,
+    outcome: &ToolOutcome,
+    context_omitted: bool,
+) -> Result<()> {
+    let encoded = serde_json::to_string(outcome)?;
+    let diff_digest = if let ToolOutcome::Applied { result } | ToolOutcome::Success { result } =
+        outcome
+        && let Some(patch) = result
+            .get("diff")
+            .and_then(Value::as_str)
+            .filter(|patch| !patch.is_empty())
+    {
+        Some(artifact(db, patch.as_bytes())?)
+    } else {
+        None
+    };
+    let output_digest = if encoded.len() >= 8192 {
+        Some(artifact(db, encoded.as_bytes())?)
+    } else {
+        None
+    };
+    #[derive(Serialize)]
+    struct ToolRecordedArtifacts<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<&'a str>,
+    }
+    #[derive(Serialize)]
+    struct ToolRecordedPayload<'a> {
+        id: i64,
+        outcome: &'a ToolOutcome,
+        context_omitted: bool,
+        artifacts: ToolRecordedArtifacts<'a>,
+    }
+    let audit = event(
+        db,
+        run,
+        "tool_recorded",
+        &ToolRecordedPayload {
+            id,
+            outcome,
+            context_omitted,
+            artifacts: ToolRecordedArtifacts {
+                diff: diff_digest.as_deref(),
+                output: output_digest.as_deref(),
+            },
+        },
+    )?;
+    if let Some(digest) = &diff_digest {
+        db.prepare_cached("INSERT INTO artifact_refs VALUES (?1,?2,?3)")?
+            .execute(params![audit, "diff", digest])?;
+    }
+    if let Some(digest) = &output_digest {
+        db.prepare_cached("INSERT INTO artifact_refs VALUES (?1,?2,?3)")?
+            .execute(params![audit, "output", digest])?;
+    }
+    let transcript = if context_omitted {
+        serde_json::to_string(&ToolOutcome::OutputOmitted)?
+    } else {
+        encoded
+    };
+    db.prepare_cached("UPDATE tool_calls SET state='recorded',outcome=?1 WHERE id=?2")?
+        .execute(params![transcript, id])?;
+    Ok(())
+}
+
+pub(in crate::storage::sqlite) fn artifact(db: &Connection, bytes: &[u8]) -> Result<String> {
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let exists: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM artifacts WHERE digest=?1)")?
+        .query_row([&digest], |row| row.get(0))?;
+    if !exists {
+        db.prepare_cached("INSERT OR IGNORE INTO artifacts(digest,bytes) VALUES (?1,?2)")?
+            .execute(params![&digest, bytes])?;
+    }
+    Ok(digest)
+}
+
+pub(super) fn close_current(db: &Connection, run: Run, reconcile: bool) -> Result<Vec<Message>> {
+    let Some((batch, assistant)) = open_batch(db, run)? else {
+        return Ok(Vec::new());
+    };
+    let mut transcript = vec![serde_json::from_str(&assistant)?];
+    for call in calls(db, batch)? {
+        let outcome = match call.state {
+            CallState::Recorded(outcome) => outcome,
+            CallState::Denied => ToolOutcome::Denied,
+            CallState::Invalidated => ToolOutcome::Skipped,
+            CallState::Claimed | CallState::Started if reconcile => {
+                let outcome = ToolOutcome::OutcomeUnknown;
+                record(db, run, call.id, &outcome, false)?;
+                outcome
+            }
+            CallState::Pending | CallState::Approved if reconcile => {
+                change(db, run, call.id, "invalidated", "approval_invalidated")?;
+                ToolOutcome::Skipped
+            }
+            _ => return Err(error("the batch has unresolved tool calls")),
+        };
+        transcript.push(tool_message(call.bound.call.id(), &outcome));
+    }
+    messages(db, run, &transcript)?;
+    db.prepare_cached("UPDATE batches SET closed=1 WHERE id=?")?
+        .execute([batch])?;
+    Ok(transcript)
+}
+
+pub(in crate::storage::sqlite) fn close(db: &mut Connection, id: i64) -> Result<Vec<Message>> {
+    let tx = immediate(db)?;
+    let run = active(&tx, id)?;
+    let transcript = close_current(&tx, run, false)?;
+    if transcript.is_empty() {
+        return Err(error("there is no open tool batch"));
+    }
+    tx.commit()?;
+    Ok(transcript)
+}
+
+pub(super) fn end(
+    db: &Connection,
+    run: Run,
+    status: RunStatus,
+    final_message: Option<Message>,
+    reconcile_in_progress: bool,
+) -> Result<()> {
+    let pending = {
+        let mut query = db.prepare_cached(
+            "SELECT card FROM user_questions WHERE run_id=? AND status='pending'",
+        )?;
+        query
+            .query_map([run.id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for card in pending {
+        let mut card: QuestionCard = serde_json::from_str(&card)?;
+        card.status = QuestionStatus::Cancelled;
+        card.completed_at_ms = Some(optimal_core::planning::now_millis());
+        question_state(db, run, &card, "cancelled")?;
+    }
+    close_current(db, run, true)?;
+    reconcile_planning_on_end(db, run, status, reconcile_in_progress)?;
+    if let Some(message) = final_message {
+        messages(db, run, &[message])?;
+    }
+    let label = match status {
+        RunStatus::Completed => "completed",
+        RunStatus::Cancelled => "cancelled",
+        RunStatus::Interrupted => "interrupted",
+        RunStatus::Failed | RunStatus::Truncated => "failed",
+        RunStatus::LimitReached => "limit_reached",
+    };
+    db.prepare_cached("UPDATE runs SET status=?1 WHERE id=?2")?
+        .execute(params![label, run.id])?;
+    event(db, run, "run_finished", &status)?;
+    Ok(())
+}
+
+pub(in crate::storage::sqlite) fn finish(
+    db: &mut Connection,
+    id: i64,
+    status: RunStatus,
+    final_message: Option<Message>,
+    reconcile_in_progress: bool,
+) -> Result<Projection> {
+    let valid = match (status, &final_message) {
+        (RunStatus::Completed, Some(msg)) => msg.role == Role::Assistant,
+        (RunStatus::Completed, None) => false,
+        (RunStatus::Truncated, Some(msg)) => {
+            msg.is_incomplete()
+                && matches!(msg.content.as_slice(), [Content::Text { text }] if !text.trim().is_empty())
+        }
+        (_, message) => message.is_none(),
+    };
+    if !valid {
+        return Err(error("invalid final message transaction"));
+    }
+    let tx = immediate(db)?;
+    let run = active(&tx, id)?;
+    if final_message.is_some() && open_batch(&tx, run)?.is_some() {
+        return Err(error("cannot complete a run with an open tool batch"));
+    }
+    end(&tx, run, status, final_message, reconcile_in_progress)?;
+    let projection = load_branch(&tx, run.branch)?;
+    tx.commit()?;
+    Ok(projection)
+}

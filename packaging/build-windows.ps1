@@ -21,14 +21,14 @@ try {
     $metadata = & cargo metadata @cargoOptions --format-version 1 --no-deps
     if ($LASTEXITCODE -ne 0) { throw 'Cargo could not read the release version.' }
     $metadata = $metadata | ConvertFrom-Json
-    $version = ($metadata.packages | Where-Object name -eq 'optimal').version
+    $version = ($metadata.packages | Where-Object name -eq 'optimal-cli').version
     if ($version -notmatch '^(\d+\.\d+\.\d+)(?:[-+][0-9A-Za-z.+-]+)?$') {
         throw 'The release requires a valid Cargo package version.'
     }
     $numericVersion = $Matches[1]
 
     $executables = @{}
-    & cargo build @cargoOptions --release --features desktop --bins --message-format=json-render-diagnostics |
+    & cargo build @cargoOptions --release -p optimal-cli -p optimal-desktop --features optimal-cli/service --bins --message-format=json-render-diagnostics |
         ForEach-Object {
             $message = $_ | ConvertFrom-Json
             if ($message.reason -eq 'compiler-artifact' -and $message.executable) {

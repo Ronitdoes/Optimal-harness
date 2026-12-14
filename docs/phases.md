@@ -17,11 +17,11 @@ Use [Architecture](architecture.md) for the current design. Phases 0–5 cover t
 Use PowerShell and the [Windows build setup](phase-0.md#reproduce-on-windows-x64). These suites use temporary NTFS workspaces and need permission to start native test processes, AppContainers, named pipes, and loopback listeners.
 
 ```powershell
-cargo test --locked --offline --features service --all-targets -- --test-threads=1
-cargo test --locked --offline --features desktop --all-targets -- --test-threads=1
-cargo clippy --locked --offline --all-targets --features desktop -- -D warnings
+cargo test -p optimal-runtime --locked --offline --features service --all-targets -- --test-threads=1
+cargo test -p optimal-desktop --locked --offline --all-targets -- --test-threads=1
+cargo clippy --workspace --locked --offline --all-targets --all-features -- -D warnings
 ```
 
-Before timed verification, warm the test build with `cargo test --locked --offline --features desktop --all-targets --no-run`. Run the service and desktop suites separately so each has its own time budget and results.
+Before timed verification, warm the test build with `cargo test -p optimal-desktop --locked --offline --all-targets --no-run`. Run the service and desktop suites separately so each has its own time budget and results.
 
 The December 3, 2026 Windows host verification recorded 158 passing service tests and 199 passing desktop tests, with zero failures and three ignored tests in each suite. Strict desktop Clippy passed.

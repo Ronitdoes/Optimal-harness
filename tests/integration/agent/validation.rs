@@ -1,0 +1,355 @@
+use super::*;
+
+#[tokio::test]
+async fn validates_every_call_before_authorizing_any() {
+    for (id, args, expected, attempts) in [
+        ("first", ARGS, "duplicate tool call id", 1),
+        (
+            "second",
+            r#"{"text":3}"#,
+            "field `text` must be a JSON string",
+            2,
+        ),
+        (
+            "second",
+            r#"{"text":"a","text":"b"}"#,
+            "duplicate key `text`",
+            3,
+        ),
+        (
+            "second",
+            r#"{"text":"a","extra":false}"#,
+            "unknown field `extra`",
+            2,
+        ),
+        (
+            "second",
+            r#"{"text":"a","bad\nfield":false}"#,
+            "unknown field `<invalid name>`",
+            2,
+        ),
+        ("second", "{}", "required field `text` is missing", 2),
+        ("second", "{", "line 1 column 1", 3),
+    ] {
+        let provider =
+            Provider::new((0..attempts).map(|_| Turn::calls(&[("first", ARGS), (id, args)])));
+        let tools = Tools::new(Decision::Allow);
+        let mut store = MemorySessionStore::default();
+        let (_, mut queue) = RunQueue::new();
+        let report = agent(&provider, &tools)
+            .run(
+                &mut store,
+                &mut queue,
+                Some("Echo".into()),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+        assert_eq!(report.state, RunState::Failed);
+        assert_eq!(
+            report.model_outcome,
+            Some(ModelOutcome::Finished(FinishReason::ToolCalls))
+        );
+        assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
+        assert!(tools.dispatches.lock().unwrap().is_empty());
+        assert_eq!(store.history().len(), 1);
+        assert_eq!(provider.requests.lock().unwrap().len(), attempts);
+        let error = report.result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        if attempts >= 2 {
+            assert!(error.starts_with("Tool `echo` rejected:"), "{error}");
+        }
+        assert!(!error.contains("bad\nfield"));
+    }
+}
+
+#[tokio::test]
+async fn repeated_unknown_tool_returns_validation_error_without_dispatching() {
+    let provider = Provider::new([
+        Turn::calls_named("execute_command", &[("first", "{}")]),
+        Turn::calls_named("execute_command", &[("again", "{}")]),
+    ]);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Check this change.".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Failed);
+    assert!(matches!(
+        report.result,
+        Err(RunError::Tool { tool, source: optimal_core::tools::ToolError::UnknownTool })
+            if tool == "execute_command"
+    ));
+    assert_eq!(store.history().len(), 1);
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1]);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn empty_tool_offer_on_recovery_reports_the_turn_not_the_tool() {
+    let mut truncated = Turn::stop("Partial answer");
+    truncated.finish = FinishReason::Length;
+    let provider = Provider::new([
+        truncated,
+        Turn::calls(&[("recovery", ARGS)]),
+        Turn::calls(&[("text-only", ARGS)]),
+    ]);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Echo".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert!(matches!(
+        store.history().last().map(|message| message.content.as_slice()),
+        Some([Content::Text { text }]) if text.starts_with("No tools were available for this turn.")
+    ));
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 0, 0]);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn corrects_an_invalid_batch_without_repeating_a_completed_write() {
+    let provider = Provider::new([
+        Turn::calls_named("write_file", &[("completed", r#"{"text":"first write"}"#)]),
+        Turn::calls_named(
+            "write_file",
+            &[
+                ("blocked-sibling", ARGS),
+                (
+                    "invalid",
+                    r#"{"text":"private fixture value","extra":true}"#,
+                ),
+            ],
+        ),
+        Turn::calls_named("write_file", &[("corrected", ARGS)]),
+        Turn::stop("done"),
+    ]);
+    let mut tools = Tools::new(Decision::Allow);
+    tools.def[0].name = "write_file".into();
+    tools.manual_decisions = Some(Mutex::default());
+    let mut store = MemorySessionStore::default();
+    let mut applied = Vec::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Make two writes".into()),
+            &CancellationToken::new(),
+            |event| {
+                if let RunEvent::ToolResult {
+                    call_id, result, ..
+                } = event
+                {
+                    assert_eq!(result["status"], "applied");
+                    applied.push(call_id.to_owned());
+                }
+            },
+        )
+        .await;
+    report.result.unwrap();
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *tools.manual_decisions.unwrap().lock().unwrap(),
+        ["completed", "corrected"]
+    );
+    assert_eq!(
+        *tools.dispatches.lock().unwrap(),
+        ["completed", "corrected"]
+    );
+    assert_eq!(applied, ["completed", "corrected"]);
+    let requests = provider.requests.lock().unwrap();
+    let correction = serde_json::to_string(&requests[2]).unwrap();
+    assert!(correction.contains("Tool `write_file` rejected: unknown field `extra`"));
+    assert!(correction.contains("first write"));
+    for history in [&requests[3][..], store.history()] {
+        let history = serde_json::to_string(history).unwrap();
+        assert!(!history.contains("unknown field") && !history.contains("private fixture value"));
+        assert!(!history.contains("blocked-sibling"));
+    }
+    assert!(!correction.contains("private fixture value"));
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn denied_call_is_recorded_without_dispatch() {
+    let provider = Provider::new([Turn::calls(&[("first", ARGS)]), Turn::stop("Access denied")]);
+    let tools = Tools::new(Decision::Deny);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Echo".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .result
+        .unwrap();
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 1);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+    assert_eq!(
+        store.history()[2].content,
+        [Content::ToolResult {
+            call_id: "first".into(),
+            result: json!({"status":"denied"})
+        }],
+    );
+}
+
+#[tokio::test]
+async fn malformed_json_arguments_are_corrected_after_schema_budget_is_spent() {
+    let sentinel = "PRIVATE_PARSE_SENTINEL";
+    let malformed = format!("{{\"path\":\"{sentinel}\"");
+    let provider = Provider::new([
+        Turn::calls_named(
+            "read_file",
+            &[(
+                "schema-bad",
+                &format!("{{\"path\":\"{sentinel}\",\"start_line\":1,\"extra\":true}}"),
+            )],
+        ),
+        Turn::calls_named("read_file", &[("parse-bad", &malformed)]),
+        Turn::calls_named(
+            "read_file",
+            &[("valid", r#"{"path":"README.md","start_line":1}"#)],
+        ),
+        Turn::stop("Read complete."),
+    ]);
+    let tools = Tools::read_fixture();
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Inspect README.md".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(*tools.dispatches.lock().unwrap(), ["valid"]);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let parse_correction = serde_json::to_string(&requests[2]).unwrap();
+    assert!(
+        parse_correction.contains("line 1 column"),
+        "{parse_correction}"
+    );
+    for req in requests.iter() {
+        assert!(!serde_json::to_string(req).unwrap().contains(sentinel));
+    }
+    assert!(
+        !serde_json::to_string(store.history())
+            .unwrap()
+            .contains(sentinel)
+    );
+}
+
+#[tokio::test]
+async fn parse_and_schema_correction_budgets_are_order_independent() {
+    let sentinel = "ORDER_SENTINEL";
+    let provider = Provider::new([
+        Turn::calls_named(
+            "read_file",
+            &[("parse-bad", &format!("{{\"path\":\"{sentinel}\""))],
+        ),
+        Turn::calls_named(
+            "read_file",
+            &[(
+                "schema-bad",
+                &format!("{{\"path\":\"{sentinel}\",\"start_line\":1,\"extra\":1}}"),
+            )],
+        ),
+        Turn::calls_named(
+            "read_file",
+            &[("valid", r#"{"path":"README.md","start_line":1}"#)],
+        ),
+        Turn::stop("Done."),
+    ]);
+    let tools = Tools::read_fixture();
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Inspect README.md".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(*tools.dispatches.lock().unwrap(), ["valid"]);
+    assert_eq!(provider.requests.lock().unwrap().len(), 4);
+    assert!(
+        !serde_json::to_string(store.history())
+            .unwrap()
+            .contains(sentinel)
+    );
+}
+
+#[tokio::test]
+async fn repeated_malformed_json_arguments_fail_without_dispatching() {
+    let sentinel = "EXHAUST_SENTINEL";
+    let malformed = format!("{{\"path\":\"{sentinel}\"");
+    let provider = Provider::new([
+        Turn::calls_named("read_file", &[("bad-1", &malformed)]),
+        Turn::calls_named("read_file", &[("bad-2", &malformed)]),
+        Turn::calls_named("read_file", &[("bad-3", &malformed)]),
+    ]);
+    let tools = Tools::read_fixture();
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Inspect README.md".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+    assert_eq!(report.state, RunState::Failed);
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    assert_eq!(store.history().len(), 1);
+    let err = report.result.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            RunError::Tool {
+                tool,
+                source: ToolError::InvalidJson { detail }
+            } if tool == "read_file" && detail.starts_with("line 1 column ")
+        ),
+        "{err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains("line 1 column "), "{text}");
+    assert!(!text.contains(sentinel), "{text}");
+}

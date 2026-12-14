@@ -28,7 +28,7 @@ CloseApplications=no
 RestartApplications=no
 OutputBaseFilename=optimal-{#OptVersion}-windows-x64-setup
 OutputDir=..\target\installer
-SetupIconFile=..\src\bin\desktop_ui\theta.ico
+SetupIconFile=..\apps\desktop\assets\theta.ico
 Compression=lzma2
 SolidCompression=yes
 

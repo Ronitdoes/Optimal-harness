@@ -1,0 +1,423 @@
+use super::*;
+
+#[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn record_run_baseline(
+    db: &mut Connection,
+    run_id: i64,
+    path: &str,
+    bytes: Option<&[u8]>,
+) -> Result<()> {
+    let tx = immediate(db)?;
+    let digest = bytes.map(|bytes| artifact(&tx, bytes)).transpose()?;
+    let existed = i64::from(digest.is_some());
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO run_baselines(run_id,path,existed,digest) VALUES (?1,?2,?3,?4)",
+    )?
+    .execute(params![run_id, path, existed, digest])?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn load_run_baselines(
+    db: &Connection,
+    run_id: i64,
+) -> Result<RunBaselines> {
+    let mut query = db.prepare_cached(
+        "SELECT rb.path, rb.existed, a.bytes
+         FROM run_baselines rb
+         LEFT JOIN artifacts a ON a.digest = rb.digest
+         WHERE rb.run_id = ?1
+         ORDER BY rb.path",
+    )?;
+    let mut rows = query.query([run_id])?;
+    let mut baselines = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let existed: i64 = row.get(1)?;
+        let bytes: Option<Vec<u8>> = if existed != 0 {
+            Some(
+                row.get::<_, Option<Vec<u8>>>(2)?
+                    .ok_or_else(|| error("run baseline artifact is missing"))?,
+            )
+        } else {
+            None
+        };
+        baselines.push((path, bytes));
+    }
+    Ok(baselines)
+}
+
+#[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn record_run_summary(
+    db: &mut Connection,
+    run_id: i64,
+    mut summary: optimal_core::presentation::diff::RunEditSummary,
+    combined_diff: &str,
+) -> Result<()> {
+    let tx = immediate(db)?;
+    let (branch, session_id, run_status): (i64, i64, String) = tx
+        .query_row(
+            "SELECT r.branch_id, b.session_id, r.status
+             FROM runs r JOIN branches b ON b.id = r.branch_id
+             WHERE r.id = ?",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| error("run was not found"))?;
+    let workspace: String = tx
+        .query_row(
+            "SELECT COALESCE(json_extract(config, '$.workspace'), '')
+             FROM desktop_sessions WHERE session_id = ?",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let digest = artifact(&tx, combined_diff.as_bytes())?;
+    summary.run_id = run_id;
+    summary.diff_artifact = digest.clone();
+    if summary.status.is_none() {
+        summary.status = Some(run_status.clone());
+    }
+    if summary.workspace.is_none() && !workspace.is_empty() {
+        summary.workspace = Some(workspace.clone());
+    }
+    let event_id = event(&tx, Run { id: run_id, branch }, "run_summary", &summary)?;
+    let seq: i64 = tx
+        .prepare_cached("SELECT sequence FROM events WHERE id=?")?
+        .query_row([event_id], |r| r.get(0))?;
+    tx.prepare_cached("INSERT INTO artifact_refs VALUES (?1,'run_diff',?2)")?
+        .execute(params![event_id, digest])?;
+    let summary_json = serde_json::to_string(&summary)?;
+    let undone = i64::from(summary.undone);
+    tx.prepare_cached(
+        "INSERT INTO run_checkpoints(
+             run_id, session_id, branch_id, workspace, execution_status,
+             summary_json, diff_artifact, undone, created_sequence
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(run_id) DO UPDATE SET
+             execution_status = excluded.execution_status,
+             summary_json = excluded.summary_json,
+             diff_artifact = excluded.diff_artifact,
+             undone = excluded.undone",
+    )?
+    .execute(params![
+        run_id,
+        session_id,
+        branch,
+        workspace,
+        summary.status.as_deref().unwrap_or(&run_status),
+        summary_json,
+        digest,
+        undone,
+        seq,
+    ])?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(feature = "service")]
+pub(super) fn bytes_sha256_opt(bytes: Option<&[u8]>) -> Option<String> {
+    bytes.map(|b| format!("{:x}", Sha256::digest(b)))
+}
+
+#[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn load_run_undo_plan(
+    db: &Connection,
+    key: &SessionKey,
+    run_id: i64,
+) -> Result<RunUndoPlan> {
+    use crate::protocol::desktop::{UndoConflict, UndoTurnInfo};
+    use optimal_core::presentation::diff::{RunEditSummary, RunFileStatus};
+    use std::collections::{BTreeMap, HashMap};
+
+    let branch: i64 = db
+        .prepare_cached(
+            "SELECT b.id FROM branches b JOIN sessions s ON s.id = b.session_id
+             WHERE s.name = ?1 AND b.name = ?2",
+        )?
+        .query_row(params![key.session, key.branch], |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| error("session branch was not found"))?;
+    let config_json: String = db
+        .prepare_cached(
+            "SELECT d.config FROM desktop_sessions d JOIN branches b ON b.session_id = d.session_id
+             WHERE b.id = ?1",
+        )?
+        .query_row([branch], |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| error("session configuration was not found"))?;
+    let config: SessionConfig = serde_json::from_str(&config_json)?;
+
+    let target: Option<(i64, i64)> = db
+        .prepare_cached(
+            "SELECT created_sequence, undone FROM run_checkpoints WHERE branch_id = ?1 AND run_id = ?2",
+        )?
+        .query_row(params![branch, run_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let (target_seq, undone) = match target {
+        Some(row) => row,
+        None => return Err(error("no file changes were recorded for this run")),
+    };
+    if undone != 0 {
+        return Err(error("changes from this run have already been undone"));
+    }
+
+    let mut stmt = db.prepare_cached(
+        "SELECT run_id, summary_json
+         FROM run_checkpoints
+         WHERE branch_id = ?1 AND undone = 0 AND created_sequence >= ?2
+         ORDER BY created_sequence DESC",
+    )?;
+    let mut rows = stmt.query(params![branch, target_seq])?;
+    let mut chain: Vec<(i64, RunEditSummary)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let json: String = row.get(1)?;
+        let summary: RunEditSummary = serde_json::from_str(&json)?;
+        chain.push((id, summary));
+    }
+    drop(rows);
+    drop(stmt);
+
+    let chain_ids: Vec<i64> = chain.iter().map(|(cid, _)| *cid).collect();
+    let mut baselines_by_run: HashMap<i64, HashMap<String, Option<Vec<u8>>>> =
+        HashMap::with_capacity(chain_ids.len());
+    if !chain_ids.is_empty() {
+        let chain_ids_json = serde_json::to_string(&chain_ids)?;
+        let mut base_stmt = db.prepare_cached(
+            "SELECT rb.run_id, rb.path, rb.existed, a.bytes
+             FROM run_baselines rb
+             LEFT JOIN artifacts a ON a.digest = rb.digest
+             WHERE rb.run_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut base_rows = base_stmt.query([&chain_ids_json])?;
+        while let Some(row) = base_rows.next()? {
+            let cid: i64 = row.get(0)?;
+            let path: String = row.get(1)?;
+            let existed: i64 = row.get(2)?;
+            let bytes: Option<Vec<u8>> = if existed != 0 {
+                Some(
+                    row.get::<_, Option<Vec<u8>>>(3)?
+                        .ok_or_else(|| error("run baseline artifact is missing"))?,
+                )
+            } else {
+                None
+            };
+            baselines_by_run.entry(cid).or_default().insert(path, bytes);
+        }
+    }
+
+    struct PathTrack {
+        old_path: Option<String>,
+        added: usize,
+        removed: usize,
+        expected_current_sha256: Option<String>,
+        expected_next_pre_sha256: Option<String>,
+        target_baseline: Option<Vec<u8>>,
+        snapshot_omitted: bool,
+        touched_status: RunFileStatus,
+    }
+
+    let mut turns = Vec::with_capacity(chain.len());
+    let mut reverted_run_ids = Vec::with_capacity(chain.len());
+    let mut tracks: BTreeMap<String, PathTrack> = BTreeMap::new();
+    let mut chain_conflicts: Vec<UndoConflict> = Vec::new();
+
+    for (cid, summary) in chain {
+        reverted_run_ids.push(cid);
+        turns.push(UndoTurnInfo {
+            run_id: cid,
+            status: summary.status.clone(),
+            file_count: summary.files.len(),
+            total_added: summary.total_added,
+            total_removed: summary.total_removed,
+        });
+        let baselines = baselines_by_run.remove(&cid).unwrap_or_default();
+
+        for file in &summary.files {
+            if file.status == RunFileStatus::Renamed
+                && let Some(old_path) = &file.old_path
+            {
+                let old_baseline = baselines.get(old_path).cloned().unwrap_or(None);
+                let old_pre_sha =
+                    bytes_sha256_opt(old_baseline.as_deref()).or(file.pre_sha256.clone());
+                if let Some(track) = tracks.get_mut(old_path) {
+                    if track.expected_next_pre_sha256.is_some() {
+                        chain_conflicts.push(UndoConflict {
+                            path: old_path.clone(),
+                            reason: format!(
+                                "Recreated or modified externally between turn #{cid} and a subsequent turn."
+                            ),
+                        });
+                    }
+                    track.target_baseline = old_baseline;
+                    track.expected_next_pre_sha256 = old_pre_sha;
+                    track.snapshot_omitted |= file.snapshot_omitted;
+                } else {
+                    tracks.insert(
+                        old_path.clone(),
+                        PathTrack {
+                            old_path: Some(file.path.clone()),
+                            added: 0,
+                            removed: 0,
+                            expected_current_sha256: None,
+                            expected_next_pre_sha256: old_pre_sha,
+                            target_baseline: old_baseline,
+                            snapshot_omitted: file.snapshot_omitted,
+                            touched_status: RunFileStatus::Deleted,
+                        },
+                    );
+                }
+
+                let dst_baseline = baselines.get(&file.path).cloned().unwrap_or(None);
+                let dst_pre_sha = bytes_sha256_opt(dst_baseline.as_deref());
+                if let Some(track) = tracks.get_mut(&file.path) {
+                    if track.expected_next_pre_sha256 != file.post_sha256 {
+                        chain_conflicts.push(UndoConflict {
+                            path: file.path.clone(),
+                            reason: format!(
+                                "Modified externally after turn #{cid} before a subsequent turn."
+                            ),
+                        });
+                    }
+                    track.added += file.added;
+                    track.removed += file.removed;
+                    track.old_path = Some(old_path.clone());
+                    track.target_baseline = dst_baseline;
+                    track.expected_next_pre_sha256 = dst_pre_sha;
+                    track.snapshot_omitted |= file.snapshot_omitted;
+                } else {
+                    tracks.insert(
+                        file.path.clone(),
+                        PathTrack {
+                            old_path: Some(old_path.clone()),
+                            added: file.added,
+                            removed: file.removed,
+                            expected_current_sha256: file.post_sha256.clone(),
+                            expected_next_pre_sha256: dst_pre_sha,
+                            target_baseline: dst_baseline,
+                            snapshot_omitted: file.snapshot_omitted,
+                            touched_status: RunFileStatus::Renamed,
+                        },
+                    );
+                }
+                continue;
+            }
+
+            let base_opt = baselines.get(&file.path);
+            let missing_backup = base_opt.is_none() && file.status != RunFileStatus::Created;
+            let base_bytes = base_opt.cloned().flatten();
+            let pre_sha = file
+                .pre_sha256
+                .clone()
+                .or_else(|| bytes_sha256_opt(base_bytes.as_deref()));
+
+            if let Some(track) = tracks.get_mut(&file.path) {
+                if track.expected_next_pre_sha256 != file.post_sha256 {
+                    chain_conflicts.push(UndoConflict {
+                        path: file.path.clone(),
+                        reason: format!(
+                            "Modified externally between turn #{cid} and a subsequent turn."
+                        ),
+                    });
+                }
+                track.added += file.added;
+                track.removed += file.removed;
+                track.target_baseline = base_bytes;
+                track.expected_next_pre_sha256 = pre_sha;
+                track.snapshot_omitted |= file.snapshot_omitted || missing_backup;
+            } else {
+                tracks.insert(
+                    file.path.clone(),
+                    PathTrack {
+                        old_path: None,
+                        added: file.added,
+                        removed: file.removed,
+                        expected_current_sha256: file.post_sha256.clone(),
+                        expected_next_pre_sha256: pre_sha,
+                        target_baseline: base_bytes,
+                        snapshot_omitted: file.snapshot_omitted || missing_backup,
+                        touched_status: file.status,
+                    },
+                );
+            }
+        }
+    }
+
+    let items = tracks
+        .into_iter()
+        .map(|(path, track)| {
+            let action = match (track.target_baseline.is_some(), track.touched_status) {
+                (_, RunFileStatus::Renamed) if track.target_baseline.is_none() => "delete",
+                (false, _) => "delete",
+                (true, _) => "restore",
+            }
+            .to_owned();
+            CascadeRestoreItem {
+                path,
+                old_path: track.old_path,
+                action,
+                added: track.added,
+                removed: track.removed,
+                expected_current_sha256: track.expected_current_sha256,
+                target_baseline: track.target_baseline,
+                snapshot_omitted: track.snapshot_omitted,
+            }
+        })
+        .collect();
+
+    Ok(RunUndoPlan {
+        config,
+        target_run_id: run_id,
+        reverted_run_ids,
+        turns,
+        items,
+        chain_conflicts,
+    })
+}
+
+#[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn record_runs_undone(
+    db: &mut Connection,
+    key: &SessionKey,
+    run_ids: &[i64],
+) -> Result<()> {
+    let tx = immediate(db)?;
+    let branch: i64 = tx
+        .prepare_cached(
+            "SELECT b.id FROM branches b JOIN sessions s ON s.id = b.session_id
+             WHERE s.name = ?1 AND b.name = ?2",
+        )?
+        .query_row(params![key.session, key.branch], |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| error("session branch was not found"))?;
+    #[derive(Serialize)]
+    struct RunUndonePayload {
+        run_id: i64,
+    }
+    for &run_id in run_ids {
+        let run_branch: i64 = tx
+            .prepare_cached("SELECT branch_id FROM runs WHERE id=?")?
+            .query_row([run_id], |row| row.get(0))
+            .optional()?
+            .ok_or_else(|| error("run was not found"))?;
+        if run_branch != branch {
+            return Err(error("run does not belong to this branch"));
+        }
+        tx.prepare_cached(
+            "UPDATE run_checkpoints SET undone = 1 WHERE run_id = ?1 AND branch_id = ?2",
+        )?
+        .execute(params![run_id, branch])?;
+        event(
+            &tx,
+            Run { id: run_id, branch },
+            "run_undone",
+            &RunUndonePayload { run_id },
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}

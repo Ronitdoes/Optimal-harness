@@ -1,0 +1,74 @@
+use super::*;
+
+/// The client establishes this grant independently of model-supplied arguments.
+#[derive(Default, Clone)]
+pub struct WorkspaceGrant {
+    pub allow_write: bool,
+    pub allow_shell: bool,
+    pub full_control: bool,
+    pub protected_paths: Vec<String>,
+}
+
+#[cfg(feature = "persistence")]
+impl WorkspaceGrant {
+    pub fn protect_database(&mut self, root: &Path, database: &Path) -> anyhow::Result<()> {
+        let root = Root::open(root)?;
+        let resolved_database = canonicalize_or_parent(database);
+        if let Some(path) = root.relative_name(&resolved_database)? {
+            for suffix in ["", "-wal", "-shm", "-journal", ".runner.lock"] {
+                let protected = format!("{path}{suffix}");
+                Relative::parse(&protected)?;
+                self.protected_paths.push(protected);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "persistence")]
+fn canonicalize_or_parent(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                std::fs::canonicalize(parent)
+                    .map(|dir| dir.join(name))
+                    .unwrap_or_else(|_| path.to_path_buf())
+            } else {
+                path.to_path_buf()
+            }
+        }
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Host-selected installed programs and portable shell runtime files.
+#[derive(Default, Clone)]
+pub struct WorkspacePrograms {
+    pub credential_filter: Option<fn(&OsStr) -> bool>,
+    pub ripgrep: Option<PathBuf>,
+    pub git: Option<PathBuf>,
+    pub command_files: Vec<PathBuf>,
+}
+
+impl WorkspacePrograms {
+    pub fn discover(credential_filter: fn(&OsStr) -> bool) -> Self {
+        use std::env;
+        Self {
+            credential_filter: Some(credential_filter),
+            ripgrep: env::var_os("OPTIMAL_RG").map(PathBuf::from).or_else(|| {
+                env::split_paths(&env::var_os("PATH")?)
+                    .filter(|directory| directory.is_absolute())
+                    .map(|directory| directory.join("rg.exe"))
+                    .find(|candidate| candidate.is_file())
+            }),
+            git: env::var_os("OPTIMAL_GIT").map(PathBuf::from).or_else(|| {
+                let directory = PathBuf::from(env::var_os("ProgramFiles")?);
+                let git = directory.join("Git/mingw64/bin/git.exe");
+                git.is_file().then_some(git)
+            }),
+            command_files: env::var_os("OPTIMAL_TOOL_FILES")
+                .map_or_else(Vec::new, |value| env::split_paths(&value).collect()),
+        }
+    }
+}

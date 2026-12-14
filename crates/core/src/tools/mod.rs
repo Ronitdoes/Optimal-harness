@@ -1,0 +1,545 @@
+use crate::model::{BoxFuture, ToolCall};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed},
+};
+use serde_json::{Map, Value, json};
+use std::{collections::BTreeMap, fmt};
+use tokio_util::sync::CancellationToken;
+
+/// Tool schemas describe closed objects with scalar, enum, and array fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldType {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Enum(&'static [&'static str]),
+    StringArray,
+    ObjectArray(&'static [(&'static str, FieldType, bool)]),
+}
+
+impl FieldType {
+    fn json_type(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Enum(_) => "string",
+            Self::StringArray | Self::ObjectArray(_) => "array",
+        }
+    }
+
+    fn json_schema(self) -> Value {
+        match self {
+            Self::String | Self::Integer | Self::Number | Self::Boolean => {
+                json!({ "type": self.json_type() })
+            }
+            Self::Enum(values) => json!({
+                "type": "string",
+                "enum": values,
+            }),
+            Self::StringArray => json!({
+                "type": "array",
+                "items": { "type": "string" },
+            }),
+            Self::ObjectArray(fields) => {
+                let mut properties = Map::new();
+                let mut required = Vec::new();
+                for &(name, kind, is_required) in fields {
+                    properties.insert(name.to_owned(), kind.json_schema());
+                    if is_required {
+                        required.push(Value::String(name.to_owned()));
+                    }
+                }
+                json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                        "additionalProperties": false,
+                    }
+                })
+            }
+        }
+    }
+
+    fn validate_value(self, name: &str, value: &Value) -> Result<(), ToolError> {
+        match self {
+            Self::String => {
+                if value.is_string() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::Integer => {
+                if value.is_i64() || value.is_u64() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::Number => {
+                if value.is_number() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::Boolean => {
+                if value.is_boolean() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::Enum(allowed) => {
+                let Some(text) = value.as_str() else {
+                    return Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: "string",
+                    });
+                };
+                if allowed.contains(&text) {
+                    Ok(())
+                } else {
+                    Err(ToolError::InvalidValue {
+                        name: diagnostic_name(name),
+                        allowed: allowed.join(", "),
+                    })
+                }
+            }
+            Self::StringArray => {
+                let Some(items) = value.as_array() else {
+                    return Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: "array",
+                    });
+                };
+                for item in items {
+                    if !item.is_string() {
+                        return Err(ToolError::WrongType {
+                            name: diagnostic_name(name),
+                            expected: "array of strings",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Self::ObjectArray(fields) => {
+                let Some(items) = value.as_array() else {
+                    return Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: "array",
+                    });
+                };
+                for item in items {
+                    let Some(object) = item.as_object() else {
+                        return Err(ToolError::WrongType {
+                            name: diagnostic_name(name),
+                            expected: "array of objects",
+                        });
+                    };
+                    for (key, val) in object {
+                        let Some((_, kind, _)) = fields.iter().find(|&&(f, _, _)| f == key) else {
+                            return Err(ToolError::UnknownField(diagnostic_name(key)));
+                        };
+                        kind.validate_value(key, val)?;
+                    }
+                    for &(field_name, _, required) in fields {
+                        if required && !object.contains_key(field_name) {
+                            return Err(ToolError::MissingField(diagnostic_name(field_name)));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub kind: FieldType,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub fields: BTreeMap<String, Field>,
+}
+
+impl ToolDefinition {
+    pub fn schema(&self) -> Value {
+        let properties: Map<_, _> = self
+            .fields
+            .iter()
+            .map(|(name, field)| (name.clone(), field.kind.json_schema()))
+            .collect();
+        let required: Vec<_> = self
+            .fields
+            .iter()
+            .filter_map(|(name, field)| field.required.then_some(name))
+            .collect();
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        })
+    }
+
+    pub fn validate(&self, call: &ToolCall) -> Result<ValidatedCall, ToolError> {
+        let mut duplicate_key = None;
+        let mut de = serde_json::Deserializer::from_str(&call.arguments);
+        let Arguments(arguments) = ArgumentsSeed(&mut duplicate_key)
+            .deserialize(&mut de)
+            .and_then(|parsed| de.end().map(|()| parsed))
+            .map_err(|error| ToolError::InvalidJson {
+                detail: match duplicate_key.take() {
+                    Some(key) => format!("duplicate key `{key}`"),
+                    None => format!("line {} column {}", error.line(), error.column()),
+                },
+            })?;
+        for (name, value) in &arguments {
+            let field = self
+                .fields
+                .get(name)
+                .ok_or_else(|| ToolError::UnknownField(diagnostic_name(name)))?;
+            field.kind.validate_value(name, value)?;
+        }
+        for (name, field) in &self.fields {
+            if field.required && !arguments.contains_key(name) {
+                return Err(ToolError::MissingField(diagnostic_name(name)));
+            }
+        }
+        Ok(ValidatedCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments,
+        })
+    }
+}
+
+pub(crate) fn diagnostic_name(name: &str) -> String {
+    if (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        name.to_owned()
+    } else {
+        "<invalid name>".into()
+    }
+}
+
+struct Arguments(Map<String, Value>);
+
+struct ArgumentsSeed<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for ArgumentsSeed<'_> {
+    type Value = Arguments;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct ArgumentVisitor<'a>(&'a mut Option<String>);
+        impl<'de> de::Visitor<'de> for ArgumentVisitor<'_> {
+            type Value = Arguments;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with unique keys")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Arguments, A::Error> {
+                let mut arguments = Map::new();
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    if arguments.contains_key(&key) {
+                        *self.0 = Some(diagnostic_name(&key));
+                        return Err(de::Error::custom("duplicate argument"));
+                    }
+                    arguments.insert(key, value);
+                }
+                Ok(Arguments(arguments))
+            }
+        }
+        deserializer.deserialize_map(ArgumentVisitor(self.0))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ToolError {
+    #[error("tool was not offered to the model")]
+    UnknownTool,
+    #[error(
+        "Plan mode keeps the live workspace read-only. Use inspect_command if offered. To run commands against the live workspace, exit Plan mode and select a permission setting with shell access."
+    )]
+    PlanShellRestricted,
+    #[error("tool arguments in this turn were not a valid JSON object with unique keys ({detail})")]
+    InvalidJson { detail: String },
+    #[error("unknown field `{0}`")]
+    UnknownField(String),
+    #[error("field `{name}` must be a JSON {expected}")]
+    WrongType {
+        name: String,
+        expected: &'static str,
+    },
+    #[error("field `{name}` must be one of: {allowed}")]
+    InvalidValue { name: String, allowed: String },
+    #[error("required field `{0}` is missing")]
+    MissingField(String),
+    #[error("{0}")]
+    InvalidArguments(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValidatedCall {
+    id: String,
+    name: String,
+    arguments: Map<String, Value>,
+}
+
+impl ValidatedCall {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn arguments(&self) -> &Map<String, Value> {
+        &self.arguments
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ToolOutcome {
+    Success {
+        result: Value,
+    },
+    Applied {
+        result: Value,
+    },
+    Failed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ToolFailureCode>,
+    },
+    Denied,
+    Interrupted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+    },
+    Skipped,
+    OutputOmitted,
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolFailureCode {
+    NotFound,
+    PermissionDenied,
+    LimitExceeded,
+    InvalidArgument,
+    RevisionMismatch,
+    FileInUse,
+    RecoveryRequired,
+    EditTextNotFound,
+    AmbiguousEdit,
+    Conflict,
+    DestinationExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    StartLineOutOfRange,
+    InvalidByteOffset,
+    PreviewMissing,
+    PreviewStale,
+    PreviewPathOutsideCopy,
+    PreviewIsolationUnavailable,
+    PermissionAuditTooLarge,
+    PermissionAuditTimedOut,
+    Busy,
+    CommandTimeout,
+    GitFailed,
+    ProgramUnavailable,
+    ScopeUnavailable,
+}
+
+impl ToolOutcome {
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::Success { .. } => "success",
+            Self::Applied { .. } => "applied",
+            Self::Failed { .. } => "failed",
+            Self::Denied => "denied",
+            Self::Interrupted { .. } => "interrupted",
+            Self::Skipped => "skipped",
+            Self::OutputOmitted => "output_omitted",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    Deny,
+}
+
+pub trait ToolPolicy: Send + Sync {
+    fn unoffered_tool(&self, _name: &str) -> ToolError {
+        ToolError::UnknownTool
+    }
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision>;
+
+    /// Decide a manual approval when the session has no approval journal.
+    fn approve_ephemeral<'a>(&'a self, _call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(async { Decision::Deny })
+    }
+
+    fn approval_scope(&self) -> Value {
+        Value::Null
+    }
+
+    fn requires_approval(&self, _call: &ValidatedCall) -> bool {
+        false
+    }
+}
+
+pub trait ToolRegistry: Send + Sync {
+    fn definitions(&self) -> &[ToolDefinition];
+
+    /// Mark a validated call as independent of other read-only calls in the batch.
+    fn supports_parallel(&self, _call: &ValidatedCall) -> bool {
+        false
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, ToolOutcome>;
+
+    /// Release run-scoped resources after the terminal state has been published.
+    fn finish_run(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// A cooperative registry can return effects that committed just as a run stopped.
+    fn awaits_cancellation(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_definition() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            fields: [(
+                "path".into(),
+                Field {
+                    kind: FieldType::String,
+                    required: true,
+                },
+            )]
+            .into(),
+        }
+    }
+
+    fn call_with(arguments: &str) -> ToolCall {
+        ToolCall {
+            id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn invalid_json_reports_safe_position_and_sanitized_duplicate_keys() {
+        let def = read_definition();
+        let sentinel = "PRIVATE_SENTINEL_VALUE";
+
+        let truncated = def
+            .validate(&call_with(&format!("{{\"path\":\"{sentinel}\"")))
+            .unwrap_err();
+        assert!(
+            matches!(&truncated, ToolError::InvalidJson { detail } if detail == "line 1 column 32"),
+            "{truncated:?}"
+        );
+        assert!(!truncated.to_string().contains(sentinel));
+
+        let trailing = def
+            .validate(&call_with(&format!("{{\"path\":\"{sentinel}\"}} trailing")))
+            .unwrap_err();
+        assert!(
+            matches!(&trailing, ToolError::InvalidJson { detail } if detail.starts_with("line 1 column ")),
+            "{trailing:?}"
+        );
+        assert!(!trailing.to_string().contains(sentinel));
+        assert!(!trailing.to_string().contains("trailing"));
+
+        let duplicate = def
+            .validate(&call_with(&format!(
+                "{{\"path\":\"{sentinel}\",\"path\":\"other\"}}"
+            )))
+            .unwrap_err();
+        assert!(
+            matches!(&duplicate, ToolError::InvalidJson { detail } if detail == "duplicate key `path`"),
+            "{duplicate:?}"
+        );
+        assert!(!duplicate.to_string().contains(sentinel));
+
+        for non_object in [
+            format!("[\"{sentinel}\"]"),
+            "null".into(),
+            format!("\"{sentinel}\""),
+        ] {
+            let err = def.validate(&call_with(&non_object)).unwrap_err();
+            assert!(
+                matches!(&err, ToolError::InvalidJson { detail } if detail.starts_with("line 1 column ")),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains(sentinel));
+        }
+
+        let long_key = "k".repeat(65);
+        for unsafe_key in [long_key.as_str(), "bad\\nkey", "secret key"] {
+            let raw = format!("{{\"{unsafe_key}\":\"{sentinel}\",\"{unsafe_key}\":\"two\"}}");
+            let err = def.validate(&call_with(&raw)).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                matches!(&err, ToolError::InvalidJson { detail } if detail == "duplicate key `<invalid name>`"),
+                "{err:?}"
+            );
+            assert!(!text.contains(unsafe_key), "{text}");
+            assert!(!text.contains(sentinel), "{text}");
+        }
+    }
+}

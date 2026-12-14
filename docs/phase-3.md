@@ -7,15 +7,15 @@ Use a local SQLite file to keep a workspace session across CLI invocations. Wind
 ## Run and approve
 
 ~~~powershell
-cargo run --locked -- workspace-chat --db .\session.sqlite --session coding --allow-write --allow-shell . '<model-id>' 'Diagnose the failing test.'
+cargo run -p optimal-cli --locked -- workspace-chat --db .\session.sqlite --session coding --allow-write --allow-shell . '<model-id>' 'Diagnose the failing test.'
 ~~~
 
 Phase 2 workspace grants still apply. A write or command in a durable session also requires a decision for the exact proposed operation. The CLI prints its approval ID and arguments to standard error. From a second terminal, inspect the pending operation and allow or deny it.
 
 ~~~powershell
-cargo run --locked -- session .\session.sqlite pending
-cargo run --locked -- session .\session.sqlite approve <approval-id>
-cargo run --locked -- session .\session.sqlite deny <approval-id>
+cargo run -p optimal-cli --locked -- session .\session.sqlite pending
+cargo run -p optimal-cli --locked -- session .\session.sqlite approve <approval-id>
+cargo run -p optimal-cli --locked -- session .\session.sqlite deny <approval-id>
 ~~~
 
 Run one decision command for the shown ID. Concurrent replies receive the recorded decision once it commits. Cancellation or a changed binding invalidates stale approvals. The session file and its sidecars are protected workspace paths when the file is inside the selected workspace.
@@ -23,10 +23,10 @@ Run one decision command for the shown ID. Concurrent replies receive the record
 ## Recover, resume and replay
 
 ~~~powershell
-cargo run --locked -- session .\session.sqlite recover
-cargo run --locked -- session .\session.sqlite replay coding
-cargo run --locked -- workspace-chat --db .\session.sqlite --session coding --resume --allow-write --allow-shell . '<model-id>'
-cargo run --locked -- session .\session.sqlite fork coding main alternative
+cargo run -p optimal-cli --locked -- session .\session.sqlite recover
+cargo run -p optimal-cli --locked -- session .\session.sqlite replay coding
+cargo run -p optimal-cli --locked -- workspace-chat --db .\session.sqlite --session coding --resume --allow-write --allow-shell . '<model-id>'
+cargo run -p optimal-cli --locked -- session .\session.sqlite fork coding main alternative
 ~~~
 
 Opening a durable workspace session also reconciles interrupted runs. A suspended approval resumes with the original model, workspace and grant. A new prompt on that branch supersedes the suspended operation. If a crash leaves a durable claim without a receipt, replay shows `outcome_unknown`. Treat that entry as requiring inspection of the workspace before deciding on further changes.
@@ -40,10 +40,10 @@ Replay records model attempts with duration in milliseconds, provider HTTP reque
 ## Offline verification
 
 ~~~powershell
-cargo run --locked --no-default-features --features persistence -- demo --db .\demo.sqlite
-cargo run --locked --no-default-features --features persistence -- session .\demo.sqlite replay demo
-cargo test --locked --no-default-features --features persistence
-cargo test --locked --all-targets
+cargo run -p optimal-cli --locked --no-default-features --features persistence -- demo --db .\demo.sqlite
+cargo run -p optimal-cli --locked --no-default-features --features persistence -- session .\demo.sqlite replay demo
+cargo test -p optimal-runtime --locked --no-default-features --features persistence
+cargo test --workspace --locked --all-targets
 ~~~
 
 On Windows x64, the restart fixtures terminated separate processes before and after the final commit, while an approval was pending, after approval, after dispatch claim, after execution and after recording the result. They verified a single completed answer, restoration of pending approvals, and recovery of recorded and unknown outcomes. The suite also raced approval replies, rejected cancelled and changed bindings, preserved the original branch through compaction and fork, and exercised the native keychain with a temporary test credential.

@@ -1,61 +1,51 @@
 [workspace]
-members = ["."]
-exclude = ["vendor/gpui-pre-windows"]
+members = ["apps/*", "crates/*", "tests/integration"]
 resolver = "3"
 
 [patch.crates-io]
-# Defer Windows power-mode callbacks that can re-enter GPUI during startup.
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# Kit 1.0.0 requires the public FontFeatures constructor from before Zed PR #430.
+gpui = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }
+gpui_platform_web = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }
+gpui_sum_tree = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }
 
-[package]
-name = "optimal"
+[workspace.package]
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
-default-run = "optimal"
 
-[features]
-default = ["keychain", "openrouter", "persistence", "probes", "workspace"]
-desktop = ["dep:gpui-kit", "dep:gpui-ce-motion", "dep:markdown", "dep:syntect", "service", "workspace", "windows-sys/Win32_UI_WindowsAndMessaging"]
-service = ["persistence", "openrouter", "keychain", "dep:libc", "tokio/fs"]
-openrouter = ["dep:reqwest", "dep:base64", "dep:chrono", "dep:crc32fast", "dep:ring", "tokio/fs"]
-probes = ["dep:reqwest", "dep:rusqlite", "dep:tempfile", "dep:windows-sys"]
-workspace = ["dep:globset", "dep:regex", "dep:tempfile", "dep:windows-sys"]
-persistence = ["dep:rusqlite", "dep:tempfile", "rusqlite/backup"]
-keychain = ["dep:windows-sys", "dep:zeroize"]
-
-[dependencies]
+[workspace.dependencies]
+url = "2.5"
 anyhow = "1.0"
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "stream", "json", "multipart"] }
-base64 = { version = "0.22", optional = true }
-crc32fast = { version = "1", optional = true }
-chrono = { version = "0.4", optional = true, default-features = false, features = ["std"] }
-ring = { version = "0.17", optional = true }
-rusqlite = { version = "0.32", optional = true, features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "multipart"] }
+base64 = { version = "0.22" }
+crc32fast = { version = "1" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+ring = { version = "0.17" }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tempfile = { version = "3", optional = true }
+tempfile = { version = "3" }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 sha2 = "0.10"
 
-[dev-dependencies]
-tempfile = "3"
-tokio = { version = "1", features = ["test-util"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
-
-[target.'cfg(windows)'.dependencies]
-globset = { version = "0.4.21", optional = true }
-gpui-kit = { version = "=0.11.0", optional = true, default-features = false, features = ["assets", "component"] }
-gpui-ce-motion = { version = "=0.4.0", optional = true, default-features = false }
-markdown = { version = "=1.0.0", optional = true }
-windows-sys = { version = "0.61", optional = true, features = [
+libc = "0.2"
+globset = { version = "0.4.21" }
+ignore = "0.4.34"
+memchr = "2.8.3"
+parking_lot = "0.12.5"
+rayon = "1.12.0"
+# Kit 1.0 calls its official GPUI backend feature "gpui-pre".
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "244df25c7d591918fe74535de7020fdd9e19c98f", version = "=1.0.0", default-features = false, features = ["gpui-pre", "assets", "component"] }
+gpui-ce-motion = { version = "=0.4.0", default-features = false }
+markdown = { version = "=1.0.0" }
+windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Globalization",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -70,11 +60,15 @@ windows-sys = { version = "0.61", optional = true, features = [
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
 ] }
-regex = { version = "1", optional = true, default-features = false, features = ["std", "unicode"] }
-syntect = { version = "=5.3.0", optional = true, default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
-zeroize = { version = "1", optional = true }
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+syntect = { version = "=5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+zeroize = { version = "1" }
 
-[[bin]]
-name = "optimal-desktop"
-path = "src/bin/desktop.rs"
-required-features = ["desktop"]
+optimal-core = { path = "crates/core", default-features = false }
+optimal-providers = { path = "crates/providers", default-features = false }
+optimal-workspace = { path = "crates/workspace", default-features = false }
+optimal-runtime = { path = "crates/runtime", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

@@ -39,7 +39,7 @@ The installer requires Windows 11 x64 build 26100 or later. The installer in thi
 From a source checkout, run the built-in demo without a provider account.
 
 ```powershell
-cargo run --locked --offline --no-default-features -- demo
+cargo run -p optimal-cli --locked --offline --no-default-features -- demo
 ```
 
 Omit the offline flag the first time if Cargo needs to fetch dependencies.
@@ -49,9 +49,17 @@ Omit the offline flag the first time if Cargo needs to fetch dependencies.
 Follow the [Windows toolchain setup](docs/phase-0.md#reproduce-on-windows-x64), then build the desktop and CLI together.
 
 ```powershell
-cargo build --locked --release --features desktop --bins
+cargo build --locked --release -p optimal-cli -p optimal-desktop --features optimal-cli/service --bins
 ```
 
 For the installer, use the [packaging instructions](docs/phase-5.md#build-and-install). See the [architecture](docs/architecture.md), [native verification commands](docs/phases.md#native-verification), and [workspace permissions](docs/phase-2.md#files-commands-and-git) for details.
 
 For provider setup and connection errors, see [Connect a model provider](docs/phase-1.md#connect-a-model-provider).
+
+## Rust workspace
+
+The [CLI](apps/cli/) and [desktop](apps/desktop/) are separate applications. Shared code lives in [crates](crates/). See the [architecture guide](docs/architecture.md) for package ownership.
+
+    cargo run -p optimal-cli -- demo
+    cargo run -p optimal-desktop
+    cargo test --workspace --locked

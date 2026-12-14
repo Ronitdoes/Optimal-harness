@@ -1,0 +1,248 @@
+use super::*;
+use optimal_core::{
+    agent::{Agent, RunEvent, RunLimits, RunQueue, RunState},
+    model::{
+        FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelProvider, ModelRequest,
+        ModelSink,
+    },
+    session::{MemorySessionStore, SessionStore},
+};
+use serde_json::json;
+use std::{fs, process::Command, time::Duration};
+
+mod direct_edit;
+mod edits;
+mod files;
+mod git_and_search;
+mod host_shell;
+mod isolated_shell;
+mod processes;
+mod security;
+
+fn scratch() -> tempfile::TempDir {
+    crate::test_scratch()
+}
+
+fn workspace(path: &Path) -> Workspace {
+    Workspace::open(
+        path,
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            full_control: false,
+            protected_paths: vec!["protected.txt".into()],
+        },
+        WorkspacePrograms::discover(|_| false),
+    )
+    .unwrap()
+}
+
+fn call(run: &WorkspaceRun, name: &str, args: Value) -> ValidatedCall {
+    let definition = run
+        .definitions()
+        .iter()
+        .find(|definition| definition.name == name)
+        .unwrap();
+    definition
+        .validate(&optimal_core::model::ToolCall {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        })
+        .unwrap()
+}
+
+async fn tool(run: &WorkspaceRun, name: &str, args: Value) -> ToolOutcome {
+    let call = call(run, name, args);
+    if run.authorize(&call).await == Decision::Deny {
+        return ToolOutcome::Denied;
+    }
+    run.execute(&call, &CancellationToken::new()).await
+}
+
+fn isolated_command(run: &WorkspaceRun, path: &str, command: &str) -> Result<Value> {
+    let cancel = CancellationToken::new();
+    let output = view::isolated_shell_until(
+        &run.workspace,
+        &Relative::parse(path)?,
+        command,
+        None,
+        view::ShellOptions::default(),
+        SubprocessDeadline::new(&cancel, Duration::from_secs(45)),
+    )?;
+    Ok(output::History::default().result(output, None))
+}
+
+fn result(outcome: ToolOutcome) -> Value {
+    match outcome {
+        ToolOutcome::Success { result } | ToolOutcome::Applied { result } => result,
+        other => panic!("expected success: {other:?}"),
+    }
+}
+
+fn git(path: &Path, args: &[&str]) -> String {
+    let executable = WorkspacePrograms::discover(|_| false)
+        .git
+        .expect("Git for Windows is required");
+    let out = Command::new(executable)
+        .current_dir(path)
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Phase 2 fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn junction(alias: &Path, target: &Path) {
+    let status = Command::new(runner::system32().unwrap().join("cmd.exe"))
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(alias)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "mklink failed: {:?}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+struct Script {
+    calls: Vec<(&'static str, Value)>,
+    model: ModelCapabilities,
+    contexts: Mutex<Vec<String>>,
+}
+
+impl Script {
+    fn new(calls: Vec<(&'static str, Value)>) -> Self {
+        Self {
+            calls,
+            model: ModelCapabilities {
+                id: "phase2-fixture".into(),
+                supports_tools: true,
+                supports_reasoning: false,
+                reasoning: None,
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                context_tokens: None,
+                max_input_tokens: None,
+                max_output_tokens: None,
+            },
+            contexts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn agent<'a>(&'a self, run: &'a WorkspaceRun, policy: &'a dyn ToolPolicy) -> Agent<'a> {
+        Agent {
+            provider: self,
+            model: &self.model.id,
+            tools: run,
+            policy,
+            instructions: &[],
+            limits: RunLimits::default(),
+        }
+    }
+}
+
+struct ApproveFixture<'a>(&'a WorkspaceRun);
+
+impl ToolPolicy for ApproveFixture<'_> {
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        self.0.authorize(call)
+    }
+
+    fn requires_approval(&self, call: &ValidatedCall) -> bool {
+        self.0.requires_approval(call)
+    }
+
+    fn approve_ephemeral<'a>(&'a self, _: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(async { Decision::Allow })
+    }
+}
+
+impl ModelProvider for Script {
+    fn name(&self) -> &str {
+        "phase2-fixture"
+    }
+
+    fn capabilities(&self, _: &str) -> Option<&ModelCapabilities> {
+        Some(&self.model)
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        emit: &'a mut ModelSink<'_>,
+    ) -> BoxFuture<'a, std::result::Result<FinishReason, ModelError>> {
+        Box::pin(async move {
+            let mut contexts = self.contexts.lock().unwrap();
+            contexts.push(serde_json::to_string(request.messages).unwrap());
+            emit(ModelEvent::Started { request_id: None })?;
+            if contexts.len() > 1 {
+                emit(ModelEvent::TextDelta("Workspace checked.".into()))?;
+                return Ok(FinishReason::Stop);
+            }
+            for (index, (name, arguments)) in self.calls.iter().enumerate() {
+                let index = u32::try_from(index).unwrap();
+                emit(ModelEvent::ToolCallStarted {
+                    index,
+                    id: format!("fixture-{index}"),
+                    name: (*name).into(),
+                })?;
+                emit(ModelEvent::ToolArgumentsDelta {
+                    index,
+                    delta: arguments.to_string(),
+                })?;
+            }
+            Ok(FinishReason::ToolCalls)
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "measures a caller-selected Windows workspace"]
+async fn measure_shell_startup_on_windows_workspace() {
+    let root = PathBuf::from(
+        std::env::var_os("OPTIMAL_SHELL_BENCHMARK_ROOT").expect("set OPTIMAL_SHELL_BENCHMARK_ROOT"),
+    );
+    let workspace = workspace(&root);
+    let scope = std::env::var("OPTIMAL_SHELL_BENCHMARK_PATH").unwrap_or_else(|_| ".".into());
+    let path = workspace
+        .0
+        .scoped(&scope)
+        .expect("valid workspace directory");
+    let run = workspace.start_run();
+    for _ in 0..2 {
+        let [audit, sandbox, snapshot] =
+            view::measure_shell_setup(&workspace.0, &path, &CancellationToken::new()).unwrap();
+        println!(
+            "setup path={} source_audit={:.3}ms sandbox_creation={:.3}ms snapshot_copy={:.3}ms",
+            path.text(),
+            audit.as_secs_f64() * 1000.0,
+            sandbox.as_secs_f64() * 1000.0,
+            snapshot.as_secs_f64() * 1000.0,
+        );
+        let start = Instant::now();
+        let output = isolated_command(&run, path.text(), "echo RETEST_ALIVE").unwrap();
+        println!(
+            "execute_command elapsed {:.2}s",
+            start.elapsed().as_secs_f64()
+        );
+        assert_eq!(output["exit_code"], 0);
+        assert_eq!(output["stdout"].as_str().unwrap().trim(), "RETEST_ALIVE");
+    }
+}

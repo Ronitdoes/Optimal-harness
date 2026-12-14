@@ -1,0 +1,141 @@
+use super::{Error, Result, processes::ProcessRegistry};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
+
+pub(super) enum WaitTarget {
+    Port { host: String, port: u16 },
+    Http { url: String, expected_status: u16 },
+    Sleep { duration_ms: u64 },
+}
+
+pub(super) struct WaitParams {
+    pub(super) target: WaitTarget,
+    pub(super) timeout_ms: u64,
+    pub(super) poll_interval_ms: u64,
+    pub(super) session_id: Option<String>,
+}
+
+pub(super) async fn execute(
+    processes: &ProcessRegistry,
+    params: WaitParams,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let started = Instant::now();
+    if let WaitTarget::Sleep { duration_ms } = params.target {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            () = tokio::time::sleep(Duration::from_millis(duration_ms)) => {}
+        }
+        return Ok(json!({
+            "kind": "sleep",
+            "waited": true,
+            "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }));
+    }
+
+    let deadline = started + Duration::from_millis(params.timeout_ms);
+    let poll = Duration::from_millis(params.poll_interval_ms);
+    let client = if matches!(params.target, WaitTarget::Http { .. }) {
+        Some(
+            reqwest::Client::builder()
+                .timeout(Duration::from_millis(params.poll_interval_ms.max(2000)))
+                .build()
+                .map_err(|error| Error::scope(None, error.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    let mut attempts = 0u64;
+    let mut last_error;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if let Some(session_id) = &params.session_id
+            && let Some((code, tail)) = processes.snapshot_exit(session_id)?
+        {
+            return Err(Error::scope(
+                None,
+                format!(
+                    "background session '{session_id}' exited with code {code:?} before becoming ready. Tail:\n{tail}"
+                ),
+            ));
+        }
+
+        attempts += 1;
+        let step_timeout = Duration::from_millis(1500).min(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(50)),
+        );
+        match &params.target {
+            WaitTarget::Port { host, port } => {
+                let probe = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(Error::Cancelled),
+                    res = tokio::time::timeout(step_timeout, TcpStream::connect((host.as_str(), *port))) => res,
+                };
+                match probe {
+                    Ok(Ok(_stream)) => {
+                        return Ok(json!({
+                            "kind": "port",
+                            "host": host,
+                            "port": port,
+                            "ready": true,
+                            "attempts": attempts,
+                            "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        }));
+                    }
+                    Ok(Err(err)) => last_error = Some(err.to_string()),
+                    Err(_) => last_error = Some("connection timed out".into()),
+                }
+            }
+            WaitTarget::Http {
+                url,
+                expected_status,
+            } => {
+                let req = client.as_ref().expect("http client").get(url);
+                let probe = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(Error::Cancelled),
+                    res = tokio::time::timeout(step_timeout, req.send()) => res,
+                };
+                match probe {
+                    Ok(Ok(resp)) if resp.status().as_u16() == *expected_status => {
+                        return Ok(json!({
+                            "kind": "http",
+                            "url": url,
+                            "status_code": resp.status().as_u16(),
+                            "ready": true,
+                            "attempts": attempts,
+                            "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        }));
+                    }
+                    Ok(Ok(resp)) => {
+                        last_error = Some(format!("HTTP status {}", resp.status().as_u16()));
+                    }
+                    Ok(Err(err)) => last_error = Some(err.to_string()),
+                    Err(_) => last_error = Some("HTTP request timed out".into()),
+                }
+            }
+            WaitTarget::Sleep { .. } => unreachable!(),
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let detail = last_error.unwrap_or_else(|| "timed out".into());
+            return Err(Error::WaitTimeout(detail));
+        }
+        let sleep_for = poll.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            () = tokio::time::sleep(sleep_for) => {}
+        }
+    }
+}

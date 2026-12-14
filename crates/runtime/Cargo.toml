@@ -1,0 +1,38 @@
+[package]
+name = "optimal-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+desktop = ["service", "workspace", "optimal-workspace/desktop"]
+default = ["persistence", "workspace"]
+persistence = ["dep:rusqlite", "dep:tempfile"]
+service = ["persistence", "dep:libc", "tokio/fs", "optimal-providers/service", "optimal-providers/keychain", "optimal-workspace?/service"]
+workspace = ["optimal-workspace/persistence"]
+
+[dependencies]
+base64.workspace = true
+anyhow.workspace = true
+optimal-core.workspace = true
+optimal-providers = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true, features = ["backup"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+optimal-workspace = { workspace = true, optional = true }
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

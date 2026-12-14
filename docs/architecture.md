@@ -4,14 +4,16 @@ OPTIMAL is a local-first coding agent. A Rust engine runs behind a Windows GPUI 
 
 ## Components and data flow
 
-| Component | Responsibility |
+| Package | Responsibility |
 |---|---|
-| `src/agent.rs` and `src/agent/` | Run the agent loop, assemble context, validate tool calls, schedule work, and handle steering and cancellation. |
-| `src/model.rs` and `src/providers/` | Define the provider interface, resolve catalog routes, and translate streamed responses into engine events. |
-| `src/workspace.rs` and `src/workspace/` | Apply workspace grants, execute tools, manage file revisions and recovery, and capture command output. |
-| `src/session/` | Provide in-memory and SQLite session stores. Persist runs, branches, tool decisions, outcomes, and history. |
-| `src/service.rs` and `src/protocol/desktop.rs` | Serve versioned local IPC, coordinate active branches, and deliver history and live events. |
-| `src/main.rs` and `src/bin/desktop_ui/` | Expose the CLI and desktop flows. Both use the shared engine and tool contracts. |
+| [optimal-core](../crates/core/src/) | Agent loop, model and tool contracts, planning, questions, memory sessions and presentation data. |
+| [optimal-providers](../crates/providers/src/) | Provider catalog, credentials, request routing, streaming and operations. |
+| [optimal-workspace](../crates/workspace/src/) | Windows filesystem grants, execution, inspection, changes and recovery. |
+| [optimal-runtime](../crates/runtime/src/) | SQLite persistence, IPC protocol, service lifecycle and coordination. |
+| [optimal-cli](../apps/cli/src/) | Commands, probes, headless harness and service entry point. |
+| [optimal-desktop](../apps/desktop/src/) | Windows GPUI application, features, layout and rendering. |
+
+Core is independent of the other packages. Providers and workspace depend only on core. Runtime coordinates these libraries and owns the shared database and protocol types. Both apps can use the libraries directly. Keep application dependencies out of libraries. Use the [integration tests](../tests/integration/) for scenarios crossing these boundaries.
 
 The desktop uses a per-user Windows named pipe and can launch the sibling service binary. The CLI can also run the engine with an in-memory session or its own SQLite session. The protocol has a Unix socket transport for headless use. The desktop and workspace backend are Windows features. [Build and run the desktop](phase-4.md#start-the-desktop)
 
@@ -25,12 +27,13 @@ Independent read-only tools can run together. Mutating operations acquire a work
 
 | Surface | Access model |
 |---|---|
-| File tools | Relative paths in the granted workspace. Pinned NTFS handles and built-in exclusions protect paths. Writes require the write grant and follow the configured approval policy. |
-| Ordinary `execute_command` | `cmd.exe` in the live workspace with an inherited environment filtered by variable name. The filter drops provider credentials, `AWS_*`, `GH_*`, `GITHUB_*`, SSH agent variables, and names ending in `_TOKEN`, `_KEY`, `_SECRET`, `_PAT`, `_PASSWORD`, or `_PASSPHRASE`. Variables with other names may contain sensitive data. Commands can write live files and reach other paths allowed by the Windows account. |
-| Proposal testing | `apply_patch` and `execute_command` with `use_preview: true` overlay the latest proposal in an AppContainer copy. The runner rechecks the source revision. |
-| Search and Git | Direct scoped search uses the built-in walker. Subprocess-backed search and Git use isolated views. Git uses sanitized metadata and keeps staged, unstaged, and untracked changes separate. |
+| File tools | Relative paths in the granted workspace. Pinned NTFS handles and built-in exclusions protect paths. Writes require the write grant and follow the configured approval policy. `batch_file_ops` executes multiple revision-checked writes/edits/deletes under one approval. |
+| Ordinary `execute_command` | Runs `cmd.exe` (default), `powershell.exe` (UTF-8 `-EncodedCommand`), or direct `argv` in the live workspace with a curated OS/toolchain environment allowlist plus secret-pattern stripping (`AWS_*`, `GH_*`, `GITHUB_*`, SSH agent vars, `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PAT`, `*_PASSWORD`, `*_PASSPHRASE`). Reports `elapsed_ms` and configurable `timeout_seconds`. |
+| Proposal testing | `apply_patch` and `execute_command` with `use_preview: true` overlay the latest proposal in a private temporary copy of the scoped workspace directory (omitting protected paths and `.git`), rechecking the source revision and leaving live files untouched. `inspect_command` marks copied files read-only. |
+| Background processes & HTTP | `bg_process` manages session-scoped Job/ConPTY background processes (`start`/`list`/`logs`/`write`/`stop`/`port_owner`) across tool calls and turns; `wait_for` waits on TCP ports, HTTP health endpoints, or sleep with early exit if a watched session dies; `http_request` sends HTTP/HTTPS requests without shell quoting. |
+| Search and Git | `search` uses the in-process Rust walker (default cap 100 matches, skips build directories and lockfiles unless `include_excluded` / `include_lockfiles` is set). Git tools use a sanitized temporary copy and allowlisted Git config, keeping staged, unstaged, and untracked changes separate. |
 
-Host commands require the shell grant. Per-operation approval is the default for write-capable operations. The desktop’s Full Control mode permits automatic execution. Protected paths apply to file tools and isolated views. Host shell access follows the Windows account’s permissions. Both command modes use Job Objects for descendant cleanup, deadlines, bounded output, and paging. [Tool contracts and Windows runtimes](phase-2.md)
+Host commands, background processes, and HTTP requests require the shell grant. Per-operation approval is the default for write-capable operations. The desktop’s Full Control mode permits automatic execution. Protected paths apply to file tools and temporary copies. Command modes use Job Objects for descendant cleanup, deadlines, UTF-8/UTF-16LE output decoding, bounded output, and paging/regex search. [Tool contracts and Windows runtimes](phase-2.md)
 
 ## Editing and recovery
 
