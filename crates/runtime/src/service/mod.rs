@@ -50,6 +50,7 @@ pub struct Service {
     database: Database,
     demo: bool,
     live: Arc<Mutex<Live>>,
+    changes: tokio::sync::watch::Sender<()>,
     // The lifecycle lock also lets overlapping branches share the process lease.
     session_changes: Arc<tokio::sync::Mutex<Weak<File>>>,
     runs: TaskTracker,

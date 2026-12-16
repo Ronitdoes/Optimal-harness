@@ -74,11 +74,18 @@ impl Relative {
         if !safe_component(name) {
             return Err(Error::Denied);
         }
-        if self.0.is_empty() {
-            Self::parse(name)
-        } else {
-            Self::parse(&format!("{}/{name}", self.0))
+        // The parent was already validated. Only the aggregate limits can change.
+        let len = self.0.len() + usize::from(!self.0.is_empty()) + name.len();
+        if len > 512 || self.parts().count() >= 32 {
+            return Err(Error::Denied);
         }
+        let mut text = String::with_capacity(len);
+        if !self.0.is_empty() {
+            text.push_str(&self.0);
+            text.push('/');
+        }
+        text.push_str(name);
+        Ok(Self(text))
     }
 
     pub(super) fn join(&self, root: &Path) -> PathBuf {
@@ -253,6 +260,7 @@ impl Root {
         Ok(Directory {
             path,
             _guards: guards,
+            _parent: None,
         })
     }
 
@@ -302,8 +310,14 @@ impl Root {
     }
 
     pub(super) fn file(&self, path: &Relative) -> Result<(Directory, File)> {
+        let (parent, file, _) = self.file_with_size(path)?;
+        Ok((parent, file))
+    }
+
+    pub(super) fn file_with_size(&self, path: &Relative) -> Result<(Directory, File, u64)> {
         let (parent, target) = self.target(path)?;
-        Ok((parent, open_file(&target)?))
+        let (file, size) = open_file_with_size(&target)?;
+        Ok((parent, file, size))
     }
 
     pub(super) fn editable_file(&self, path: &Relative) -> Result<(Directory, File)> {
@@ -323,8 +337,8 @@ impl Root {
             }
             _ => error.into(),
         })?;
-        validate_file(&file, &target)?;
-        if info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+        let info = validate_file(&file, &target)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
         }
         Ok((parent, file))
@@ -601,9 +615,78 @@ pub(super) fn set_delete_on_close(file: &File) -> io::Result<()> {
 pub(super) struct Directory {
     pub(super) path: PathBuf,
     _guards: Vec<File>,
+    _parent: Option<std::sync::Arc<Self>>,
 }
 
 impl Directory {
+    /// Retain the validated ancestor chain without opening the same ancestors
+    /// again for every descendant. Only accept a single validated component.
+    pub(super) fn descend(self: &std::sync::Arc<Self>, root: &Root, name: &str) -> Result<Self> {
+        if !safe_component(name) {
+            return Err(Error::Denied);
+        }
+        optimal_core::perf::DIRECTORY_OPENS.add(1);
+        let path = self.path.join(name);
+        let guard = open_child(
+            self.handle(root),
+            OsStr::new(name),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        )?;
+        let attributes = info(&guard)?.dwFileAttributes;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Error::Denied);
+        }
+        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(Error::NotADirectory);
+        }
+        if name.contains('~') {
+            check_name(&guard, &path)?;
+        }
+        Ok(Self {
+            path,
+            _guards: vec![guard],
+            _parent: Some(self.clone()),
+        })
+    }
+
+    pub(super) fn open_child_file(
+        &self,
+        root: &Root,
+        name: &OsStr,
+        verify_full_name: bool,
+    ) -> Result<(File, u64)> {
+        optimal_core::perf::FILE_OPENS.add(1);
+        let file = open_child(
+            self.handle(root),
+            name,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        )?;
+        let info = info(&file)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(Error::IsADirectory);
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
+            return Err(Error::Denied);
+        }
+        if verify_full_name || name.to_str().is_none_or(|s| s.contains('~')) {
+            check_name(&file, &self.path.join(name))?;
+        }
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        Ok((file, size))
+    }
+
+    pub(super) fn verify_child_name(&self, file: &File, name: &OsStr) -> Result<()> {
+        check_name(file, &self.path.join(name))
+    }
+
     pub(super) fn command_path(&self) -> PathBuf {
         // Root guarantees a verbatim drive path. cmd.exe needs ordinary drive syntax.
         PathBuf::from(std::ffi::OsString::from_wide(
@@ -622,29 +705,36 @@ impl Directory {
 }
 
 pub(super) fn open_file(path: &Path) -> Result<File> {
-    open_file_with_access(path, GENERIC_READ)
+    open_file_with_size(path).map(|(file, _)| file)
+}
+
+pub(super) fn open_file_with_size(path: &Path) -> Result<(File, u64)> {
+    let (file, info) = open_file_with_access(path, GENERIC_READ)?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    Ok((file, size))
 }
 
 pub(super) fn open_deletable_file(path: &Path) -> Result<File> {
     // Withhold write and delete sharing through revision validation and disposition.
-    let file = open_file_with_access(path, GENERIC_READ | DELETE)?;
-    if info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+    let (file, info) = open_file_with_access(path, GENERIC_READ | DELETE)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
     Ok(file)
 }
 
-fn open_file_with_access(path: &Path, access: u32) -> Result<File> {
+fn open_file_with_access(path: &Path, access: u32) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
+    optimal_core::perf::FILE_OPENS.add(1);
     let file = OpenOptions::new()
         .access_mode(access)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    validate_file(&file, path)?;
-    Ok(file)
+    let info = validate_file(&file, path)?;
+    Ok((file, info))
 }
 
-fn validate_file(file: &File, path: &Path) -> Result<()> {
+fn validate_file(file: &File, path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION> {
     let info = info(file)?;
     // Enforce the path policy on an unaliased file, including protected paths elsewhere on the volume.
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
@@ -653,7 +743,8 @@ fn validate_file(file: &File, path: &Path) -> Result<()> {
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
         return Err(Error::Denied);
     }
-    check_name(file, path)
+    check_name(file, path)?;
+    Ok(info)
 }
 
 pub(super) fn open_directory(path: &Path) -> Result<File> {
@@ -661,6 +752,7 @@ pub(super) fn open_directory(path: &Path) -> Result<File> {
 }
 
 fn open_directory_with_access(path: &Path, access: u32) -> Result<File> {
+    optimal_core::perf::DIRECTORY_OPENS.add(1);
     let file = OpenOptions::new()
         .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -682,24 +774,29 @@ fn validate_directory(file: &File, path: &Path) -> Result<()> {
 }
 
 fn check_name(file: &File, expected: &Path) -> Result<()> {
-    let mut buffer = [0; 32768];
-    let count = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            buffer.as_mut_ptr(),
-            buffer.len() as u32,
-            0,
-        )
-    } as usize;
-    // Compare the full normalized spelling. This rejects DOS short-name aliases.
-    if count == 0 || count >= buffer.len() {
-        return Err(Error::scope(None, "failed to verify canonical file path"));
+    // Reuse the storage, never the result. Every handle needs its own name check.
+    thread_local! {
+        static NAME_BUFFER: std::cell::RefCell<Vec<u16>> = std::cell::RefCell::new(vec![0; 32768]);
     }
-    let actual = std::ffi::OsString::from_wide(&buffer[..count]);
-    if !expected.as_os_str().eq_ignore_ascii_case(&actual) {
-        return Err(Error::Denied);
-    }
-    Ok(())
+    NAME_BUFFER.with_borrow_mut(|buffer| {
+        let count = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        // Compare the full normalized spelling. This rejects DOS short-name aliases.
+        if count == 0 || count >= buffer.len() {
+            return Err(Error::scope(None, "failed to verify canonical file path"));
+        }
+        let actual = std::ffi::OsString::from_wide(&buffer[..count]);
+        if !expected.as_os_str().eq_ignore_ascii_case(&actual) {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -739,12 +836,43 @@ impl Identity {
 }
 
 pub(super) fn read(mut file: &File, limit: usize) -> Result<Vec<u8>> {
+    optimal_core::perf::READS.add(1);
     let mut bytes = Vec::new();
     (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(Error::ReadFileLimit { limit });
     }
     Ok(bytes)
+}
+
+pub(super) fn read_exact_into(
+    mut file: &File,
+    size: usize,
+    limit: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<bool> {
+    if size > limit {
+        return Err(Error::ReadFileLimit { limit });
+    }
+    optimal_core::perf::READS.add(1);
+    bytes.clear();
+    if size == 0 {
+        return Ok(true);
+    }
+    bytes.resize(size, 0);
+    let mut offset = 0;
+    while offset < size {
+        match file.read(&mut bytes[offset..]) {
+            Ok(0) => {
+                bytes.truncate(offset);
+                return Ok(false);
+            }
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {

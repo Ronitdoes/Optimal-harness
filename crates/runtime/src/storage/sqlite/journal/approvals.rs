@@ -57,10 +57,28 @@ pub(in crate::storage::sqlite) fn resolve(
     id: i64,
     decision: Decision,
 ) -> Result<Decision> {
+    resolve_impl(db, id, None, decision).map(|(recorded, _)| recorded)
+}
+
+pub(in crate::storage::sqlite) fn resolve_bound(
+    db: &mut Connection,
+    id: i64,
+    expected: &BoundCall,
+    decision: Decision,
+) -> Result<(Decision, CallState)> {
+    resolve_impl(db, id, Some(expected), decision)
+}
+
+fn resolve_impl(
+    db: &mut Connection,
+    id: i64,
+    expected: Option<&BoundCall>,
+    decision: Decision,
+) -> Result<(Decision, CallState)> {
     let tx = immediate(db)?;
     let row = tx
         .prepare_cached(
-            "SELECT a.run_id,c.manual,c.state,a.closed
+            "SELECT a.run_id,c.manual,c.state,a.closed,c.binding,c.outcome
         FROM tool_calls c JOIN batches a ON a.id=c.batch_id WHERE c.id=?",
         )?
         .query_row([id], |row| {
@@ -69,6 +87,8 @@ pub(in crate::storage::sqlite) fn resolve(
                 row.get::<_, bool>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, bool>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })
         .optional()?
@@ -83,24 +103,34 @@ pub(in crate::storage::sqlite) fn resolve(
     {
         return Err(error("the approval is stale"));
     }
+    if let Some(expected_bound) = expected {
+        let parsed = from_row(id, row.4, row.2.clone(), row.5)?;
+        if &parsed.bound != expected_bound {
+            if matches!(parsed.state, CallState::Pending | CallState::Approved) {
+                change(&tx, run, id, "invalidated", "approval_invalidated")?;
+                tx.commit()?;
+            }
+            return Err(error("operation no longer matches its approval binding"));
+        }
+    }
     let existing = tx
         .prepare_cached("SELECT decision FROM permissions WHERE approval_id=?")?
         .query_row([id], |row| row.get::<_, String>(0))
         .optional()?;
-    let recorded = if let Some(value) = existing {
+    let (recorded, state) = if let Some(value) = existing {
         if value == "allow" {
-            Decision::Allow
+            (Decision::Allow, CallState::Approved)
         } else {
-            Decision::Deny
+            (Decision::Deny, CallState::Denied)
         }
     } else if row.2 == "pending" && !row.3 && matches!(status.as_str(), "active" | "waiting") {
-        decide(&tx, run, id, decision)?;
-        decision
+        let state = decide(&tx, run, id, decision)?;
+        (decision, state)
     } else {
         return Err(error("the approval is stale"));
     };
     tx.commit()?;
-    Ok(recorded)
+    Ok((recorded, state))
 }
 
 pub(super) fn change(db: &Connection, run: Run, id: i64, state: &str, kind: &str) -> Result<()> {
@@ -114,21 +144,44 @@ pub(super) fn change(db: &Connection, run: Run, id: i64, state: &str, kind: &str
     Ok(())
 }
 
-pub(in crate::storage::sqlite) fn update(
-    db: &mut Connection,
+fn try_inspect_read_only(
+    db: &Connection,
     run_id: i64,
+    id: i64,
+    bound: &BoundCall,
+) -> Result<Option<CallState>> {
+    let row = db
+        .prepare_cached(
+            "SELECT c.binding,c.state,c.outcome FROM tool_calls c
+             JOIN batches a ON a.id=c.batch_id JOIN runs r ON r.id=a.run_id
+             WHERE c.id=?1 AND r.id=?2 AND a.closed=0 AND r.status='active'",
+        )?
+        .query_row(params![id, run_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    if let Some((binding, state, outcome)) = row {
+        let call = from_row(id, binding, state, outcome)?;
+        if &call.bound == bound {
+            return Ok(Some(call.state));
+        }
+    }
+    Ok(None)
+}
+
+fn update_in_tx(
+    tx: &Transaction<'_>,
+    run: Run,
     id: i64,
     bound: BoundCall,
     update: CallUpdate,
 ) -> Result<CallState> {
-    let tx = immediate(db)?;
-    let run = active(&tx, run_id)?;
     let row = tx
         .prepare_cached(
             "SELECT c.binding,c.state,c.outcome FROM tool_calls c JOIN batches a
         ON a.id=c.batch_id WHERE c.id=?1 AND a.run_id=?2 AND a.closed=0",
         )?
-        .query_row(params![id, run_id], |row| {
+        .query_row(params![id, run.id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?
@@ -136,8 +189,7 @@ pub(in crate::storage::sqlite) fn update(
     let call = from_row(id, row.0, row.1, row.2)?;
     if call.bound != bound {
         if matches!(call.state, CallState::Pending | CallState::Approved) {
-            change(&tx, run, id, "invalidated", "approval_invalidated")?;
-            tx.commit()?;
+            change(tx, run, id, "invalidated", "approval_invalidated")?;
         }
         return Err(error("operation no longer matches its approval binding"));
     }
@@ -146,14 +198,14 @@ pub(in crate::storage::sqlite) fn update(
         (CallUpdate::Decide(decision), CallState::Pending)
             if !bound.manual || decision == Decision::Deny =>
         {
-            decide(&tx, run, id, decision)?
+            decide(tx, run, id, decision)?
         }
         (
             CallUpdate::Decide(_),
             state @ (CallState::Approved | CallState::Denied | CallState::Invalidated),
         ) => state,
         (CallUpdate::Invalidate, CallState::Pending | CallState::Approved) => {
-            change(&tx, run, id, "invalidated", "approval_invalidated")?;
+            change(tx, run, id, "invalidated", "approval_invalidated")?;
             CallState::Invalidated
         }
         (
@@ -161,11 +213,11 @@ pub(in crate::storage::sqlite) fn update(
             state @ (CallState::Denied | CallState::Invalidated | CallState::Recorded(_)),
         ) => state,
         (CallUpdate::Claim, CallState::Approved) => {
-            change(&tx, run, id, "claimed", "dispatch_claimed")?;
+            change(tx, run, id, "claimed", "dispatch_claimed")?;
             CallState::Claimed
         }
         (CallUpdate::Start, CallState::Claimed) => {
-            change(&tx, run, id, "started", "dispatch_started")?;
+            change(tx, run, id, "started", "dispatch_started")?;
             CallState::Started
         }
         (
@@ -175,7 +227,7 @@ pub(in crate::storage::sqlite) fn update(
             },
             CallState::Claimed | CallState::Started,
         ) => {
-            record(&tx, run, id, &outcome, context_omitted)?;
+            record(tx, run, id, &outcome, context_omitted)?;
             CallState::Recorded(if context_omitted {
                 ToolOutcome::OutputOmitted
             } else {
@@ -184,8 +236,153 @@ pub(in crate::storage::sqlite) fn update(
         }
         _ => return Err(error("invalid or already performed dispatch transition")),
     };
-    tx.commit()?;
     Ok(state)
+}
+
+pub(in crate::storage::sqlite) fn update(
+    db: &mut Connection,
+    run_id: i64,
+    id: i64,
+    bound: BoundCall,
+    update: CallUpdate,
+) -> Result<CallState> {
+    // A single SELECT observes the run, batch and binding in the same snapshot.
+    // A changed binding must still be rechecked and invalidated under the writer
+    // lock below. No claim or decision is ever performed by this read path.
+    if matches!(update, CallUpdate::Inspect)
+        && let Some(state) = try_inspect_read_only(db, run_id, id, &bound)?
+    {
+        return Ok(state);
+    }
+    let tx = immediate(db)?;
+    let run = active(&tx, run_id)?;
+    let res = update_in_tx(&tx, run, id, bound, update);
+    tx.commit()?;
+    res
+}
+
+pub(in crate::storage::sqlite) fn inspect_batch(
+    db: &mut Connection,
+    run_id: i64,
+    calls: Vec<(i64, BoundCall)>,
+) -> Result<Vec<CallState>> {
+    let mut results = Vec::with_capacity(calls.len());
+    let mut needs_write = false;
+    for (id, bound) in &calls {
+        if let Some(state) = try_inspect_read_only(db, run_id, *id, bound)? {
+            results.push(Some(state));
+        } else {
+            results.push(None);
+            needs_write = true;
+        }
+    }
+    if !needs_write {
+        return Ok(results.into_iter().map(Option::unwrap).collect());
+    }
+    let tx = immediate(db)?;
+    let run = active(&tx, run_id)?;
+    let mut out = Vec::with_capacity(calls.len());
+    for ((id, bound), cached) in calls.into_iter().zip(results) {
+        if let Some(state) = cached {
+            out.push(state);
+        } else {
+            let res = update_in_tx(&tx, run, id, bound, CallUpdate::Inspect);
+            if res.is_err() {
+                tx.commit()?;
+                return Err(res.unwrap_err());
+            }
+            out.push(res.unwrap());
+        }
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+pub(in crate::storage::sqlite) fn decide_batch(
+    db: &mut Connection,
+    run_id: i64,
+    decisions: Vec<(i64, BoundCall, Decision)>,
+) -> Result<Vec<CallState>> {
+    let tx = immediate(db)?;
+    let run = active(&tx, run_id)?;
+    let mut out = Vec::with_capacity(decisions.len());
+    for (id, bound, decision) in decisions {
+        let res = update_in_tx(&tx, run, id, bound.clone(), CallUpdate::Decide(decision));
+        let state = match res {
+            Ok(state) => state,
+            Err(err) => {
+                tx.commit()?;
+                return Err(err);
+            }
+        };
+        let state = if state == CallState::Approved && decision == Decision::Deny {
+            let res = update_in_tx(&tx, run, id, bound, CallUpdate::Invalidate);
+            match res {
+                Ok(state) => state,
+                Err(err) => {
+                    tx.commit()?;
+                    return Err(err);
+                }
+            }
+        } else {
+            state
+        };
+        out.push(state);
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+pub(in crate::storage::sqlite) fn claim_and_start_batch(
+    db: &mut Connection,
+    run_id: i64,
+    calls: Vec<(i64, BoundCall)>,
+) -> Result<()> {
+    let tx = immediate(db)?;
+    let run = active(&tx, run_id)?;
+    for (id, bound) in calls {
+        if let Err(err) = update_in_tx(&tx, run, id, bound.clone(), CallUpdate::Claim) {
+            tx.commit()?;
+            return Err(err);
+        }
+        if let Err(err) = update_in_tx(&tx, run, id, bound, CallUpdate::Start) {
+            tx.commit()?;
+            return Err(err);
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(in crate::storage::sqlite) fn record_batch(
+    db: &mut Connection,
+    run_id: i64,
+    entries: Vec<ToolRecordEntry>,
+) -> Result<()> {
+    let tx = immediate(db)?;
+    let run = active(&tx, run_id)?;
+    for entry in entries {
+        if let Some(id) = entry.approval_id {
+            if let Err(err) = update_in_tx(
+                &tx,
+                run,
+                id,
+                entry.bound,
+                CallUpdate::Record {
+                    outcome: entry.outcome,
+                    context_omitted: entry.context_omitted,
+                },
+            ) {
+                tx.commit()?;
+                return Err(err);
+            }
+        }
+        if let Some(dispatch) = entry.dispatch {
+            event(&tx, run, "tool_dispatch", &dispatch)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(super) fn record(

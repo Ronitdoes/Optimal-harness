@@ -311,3 +311,82 @@ async fn interrupted_edit_preserves_recovery_and_refuses_to_overwrite_an_externa
     .unwrap();
     assert_eq!(shell["exit_code"], 0);
 }
+
+#[tokio::test]
+async fn batched_backup_flush_and_disjoint_parallel_edits_keep_valid_revisions() {
+    let dir = scratch();
+    let root = dir.path();
+    for i in 0..4 {
+        fs::write(root.join(format!("f{i}.txt")), format!("line {i} old\n")).unwrap();
+    }
+    for batched_flush in [false, true] {
+        let ws = Workspace::open(
+            root,
+            WorkspaceGrant {
+                allow_write: true,
+                batched_backup_flush: batched_flush,
+                ..Default::default()
+            },
+            WorkspacePrograms::default(),
+        )
+        .unwrap();
+        let run = ws.start_run();
+        let mut ops = Vec::new();
+        for i in 0..4 {
+            let p = format!("f{i}.txt");
+            let read = result(tool(&run, "read_file", json!({"path": p})).await);
+            ops.push(json!({
+                "action": "edit",
+                "path": format!("f{i}.txt"),
+                "revision": read["revision"],
+                "old_text": "old",
+                "new_text": format!("v{batched_flush}")
+            }));
+        }
+        let batch_out = result(tool(&run, "batch_file_ops", json!({ "operations": ops })).await);
+        let results = batch_out["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        for (i, item) in results.iter().enumerate() {
+            assert_eq!(item["status"], "applied");
+            let returned_rev = item["revision"].as_str().unwrap();
+            let read = result(tool(&run, "read_file", json!({"path": format!("f{i}.txt")})).await);
+            assert_eq!(read["revision"].as_str().unwrap(), returned_rev);
+            // Reset back to "old" via parallel-capable disjoint edit_file calls using returned_rev.
+            let c = call(
+                &run,
+                "edit_file",
+                json!({
+                    "path": format!("f{i}.txt"),
+                    "revision": returned_rev,
+                    "old_text": format!("v{batched_flush}"),
+                    "new_text": "old"
+                }),
+            );
+            assert!(run.supports_parallel(&c));
+            assert!(run.exclusive_path_key(&c).is_some());
+        }
+        for out in futures_wait(&run, batched_flush).await {
+            assert!(matches!(out, ToolOutcome::Applied { .. }));
+        }
+    }
+}
+
+async fn futures_wait(run: &WorkspaceRun, batched_flush: bool) -> Vec<ToolOutcome> {
+    let f = |i: usize| async move {
+        let p = format!("f{i}.txt");
+        let read = result(tool(run, "read_file", json!({"path": p})).await);
+        tool(
+            run,
+            "edit_file",
+            json!({
+                "path": format!("f{i}.txt"),
+                "revision": read["revision"],
+                "old_text": format!("v{batched_flush}"),
+                "new_text": "old"
+            }),
+        )
+        .await
+    };
+    let (a, b, c, d) = tokio::join!(f(0), f(1), f(2), f(3));
+    vec![a, b, c, d]
+}

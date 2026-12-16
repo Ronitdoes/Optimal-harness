@@ -284,14 +284,29 @@ async fn workspace_failures_distinguish_missing_paths_permissions_and_invalid_ar
     };
     set_acl(&["/deny", "*S-1-1-0:(R)"]);
     let permission = tool(&run, "read_file", json!({"path":"unreadable.txt"})).await;
+    let matching = tool(
+        &run,
+        "search",
+        json!({"mode":"filename","pattern":"unreadable"}),
+    )
+    .await;
+    let unrelated = tool(
+        &run,
+        "search",
+        json!({"mode":"filename","pattern":"regular"}),
+    )
+    .await;
     set_acl(&["/remove:d", "*S-1-1-0"]);
-    assert!(matches!(
-        permission,
-        ToolOutcome::Failed {
-            code: Some(PermissionDenied),
-            ..
-        }
-    ));
+    for outcome in [permission, matching] {
+        assert!(matches!(
+            outcome,
+            ToolOutcome::Failed {
+                code: Some(PermissionDenied),
+                ..
+            }
+        ));
+    }
+    assert_eq!(result(unrelated)["matches"], json!(["regular.txt"]));
     let protected = tool(&run, "read_file", json!({"path":"protected.txt"})).await;
     assert_eq!(protected, ToolOutcome::Denied);
     fs::create_dir(scratch.path().join("adir")).unwrap();

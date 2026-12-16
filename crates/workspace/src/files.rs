@@ -21,6 +21,17 @@ const PATCH_OUTPUT: usize = 32 * 1024;
 struct Base {
     text: String,
     revision: String,
+    identity: paths::Identity,
+}
+
+fn revision_for_bytes(file: &File, id: paths::Identity, bytes: &[u8]) -> Result<String> {
+    let stamp = paths::info(file)?.ftLastWriteTime;
+    let mut hash = Sha256::new();
+    hash.update(id.bytes());
+    hash.update(stamp.dwHighDateTime.to_le_bytes());
+    hash.update(stamp.dwLowDateTime.to_le_bytes());
+    hash.update(bytes);
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 impl Base {
@@ -31,15 +42,12 @@ impl Base {
 
     fn from_file(file: &File) -> Result<Self> {
         let bytes = paths::read(file, MAX_FILE)?;
-        let stamp = paths::info(file)?.ftLastWriteTime;
-        let mut hash = Sha256::new();
-        hash.update(paths::identity(file)?.bytes());
-        hash.update(stamp.dwHighDateTime.to_le_bytes());
-        hash.update(stamp.dwLowDateTime.to_le_bytes());
-        hash.update(&bytes);
+        let identity = paths::identity(file)?;
+        let revision = revision_for_bytes(file, identity, &bytes)?;
         Ok(Self {
-            revision: format!("{:x}", hash.finalize()),
+            revision,
             text: text(bytes)?,
+            identity,
         })
     }
 }
@@ -355,91 +363,224 @@ fn prepare(path: &Relative, revision: &str, change: Change<'_>, base: Base) -> R
     })
 }
 
-pub(super) fn apply(
+#[expect(clippy::too_many_arguments)]
+pub(super) fn apply_with_options(
     root: &Root,
     path: &Relative,
     revision: &str,
     change: Change<'_>,
+    batched_backup_flush: bool,
+    mut baseline_out: Option<&mut Vec<u8>>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    apply_with(root, path, revision, change, cancel, write_contents)
+    apply_with_impl(
+        root,
+        path,
+        revision,
+        change,
+        !batched_backup_flush,
+        baseline_out.as_deref_mut(),
+        cancel,
+        write_contents,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn apply_with(
     root: &Root,
     path: &Relative,
     revision: &str,
     change: Change<'_>,
     cancel: &CancellationToken,
-    mut write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+    write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<Value> {
-    check_cancel(cancel)?;
-    let (parent, mut target) = root.editable_file(path)?;
-    let name = Root::recovery_name(&target)?;
-    root.check_recovery(&name)?;
-    let edit = prepare(
-        path,
-        revision,
-        change,
-        Base::from_file(&target).map_err(conflict_if_changed)?,
-    )?;
-    check_cancel(cancel)?;
-    if edit.diff.is_empty() {
-        return Ok(json!({
-            "path": path.text(),
-            "edit": "unchanged",
-            "diff": "",
-            "bytes": edit.content.len(),
-            "revision": edit.base.revision,
-        }));
-    }
+    apply_with_impl(root, path, revision, change, true, None, cancel, write)
+}
 
-    let record = json!({
-        "version": 1,
-        "path": path.text(),
-        "identity": paths::identity(&target)?.bytes(),
-        "revision": edit.base.revision,
-        "original_sha256": format!("{:x}", Sha256::digest(edit.base.text.as_bytes())),
-        "proposed_sha256": format!("{:x}", Sha256::digest(edit.content.as_bytes())),
-        "original": &edit.base.text,
-    });
-    let mut backup = root.create_recovery(&name)?;
-    let prepare_write = (|| -> Result<()> {
-        serde_json::to_writer(&mut backup, &record).map_err(io::Error::other)?;
-        backup.sync_all()?;
-        check_cancel(cancel)?;
-        root.verify_edit_target(&parent, path, &target)
-    })();
-    if let Err(error) = prepare_write {
-        paths::set_delete_on_close(&backup).map_err(|_| Error::RecoveryRequired(name))?;
-        return Err(error);
-    }
-
-    // Once the first write begins, finish the commit or rollback even if cancelled.
-    if let Err(error) = write(&mut target, edit.content.as_bytes()) {
-        if write(&mut target, edit.base.text.as_bytes()).is_err()
-            || root.verify_edit_target(&parent, path, &target).is_err()
-        {
-            return Err(Error::RecoveryRequired(name));
+#[expect(clippy::too_many_arguments)]
+fn apply_with_impl(
+    root: &Root,
+    path: &Relative,
+    revision: &str,
+    change: Change<'_>,
+    sync_backup: bool,
+    baseline_out: Option<&mut Vec<u8>>,
+    cancel: &CancellationToken,
+    write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+) -> Result<Value> {
+    match StagedEdit::prepare(root, path, revision, change, sync_backup, cancel)? {
+        PreparedEdit::Unchanged { value, baseline } => {
+            if let Some(slot) = baseline_out {
+                *slot = baseline;
+            }
+            Ok(value)
         }
-        paths::set_delete_on_close(&backup).map_err(|_| Error::RecoveryRequired(name))?;
-        return Err(error.into());
+        PreparedEdit::Ready(staged) => {
+            if let Some(slot) = baseline_out {
+                *slot = staged.edit.base.text.as_bytes().to_vec();
+            }
+            staged.commit(root, write)
+        }
     }
-    if root.verify_edit_target(&parent, path, &target).is_err() {
-        let _ = write(&mut target, edit.base.text.as_bytes());
-        return Err(Error::RecoveryRequired(name));
+}
+
+pub(super) enum PreparedEdit {
+    Unchanged { value: Value, baseline: Vec<u8> },
+    Ready(StagedEdit),
+}
+
+pub(super) struct StagedEdit {
+    parent: super::paths::Directory,
+    target: File,
+    backup: File,
+    name: String,
+    edit: Proposal,
+}
+
+impl StagedEdit {
+    pub(super) fn prepare(
+        root: &Root,
+        path: &Relative,
+        revision: &str,
+        change: Change<'_>,
+        sync_backup: bool,
+        cancel: &CancellationToken,
+    ) -> Result<PreparedEdit> {
+        check_cancel(cancel)?;
+        let (parent, target) = root.editable_file(path)?;
+        let name = Root::recovery_name(&target)?;
+        root.check_recovery(&name)?;
+        let edit = prepare(
+            path,
+            revision,
+            change,
+            Base::from_file(&target).map_err(conflict_if_changed)?,
+        )?;
+        check_cancel(cancel)?;
+        if edit.diff.is_empty() {
+            let value = json!({
+                "path": path.text(),
+                "edit": "unchanged",
+                "diff": "",
+                "bytes": edit.content.len(),
+                "revision": edit.base.revision,
+            });
+            return Ok(PreparedEdit::Unchanged {
+                value,
+                baseline: edit.base.text.into_bytes(),
+            });
+        }
+
+        let record = json!({
+            "version": 1,
+            "path": path.text(),
+            "identity": edit.base.identity.bytes(),
+            "revision": edit.base.revision,
+            "original_sha256": format!("{:x}", Sha256::digest(edit.base.text.as_bytes())),
+            "proposed_sha256": format!("{:x}", Sha256::digest(edit.content.as_bytes())),
+            "original": &edit.base.text,
+        });
+        let mut backup = root.create_recovery(&name)?;
+        let prepare_write = (|| -> Result<()> {
+            serde_json::to_writer(&mut backup, &record).map_err(io::Error::other)?;
+            if sync_backup {
+                backup.sync_all()?;
+            }
+            check_cancel(cancel)?;
+            root.verify_edit_target(&parent, path, &target)
+        })();
+        if let Err(error) = prepare_write {
+            paths::set_delete_on_close(&backup).map_err(|_| Error::RecoveryRequired(name))?;
+            return Err(error);
+        }
+        Ok(PreparedEdit::Ready(Self {
+            parent,
+            target,
+            backup,
+            name,
+            edit,
+        }))
     }
-    paths::set_delete_on_close(&backup).map_err(|_| Error::RecoveryRequired(name))?;
-    let mut result = json!({
-        "path": path.text(),
-        "edit": "applied",
-        "diff": edit.diff,
-        "bytes": edit.content.len(),
-    });
-    if let Ok(updated) = Base::from_file(&target) {
-        result["revision"] = json!(updated.revision);
+
+    pub(super) fn backup_handle(&self) -> &File {
+        &self.backup
     }
-    Ok(result)
+
+    pub(super) fn commit(
+        mut self,
+        root: &Root,
+        mut write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<Value> {
+        // Once the first write begins, finish the commit or rollback even if cancelled.
+        if let Err(error) = write(&mut self.target, self.edit.content.as_bytes()) {
+            if write(&mut self.target, self.edit.base.text.as_bytes()).is_err()
+                || root
+                    .verify_edit_target(&self.parent, &self.edit.path, &self.target)
+                    .is_err()
+            {
+                return Err(Error::RecoveryRequired(self.name));
+            }
+            paths::set_delete_on_close(&self.backup)
+                .map_err(|_| Error::RecoveryRequired(self.name))?;
+            return Err(error.into());
+        }
+        if root
+            .verify_edit_target(&self.parent, &self.edit.path, &self.target)
+            .is_err()
+        {
+            let _ = write(&mut self.target, self.edit.base.text.as_bytes());
+            return Err(Error::RecoveryRequired(self.name));
+        }
+        paths::set_delete_on_close(&self.backup)
+            .map_err(|_| Error::RecoveryRequired(self.name.clone()))?;
+        let mut result = json!({
+            "path": self.edit.path.text(),
+            "edit": "applied",
+            "diff": self.edit.diff,
+            "bytes": self.edit.content.len(),
+        });
+        if let Ok(updated_revision) = revision_for_bytes(
+            &self.target,
+            self.edit.base.identity,
+            self.edit.content.as_bytes(),
+        ) {
+            result["revision"] = json!(updated_revision);
+        }
+        Ok(result)
+    }
+}
+
+pub(super) fn apply_batched_writes(root: &Root, staged: Vec<StagedEdit>) -> Vec<Result<Value>> {
+    if staged.len() > 1 {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(staged.len());
+            for item in &staged {
+                handles.push(scope.spawn(move || item.backup_handle().sync_all()));
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+    } else if let Some(first) = staged.first() {
+        let _ = first.backup_handle().sync_all();
+    }
+    if staged.len() > 1 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = staged
+                .into_iter()
+                .map(|item| scope.spawn(move || item.commit(root, write_contents)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(Err(Error::Conflict)))
+                .collect()
+        })
+    } else {
+        staged
+            .into_iter()
+            .map(|item| item.commit(root, write_contents))
+            .collect()
+    }
 }
 
 pub(super) fn restore_bytes(

@@ -21,13 +21,15 @@ impl Service {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let mut ticks = time::interval(Duration::from_millis(55));
+        let mut changes = self.changes.subscribe();
+        let mut ticks = time::interval(Duration::from_millis(500));
         ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut prior: Option<(Activity, Option<Preview>)> = None;
         loop {
             tokio::select! {
                 _ = reader.read_u8() => return Ok(()),
                 _ = ticks.tick() => (),
+                _ = changes.changed() => (),
             }
             // Sample live state before reading the journal. A committed event
             // can retire a stale sample, and a cleared sample follows its commit.

@@ -6,6 +6,7 @@ pub struct WorkspaceGrant {
     pub allow_write: bool,
     pub allow_shell: bool,
     pub full_control: bool,
+    pub batched_backup_flush: bool,
     pub protected_paths: Vec<String>,
 }
 
@@ -13,6 +14,14 @@ pub struct WorkspaceGrant {
 impl WorkspaceGrant {
     pub fn protect_database(&mut self, root: &Path, database: &Path) -> anyhow::Result<()> {
         let root = Root::open(root)?;
+        self.protect_database_with_root(&root, database)
+    }
+
+    pub(crate) fn protect_database_with_root(
+        &mut self,
+        root: &Root,
+        database: &Path,
+    ) -> anyhow::Result<()> {
         let resolved_database = canonicalize_or_parent(database);
         if let Some(path) = root.relative_name(&resolved_database)? {
             for suffix in ["", "-wal", "-shm", "-journal", ".runner.lock"] {
@@ -23,6 +32,11 @@ impl WorkspaceGrant {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "persistence")]
+pub fn canonical_database_path(path: &Path) -> PathBuf {
+    canonicalize_or_parent(path)
 }
 
 #[cfg(feature = "persistence")]
@@ -53,15 +67,16 @@ pub struct WorkspacePrograms {
 
 impl WorkspacePrograms {
     pub fn discover(credential_filter: fn(&OsStr) -> bool) -> Self {
+        Self::in_process(credential_filter)
+    }
+
+    /// Ephemeral workspaces never launch rg. Durable approval bindings still
+    /// include the discovered path for compatibility with existing sessions.
+    pub fn in_process(credential_filter: fn(&OsStr) -> bool) -> Self {
         use std::env;
         Self {
             credential_filter: Some(credential_filter),
-            ripgrep: env::var_os("OPTIMAL_RG").map(PathBuf::from).or_else(|| {
-                env::split_paths(&env::var_os("PATH")?)
-                    .filter(|directory| directory.is_absolute())
-                    .map(|directory| directory.join("rg.exe"))
-                    .find(|candidate| candidate.is_file())
-            }),
+            ripgrep: env::var_os("OPTIMAL_RG").map(PathBuf::from),
             git: env::var_os("OPTIMAL_GIT").map(PathBuf::from).or_else(|| {
                 let directory = PathBuf::from(env::var_os("ProgramFiles")?);
                 let git = directory.join("Git/mingw64/bin/git.exe");

@@ -38,6 +38,7 @@ impl Agent<'_> {
             task_start: None,
             reasoning: self.limits.reasoning,
             premature_stop_exhausted: false,
+            projection: None,
         };
         let _cancel_on_exit = run.fence.cancellation.clone().drop_guard();
         let mut spec = RunSpec {

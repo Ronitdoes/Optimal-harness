@@ -1,5 +1,283 @@
 use super::*;
 
+// Prototype only. Compare deleted paths from a v2 SHA-1 index with native
+// git ls-files --deleted. Production always delegates to native Git.
+#[test]
+fn prototype_deleted_paths_matches_git_for_simple_index() {
+    fn deleted(index: &[u8], root: &std::path::Path) -> Option<Vec<String>> {
+        if !index.starts_with(b"DIRC\0\0\0\x02") {
+            return None;
+        }
+        let count = u32::from_be_bytes(index.get(8..12)?.try_into().ok()?);
+        let mut rest = index.get(12..index.len().checked_sub(20)?)?;
+        let mut missing = Vec::new();
+        for _ in 0..count {
+            let flags = u16::from_be_bytes(rest.get(60..62)?.try_into().ok()?);
+            if flags >= 4095 {
+                return None;
+            }
+            let end = 62 + usize::from(flags);
+            if *rest.get(end)? != 0 {
+                return None;
+            }
+            let name = std::str::from_utf8(rest.get(62..end)?).ok()?;
+            if name.contains(['/', '\\']) || name == "." || !name.is_ascii() {
+                return None;
+            }
+            let relative = crate::paths::Relative::parse(name).ok()?;
+            match fs::symlink_metadata(relative.join(root)) {
+                Ok(meta) if meta.is_file() && !meta.is_symlink() => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(name.to_owned()),
+                _ => return None,
+            }
+            rest = rest.get((end + 1).next_multiple_of(8)..)?;
+        }
+        Some(missing)
+    }
+    let scratch = scratch();
+    let path = scratch.path();
+    git(path, &["init", "-q", "--object-format=sha1"]);
+    for name in ["a.txt", "b.txt"] {
+        fs::write(path.join(name), "fixture").unwrap();
+    }
+    git(path, &["add", "a.txt", "b.txt"]);
+    git(path, &["update-index", "--index-version=2"]);
+    fs::rename(path.join("b.txt"), path.join("c.txt")).unwrap();
+    let data = fs::read(path.join(".git/index")).unwrap();
+    let actual = deleted(&data, path).unwrap();
+    assert_eq!(actual, ["b.txt"]);
+    let output = Command::new(WorkspacePrograms::discover(|_| false).git.unwrap())
+        .current_dir(path)
+        .args(["ls-files", "--deleted", "-z"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, format!("{}\0", actual.join("\0")).as_bytes());
+    assert!(deleted(&data[..50], path).is_none());
+}
+
+#[tokio::test]
+async fn live_search_invalidates_ignore_rules_and_preserves_literal_semantics() {
+    let first = scratch();
+    let other = scratch();
+    let root = first.path();
+    for base in [root, other.path()] {
+        fs::write(base.join("a.txt"), "λ needle\r\n").unwrap();
+        fs::write(base.join("b.txt"), "needle\n").unwrap();
+        fs::write(base.join("bad.txt"), b"needle\xff").unwrap();
+        fs::write(base.join("binary"), b"needle\0").unwrap();
+        fs::write(base.join("protected.txt"), "needle").unwrap();
+    }
+    let run = workspace(root).start_run();
+    let alternate = workspace(other.path()).start_run();
+    let query = json!({"pattern":"needle"});
+    fs::write(root.join(".ignore"), "b.txt\n").unwrap();
+    let literal = result(tool(&run, "search", query.clone()).await);
+    assert_eq!(literal["matches"], json!(["a.txt:1:λ needle"]));
+    let regex = result(tool(&run, "search", json!({"pattern":"(?:needle)"})).await);
+    assert_eq!(literal, regex);
+    let visible = result(tool(&alternate, "search", query.clone()).await);
+    assert_eq!(visible["matches"].as_array().unwrap().len(), 2);
+    fs::write(root.join(".ignore"), "a.txt\n").unwrap();
+    assert_eq!(
+        result(tool(&run, "search", query.clone()).await)["matches"],
+        json!(["b.txt:1:needle"])
+    );
+    fs::write(root.join("b.txt"), "change\n").unwrap();
+    assert_eq!(
+        result(tool(&run, "search", query).await)["matches"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn filename_search_only_opens_candidates_and_still_validates_explicit_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::write(root.join("visible.txt"), "visible").unwrap();
+    fs::write(root.join("protected.txt"), "private").unwrap();
+    fs::write(root.join("busy.bin"), "locked").unwrap();
+    let _locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(root.join("busy.bin"))
+        .unwrap();
+    let run = workspace(root).start_run();
+    let names = result(
+        tool(
+            &run,
+            "search",
+            json!({"mode":"filename","pattern":r"\.TXT$","case_sensitive":false}),
+        )
+        .await,
+    );
+    assert_eq!(names["matches"], json!(["visible.txt"]));
+    assert_eq!(names["truncated"], false);
+    for args in [
+        json!({"mode":"filename","pattern":"busy"}),
+        json!({"mode":"filename","pattern":"visible","path":"busy.bin"}),
+        json!({"pattern":"visible"}),
+    ] {
+        assert!(matches!(
+            tool(&run, "search", args).await,
+            ToolOutcome::Failed { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn filename_search_rejects_matching_hard_links_and_skips_unrelated_ones() {
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::write(root.join("protected.txt"), "private").unwrap();
+    fs::hard_link(root.join("protected.txt"), root.join("alias.txt")).unwrap();
+    fs::write(root.join("visible.rs"), "visible").unwrap();
+    let run = workspace(root).start_run();
+    let names = result(
+        tool(
+            &run,
+            "search",
+            json!({"mode":"filename","pattern":r"\.rs$"}),
+        )
+        .await,
+    );
+    assert_eq!(names["matches"], json!(["visible.rs"]));
+    for args in [
+        json!({"mode":"filename","pattern":"alias"}),
+        json!({"mode":"filename","pattern":"missing","path":"alias.txt"}),
+        json!({"pattern":"private"}),
+    ] {
+        assert_eq!(tool(&run, "search", args).await, ToolOutcome::Denied);
+    }
+}
+
+#[tokio::test]
+async fn filename_search_limits_count_only_matching_visible_files() {
+    let scratch = scratch();
+    let root = scratch.path();
+    for name in ["a.txt", "b.rs", "c.txt", "d.txt", "protected.txt"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    let run = workspace(root).start_run();
+    let query = |limit| json!({"mode":"filename","pattern":r"\.txt$","max_matches":limit});
+    let all = result(tool(&run, "search", query(3)).await);
+    let hits = all["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(all["truncated"], false);
+    let page = result(tool(&run, "search", query(2)).await);
+    assert_eq!(page["matches"], json!(&hits[..2]));
+    assert_eq!(page["truncation_reason"], "match_limit");
+    assert_eq!(page["max_matches"], 2);
+}
+
+#[tokio::test]
+async fn search_preserves_order_and_limits_across_parallel_batches() {
+    let scratch = scratch();
+    let root = scratch.path();
+    for folder in ["a", "b"] {
+        fs::create_dir(root.join(folder)).unwrap();
+        for i in 0..67 {
+            fs::write(
+                root.join(format!("{folder}/{i:03}.txt")),
+                format!("marker{i:03}\n"),
+            )
+            .unwrap();
+        }
+    }
+    let run = workspace(root).start_run();
+    let all = result(
+        tool(
+            &run,
+            "search",
+            json!({"pattern":"marker","max_matches":134}),
+        )
+        .await,
+    );
+    let hits = all["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 134);
+    assert_eq!(all["truncated"], false);
+    assert_eq!(
+        hits.iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        134
+    );
+    for limit in [1, 31, 32, 33, 66, 67, 68, 133] {
+        let page = result(
+            tool(
+                &run,
+                "search",
+                json!({"pattern":"marker","max_matches":limit}),
+            )
+            .await,
+        );
+        assert_eq!(page["matches"], json!(&hits[..limit]));
+        assert_eq!(page["truncation_reason"], "match_limit");
+    }
+}
+
+#[test]
+#[ignore = "Windows I/O benchmark, run on a quiet machine"]
+fn compare_bounded_search_reads() {
+    use rayon::prelude::*;
+    use std::time::Instant;
+    let scratch = scratch();
+    let root = Root::open(scratch.path()).unwrap();
+    let dir = root.directory(&Relative::parse(".").unwrap()).unwrap();
+    let files: Vec<_> = (0..512)
+        .map(|i| {
+            let path = dir.path.join(format!("{i:04}.rs"));
+            fs::write(&path, "pub fn scan_marker() {}\n").unwrap();
+            path
+        })
+        .collect();
+    let read = |path: &PathBuf| {
+        let file = paths::open_file(path).unwrap();
+        paths::read(&file, 1024).unwrap().len()
+    };
+    let pools = [4, 8, 16].map(|width| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(width)
+            .build()
+            .unwrap()
+    });
+    let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for n in 0..12 {
+        for offset in 0..4 {
+            let mode = (n + offset) % 4;
+            let start = Instant::now();
+            let bytes: usize = if mode == 0 {
+                files.iter().map(read).sum()
+            } else {
+                pools[mode - 1].install(|| {
+                    files
+                        .chunks(32)
+                        .map(|chunk| chunk.par_iter().map(read).sum::<usize>())
+                        .sum()
+                })
+            };
+            let elapsed = start.elapsed().as_micros();
+            assert_eq!(bytes, 512 * "pub fn scan_marker() {}\n".len());
+            if n >= 2 {
+                samples[mode].push(elapsed);
+            }
+        }
+    }
+    for (name, mut sample) in ["serial", "four_workers", "eight_workers", "sixteen_workers"]
+        .into_iter()
+        .zip(samples)
+    {
+        sample.sort_unstable();
+        println!(
+            "{name} median_us={} samples={sample:?}",
+            (sample[4] + sample[5]) / 2
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_unapplied_edit_can_fix_a_test_in_isolation_and_preserve_user_changes() {
     let scratch = scratch();
@@ -199,6 +477,7 @@ async fn plan_git_diff_keeps_complete_patches_and_can_recover_an_omitted_file() 
             allow_shell: true,
             full_control: true,
             protected_paths: vec!["protected.txt".into()],
+            ..Default::default()
         },
         WorkspacePrograms::discover(|_| false),
         true,
@@ -271,7 +550,7 @@ async fn search_reports_reparse_omissions_while_copy_planning_rejects_them() {
             &run,
             "search",
             json!({
-                "path": "src", "mode": "filename", "pattern": r"\.txt$"
+                "path": "src", "mode": "filename", "pattern": r"\.txt$|link"
             }),
         )
         .await,
@@ -293,7 +572,7 @@ async fn search_reports_reparse_omissions_while_copy_planning_rejects_them() {
         json!([{"path": "src/visible.txt", "kind": "file"}])
     );
     assert_eq!(listing["skipped_reparse_entries"], 1);
-    let root_listing = result(tool(&run, "list_files", json!({})).await);
+    let root_listing = result(tool(&run, "list_files", json!({"include_copy_status":true})).await);
     assert_eq!(root_listing["entries"][0]["copy_status"], "unavailable");
 }
 
@@ -498,7 +777,15 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
     )
     .unwrap();
     let run = workspace.start_run();
-    let listing = result(tool(&run, "list_files", json!({})).await);
+    let shallow = result(tool(&run, "list_files", json!({})).await);
+    assert!(
+        shallow["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "large" && e.get("copy_status").is_none())
+    );
+    let listing = result(tool(&run, "list_files", json!({"include_copy_status":true})).await);
     assert!(
         listing["entries"]
             .as_array()
@@ -651,4 +938,40 @@ async fn git_status_skips_gitignored_large_dirs_and_reparse_points() {
     let status = result(tool(&run, "git_status", json!({})).await);
     assert_eq!(status["porcelain"].as_str().unwrap().trim(), "M src/lib.rs");
     assert!(status["excluded_directories"].is_array());
+}
+
+#[tokio::test]
+async fn native_git_handles_packed_objects_and_autocrlf() {
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::create_dir(root.join("src")).unwrap();
+    for i in 0..4 {
+        fs::write(
+            root.join(format!("src/f{i:02}.py")),
+            format!("def f{i}():\n    return value - 1\n"),
+        )
+        .unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    git(root, &["add", "src"]);
+    git(root, &["commit", "-qm", "initial"]);
+    // Repack loose objects into packfiles + packed-refs to exercise native pack + delta decoding.
+    git(root, &["gc", "--aggressive", "-q"]);
+
+    fs::write(root.join("staged.txt"), "STAGED_MARK\n").unwrap();
+    git(root, &["add", "staged.txt"]);
+    fs::write(root.join("src/f01.py"), "def f1():\n    return value + 1\n").unwrap();
+    fs::write(root.join("new.txt"), "untracked\n").unwrap();
+
+    let run = workspace(root).start_run();
+    let status = result(tool(&run, "git_status", json!({})).await);
+    let expected_porcelain = "?? new.txt\n M src/f01.py\nA  staged.txt\n";
+    assert_eq!(status["porcelain"], expected_porcelain);
+
+    let view = result(tool(&run, "git_diff", json!({})).await);
+    assert_eq!(view["porcelain"], expected_porcelain);
+    assert!(view["staged"].as_str().unwrap().contains("STAGED_MARK"));
+    assert!(view["unstaged"].as_str().unwrap().contains("+    return value + 1"));
+    assert_eq!(view["truncated"], false);
 }

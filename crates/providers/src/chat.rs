@@ -241,18 +241,6 @@ fn routable(id: &str, policy: ChatPolicy, route: &Route) -> bool {
     })
 }
 
-pub(super) fn catalog_model_route<'a>(
-    id: &str,
-    key: &str,
-    definition: &'a Provider,
-) -> Result<(&'a CatalogModel, &'a Route)> {
-    definition
-        .models
-        .get(key)
-        .and_then(|model| route(id, definition.chat_policy, model).map(|route| (model, route)))
-        .with_context(|| format!("Model {id}/{key} is unavailable. Select an available model."))
-}
-
 pub(super) struct Chat {
     id: String,
     model: ModelCapabilities,
@@ -291,10 +279,11 @@ impl Chat {
         credential: impl Fn(&str) -> Result<Option<String>>,
         gateway: Option<transport::GatewayClient>,
     ) -> Result<Self> {
-        let configured_model = definition.models.get(key);
+        let configured_model = definition.models.find(key);
         let mut headers = HeaderMap::new();
         for (name, value) in definition.headers.iter().chain(
             configured_model
+                .as_deref()
                 .into_iter()
                 .flat_map(|model| &model.headers),
         ) {
@@ -306,7 +295,7 @@ impl Chat {
             );
         }
         let mut body = definition.body.clone();
-        if let Some(model) = configured_model {
+        if let Some(model) = configured_model.as_deref() {
             body.extend(model.body.clone());
         }
         let (model, wire_model, format, base, reasoning_field, max_tokens_field, free) =
@@ -326,7 +315,14 @@ impl Chat {
                     false,
                 )
             } else {
-                let (model, selected_route) = catalog_model_route(id, key, definition)?;
+                let model = configured_model
+                    .as_deref()
+                    .with_context(|| {
+                        format!("Model {id}/{key} is unavailable. Select an available model.")
+                    })?;
+                let selected_route = route(id, definition.chat_policy, model).with_context(|| {
+                    format!("Model {id}/{key} is unavailable. Select an available model.")
+                })?;
                 let format =
                     Format::from_route(id, selected_route).context("invalid provider route")?;
                 let base = provider_base(id, selected_route, format)?;
@@ -356,7 +352,11 @@ impl Chat {
         let mut key = if gateway.is_some() {
             None
         } else {
-            credential(id)?.or_else(|| (id == "opencode" && free).then(|| "public".into()))
+            {
+                let _timer = optimal_core::perf::CREDENTIAL_NS.timer();
+                credential(id)?
+            }
+            .or_else(|| (id == "opencode" && free).then(|| "public".into()))
         };
         let aws_signed = id == "amazon-bedrock" && key.is_none() && aws_environment_configured();
         if id == "amazon-bedrock" {
@@ -384,6 +384,7 @@ impl Chat {
         };
         let (cloud, key) = if matches!(id, "watsonx" | "sap-ai-core")
             && configured_model
+                .as_deref()
                 .and_then(|model| route(id, definition.chat_policy, model))
                 .is_some_and(|route| !route.configured_endpoint)
         {
@@ -602,6 +603,11 @@ impl Chat {
                 .collect::<Vec<_>>();
             request.messages = &text_history;
         }
+        let defer_tools = matches!(self.format, Format::Chat)
+            && !request.tools.is_empty()
+            && self.cloud.is_none()
+            && !self.body.contains_key("tools")
+            && self.max_tokens_field.as_deref() != Some("tools");
         let mut body = match self.format {
             Format::Chat => {
                 let mut body = codec::encode_chat(
@@ -611,6 +617,7 @@ impl Chat {
                     self.policy,
                     self.reasoning_field.as_deref(),
                     self.max_tokens_field.as_deref(),
+                    defer_tools,
                 )?;
                 if self.id == "openai" {
                     body["stream_options"] = json!({"include_usage":true});
@@ -630,8 +637,13 @@ impl Chat {
         if let Some(cloud) = &self.cloud {
             body = cloud.encode(body);
         }
-        let bytes = serde_json::to_vec(&body)
-            .map_err(|_| ModelError::Request("could not encode the model request"))?;
+        let bytes = if defer_tools {
+            codec::chat_bytes(&body, request.tools)
+        } else {
+            serde_json::to_vec(&body)
+        }
+        .map_err(|_| ModelError::Request("could not encode the model request"))?;
+        optimal_core::perf::REQUEST_BYTES.add(bytes.len() as u64);
         let aws_body_hash =
             (self.id == "amazon-bedrock" && self.key.is_none()).then(|| sigv4::body_hash(&bytes));
         let http = self

@@ -1,17 +1,40 @@
 use super::{
-    Error, MAX_COPY_FILE, Relative, ReparsePolicy, Result, ViewEntry, WorkspaceInner, charge_copy,
-    check_cancel, paths, runner, walk_with_exclusions,
+    DirIgnorePresence, Error, MAX_COPY_FILE, Relative, Result, SearchVisitor, Walk, WorkspaceInner,
+    charge_copy, check_cancel, paths, runner, walk_search,
 };
 use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
+    io,
+    path::Path,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const DEFAULT_MAX_MATCHES: usize = 100;
 pub(crate) const MAX_SEARCH_MATCHES: usize = 1000;
 const MAX_SEARCH_ENTRIES: usize = 65_536;
 const MAX_SEARCH_BYTES: u64 = 256 * 1024 * 1024;
+const BATCH_SIZE: usize = 32;
+const DEFAULT_IN_FLIGHT_FILES: usize = 2048;
+const MAX_IN_FLIGHT_FILES: usize = 4096;
+const SMALL_FILE: u64 = 64 * 1024;
+fn setting(name: &str, max: usize) -> Option<usize> {
+    std::env::var(name)
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|n| (1..=max).contains(n))
+}
+static READERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 pub(crate) struct SearchOptions {
@@ -40,6 +63,40 @@ fn is_lockfile(path: &Relative) -> bool {
     )
 }
 
+#[derive(Clone)]
+struct CompiledPatterns {
+    line: Regex,
+    prefilter: Option<Regex>,
+}
+
+fn compile_patterns(pattern: &str, case_sensitive: bool) -> Result<CompiledPatterns> {
+    static PATTERNS: optimal_core::cache::Cache<(String, bool), CompiledPatterns> =
+        optimal_core::cache::Cache::new(50);
+    let key = (pattern.to_owned(), case_sensitive);
+    if let Some(cached) = PATTERNS.get(&key) {
+        return Ok((*cached).clone());
+    }
+    let line = RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|_| Error::InvalidSearchPattern)?;
+    let prefilter = (!pattern.contains("\\A")
+        && !pattern.contains("\\Z")
+        && !pattern.contains("\\z"))
+    .then(|| {
+        RegexBuilder::new(pattern)
+            .case_insensitive(!case_sensitive)
+            .multi_line(true)
+            .crlf(true)
+            .build()
+            .ok()
+    })
+    .flatten();
+    let compiled = CompiledPatterns { line, prefilter };
+    let cached = PATTERNS.insert(key, compiled, 16 * 1024 * 1024);
+    Ok((*cached).clone())
+}
+
 pub(super) fn internal(
     workspace: &WorkspaceInner,
     path: &Relative,
@@ -48,29 +105,34 @@ pub(super) fn internal(
     options: SearchOptions,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    let pattern = RegexBuilder::new(pattern)
-        .case_insensitive(!options.case_sensitive)
-        .build()
-        .map_err(|_| Error::InvalidSearchPattern)?;
-    let mut search = Search {
-        workspace,
-        pattern,
-        filenames,
-        max_matches: options.max_matches,
+    let literal = (options.case_sensitive
+        && !pattern.is_empty()
+        && !pattern.contains([
+            '\\', '.', '^', '$', '|', '?', '*', '+', '(', ')', '[', ']', '{', '}',
+        ]))
+    .then(|| Arc::new(memchr::memmem::Finder::new(pattern.as_bytes()).into_owned()));
+    let compiled = compile_patterns(pattern, options.case_sensitive)?;
+    let max_depth =
+        setting("OPTIMAL_SEARCH_DEPTH", MAX_IN_FLIGHT_FILES).unwrap_or(DEFAULT_IN_FLIGHT_FILES);
+    let batch_size = max_depth.min(BATCH_SIZE);
+    let max_in_flight_batches = max_depth.div_ceil(batch_size).max(1);
+    let mut search = Search::new(
+        workspace.root.clone(),
+        compiled.line,
+        compiled.prefilter.map(Arc::new),
+        literal,
+        options.max_matches,
+        batch_size,
+        max_in_flight_batches,
         cancel,
-        matches: Vec::new(),
-        output_bytes: 0,
-        remaining: MAX_SEARCH_BYTES,
-        skipped_large_file: false,
-        hit_match_limit: false,
-    };
+    );
     let mut rules = IgnoreRules::new(workspace);
     let mut entries = 0usize;
     let mut skipped_reparse_entries = 0usize;
     let mut excluded_skipped = 0usize;
     let mut lockfiles_skipped = 0usize;
     let result = match workspace.root.directory(path) {
-        Ok(_guard) => {
+        Ok(guard) => {
             let mut root_ignored = false;
             if !options.include_excluded && path.text() != "." {
                 let mut prefix = String::new();
@@ -90,58 +152,44 @@ pub(super) fn internal(
             if root_ignored {
                 Ok(())
             } else {
-                walk_with_exclusions(
+                rules.seed_ancestors(path)?;
+                let mut visitor = SearchWalkState {
+                    workspace,
+                    search: &mut search,
+                    rules: &mut rules,
+                    options,
+                    filenames,
+                    entries: &mut entries,
+                    skipped_reparse_entries: &mut skipped_reparse_entries,
+                    excluded_skipped: &mut excluded_skipped,
+                    lockfiles_skipped: &mut lockfiles_skipped,
+                };
+                let walk_result = walk_search(
                     workspace,
                     path,
-                    ReparsePolicy::Skip,
+                    guard,
                     options.include_excluded,
                     &|| check_cancel(cancel),
-                    &mut |child, entry| {
-                        if search.hit_match_limit {
-                            return Ok(false);
-                        }
-                        if matches!(entry, ViewEntry::OmittedReparse) {
-                            skipped_reparse_entries += 1;
-                            entries += 1;
-                            if entries > MAX_SEARCH_ENTRIES {
-                                return Err(Error::TreeLimit {
-                                    path: child.text().into(),
-                                    limit: MAX_SEARCH_ENTRIES,
-                                });
-                            }
-                            return Ok(false);
-                        }
-                        if matches!(entry, ViewEntry::OmittedDirectory)
-                            || (!options.include_excluded
-                                && rules.ignored(child, matches!(entry, ViewEntry::Directory))?)
-                        {
-                            excluded_skipped += 1;
-                            return Ok(false);
-                        }
-                        entries += 1;
-                        if entries > MAX_SEARCH_ENTRIES {
-                            return Err(Error::TreeLimit {
-                                path: child.text().into(),
-                                limit: MAX_SEARCH_ENTRIES,
-                            });
-                        }
-                        if matches!(entry, ViewEntry::File(_)) {
-                            if !options.include_lockfiles
-                                && !options.include_excluded
-                                && is_lockfile(child)
-                            {
-                                lockfiles_skipped += 1;
-                                return Ok(true);
-                            }
-                            search.file(child)?;
-                        }
-                        Ok(!search.hit_match_limit)
-                    },
-                )
+                    &mut visitor,
+                );
+                match walk_result {
+                    Ok(_) => visitor.search.finish(),
+                    Err(err) => Err(err),
+                }
             }
         }
         // An explicit file is searched even if it matches an ignore rule, as in rg.
-        Err(Error::NotADirectory) => search.file(path),
+        Err(Error::NotADirectory) => {
+            let (_parent, file, size) = workspace.root.file_with_size(path)?;
+            if filenames {
+                if search.pattern.is_match(path.text()) {
+                    search.push(path.text().into())?;
+                }
+                Ok(())
+            } else {
+                search.file(path, (file, size))
+            }
+        }
         Err(error) => Err(error),
     };
     let (reason, limit_path) = match result {
@@ -195,10 +243,292 @@ pub(super) fn internal(
     Ok(result)
 }
 
-struct Search<'a> {
+struct SearchWalkState<'a, 'b> {
     workspace: &'a WorkspaceInner,
-    pattern: Regex,
+    search: &'a mut Search<'b>,
+    rules: &'a mut IgnoreRules<'a>,
+    options: SearchOptions,
     filenames: bool,
+    entries: &'a mut usize,
+    skipped_reparse_entries: &'a mut usize,
+    excluded_skipped: &'a mut usize,
+    lockfiles_skipped: &'a mut usize,
+}
+
+impl SearchWalkState<'_, '_> {
+    fn account_entry(&mut self, child: &Relative) -> Result<Walk> {
+        if *self.entries >= MAX_SEARCH_ENTRIES {
+            self.search.flush()?;
+            if self.search.hit_match_limit {
+                return Ok(Walk::Stop);
+            }
+        }
+        *self.entries += 1;
+        if *self.entries > MAX_SEARCH_ENTRIES {
+            return Err(Error::TreeLimit {
+                path: child.text().into(),
+                limit: MAX_SEARCH_ENTRIES,
+            });
+        }
+        Ok(Walk::Descend)
+    }
+}
+
+impl SearchVisitor for SearchWalkState<'_, '_> {
+    fn enter_directory(
+        &mut self,
+        path: &Relative,
+        directory: &Arc<paths::Directory>,
+        presence: DirIgnorePresence,
+    ) -> Result<()> {
+        if !self.options.include_excluded {
+            self.rules.enter_directory(path, directory, presence)?;
+        }
+        Ok(())
+    }
+
+    fn leave_directory(&mut self) {
+        if !self.options.include_excluded {
+            self.rules.leave_directory();
+        }
+    }
+
+    fn omitted_reparse(&mut self, child: &Relative) -> Result<Walk> {
+        if *self.entries >= MAX_SEARCH_ENTRIES {
+            self.search.flush()?;
+            if self.search.hit_match_limit {
+                return Ok(Walk::Stop);
+            }
+        }
+        *self.skipped_reparse_entries += 1;
+        *self.entries += 1;
+        if *self.entries > MAX_SEARCH_ENTRIES {
+            return Err(Error::TreeLimit {
+                path: child.text().into(),
+                limit: MAX_SEARCH_ENTRIES,
+            });
+        }
+        Ok(Walk::Skip)
+    }
+
+    fn directory(&mut self, child: &Relative, omitted: bool) -> Result<Walk> {
+        if self.search.hit_match_limit {
+            return Ok(Walk::Stop);
+        }
+        if omitted || (!self.options.include_excluded && self.rules.is_child_ignored(child, true))
+        {
+            *self.excluded_skipped += 1;
+            return Ok(Walk::Skip);
+        }
+        self.account_entry(child)
+    }
+
+    fn file(
+        &mut self,
+        child: Relative,
+        name: OsString,
+        size: u64,
+        directory: &Arc<paths::Directory>,
+    ) -> Result<Walk> {
+        if self.search.hit_match_limit {
+            return Ok(Walk::Stop);
+        }
+        if !self.options.include_excluded && self.rules.is_child_ignored(&child, false) {
+            *self.excluded_skipped += 1;
+            return Ok(Walk::Skip);
+        }
+        if matches!(self.account_entry(&child)?, Walk::Stop) {
+            return Ok(Walk::Stop);
+        }
+        if !self.options.include_lockfiles && !self.options.include_excluded && is_lockfile(&child)
+        {
+            *self.lockfiles_skipped += 1;
+            return Ok(Walk::Skip);
+        }
+        if self.filenames {
+            if self.search.pattern.is_match(child.text()) {
+                let _file = directory.open_child_file(&self.workspace.root, &name, true)?;
+                self.search.push(child.text().into())?;
+            }
+        } else {
+            self.search.queue_content(child, name, size, directory)?;
+        }
+        Ok(if self.search.hit_match_limit {
+            Walk::Stop
+        } else {
+            Walk::Descend
+        })
+    }
+}
+
+struct WorkerItem {
+    directory: Arc<paths::Directory>,
+    name: OsString,
+    size: u64,
+}
+
+enum BatchEvent {
+    SkippedLarge,
+    Fallback(Arc<paths::Directory>, OsString),
+}
+
+struct WorkerHit {
+    index: usize,
+    line_no: usize,
+    line: String,
+}
+
+struct BatchOutcome {
+    batch_id: usize,
+    sizes: [u64; BATCH_SIZE],
+    events: Vec<(usize, BatchEvent)>,
+    hits: Vec<WorkerHit>,
+    error: Option<(usize, Error)>,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn scan_batch(
+    batch_id: usize,
+    root: &paths::Root,
+    items: Vec<WorkerItem>,
+    literal: Option<&memchr::memmem::Finder<'_>>,
+    pattern: &Regex,
+    prefilter: Option<&Regex>,
+    max_matches: usize,
+    stop: &AtomicBool,
+    cancel: &CancellationToken,
+) -> BatchOutcome {
+    thread_local! {
+        static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut outcome = BatchOutcome {
+        batch_id,
+        sizes: [0; BATCH_SIZE],
+        events: Vec::new(),
+        hits: Vec::new(),
+        error: None,
+    };
+    BUFFER.with_borrow_mut(|bytes| {
+        for (index, item) in items.into_iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if cancel.is_cancelled() {
+                outcome.error = Some((index, Error::Cancelled));
+                break;
+            }
+            if item.size > MAX_COPY_FILE {
+                outcome.events.push((index, BatchEvent::SkippedLarge));
+                continue;
+            }
+            let (file, actual_size) =
+                match item.directory.open_child_file(root, &item.name, false) {
+                    Ok(opened) => opened,
+                    Err(err) => {
+                        outcome.error = Some((index, err));
+                        break;
+                    }
+                };
+            if actual_size > MAX_COPY_FILE {
+                outcome.events.push((index, BatchEvent::SkippedLarge));
+                continue;
+            }
+            if actual_size > SMALL_FILE {
+                outcome
+                    .events
+                    .push((index, BatchEvent::Fallback(item.directory, item.name)));
+                continue;
+            }
+            outcome.sizes[index] = actual_size;
+            if actual_size == 0 {
+                continue;
+            }
+            match paths::read_exact_into(&file, actual_size as usize, actual_size as usize, bytes) {
+                Ok(true) => {}
+                Ok(false) => {
+                    outcome
+                        .events
+                        .push((index, BatchEvent::Fallback(item.directory, item.name)));
+                    continue;
+                }
+                Err(err) => {
+                    outcome.error = Some((index, err));
+                    break;
+                }
+            }
+            if memchr::memchr(0, bytes).is_some() {
+                continue;
+            }
+            if let Some(needle) = literal
+                && needle.find(bytes).is_none()
+            {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            if literal.is_none()
+                && let Some(pre) = prefilter
+                && !pre.is_match(text)
+            {
+                continue;
+            }
+            let mut verified = false;
+            let mut file_hits = 0usize;
+            for (line_idx, line) in text.lines().enumerate() {
+                if cancel.is_cancelled() {
+                    outcome.error = Some((index, Error::Cancelled));
+                    return;
+                }
+                let matched = match literal {
+                    Some(needle) => needle.find(line.as_bytes()).is_some(),
+                    None => pattern.is_match(line),
+                };
+                if matched {
+                    if !verified {
+                        if let Err(err) = item.directory.verify_child_name(&file, &item.name) {
+                            outcome.error = Some((index, err));
+                            return;
+                        }
+                        verified = true;
+                    }
+                    let line = if line.len() > 600 {
+                        "[matching line exceeds the output width]"
+                    } else {
+                        line
+                    };
+                    outcome.hits.push(WorkerHit {
+                        index,
+                        line_no: line_idx + 1,
+                        line: line.to_owned(),
+                    });
+                    file_hits += 1;
+                    if file_hits > max_matches {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    outcome
+}
+
+struct Search<'a> {
+    root: Arc<paths::Root>,
+    staged_rels: Vec<Relative>,
+    staged_items: Vec<WorkerItem>,
+    next_batch_id: usize,
+    next_commit_id: usize,
+    in_flight: BTreeMap<usize, Vec<Relative>>,
+    completed: BTreeMap<usize, BatchOutcome>,
+    tx: Option<mpsc::Sender<BatchOutcome>>,
+    rx: mpsc::Receiver<BatchOutcome>,
+    stop: Arc<AtomicBool>,
+    batch_size: usize,
+    max_in_flight_batches: usize,
+    literal: Option<Arc<memchr::memmem::Finder<'static>>>,
+    pattern: Regex,
+    prefilter: Option<Arc<Regex>>,
     max_matches: usize,
     cancel: &'a CancellationToken,
     matches: Vec<String>,
@@ -208,35 +538,268 @@ struct Search<'a> {
     hit_match_limit: bool,
 }
 
-impl Search<'_> {
-    fn file(&mut self, path: &Relative) -> Result<()> {
-        if self.hit_match_limit {
+impl Drop for Search<'_> {
+    fn drop(&mut self) {
+        // No reads can outlive the tool, including on a walk error or cancellation.
+        self.stop.store(true, Ordering::Relaxed);
+        // Drop our sender clone first so recv() unblocks if a worker panicked.
+        self.tx.take();
+        while !self.in_flight.is_empty() {
+            let Ok(outcome) = self.rx.recv() else {
+                break;
+            };
+            self.in_flight.remove(&outcome.batch_id);
+        }
+    }
+}
+
+impl<'a> Search<'a> {
+    #[expect(clippy::too_many_arguments)]
+    fn new(
+        root: Arc<paths::Root>,
+        pattern: Regex,
+        prefilter: Option<Arc<Regex>>,
+        literal: Option<Arc<memchr::memmem::Finder<'static>>>,
+        max_matches: usize,
+        batch_size: usize,
+        max_in_flight_batches: usize,
+        cancel: &'a CancellationToken,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            root,
+            staged_rels: Vec::with_capacity(batch_size),
+            staged_items: Vec::with_capacity(batch_size),
+            next_batch_id: 0,
+            next_commit_id: 0,
+            in_flight: BTreeMap::new(),
+            completed: BTreeMap::new(),
+            tx: Some(tx),
+            rx,
+            stop: Arc::new(AtomicBool::new(false)),
+            batch_size,
+            max_in_flight_batches,
+            literal,
+            pattern,
+            prefilter,
+            max_matches,
+            cancel,
+            matches: Vec::new(),
+            output_bytes: 0,
+            remaining: MAX_SEARCH_BYTES,
+            skipped_large_file: false,
+            hit_match_limit: false,
+        }
+    }
+
+    fn queue_content(
+        &mut self,
+        child: Relative,
+        name: OsString,
+        size: u64,
+        pin: &Arc<paths::Directory>,
+    ) -> Result<()> {
+        let pool = READERS.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(setting("OPTIMAL_SEARCH_WORKERS", 16).unwrap_or(16))
+                .build()
+                .ok()
+        });
+        let safety_floor = (self.max_in_flight_batches * self.batch_size) as u64 * SMALL_FILE;
+        // Never schedule more bytes than could be charged cleanly in strict order.
+        if size > SMALL_FILE || self.remaining < safety_floor || pool.is_none() {
+            self.flush()?;
+            if !self.hit_match_limit {
+                if size > MAX_COPY_FILE {
+                    self.skipped_large_file = true;
+                } else {
+                    self.file(&child, pin.open_child_file(&self.root, &name, false)?)?;
+                }
+            }
             return Ok(());
         }
-        let (_parent, file) = self.workspace.root.file(path)?;
-        if self.filenames {
-            return if self.pattern.is_match(path.text()) {
-                self.push(path.text().into())
-            } else {
-                Ok(())
-            };
+        self.staged_rels.push(child);
+        self.staged_items.push(WorkerItem {
+            directory: pin.clone(),
+            name,
+            size,
+        });
+        let cap = if self.next_batch_id == 0 {
+            self.max_matches.clamp(8, self.batch_size)
+        } else {
+            self.batch_size
+        };
+        if self.staged_items.len() >= cap {
+            self.dispatch_staged(pool.as_ref().expect("checked pool"))?;
+            self.drain_ready()?;
+            while !self.hit_match_limit && self.in_flight.len() >= self.max_in_flight_batches {
+                self.recv_one()?;
+            }
         }
-        let size = file.metadata()?.len();
+        Ok(())
+    }
+
+    fn dispatch_staged(&mut self, pool: &rayon::ThreadPool) -> Result<()> {
+        if self.staged_items.is_empty() || self.hit_match_limit {
+            self.staged_rels.clear();
+            self.staged_items.clear();
+            return Ok(());
+        }
+        let batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        let rels = std::mem::replace(&mut self.staged_rels, Vec::with_capacity(self.batch_size));
+        let items = std::mem::replace(&mut self.staged_items, Vec::with_capacity(self.batch_size));
+        self.in_flight.insert(batch_id, rels);
+        let root = self.root.clone();
+        let literal = self.literal.clone();
+        let pattern = self.pattern.clone();
+        let prefilter = self.prefilter.clone();
+        let max_matches = self.max_matches;
+        let stop = self.stop.clone();
+        let cancel = self.cancel.clone();
+        let tx = self.tx.as_ref().expect("search sender alive").clone();
+        pool.spawn(move || {
+            let outcome = scan_batch(
+                batch_id,
+                &root,
+                items,
+                literal.as_deref(),
+                &pattern,
+                prefilter.as_deref(),
+                max_matches,
+                &stop,
+                &cancel,
+            );
+            let _ = tx.send(outcome);
+        });
+        Ok(())
+    }
+
+    fn drain_ready(&mut self) -> Result<()> {
+        while let Ok(outcome) = self.rx.try_recv() {
+            self.completed.insert(outcome.batch_id, outcome);
+        }
+        self.commit_completed()
+    }
+
+    fn recv_one(&mut self) -> Result<()> {
+        let outcome = self
+            .rx
+            .recv()
+            .map_err(|_| io::Error::other("search worker stopped"))?;
+        self.completed.insert(outcome.batch_id, outcome);
+        self.commit_completed()
+    }
+
+    fn commit_completed(&mut self) -> Result<()> {
+        while let Some(mut outcome) = self.completed.remove(&self.next_commit_id) {
+            let rels = self
+                .in_flight
+                .remove(&self.next_commit_id)
+                .expect("in-flight search batch");
+            self.next_commit_id += 1;
+            if self.hit_match_limit {
+                continue;
+            }
+            check_cancel(self.cancel)?;
+            let mut event_cursor = 0usize;
+            let mut hit_cursor = 0usize;
+            for (index, rel) in rels.iter().enumerate() {
+                if let Some((err_idx, _)) = outcome.error.as_ref()
+                    && *err_idx == index
+                {
+                    let (_, err) = outcome.error.take().expect("checked error");
+                    return Err(err);
+                }
+                if event_cursor < outcome.events.len() && outcome.events[event_cursor].0 == index {
+                    let event = std::mem::replace(
+                        &mut outcome.events[event_cursor].1,
+                        BatchEvent::SkippedLarge,
+                    );
+                    event_cursor += 1;
+                    match event {
+                        BatchEvent::SkippedLarge => {
+                            self.skipped_large_file = true;
+                            continue;
+                        }
+                        BatchEvent::Fallback(dir, name) => {
+                            self.file(rel, dir.open_child_file(&self.root, &name, false)?)?;
+                            if self.hit_match_limit {
+                                self.stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                charge_copy(outcome.sizes[index], rel.text(), &mut self.remaining)?;
+                while hit_cursor < outcome.hits.len() && outcome.hits[hit_cursor].index == index {
+                    let hit = &outcome.hits[hit_cursor];
+                    hit_cursor += 1;
+                    self.push(format!("{}:{}:{}", rel.text(), hit.line_no, hit.line))?;
+                    if self.hit_match_limit {
+                        self.stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                if self.hit_match_limit {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if !self.staged_items.is_empty() && !self.hit_match_limit {
+            if let Some(pool) = READERS.get().and_then(Option::as_ref) {
+                self.dispatch_staged(pool)?;
+            }
+        }
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.staged_items.is_empty() && !self.hit_match_limit {
+            if let Some(pool) = READERS.get().and_then(Option::as_ref) {
+                self.dispatch_staged(pool)?;
+            }
+        }
+        while !self.hit_match_limit && !self.in_flight.is_empty() {
+            self.recv_one()?;
+        }
+        Ok(())
+    }
+
+    fn file(&mut self, path: &Relative, (file, size): (std::fs::File, u64)) -> Result<()> {
         if size > MAX_COPY_FILE {
             self.skipped_large_file = true;
             return Ok(());
         }
         charge_copy(size, path.text(), &mut self.remaining)?;
         let bytes = paths::read(&file, size as usize)?;
-        if memchr::memchr(0, &bytes).is_some() {
+        self.scan(path, &bytes)
+    }
+
+    fn scan(&mut self, path: &Relative, bytes: &[u8]) -> Result<()> {
+        if memchr::memchr(0, bytes).is_some() {
             return Ok(());
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        let Ok(text) = std::str::from_utf8(bytes) else {
             return Ok(());
         };
+        if self.literal.is_none()
+            && let Some(pre) = self.prefilter.as_deref()
+            && !pre.is_match(text)
+        {
+            return Ok(());
+        }
         for (index, line) in text.lines().enumerate() {
             check_cancel(self.cancel)?;
-            if self.pattern.is_match(line) {
+            if self.literal.as_ref().map_or_else(
+                || self.pattern.is_match(line),
+                |needle| needle.find(line.as_bytes()).is_some(),
+            ) {
                 let line = if line.len() > 600 {
                     "[matching line exceeds the output width]"
                 } else {
@@ -273,9 +836,12 @@ impl Search<'_> {
 
 pub(crate) struct IgnoreRules<'a> {
     workspace: &'a WorkspaceInner,
-    directories: BTreeMap<String, Vec<Rule>>,
+    directories: HashMap<String, Arc<Vec<Rule>>>,
+    active_stack: Vec<(usize, Arc<Vec<Rule>>)>,
+    depth_frames: Vec<usize>,
 }
 
+#[derive(Clone)]
 struct Rule {
     pattern: GlobMatcher,
     basename: bool,
@@ -287,8 +853,95 @@ impl<'a> IgnoreRules<'a> {
     pub(crate) fn new(workspace: &'a WorkspaceInner) -> Self {
         Self {
             workspace,
-            directories: BTreeMap::new(),
+            directories: HashMap::new(),
+            active_stack: Vec::new(),
+            depth_frames: Vec::new(),
         }
+    }
+
+    fn seed_ancestors(&mut self, path: &Relative) -> Result<()> {
+        if path.text() == "." {
+            return Ok(());
+        }
+        if let Some(root_rules) = self.directories.get("").cloned()
+            && !root_rules.is_empty()
+        {
+            self.active_stack.push((0, root_rules));
+        }
+        let mut prefix = String::new();
+        let parts: Vec<_> = path.parts().collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if let Some(rules) = self.directories.get(&prefix).cloned()
+                && !rules.is_empty()
+            {
+                self.active_stack.push((prefix.len() + 1, rules));
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_directory(
+        &mut self,
+        path: &Relative,
+        directory: &Arc<paths::Directory>,
+        presence: DirIgnorePresence,
+    ) -> Result<()> {
+        self.depth_frames.push(self.active_stack.len());
+        let dir_key = if path.text() == "." { "" } else { path.text() };
+        let rules = if let Some(cached) = self.directories.get(dir_key) {
+            cached.clone()
+        } else {
+            let loaded = Arc::new(read_rules_in_dir(
+                self.workspace,
+                directory,
+                dir_key,
+                presence,
+            )?);
+            self.directories.insert(dir_key.into(), loaded.clone());
+            loaded
+        };
+        if !rules.is_empty() {
+            let boundary = if dir_key.is_empty() {
+                0
+            } else {
+                dir_key.len() + 1
+            };
+            self.active_stack.push((boundary, rules));
+        }
+        Ok(())
+    }
+
+    fn leave_directory(&mut self) {
+        if let Some(prev_len) = self.depth_frames.pop() {
+            self.active_stack.truncate(prev_len);
+        }
+    }
+
+    fn is_child_ignored(&self, path: &Relative, is_dir: bool) -> bool {
+        if self.active_stack.is_empty() {
+            return false;
+        }
+        let text = path.text();
+        let basename = text.rsplit('/').next().unwrap_or(text);
+        let mut ignored = false;
+        for (boundary, rules) in &self.active_stack {
+            for rule in rules.iter() {
+                let candidate = if rule.basename {
+                    basename
+                } else {
+                    &text[*boundary..]
+                };
+                if (!rule.directories_only || is_dir) && rule.pattern.is_match(Path::new(candidate))
+                {
+                    ignored = !rule.negate;
+                }
+            }
+        }
+        ignored
     }
 
     pub(crate) fn ignored(&mut self, path: &Relative, is_dir: bool) -> Result<bool> {
@@ -301,10 +954,10 @@ impl<'a> IgnoreRules<'a> {
         {
             let directory = text[..boundary].trim_end_matches('/');
             if !self.directories.contains_key(directory) {
-                self.directories
-                    .insert(directory.into(), read_rules(self.workspace, directory)?);
+                let loaded = Arc::new(read_rules(self.workspace, directory)?);
+                self.directories.insert(directory.into(), loaded);
             }
-            for rule in &self.directories[directory] {
+            for rule in self.directories[directory].iter() {
                 let candidate = if rule.basename {
                     basename
                 } else {
@@ -318,6 +971,80 @@ impl<'a> IgnoreRules<'a> {
         }
         Ok(ignored)
     }
+}
+
+fn read_rules_in_dir(
+    workspace: &WorkspaceInner,
+    directory: &paths::Directory,
+    dir_key: &str,
+    presence: DirIgnorePresence,
+) -> Result<Vec<Rule>> {
+    if !presence.gitignore && !presence.ignore {
+        return Ok(Vec::new());
+    }
+    let mut rules = Vec::new();
+    for (present, name) in [(presence.gitignore, ".gitignore"), (presence.ignore, ".ignore")] {
+        if !present {
+            continue;
+        }
+        let rel = if dir_key.is_empty() {
+            Relative::parse(name)?
+        } else {
+            Relative::parse(&format!("{dir_key}/{name}"))?
+        };
+        if !workspace.allows(&rel) {
+            continue;
+        }
+        let (file, size) = match directory.open_child_file(&workspace.root, name.as_ref(), false) {
+            Ok(opened) => opened,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(Error::Denied | Error::IsADirectory) => continue,
+            Err(error) => return Err(error),
+        };
+        parse_rules_file(workspace, &file, Some(size), &mut rules)?;
+    }
+    Ok(rules)
+}
+
+fn parse_rules_file(
+    workspace: &WorkspaceInner,
+    file: &std::fs::File,
+    size: Option<u64>,
+    rules: &mut Vec<Rule>,
+) -> Result<()> {
+    let bytes = match size {
+        Some(len) => {
+            let mut buf = Vec::new();
+            let exact = paths::read_exact_into(file, len as usize, 64 * 1024, &mut buf)?;
+            if exact {
+                buf
+            } else {
+                paths::read(file, 64 * 1024)?
+            }
+        }
+        None => paths::read(file, 64 * 1024)?,
+    };
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        use sha2::{Digest, Sha256};
+        // Reopen and validate the live ignore file before consulting its digest.
+        static RULES: optimal_core::cache::Cache<([u8; 24], [u8; 32]), Vec<Rule>> =
+            optimal_core::cache::Cache::new(25);
+        let key = (
+            workspace.root.identity.bytes(),
+            Sha256::digest(&bytes).into(),
+        );
+        let compiled = RULES.get(&key).unwrap_or_else(|| {
+            let parsed: Vec<_> = text
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .filter_map(parse_rule)
+                .collect();
+            let weight = bytes.len() * 128 + parsed.len() * 65536 + 1024;
+            RULES.insert(key, parsed, weight)
+        });
+        rules.extend(compiled.iter().cloned());
+    }
+    Ok(())
 }
 
 fn read_rules(workspace: &WorkspaceInner, directory: &str) -> Result<Vec<Rule>> {
@@ -338,14 +1065,7 @@ fn read_rules(workspace: &WorkspaceInner, directory: &str) -> Result<Vec<Rule>> 
             Err(Error::Denied) => continue,
             Err(error) => return Err(error),
         };
-        let bytes = paths::read(&file, 64 * 1024)?;
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            rules.extend(
-                text.trim_start_matches('\u{feff}')
-                    .lines()
-                    .filter_map(parse_rule),
-            );
-        }
+        parse_rules_file(workspace, &file, None, &mut rules)?;
     }
     Ok(rules)
 }

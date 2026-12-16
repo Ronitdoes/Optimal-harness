@@ -91,6 +91,15 @@ pub struct ToolDispatch {
     pub outcome: &'static str,
 }
 
+#[derive(Debug, Clone)]
+pub struct ToolRecordEntry {
+    pub approval_id: Option<i64>,
+    pub bound: BoundCall,
+    pub outcome: ToolOutcome,
+    pub context_omitted: bool,
+    pub dispatch: Option<ToolDispatch>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorrectionKind {
     Schema,
@@ -110,6 +119,20 @@ pub struct PrematureStopGateEvent {
 
 /// One branch's conversation and the journal for its current run.
 pub trait SessionStore: Send {
+    /// Local decision wakeups are hints. Always inspect the bound operation again.
+    fn approval_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
+    fn request_decision(&mut self, _id: i64) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn resolve_decision_direct(
+        &mut self,
+        _id: i64,
+        _bound: &BoundCall,
+    ) -> BoxFuture<'_, StoreResult<Option<CallState>>> {
+        Box::pin(async { Ok(None) })
+    }
     fn history(&self) -> &[Message];
     fn task_start(&self) -> Option<usize> {
         None
@@ -161,6 +184,80 @@ pub trait SessionStore: Send {
         _update: CallUpdate,
     ) -> BoxFuture<'_, StoreResult<CallState>> {
         Box::pin(async { Err(SessionError("this store has no approval journal".into())) })
+    }
+
+    fn claim_and_start(&mut self, id: i64, bound: BoundCall) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async move {
+            self.call(id, bound.clone(), CallUpdate::Claim).await?;
+            self.call(id, bound, CallUpdate::Start).await?;
+            Ok(())
+        })
+    }
+
+    fn inspect_calls(
+        &mut self,
+        calls: Vec<(i64, BoundCall)>,
+    ) -> BoxFuture<'_, StoreResult<Vec<CallState>>> {
+        Box::pin(async move {
+            let mut states = Vec::with_capacity(calls.len());
+            for (id, bound) in calls {
+                states.push(self.call(id, bound, CallUpdate::Inspect).await?);
+            }
+            Ok(states)
+        })
+    }
+
+    fn decide_calls(
+        &mut self,
+        decisions: Vec<(i64, BoundCall, Decision)>,
+    ) -> BoxFuture<'_, StoreResult<Vec<CallState>>> {
+        Box::pin(async move {
+            let mut states = Vec::with_capacity(decisions.len());
+            for (id, bound, decision) in decisions {
+                let state = self.call(id, bound.clone(), CallUpdate::Decide(decision)).await?;
+                let state = if state == CallState::Approved && decision == Decision::Deny {
+                    self.call(id, bound, CallUpdate::Invalidate).await?
+                } else {
+                    state
+                };
+                states.push(state);
+            }
+            Ok(states)
+        })
+    }
+
+    fn claim_and_start_batch(
+        &mut self,
+        calls: Vec<(i64, BoundCall)>,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async move {
+            for (id, bound) in calls {
+                self.claim_and_start(id, bound).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn record_batch(&mut self, entries: Vec<ToolRecordEntry>) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async move {
+            for entry in entries {
+                if let Some(id) = entry.approval_id {
+                    self.call(
+                        id,
+                        entry.bound,
+                        CallUpdate::Record {
+                            outcome: entry.outcome,
+                            context_omitted: entry.context_omitted,
+                        },
+                    )
+                    .await?;
+                }
+                if let Some(dispatch) = entry.dispatch {
+                    self.record_tool_dispatch(dispatch).await?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn close_batch(&mut self, messages: Vec<Message>) -> BoxFuture<'_, StoreResult<()>> {

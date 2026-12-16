@@ -3,9 +3,8 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let desktop = env::var_os("CARGO_FEATURE_DESKTOP").is_some();
 
-    if target_os != "windows" || target_arch != "x86_64" || !desktop {
+    if target_os != "windows" || target_arch != "x86_64" {
         return;
     }
 

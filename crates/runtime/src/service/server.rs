@@ -7,6 +7,7 @@ impl Service {
             database,
             demo,
             live: Arc::default(),
+            changes: tokio::sync::watch::channel(()).0,
             session_changes: Arc::default(),
             runs: TaskTracker::new(),
             run_slots: Arc::new(Semaphore::new(MAX_ACTIVE_RUNS)),
@@ -144,6 +145,9 @@ impl Service {
             .unwrap_or_else(|error| Frame::Error {
                 message: error.to_string(),
             });
+        if matches!(answer, Frame::Decision { .. } | Frame::Accepted) {
+            self.changes.send_replace(());
+        }
         wire::write(&mut stream, answer).await
     }
 }

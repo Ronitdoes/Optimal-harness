@@ -65,25 +65,46 @@ impl Run<'_> {
                 && tools.supports_parallel(&entry.bound.call)
                 && !is_harness_tool(entry.bound.call.name());
             if parallel {
+                let mut used_keys = std::collections::HashSet::new();
+                if let Some(key) = tools.exclusive_path_key(&entry.bound.call) {
+                    used_keys.insert(key);
+                }
                 while group.len() < 16
                     && calls.peek().is_some_and(|(_, (entry, existing))| {
                         existing.is_none()
                             && !entry.bound.manual
                             && !is_harness_tool(entry.bound.call.name())
                             && tools.supports_parallel(&entry.bound.call)
+                            && tools
+                                .exclusive_path_key(&entry.bound.call)
+                                .is_none_or(|key| !used_keys.contains(&key))
                     })
                 {
                     let (position, (entry, existing)) = calls.next().expect("peeked call");
+                    if let Some(key) = tools.exclusive_path_key(&entry.bound.call) {
+                        used_keys.insert(key);
+                    }
                     group.push((position, entry, existing));
                 }
             }
 
-            for (_, entry, existing) in &mut group {
-                if existing.is_none() {
-                    if failure.is_none() {
-                        failure = self.fence.check().err();
+            if failure.is_none() {
+                failure = self.fence.check().err();
+            }
+            if failure.is_some() {
+                for (_, entry, existing) in &mut group {
+                    if existing.is_none() {
+                        *existing = prepare_dispatch(store, entry, true).await?;
                     }
-                    *existing = prepare_dispatch(store, entry, failure.is_some()).await?;
+                }
+            } else {
+                let claims: Vec<_> = group
+                    .iter()
+                    .filter(|(_, _, existing)| existing.is_none())
+                    .filter_map(|(_, entry, _)| entry.approval_id.map(|id| (id, entry.bound.clone())))
+                    .collect();
+                if !claims.is_empty() {
+                    store.claim_and_start_batch(claims).await?;
                 }
             }
 
@@ -149,25 +170,19 @@ impl Run<'_> {
                     Err(error) => (ToolOutcome::Skipped, None, Some(error)),
                 };
                 failure = failure.or(stopped);
-                if let Some(id) = entry.approval_id {
+                if entry.approval_id.is_some() || duration.is_some() {
                     store
-                        .call(
-                            id,
-                            entry.bound.clone(),
-                            CallUpdate::Record {
-                                outcome: outcome.clone(),
-                                context_omitted: false,
-                            },
-                        )
-                        .await?;
-                }
-                if let Some(duration_ms) = duration {
-                    store
-                        .record_tool_dispatch(ToolDispatch {
-                            position,
-                            duration_ms,
-                            outcome: outcome.category(),
-                        })
+                        .record_batch(vec![crate::session::ToolRecordEntry {
+                            approval_id: entry.approval_id,
+                            bound: entry.bound.clone(),
+                            outcome: outcome.clone(),
+                            context_omitted: false,
+                            dispatch: duration.map(|duration_ms| ToolDispatch {
+                                position,
+                                duration_ms,
+                                outcome: outcome.category(),
+                            }),
+                        }])
                         .await?;
                 }
                 batch.push(tool_message(call.id(), &outcome));
@@ -203,59 +218,47 @@ impl Run<'_> {
                 }
             };
             let outcomes = if group.len() == 1 {
-                vec![run_call(0).await]
-            } else {
-                let mut futs: Vec<_> = (0..group.len()).map(|i| Box::pin(run_call(i))).collect();
-                let mut results: Vec<Option<_>> = (0..group.len()).map(|_| None).collect();
-                let mut remaining = futs.len();
-                std::future::poll_fn(|cx| {
-                    for (idx, fut) in futs.iter_mut().enumerate() {
-                        if results[idx].is_none()
-                            && let std::task::Poll::Ready(val) = fut.as_mut().poll(cx)
-                        {
-                            results[idx] = Some(val);
-                            remaining -= 1;
-                        }
-                    }
-                    if remaining == 0 {
-                        std::task::Poll::Ready(())
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                })
-                .await;
-                results.into_iter().map(Option::unwrap).collect()
-            };
-            for (_, entry, existing) in &group {
-                if existing.is_none() {
+                let value = run_call(0).await;
+                if value.is_some() {
                     (self.emit)(RunEvent::ToolFinished {
-                        call_id: entry.bound.call.id(),
+                        call_id: group[0].1.bound.call.id(),
                     });
                 }
-            }
+                vec![value]
+            } else {
+                use futures_util::{StreamExt, stream::FuturesUnordered};
+                let mut pending = FuturesUnordered::new();
+                for index in 0..group.len() {
+                    let call = run_call(index);
+                    pending.push(async move { (index, call.await) });
+                }
+                let mut results: Vec<Option<_>> = (0..group.len()).map(|_| None).collect();
+                while let Some((index, value)) = pending.next().await {
+                    if value.is_some() {
+                        (self.emit)(RunEvent::ToolFinished {
+                            call_id: group[index].1.bound.call.id(),
+                        });
+                    }
+                    results[index] = Some(value);
+                }
+                results.into_iter().map(Option::unwrap).collect()
+            };
+            let mut pending_records = Vec::with_capacity(group.len());
             for ((position, entry, existing), dispatched) in group.into_iter().zip(outcomes) {
                 let outcome = if let Some((outcome, duration, stopped)) = dispatched {
                     failure = failure.or(stopped);
-                    if let Some(id) = entry.approval_id {
-                        store
-                            .call(
-                                id,
-                                entry.bound.clone(),
-                                CallUpdate::Record {
-                                    outcome: outcome.clone(),
-                                    context_omitted: false,
-                                },
-                            )
-                            .await?;
-                    }
-                    if let Some(duration_ms) = duration {
-                        store
-                            .record_tool_dispatch(ToolDispatch {
+                    if entry.approval_id.is_some() || duration.is_some() {
+                        pending_records.push(crate::session::ToolRecordEntry {
+                            approval_id: entry.approval_id,
+                            bound: entry.bound.clone(),
+                            outcome: outcome.clone(),
+                            context_omitted: false,
+                            dispatch: duration.map(|duration_ms| ToolDispatch {
                                 position,
                                 duration_ms,
                                 outcome: outcome.category(),
-                            })
-                            .await?;
+                            }),
+                        });
                     }
                     outcome
                 } else {
@@ -264,6 +267,9 @@ impl Run<'_> {
                 let call = &entry.bound.call;
                 only_rereads &= self.reads.is_reread(call, &outcome);
                 batch.push(tool_message(call.id(), &outcome));
+            }
+            if !pending_records.is_empty() {
+                store.record_batch(pending_records).await?;
             }
         }
         self.transition(RunState::RecordingResults)?;
@@ -307,12 +313,7 @@ async fn prepare_dispatch(
                 _ => ToolOutcome::Skipped,
             }));
         }
-        store
-            .call(id, entry.bound.clone(), CallUpdate::Claim)
-            .await?;
-        store
-            .call(id, entry.bound.clone(), CallUpdate::Start)
-            .await?;
+        store.claim_and_start(id, entry.bound.clone()).await?;
     }
     Ok(stopped.then_some(ToolOutcome::Skipped))
 }

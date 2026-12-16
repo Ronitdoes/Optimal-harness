@@ -11,6 +11,7 @@ async fn full_control_skips_manual_approval_but_respects_protected_paths() {
             allow_shell: true,
             full_control: true,
             protected_paths: vec!["protected.txt".into()],
+            ..Default::default()
         },
         WorkspacePrograms::default(),
     )

@@ -57,7 +57,7 @@ pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
     }
     if request.tool_choice.is_none() && !request.tools.is_empty() {
         body["toolConfig"] = json!({"tools":request.tools.iter().map(|tool| {
-            json!({"toolSpec":{"name":tool.name,"description":tool.description,"inputSchema":{"json":tool.schema()}}})
+            json!({"toolSpec":{"name":tool.name,"description":tool.description,"inputSchema":{"json":tool.shared_schema().as_ref()}}})
         }).collect::<Vec<_>>()});
     }
     Ok(body)

@@ -1,4 +1,5 @@
 mod git;
+mod git_native;
 mod search;
 mod snapshot;
 
@@ -19,6 +20,7 @@ use std::{
     fs, io,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -36,6 +38,7 @@ pub(super) fn list(
     workspace: &WorkspaceInner,
     path: &Relative,
     include_revisions: bool,
+    include_copy_status: bool,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let directory = workspace.root.directory(path)?;
@@ -59,7 +62,11 @@ pub(super) fn list(
         let item = if entry.file_type()?.is_dir() {
             workspace.root.directory(&child)?;
             let mut item = json!({ "path": child.text(), "kind": "directory" });
-            if let Some(status) = copy_status(workspace, &child, &entry.path(), cancel)? {
+            if omitted_directory(&child, &entry.path())? {
+                item["copy_status"] = json!("excluded");
+            } else if include_copy_status
+                && let Some(status) = copy_status(workspace, &child, cancel)?
+            {
                 item["copy_status"] = json!(status);
             }
             item
@@ -121,7 +128,7 @@ pub(super) fn omitted_directory(path: &Relative, absolute: &Path) -> Result<bool
 }
 
 pub(super) enum ViewEntry<'a> {
-    File(&'a fs::DirEntry),
+    File(&'a fs::DirEntry, &'a std::sync::Arc<paths::Directory>),
     Directory,
     OmittedDirectory,
     OmittedReparse,
@@ -142,18 +149,41 @@ pub(super) fn walk(
     check: &impl Fn() -> Result<()>,
     visit: &mut impl FnMut(&Relative, ViewEntry<'_>) -> Result<bool>,
 ) -> Result<()> {
-    walk_with_exclusions(workspace, path, reparses, false, check, visit)
+    walk_with_exclusions(
+        workspace,
+        path,
+        workspace.root.directory(path)?,
+        reparses,
+        false,
+        check,
+        &mut |path, entry| {
+            let Some(entry) = entry else {
+                return Ok(Walk::Skip);
+            };
+            visit(path, entry).map(|descend| if descend { Walk::Descend } else { Walk::Skip })
+        },
+    )
+    .map(|_| ())
 }
 
-pub(super) fn walk_with_exclusions(
+pub(super) enum Walk {
+    Descend,
+    Skip,
+    Stop,
+}
+
+/// None ends a directory while its parent chain is still pinned. Search drains
+/// queued file reads here, before any ancestor can be renamed or replaced.
+fn walk_with_exclusions(
     workspace: &WorkspaceInner,
     path: &Relative,
+    pinned: paths::Directory,
     reparses: ReparsePolicy,
     include_excluded: bool,
     check: &impl Fn() -> Result<()>,
-    visit: &mut impl FnMut(&Relative, ViewEntry<'_>) -> Result<bool>,
-) -> Result<()> {
-    let directory = workspace.root.directory(path)?;
+    visit: &mut impl FnMut(&Relative, Option<ViewEntry<'_>>) -> Result<Walk>,
+) -> Result<Walk> {
+    let directory = Arc::new(pinned);
     for entry in fs::read_dir(&directory.path)? {
         check()?;
         let entry = entry?;
@@ -163,28 +193,180 @@ pub(super) fn walk_with_exclusions(
         if !workspace.allows(&child) {
             continue;
         }
-        if is_reparse(&entry)? {
+        let metadata = entry.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             match reparses {
                 ReparsePolicy::Reject => {
                     return Err(Error::ReparseInSnapshot(Some(child.text().to_owned())));
                 }
                 ReparsePolicy::Skip => {
-                    visit(&child, ViewEntry::OmittedReparse)?;
+                    if matches!(visit(&child, Some(ViewEntry::OmittedReparse))?, Walk::Stop) {
+                        return Ok(Walk::Stop);
+                    }
                     continue;
                 }
             }
         }
-        if entry.file_type()?.is_dir() {
-            if !include_excluded && omitted_directory(&child, &entry.path())? {
-                visit(&child, ViewEntry::OmittedDirectory)?;
-            } else if visit(&child, ViewEntry::Directory)? {
-                walk_with_exclusions(workspace, &child, reparses, include_excluded, check, visit)?;
-            }
+        let kind = if !metadata.is_dir() {
+            ViewEntry::File(&entry, &directory)
+        } else if !include_excluded && omitted_directory(&child, &entry.path())? {
+            ViewEntry::OmittedDirectory
         } else {
-            visit(&child, ViewEntry::File(&entry))?;
+            ViewEntry::Directory
+        };
+        let descend = matches!(kind, ViewEntry::Directory);
+        match visit(&child, Some(kind))? {
+            Walk::Stop => return Ok(Walk::Stop),
+            Walk::Descend if descend => {
+                let result = walk_with_exclusions(
+                    workspace,
+                    &child,
+                    directory.descend(&workspace.root, child.parts().next_back().ok_or(Error::Denied)?)?,
+                    reparses,
+                    include_excluded,
+                    check,
+                    visit,
+                )?;
+                if matches!(result, Walk::Stop) {
+                    return Ok(Walk::Stop);
+                }
+            }
+            _ => {}
         }
     }
-    Ok(())
+    visit(path, None)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DirIgnorePresence {
+    pub(super) gitignore: bool,
+    pub(super) ignore: bool,
+}
+
+pub(super) trait SearchVisitor {
+    fn enter_directory(
+        &mut self,
+        path: &Relative,
+        directory: &Arc<paths::Directory>,
+        presence: DirIgnorePresence,
+    ) -> Result<()>;
+
+    fn leave_directory(&mut self);
+
+    fn omitted_reparse(&mut self, child: &Relative) -> Result<Walk>;
+
+    fn directory(&mut self, child: &Relative, omitted: bool) -> Result<Walk>;
+
+    fn file(
+        &mut self,
+        child: Relative,
+        name: OsString,
+        size: u64,
+        directory: &Arc<paths::Directory>,
+    ) -> Result<Walk>;
+}
+
+pub(super) fn walk_search(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    pinned: paths::Directory,
+    include_excluded: bool,
+    check: &impl Fn() -> Result<()>,
+    visitor: &mut impl SearchVisitor,
+) -> Result<Walk> {
+    struct Entry {
+        child: Relative,
+        name: OsString,
+        is_dir: bool,
+        is_reparse: bool,
+        size: u64,
+    }
+    let directory = Arc::new(pinned);
+    let mut entries = Vec::new();
+    let mut presence = DirIgnorePresence::default();
+    for entry in fs::read_dir(&directory.path)? {
+        check()?;
+        let entry = entry?;
+        let name = entry.file_name();
+        let child = path
+            .child(&name)
+            .map_err(|_| Error::scope(None, "directory entry name is outside allowed scope"))?;
+        if !workspace.allows(&child) {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let is_reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        let is_dir = metadata.is_dir();
+        if !is_dir
+            && !is_reparse
+            && let Some(text) = name.to_str()
+        {
+            if text.eq_ignore_ascii_case(".gitignore") {
+                presence.gitignore = true;
+            } else if text.eq_ignore_ascii_case(".ignore") {
+                presence.ignore = true;
+            }
+        }
+        entries.push(Entry {
+            child,
+            name,
+            is_dir,
+            is_reparse,
+            size: metadata.len(),
+        });
+    }
+    visitor.enter_directory(path, &directory, presence)?;
+    let mut status = Walk::Descend;
+    for entry in entries {
+        check()?;
+        if entry.is_reparse {
+            if matches!(visitor.omitted_reparse(&entry.child)?, Walk::Stop) {
+                status = Walk::Stop;
+                break;
+            }
+            continue;
+        }
+        if entry.is_dir {
+            let omitted = !include_excluded
+                && omitted_directory(&entry.child, &directory.path.join(&entry.name))?;
+            match visitor.directory(&entry.child, omitted)? {
+                Walk::Stop => {
+                    status = Walk::Stop;
+                    break;
+                }
+                Walk::Skip => continue,
+                Walk::Descend => {}
+            }
+            let Some(component) = entry.child.parts().next_back() else {
+                return Err(Error::Denied);
+            };
+            let child_dir = directory.descend(&workspace.root, component)?;
+            if matches!(
+                walk_search(
+                    workspace,
+                    &entry.child,
+                    child_dir,
+                    include_excluded,
+                    check,
+                    visitor,
+                )?,
+                Walk::Stop
+            ) {
+                status = Walk::Stop;
+                break;
+            }
+            continue;
+        }
+        if matches!(
+            visitor.file(entry.child, entry.name, entry.size, &directory)?,
+            Walk::Stop
+        ) {
+            status = Walk::Stop;
+            break;
+        }
+    }
+    visitor.leave_directory();
+    Ok(status)
 }
 
 pub(super) fn charge_entry(entries: &mut usize, path: &Relative) -> Result<()> {
@@ -217,12 +399,8 @@ pub(super) fn charge_copy(size: u64, path: &str, remaining: &mut u64) -> Result<
 fn copy_status(
     workspace: &WorkspaceInner,
     path: &Relative,
-    absolute: &Path,
     cancel: &CancellationToken,
 ) -> Result<Option<&'static str>> {
-    if omitted_directory(path, absolute)? {
-        return Ok(Some("excluded"));
-    }
     let mut entries = 0;
     let mut remaining = MAX_COPY;
     let result = walk(
@@ -233,7 +411,7 @@ fn copy_status(
         &mut |path, entry| {
             match entry {
                 ViewEntry::OmittedDirectory => return Ok(false),
-                ViewEntry::File(entry) => {
+                ViewEntry::File(entry, _) => {
                     charge_copy(entry.metadata()?.len(), path.text(), &mut remaining)?
                 }
                 ViewEntry::Directory => (),

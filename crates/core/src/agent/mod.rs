@@ -261,6 +261,7 @@ struct Run<'a> {
     task_start: Option<usize>,
     reasoning: ReasoningSetting,
     premature_stop_exhausted: bool,
+    projection: Option<context::Projection>,
 }
 
 #[derive(Default)]

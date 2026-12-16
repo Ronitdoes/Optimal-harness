@@ -19,7 +19,7 @@ optimal-core.workspace = true
 optimal-providers = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true, features = ["backup"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true

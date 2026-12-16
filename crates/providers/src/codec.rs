@@ -3,9 +3,85 @@ use optimal_core::model::{
     Content, FinishReason, Message, ModelError, ModelEvent, ModelRequest, ModelSink,
     ReasoningSetting, Role, TokenUsage,
 };
+use optimal_core::tools::ToolDefinition;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+
+fn chat_tools(tools: &[ToolDefinition]) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.shared_schema().as_ref(),
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Only the immutable, public tool descriptors are reusable. Store no
+/// messages, authentication, per-request options or provider overrides.
+pub(crate) fn chat_bytes(body: &Value, tools: &[ToolDefinition]) -> serde_json::Result<Vec<u8>> {
+    static ENCODED: optimal_core::cache::Cache<Vec<ToolDefinition>, Box<RawValue>> =
+        optimal_core::cache::Cache::new(5);
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        #[serde(flatten)]
+        body: &'a Value,
+        tools: &'a RawValue,
+    }
+    let key = tools.to_vec();
+    let encoded = if let Some(encoded) = ENCODED.get(&key) {
+        encoded
+    } else {
+        let encoded = serde_json::value::to_raw_value(&chat_tools(tools))?;
+        let charge = encoded.get().len() * 6 + 1024;
+        ENCODED.insert(key, encoded, charge)
+    };
+    serde_json::to_vec(&Request {
+        body,
+        tools: &encoded,
+    })
+}
+
+#[test]
+fn serialized_tools_track_name_schema_and_description() {
+    let mut tool = ToolDefinition {
+        name: "example".into(),
+        description: "first".into(),
+        fields: Default::default(),
+    };
+    for change in 0..4 {
+        match change {
+            1 => tool.name = "changed".into(),
+            2 => tool.description = "second".into(),
+            3 => {
+                tool.fields.insert(
+                    "path".into(),
+                    optimal_core::tools::Field {
+                        kind: optimal_core::tools::FieldType::String,
+                        required: true,
+                    },
+                );
+            }
+            _ => (),
+        }
+        let tools = std::slice::from_ref(&tool);
+        let mut body = json!({"messages":[{"role":"user","content":"hello"}],"stream":true});
+        let bytes = chat_bytes(&body, tools).unwrap();
+        assert_eq!(bytes, chat_bytes(&body, tools).unwrap());
+        body["tools"] = chat_tools(tools);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+    }
+}
 
 pub(crate) fn encode_chat(
     request: &ModelRequest<'_>,
@@ -14,6 +90,7 @@ pub(crate) fn encode_chat(
     policy: ChatPolicy,
     reasoning_field: Option<&str>,
     max_tokens_field: Option<&str>,
+    defer_tools: bool,
 ) -> Result<Value, ModelError> {
     let messages = request
         .messages
@@ -22,27 +99,14 @@ pub(crate) fn encode_chat(
         .collect::<Result<Vec<_>, _>>()?;
     let mut body = json!({
         "model": wire_model,
-        "messages": messages,
         "stream": true,
     });
+    body["messages"] = Value::Array(messages);
     if let Some(limit) = request.max_output_tokens {
         body[max_tokens_field.unwrap_or("max_tokens")] = json!(limit);
     }
-    if !request.tools.is_empty() {
-        body["tools"] = json!(
-            request
-                .tools
-                .iter()
-                .map(|tool| json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.schema(),
-                    }
-                }))
-                .collect::<Vec<_>>()
-        );
+    if !request.tools.is_empty() && !defer_tools {
+        body["tools"] = chat_tools(request.tools);
     }
     if policy == ChatPolicy::OpenRouter {
         if !request.tools.is_empty() || !request.reasoning.is_auto() {

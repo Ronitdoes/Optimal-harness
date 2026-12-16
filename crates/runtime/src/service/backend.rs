@@ -78,6 +78,7 @@ fn build_grant(
         allow_write: config.allow_write,
         allow_shell: config.allow_shell,
         full_control: config.full_control,
+        batched_backup_flush: false,
         protected_paths: config.protected.clone(),
     };
     grant.protect_database(path, database)?;

@@ -1,5 +1,7 @@
 pub mod agent;
+pub mod cache;
 pub mod model;
+pub mod perf;
 pub mod planning;
 pub mod presentation;
 pub mod questions;

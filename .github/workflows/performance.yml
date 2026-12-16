@@ -1,0 +1,32 @@
+name: Windows harness comparison
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 22 * * 6'
+permissions:
+  contents: read
+concurrency:
+  group: windows-harness-performance
+  cancel-in-progress: false
+jobs:
+  competitive:
+    if: github.event_name == 'workflow_dispatch' || vars.OPTIMAL_PERF_WEEKLY == 'true'
+    runs-on: [self-hosted, Windows, X64, optimal-perf]
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned CLI releases
+        shell: pwsh
+        run: ./scripts/perf/setup.ps1
+      - name: Build Optimal
+        run: cargo build --locked --release -p optimal-cli --features service
+      - name: Benchmark and confirm regressions
+        shell: pwsh
+        run: ./scripts/perf/weekly.ps1 -Baseline (Join-Path $env:RUNNER_TEMP "../optimal-perf-baseline.json")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-harness-results
+          path: |
+            target/perf/latest/
+            target/perf/repeat/

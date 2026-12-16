@@ -63,7 +63,7 @@ impl ChatPolicy {
 struct Provider {
     name: String,
     env: Vec<String>,
-    models: BTreeMap<String, CatalogModel>,
+    models: catalog::Models,
     #[serde(default)]
     chat_policy: ChatPolicy,
     #[serde(default)]
@@ -181,6 +181,11 @@ pub fn list() -> Vec<ProviderInfo> {
 }
 
 fn provider(id: &str) -> Result<Arc<Provider>> {
+    if std::env::var_os("OPTIMAL_PROVIDERS_FILE").is_none() {
+        return catalog::fast_provider(id)
+            .map(Arc::new)
+            .with_context(|| format!("unknown provider {id}"));
+    }
     CATALOG
         .providers
         .get(id)
@@ -194,9 +199,11 @@ pub fn environment_names(id: &str) -> Result<Vec<String>> {
 }
 
 pub fn credential_environment(name: &std::ffi::OsStr) -> bool {
-    CATALOG
-        .credential_names
-        .contains(&name.to_string_lossy().to_ascii_uppercase())
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    if std::env::var_os("OPTIMAL_PROVIDERS_FILE").is_none() {
+        return catalog::is_static_credential(&upper);
+    }
+    CATALOG.credential_names.contains(&upper)
 }
 
 fn credential_name(name: &str) -> bool {
@@ -254,7 +261,13 @@ fn chat_models_in(id: &str, definition: &Provider) -> Vec<ModelCapabilities> {
 
 pub fn validate_bundled_chat_model(id: &str, model: &str) -> Result<()> {
     let definition = provider(id)?;
-    chat::catalog_model_route(id, model, &definition).map(|_| ())
+    let selected = definition
+        .models
+        .find(model)
+        .filter(|entry| chat::route(id, definition.chat_policy, entry).is_some())
+        .with_context(|| format!("Model {id}/{model} is unavailable. Select an available model."))?;
+    let _ = selected;
+    Ok(())
 }
 
 impl CatalogModel {

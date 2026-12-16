@@ -9,3 +9,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: ./scripts/check-boundaries.ps1
       - run: cargo test --locked -p optimal-core -p optimal-providers
+      - run: cargo test --locked -p optimal-workspace --lib -- search_preserves_order independent_reads_report_completion search_fallback_honors_ignore_rules search_caps_matches
+      - run: python -B -m unittest discover -s scripts/perf
+      - name: Check local tool round trips
+        if: github.event_name == 'pull_request'
+        run: |
+          cargo build --locked -p optimal-cli --no-default-features --features workspace,openrouter,persistence
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/perf/run.py --binary target/debug/optimal.exe --agents optimal --cases parallel history search --large 128 --warmups 1 --runs 3 --timeout 60
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request' && always()
+        with:
+          name: windows-harness-smoke
+          path: target/perf/latest/

@@ -105,7 +105,7 @@ pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
     }
     if !request.tools.is_empty() {
         body["tools"] = json!([{"functionDeclarations":request.tools.iter().map(|tool| {
-            json!({"name":tool.name,"description":tool.description,"parametersJsonSchema":tool.schema()})
+            json!({"name":tool.name,"description":tool.description,"parametersJsonSchema":tool.shared_schema().as_ref()})
         }).collect::<Vec<_>>()}]);
         if let Some(optimal_core::model::ToolChoice::None) = request.tool_choice {
             body["toolConfig"] = json!({"functionCallingConfig":{"mode":"NONE"}});

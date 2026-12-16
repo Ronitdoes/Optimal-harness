@@ -101,7 +101,7 @@ pub(super) fn snapshot_with_options(
             let destination = path.join(&sandbox.work);
             match entry {
                 ViewEntry::Directory => fs::create_dir(destination)?,
-                ViewEntry::File(_) => {
+                ViewEntry::File(..) => {
                     copy_source(workspace, path, &destination, remaining, &check)?;
                     if options.read_only {
                         let mut permissions = fs::metadata(&destination)?.permissions();

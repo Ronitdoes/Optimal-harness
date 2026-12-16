@@ -65,7 +65,7 @@ pub(super) fn encode_responses(
     }
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools.iter().map(|tool| {
-            json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.schema(),"strict":false})
+            json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.shared_schema().as_ref(),"strict":false})
         }).collect::<Vec<_>>());
     }
     if let Some(choice) = request.tool_choice {
@@ -153,7 +153,7 @@ pub(super) fn encode_messages(
             .tools
             .iter()
             .map(|tool| {
-                json!({"name":tool.name,"description":tool.description,"input_schema":tool.schema()})
+                json!({"name":tool.name,"description":tool.description,"input_schema":tool.shared_schema().as_ref()})
             })
             .collect();
         if let Some(last) = tools.last_mut().and_then(Value::as_object_mut) {

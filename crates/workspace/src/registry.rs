@@ -1,6 +1,34 @@
 use super::*;
 use crate::operations::StepOutcome;
 
+fn call_path_key(call: &ValidatedCall) -> Option<String> {
+    match call.name() {
+        "edit_file" => call
+            .arguments()
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|raw| Relative::parse(raw).ok())
+            .map(|rel| rel.text().to_ascii_lowercase()),
+        "write_file" => {
+            let args = call.arguments();
+            let propose = args.get("propose").and_then(Value::as_bool).unwrap_or(false);
+            let restore = args
+                .get("restore_deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if propose || restore {
+                None
+            } else {
+                args.get("path")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| Relative::parse(raw).ok())
+                    .map(|rel| rel.text().to_ascii_lowercase())
+            }
+        }
+        _ => None,
+    }
+}
+
 impl ToolRegistry for WorkspaceRun {
     fn definitions(&self) -> &[ToolDefinition] {
         &self.workspace.definitions
@@ -9,6 +37,7 @@ impl ToolRegistry for WorkspaceRun {
     fn supports_parallel(&self, call: &ValidatedCall) -> bool {
         match call.name() {
             "read_file" | "list_files" | "search" | "git_status" | "git_diff" | "wait_for" => true,
+            "edit_file" | "write_file" => call_path_key(call).is_some(),
             "bg_process" => matches!(
                 call.arguments().get("action").and_then(Value::as_str),
                 Some("list" | "logs" | "port_owner")
@@ -17,17 +46,24 @@ impl ToolRegistry for WorkspaceRun {
         }
     }
 
+    fn exclusive_path_key(&self, call: &ValidatedCall) -> Option<String> {
+        call_path_key(call)
+    }
+
     fn execute<'a>(
         &'a self,
         call: &'a ValidatedCall,
         cancellation: &'a CancellationToken,
     ) -> BoxFuture<'a, ToolOutcome> {
         Box::pin(async move {
-            let permits = if self.supports_parallel(call) {
+            let _timer = optimal_core::perf::TOOL_NS.timer();
+            let parallel = self.supports_parallel(call);
+            let permits = if parallel {
                 SHARED_UNITS
             } else {
                 EXCLUSIVE_UNITS
             };
+            let path_key = parallel.then(|| self.exclusive_path_key(call)).flatten();
             let worker = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return ToolOutcome::Interrupted { result: None },
@@ -39,59 +75,94 @@ impl ToolRegistry for WorkspaceRun {
             let _cancel_on_drop = cancel.clone().drop_guard();
             let workspace = self.workspace.clone();
             let mutation = self.mutation.clone();
+            let path_locks = self.path_locks.clone();
             let call = call.clone();
             let sync_workspace = workspace.clone();
             let sync_cancel = cancel.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let operation = Operation::parse(&sync_workspace, &call)?;
-                check_cancel(&sync_cancel)?;
-                if operation.mutates() {
-                    let mut pre_shell_manifest = None;
-                    let needs_pre_shell = operation.is_host_shell()
-                        && !mutation.lock().expect("workspace mutation state").shell_ran;
-                    if needs_pre_shell {
-                        pre_shell_manifest =
-                            checkpoints::capture_workspace_manifest(&sync_workspace, &sync_cancel)
-                                .ok();
-                    }
-                    let mut state = mutation.lock().expect("workspace mutation state");
-                    state.acquire(&sync_workspace.root)?;
-                    match &operation {
-                        Operation::Create(path, _)
-                        | Operation::Restore(path)
-                        | Operation::Edit(path, ..)
-                        | Operation::Delete(path, _, false) => {
-                            state.capture_baseline(&sync_workspace.root, path);
+            let blocking = tokio::task::spawn_blocking(move || {
+                let path_mutex = path_key.map(|key| {
+                    let mut locks = path_locks.lock().expect("workspace path locks");
+                    locks.entry(key).or_default().clone()
+                });
+                let _path_guard = path_mutex
+                    .as_ref()
+                    .map(|mutex| mutex.lock().expect("workspace path lock"));
+                let mut own_baselines = Vec::new();
+                let outcome = (|| -> Result<StepOutcome> {
+                    let operation = Operation::parse(&sync_workspace, &call)?;
+                    check_cancel(&sync_cancel)?;
+                    let mut capture_edit_baseline = false;
+                    if operation.mutates() {
+                        let mut pre_shell_manifest = None;
+                        let needs_pre_shell = operation.is_host_shell()
+                            && !mutation.lock().expect("workspace mutation state").shell_ran;
+                        if needs_pre_shell {
+                            pre_shell_manifest =
+                                checkpoints::capture_workspace_manifest(&sync_workspace, &sync_cancel)
+                                    .ok();
                         }
-                        Operation::Batch(ops) => {
-                            for op in ops {
-                                state.capture_baseline(&sync_workspace.root, op.path());
+                        let mut state = mutation.lock().expect("workspace mutation state");
+                        state.acquire(&sync_workspace.root)?;
+                        match &operation {
+                            Operation::Edit(path, ..) => {
+                                if !state.has_baseline(path.text()) {
+                                    capture_edit_baseline = true;
+                                }
                             }
-                        }
-                        op if op.is_host_shell() => {
-                            state.shell_ran = true;
-                            if pre_shell_manifest.is_some() {
-                                state.pre_shell_manifest = pre_shell_manifest;
+                            Operation::Create(path, _)
+                            | Operation::Restore(path)
+                            | Operation::Delete(path, _, false) => {
+                                if let Some(entry) =
+                                    state.capture_baseline(&sync_workspace.root, path)
+                                {
+                                    own_baselines.push(entry);
+                                }
                             }
+                            Operation::Batch(ops) => {
+                                for op in ops {
+                                    if let Some(entry) =
+                                        state.capture_baseline(&sync_workspace.root, op.path())
+                                    {
+                                        own_baselines.push(entry);
+                                    }
+                                }
+                            }
+                            op if op.is_host_shell() => {
+                                state.shell_ran = true;
+                                if pre_shell_manifest.is_some() {
+                                    state.pre_shell_manifest = pre_shell_manifest;
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                let result = operation.run(&sync_workspace, &mutation, &sync_cancel);
-                if matches!(result, Err(Error::Cleanup)) {
+                    let (outcome, edit_baseline) = operation.run_with_baseline(
+                        &sync_workspace,
+                        &mutation,
+                        capture_edit_baseline,
+                        &sync_cancel,
+                    )?;
+                    if let Some((path_text, bytes)) = edit_baseline
+                        && let Some(entry) = mutation
+                            .lock()
+                            .expect("workspace mutation state")
+                            .record_text_baseline(path_text, bytes)
+                    {
+                        own_baselines.push(entry);
+                    }
+                    Ok(outcome)
+                })();
+                if matches!(outcome, Err(Error::Cleanup)) {
                     mutation.lock().expect("workspace mutation state").poison();
                 }
-                result
+                (outcome, own_baselines)
             })
             .await;
 
-            let pending = std::mem::take(
-                &mut self
-                    .mutation
-                    .lock()
-                    .expect("workspace mutation state")
-                    .pending_baselines,
-            );
+            let (result, pending) = match blocking {
+                Ok((outcome, pending)) => (Ok(outcome), pending),
+                Err(join_err) => (Err(join_err), Vec::new()),
+            };
             if let Some(recorder) = &self.recorder {
                 for (path, baseline) in pending {
                     recorder.record(path, baseline).await;
@@ -158,6 +229,16 @@ impl ToolRegistry for WorkspaceRun {
 }
 
 pub(super) fn definitions() -> Vec<ToolDefinition> {
+    static DEFINITIONS: optimal_core::cache::Cache<(), Vec<ToolDefinition>> =
+        optimal_core::cache::Cache::new(10);
+    DEFINITIONS
+        .get(&())
+        .unwrap_or_else(|| DEFINITIONS.insert((), build_definitions(), 512 * 1024))
+        .as_ref()
+        .clone()
+}
+
+fn build_definitions() -> Vec<ToolDefinition> {
     use FieldType::{Boolean, Enum, Integer, ObjectArray, String as Text, StringArray};
     type Fields = &'static [(&'static str, FieldType, bool)];
     const EDIT_FIELDS: Fields = &[
@@ -192,8 +273,12 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "list_files",
-            "List allowed entries in one workspace directory. The default path is '.'. Check directory copy_status for excluded, over_limit, or unavailable views. Set include_revisions: true to include SHA-256 revisions for regular UTF-8 files.",
-            &[("path", Text, false), ("include_revisions", Boolean, false)],
+            "List allowed entries in one workspace directory (default '.'). Excluded directories have copy_status excluded. Set include_copy_status to scan subtrees for over_limit or unavailable copies. Set include_revisions for UTF-8 file SHA-256 revisions.",
+            &[
+                ("path", Text, false),
+                ("include_revisions", Boolean, false),
+                ("include_copy_status", Boolean, false),
+            ],
         ),
         (
             "search",

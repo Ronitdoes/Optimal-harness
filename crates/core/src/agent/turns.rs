@@ -284,23 +284,40 @@ impl Agent<'_> {
     }
 }
 impl Run<'_> {
-    pub(super) async fn request_turn(
+    pub(super) async fn request_turn<'a>(
         &mut self,
         provider: &dyn ModelProvider,
         store: &mut dyn SessionStore,
-        prompt: &Prompt<'_>,
+        prompt: &Prompt<'a>,
         budget: Budget,
         deadline: Option<Instant>,
-    ) -> Result<(Message, FinishReason, Vec<ToolDefinition>), RunError> {
+    ) -> Result<
+        (
+            Message,
+            FinishReason,
+            std::borrow::Cow<'a, [ToolDefinition]>,
+        ),
+        RunError,
+    > {
         let mut rejected = None;
         loop {
             self.fence.check_until(deadline)?;
-            let prepared = match context::prepare(store, prompt, budget, rejected).await {
+            let prepare_timer = crate::perf::CONTEXT_NS.timer();
+            let prepared = match context::prepare_cached(
+                store,
+                prompt,
+                budget,
+                rejected,
+                &mut self.projection,
+            )
+            .await
+            {
                 Err(RunError::Limit("context tokens")) if rejected.is_some() => {
                     return Err(ModelError::ContextOverflow.into());
                 }
                 result => result?,
             };
+            drop(prepare_timer);
             let request = ModelRequest {
                 model: prompt.model,
                 messages: &prepared.messages,
@@ -382,7 +399,10 @@ impl Run<'_> {
         let started = Instant::now();
         let terminal = self
             .fence
-            .wait_until(deadline, provider.stream(request.clone(), &mut sink))
+            .wait_until(deadline, async {
+                let _timer = crate::perf::MODEL_NS.timer();
+                provider.stream(request.clone(), &mut sink).await
+            })
             .await
             .and_then(|result| result.map_err(Into::into));
         let terminal = state_error.map_or(terminal, Err);
@@ -406,8 +426,12 @@ impl Run<'_> {
                     .as_ref()
                     .is_some_and(|usage| usage.prompt_tokens > 0 && usage.completion_tokens > 0)
             {
-                message.metadata.usage_prefix =
-                    Some(context::usage_prefix(provider.name(), &request, &message));
+                message.metadata.usage_prefix = Some(context::cached_usage_prefix(
+                    self.projection.as_ref(),
+                    provider.name(),
+                    &request,
+                    &message,
+                ));
             }
             Ok((message, reason))
         });

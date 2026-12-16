@@ -141,6 +141,7 @@ impl Service {
                 }
                 live.activity.status = Some(error.to_string());
             }
+            service.changes.send_replace(());
             drop(job);
         });
         response

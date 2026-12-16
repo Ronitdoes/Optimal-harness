@@ -173,13 +173,13 @@ impl FieldType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     pub kind: FieldType,
     pub required: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
@@ -188,6 +188,15 @@ pub struct ToolDefinition {
 
 impl ToolDefinition {
     pub fn schema(&self) -> Value {
+        self.shared_schema().as_ref().clone()
+    }
+
+    pub fn shared_schema(&self) -> std::sync::Arc<Value> {
+        static SCHEMAS: crate::cache::Cache<BTreeMap<String, Field>, Value> =
+            crate::cache::Cache::new(10);
+        if let Some(schema) = SCHEMAS.get(&self.fields) {
+            return schema;
+        }
         let properties: Map<_, _> = self
             .fields
             .iter()
@@ -198,12 +207,14 @@ impl ToolDefinition {
             .iter()
             .filter_map(|(name, field)| field.required.then_some(name))
             .collect();
-        json!({
+        let schema = json!({
             "type": "object",
             "properties": properties,
             "required": required,
             "additionalProperties": false
-        })
+        });
+        let weight = 1024 + schema.to_string().len() * 12;
+        SCHEMAS.insert(self.fields.clone(), schema, weight)
     }
 
     pub fn validate(&self, call: &ToolCall) -> Result<ValidatedCall, ToolError> {
@@ -435,6 +446,13 @@ pub trait ToolRegistry: Send + Sync {
     /// Mark a validated call as independent of other read-only calls in the batch.
     fn supports_parallel(&self, _call: &ValidatedCall) -> bool {
         false
+    }
+
+    /// Optional canonical resource key for mutating tools that may execute in parallel
+    /// when targeting disjoint paths. Calls returning `Some(key)` serialize with any
+    /// other call returning the same key.
+    fn exclusive_path_key(&self, _call: &ValidatedCall) -> Option<String> {
+        None
     }
 
     fn execute<'a>(

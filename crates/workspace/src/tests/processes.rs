@@ -63,6 +63,7 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
         allow_shell: true,
         full_control: true,
         protected_paths: vec!["protected.txt".into()],
+        ..Default::default()
     };
     let ws1 = Workspace::open_with_processes(
         root,

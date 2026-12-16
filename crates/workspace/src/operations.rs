@@ -77,7 +77,7 @@ pub(super) enum StepOutcome {
 
 pub(super) enum Operation<'a> {
     Read(Relative, usize, usize, usize),
-    List(Relative, bool),
+    List(Relative, bool, bool),
     Search(Relative, &'a str, bool, view::SearchOptions),
     Create(Relative, &'a str),
     Restore(Relative),
@@ -206,7 +206,11 @@ impl<'a> Operation<'a> {
                 number("max_lines", 200)?,
                 number("byte_offset", 0).map_err(|_| Error::InvalidByteOffset)?,
             )),
-            "list_files" => Ok(Self::List(folder()?, flag("include_revisions"))),
+            "list_files" => Ok(Self::List(
+                folder()?,
+                flag("include_revisions"),
+                flag("include_copy_status"),
+            )),
             "search" => {
                 let pattern = required("pattern")?;
                 if pattern.is_empty() {
@@ -557,40 +561,56 @@ impl<'a> Operation<'a> {
             || matches!(self, Self::BgProcess(BgOp::Start { .. }))
     }
 
-    pub(super) fn run(
+    pub(super) fn run_with_baseline(
         self,
         workspace: &WorkspaceInner,
         mutation: &Mutex<Mutation>,
+        capture_edit_baseline: bool,
         cancel: &CancellationToken,
-    ) -> Result<StepOutcome> {
+    ) -> Result<(StepOutcome, Option<(String, Vec<u8>)>)> {
         const SHELL_LIMIT: usize = 4096;
         let root = &workspace.root;
         match self {
-            Self::Read(path, start, count, offset) => Ok(StepOutcome::Done(
-                files::read(root, &path, start, count, offset)?,
-                false,
+            Self::Read(path, start, count, offset) => Ok((
+                StepOutcome::Done(files::read(root, &path, start, count, offset)?, false),
+                None,
             )),
-            Self::List(path, include_revisions) => Ok(StepOutcome::Done(
-                view::list(workspace, &path, include_revisions, cancel)?,
-                false,
+            Self::List(path, include_revisions, include_copy_status) => Ok((
+                StepOutcome::Done(
+                    view::list(
+                        workspace,
+                        &path,
+                        include_revisions,
+                        include_copy_status,
+                        cancel,
+                    )?,
+                    false,
+                ),
+                None,
             )),
-            Self::Search(path, pattern, names, options) => Ok(StepOutcome::Done(
-                view::search(workspace, &path, pattern, names, options, cancel)?,
-                false,
+            Self::Search(path, pattern, names, options) => Ok((
+                StepOutcome::Done(
+                    view::search(workspace, &path, pattern, names, options, cancel)?,
+                    false,
+                ),
+                None,
             )),
-            Self::Create(path, contents) => Ok(StepOutcome::Done(
-                files::create(root, &path, contents, cancel)?,
-                true,
+            Self::Create(path, contents) => Ok((
+                StepOutcome::Done(files::create(root, &path, contents, cancel)?, true),
+                None,
             )),
-            Self::Restore(path) => Ok(StepOutcome::Done(
-                mutation
-                    .lock()
-                    .expect("workspace mutation state")
-                    .last_deleted
-                    .as_ref()
-                    .ok_or(Error::Invalid)?
-                    .restore(root, &path, cancel)?,
-                true,
+            Self::Restore(path) => Ok((
+                StepOutcome::Done(
+                    mutation
+                        .lock()
+                        .expect("workspace mutation state")
+                        .last_deleted
+                        .as_ref()
+                        .ok_or(Error::Invalid)?
+                        .restore(root, &path, cancel)?,
+                    true,
+                ),
+                None,
             )),
             Self::Delete(path, revision, preview) => {
                 let (result, deleted) = files::delete(root, &path, revision, preview, cancel)?;
@@ -600,7 +620,7 @@ impl<'a> Operation<'a> {
                         .expect("workspace mutation state")
                         .last_deleted = Some(deleted);
                 }
-                Ok(StepOutcome::Done(result, !preview))
+                Ok((StepOutcome::Done(result, !preview), None))
             }
             Self::DeleteDirectory(path) => {
                 let pending = root
@@ -609,27 +629,84 @@ impl<'a> Operation<'a> {
                         Error::NotADirectory => Error::Denied,
                         error => error,
                     })?;
-                Ok(StepOutcome::Done(
-                    serde_json::json!({
-                        "path": path.text(),
-                        "deleted": true,
-                        "pending_handles": pending,
-                    }),
-                    true,
+                Ok((
+                    StepOutcome::Done(
+                        serde_json::json!({
+                            "path": path.text(),
+                            "deleted": true,
+                            "pending_handles": pending,
+                        }),
+                        true,
+                    ),
+                    None,
                 ))
             }
             Self::Batch(ops) => {
-                let mut results = Vec::with_capacity(ops.len());
-                let mut any_applied = false;
-                for op in ops {
-                    check_cancel(cancel)?;
-                    let path_text = op.path().text().to_owned();
-                    let outcome = match op {
-                        BatchOp::Create(path, contents) => {
-                            files::create(root, &path, contents, cancel)
+                let batched_backup_flush = workspace.grant.batched_backup_flush;
+                let mut outcomes: Vec<Option<(String, Result<Value>)>> =
+                    (0..ops.len()).map(|_| None).collect();
+                let all_disjoint_edits = batched_backup_flush && ops.len() > 1 && {
+                    let mut seen = std::collections::HashSet::new();
+                    ops.iter().all(|op| {
+                        matches!(op, BatchOp::Edit(..))
+                            && seen.insert(op.path().text().to_ascii_lowercase())
+                    })
+                };
+                if all_disjoint_edits {
+                    let mut staged_indices = Vec::with_capacity(ops.len());
+                    let mut staged_edits = Vec::with_capacity(ops.len());
+                    for (idx, op) in ops.into_iter().enumerate() {
+                        check_cancel(cancel)?;
+                        let BatchOp::Edit(path, revision, change) = op else {
+                            unreachable!();
+                        };
+                        let path_text = path.text().to_owned();
+                        match files::StagedEdit::prepare(
+                            root, &path, &revision, change, false, cancel,
+                        ) {
+                            Ok(files::PreparedEdit::Unchanged { value, .. }) => {
+                                outcomes[idx] = Some((path_text, Ok(value)));
+                            }
+                            Ok(files::PreparedEdit::Ready(staged)) => {
+                                staged_indices.push((idx, path));
+                                staged_edits.push(staged);
+                            }
+                            Err(err) => {
+                                outcomes[idx] = Some((path_text, Err(err)));
+                            }
                         }
-                        BatchOp::Edit(path, revision, change) => {
-                            match files::apply(root, &path, revision, change, cancel) {
+                    }
+                    let commit_results = files::apply_batched_writes(root, staged_edits);
+                    for ((idx, path), res) in staged_indices.into_iter().zip(commit_results) {
+                        let path_text = path.text().to_owned();
+                        if res.as_ref().is_ok_and(|val| val["edit"] == "applied") {
+                            let mut state = mutation.lock().expect("workspace mutation state");
+                            if state.proposal.as_ref().is_some_and(|proposal| {
+                                paths::is_prefix(&path, &proposal.path)
+                                    && paths::is_prefix(&proposal.path, &path)
+                            }) {
+                                state.proposal = None;
+                            }
+                        }
+                        outcomes[idx] = Some((path_text, res));
+                    }
+                } else {
+                    for (idx, op) in ops.into_iter().enumerate() {
+                        check_cancel(cancel)?;
+                        let path_text = op.path().text().to_owned();
+                        let outcome = match op {
+                            BatchOp::Create(path, contents) => {
+                                files::create(root, &path, contents, cancel)
+                            }
+                            BatchOp::Edit(path, revision, change) => match files::apply_with_options(
+                                root,
+                                &path,
+                                &revision,
+                                change,
+                                batched_backup_flush,
+                                None,
+                                cancel,
+                            ) {
                                 Ok(res) => {
                                     if res["edit"] == "applied" {
                                         let mut state =
@@ -644,23 +721,29 @@ impl<'a> Operation<'a> {
                                     Ok(res)
                                 }
                                 Err(err) => Err(err),
-                            }
-                        }
-                        BatchOp::Delete(path, revision) => {
-                            match files::delete(root, &path, revision, false, cancel) {
-                                Ok((res, deleted)) => {
-                                    if let Some(deleted) = deleted {
-                                        mutation
-                                            .lock()
-                                            .expect("workspace mutation state")
-                                            .last_deleted = Some(deleted);
+                            },
+                            BatchOp::Delete(path, revision) => {
+                                match files::delete(root, &path, revision, false, cancel) {
+                                    Ok((res, deleted)) => {
+                                        if let Some(deleted) = deleted {
+                                            mutation
+                                                .lock()
+                                                .expect("workspace mutation state")
+                                                .last_deleted = Some(deleted);
+                                        }
+                                        Ok(res)
                                     }
-                                    Ok(res)
+                                    Err(err) => Err(err),
                                 }
-                                Err(err) => Err(err),
                             }
-                        }
-                    };
+                        };
+                        outcomes[idx] = Some((path_text, outcome));
+                    }
+                }
+                let mut results = Vec::with_capacity(outcomes.len());
+                let mut any_applied = false;
+                for item in outcomes {
+                    let (path_text, outcome) = item.expect("batch outcome");
                     match outcome {
                         Ok(mut val) => {
                             any_applied = true;
@@ -687,9 +770,9 @@ impl<'a> Operation<'a> {
                         }
                     }
                 }
-                Ok(StepOutcome::Done(
-                    serde_json::json!({ "results": results }),
-                    any_applied,
+                Ok((
+                    StepOutcome::Done(serde_json::json!({ "results": results }), any_applied),
+                    None,
                 ))
             }
             Self::Preview(path, revision, change) => {
@@ -697,10 +780,19 @@ impl<'a> Operation<'a> {
                 let (result, proposal) = files::preview(root, &path, revision, change, cancel)?;
                 mutation.lock().expect("workspace mutation state").proposal =
                     proposal.map(Arc::new);
-                Ok(StepOutcome::Done(result, false))
+                Ok((StepOutcome::Done(result, false), None))
             }
             Self::Edit(path, revision, change) => {
-                let result = files::apply(root, &path, revision, change, cancel)?;
+                let mut baseline_bytes = Vec::new();
+                let result = files::apply_with_options(
+                    root,
+                    &path,
+                    &revision,
+                    change,
+                    workspace.grant.batched_backup_flush,
+                    capture_edit_baseline.then_some(&mut baseline_bytes),
+                    cancel,
+                )?;
                 let applied = result["edit"] == "applied";
                 if applied {
                     let mut state = mutation.lock().expect("workspace mutation state");
@@ -711,7 +803,10 @@ impl<'a> Operation<'a> {
                         state.proposal = None;
                     }
                 }
-                Ok(StepOutcome::Done(result, applied))
+                Ok((
+                    StepOutcome::Done(result, applied),
+                    capture_edit_baseline.then(|| (path.text().to_owned(), baseline_bytes)),
+                ))
             }
             Self::Shell(path, shell, use_preview, options) => {
                 let invocation = shell.as_invocation();
@@ -744,9 +839,12 @@ impl<'a> Operation<'a> {
                     options,
                     cancel,
                 )?;
-                Ok(StepOutcome::Done(
-                    record_command(mutation, captured, preview.as_deref())?,
-                    false,
+                Ok((
+                    StepOutcome::Done(
+                        record_command(mutation, captured, preview.as_deref())?,
+                        false,
+                    ),
+                    None,
                 ))
             }
             Self::InspectCommand(path, shell, options) => {
@@ -756,25 +854,26 @@ impl<'a> Operation<'a> {
                 }
                 let captured =
                     view::inspect_command(workspace, &path, invocation, options, cancel)?;
-                Ok(StepOutcome::Done(
-                    record_command(mutation, captured, None)?,
-                    false,
+                Ok((
+                    StepOutcome::Done(record_command(mutation, captured, None)?, false),
+                    None,
                 ))
             }
-            Self::Git(path, diff, file) => Ok(StepOutcome::Done(
-                view::git(workspace, &path, diff, file.as_ref(), cancel)?,
-                false,
+            Self::Git(path, diff, file) => Ok((
+                StepOutcome::Done(view::git(workspace, &path, diff, file.as_ref(), cancel)?, false),
+                None,
             )),
-            Self::CommandOutput(reference, stream, offset, max_bytes, pattern) => {
-                Ok(StepOutcome::Done(
+            Self::CommandOutput(reference, stream, offset, max_bytes, pattern) => Ok((
+                StepOutcome::Done(
                     mutation
                         .lock()
                         .expect("workspace mutation state")
                         .command_output
                         .page(reference, stream, offset, max_bytes, pattern)?,
                     false,
-                ))
-            }
+                ),
+                None,
+            )),
             Self::BgProcess(op) => {
                 let val = match op {
                     BgOp::Start { path, shell, pty } => {
@@ -812,10 +911,10 @@ impl<'a> Operation<'a> {
                     BgOp::Stop { session_id } => workspace.processes.stop(session_id)?,
                     BgOp::PortOwner { port } => workspace.processes.port_owner(port),
                 };
-                Ok(StepOutcome::Done(val, false))
+                Ok((StepOutcome::Done(val, false), None))
             }
-            Self::WaitFor(params) => Ok(StepOutcome::Wait(params)),
-            Self::HttpRequest(req) => Ok(StepOutcome::Http(req)),
+            Self::WaitFor(params) => Ok((StepOutcome::Wait(params), None)),
+            Self::HttpRequest(req) => Ok((StepOutcome::Http(req), None)),
         }
     }
 }

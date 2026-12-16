@@ -1,6 +1,22 @@
 use super::*;
 
 impl Workspace {
+    #[cfg(feature = "persistence")]
+    pub fn open_for_database(
+        root: &Path,
+        mut grant: WorkspaceGrant,
+        programs: WorkspacePrograms,
+        database: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let root = Root::open(root)?;
+        if let Some(db) = database {
+            grant.protect_database_with_root(&root, db)?;
+        }
+        let mut tools = definitions();
+        tools.retain(|tool| tool.name != "inspect_command");
+        Self::open_with_opened_root(root, grant, programs, tools, false, ProcessRegistry::new())
+    }
+
     pub fn open(
         root: &Path,
         grant: WorkspaceGrant,
@@ -59,6 +75,17 @@ impl Workspace {
         processes: ProcessRegistry,
     ) -> anyhow::Result<Self> {
         let root = Root::open(root)?;
+        Self::open_with_opened_root(root, grant, programs, definitions, inspection_shell, processes)
+    }
+
+    fn open_with_opened_root(
+        root: Root,
+        grant: WorkspaceGrant,
+        programs: WorkspacePrograms,
+        definitions: Vec<ToolDefinition>,
+        inspection_shell: bool,
+        processes: ProcessRegistry,
+    ) -> anyhow::Result<Self> {
         let protected = grant
             .protected_paths
             .iter()
@@ -101,6 +128,7 @@ impl Workspace {
             workspace: self.0.clone(),
             mutation: Arc::new(Mutex::new(Mutation::default())),
             worker: Arc::new(tokio::sync::Semaphore::new(EXCLUSIVE_UNITS as usize)),
+            path_locks: Arc::new(Mutex::new(BTreeMap::new())),
             recorder: None,
         }
     }

@@ -1,6 +1,76 @@
 use super::*;
 
 #[tokio::test]
+async fn live_decisions_match_external_history_and_durable_claims() {
+    let scratch = crate::test_scratch();
+    for decision in [Decision::Allow, Decision::Deny] {
+        let mut expected = None;
+        for live in [false, true] {
+            let path = scratch.path().join(format!("{decision:?}-{live}.sqlite"));
+            let (db, mut store) = setup(&path).await;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            if live {
+                store = store.with_approval_input(tx);
+            }
+            let tool = Fixture::new(true);
+            let (event, id) = oneshot::channel();
+            let mut event = Some(event);
+            let run = async {
+                tool.agent()
+                    .run(
+                        &mut store,
+                        &mut RunQueue::new().1,
+                        Some("Run the fixture.".into()),
+                        &CancellationToken::new(),
+                        |e| {
+                            if let RunEvent::ApprovalRequested { id, .. } = e {
+                                event.take().unwrap().send(id).unwrap();
+                            }
+                        },
+                    )
+                    .await
+            };
+            let respond = async {
+                let id = id.await.unwrap();
+                if live {
+                    let (requested, reply) = rx.recv().await.unwrap();
+                    assert_eq!(requested, id);
+                    reply.send(decision).unwrap();
+                } else {
+                    db.resolve(id, decision).await.unwrap();
+                }
+            };
+            let (report, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(run, respond)
+            })
+            .await
+            .unwrap();
+            assert_eq!(report.state, RunState::Completed);
+            assert_eq!(
+                tool.launches.load(Ordering::SeqCst),
+                usize::from(decision == Decision::Allow)
+            );
+            let journal = db.replay(SESSION, 0).await.unwrap();
+            assert_eq!(
+                journal
+                    .iter()
+                    .filter(|e| e.kind == "approval_resolved")
+                    .count(),
+                1
+            );
+            let observed = (
+                store.history().to_vec(),
+                tool.contexts.into_inner().unwrap(),
+            );
+            if let Some(old) = expected.take() {
+                assert_eq!(old, observed);
+            }
+            expected = Some(observed);
+        }
+    }
+}
+
+#[tokio::test]
 async fn approval_races_launch_at_most_once_and_cancellation_rejects_stale_replies() {
     let scratch = crate::test_scratch();
     for (index, replies) in [

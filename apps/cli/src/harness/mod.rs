@@ -1,5 +1,83 @@
 use anyhow::Result;
 mod presentation;
+#[cfg(all(windows, feature = "workspace", feature = "service"))]
+mod service_client;
+
+#[cfg(all(
+    windows,
+    feature = "workspace",
+    feature = "openrouter",
+    feature = "persistence"
+))]
+fn approval_channel()
+-> Result<tokio::sync::mpsc::Sender<(i64, tokio::sync::oneshot::Sender<Decision>)>> {
+    use std::io::{BufRead, Read};
+    use tokio::sync::{mpsc, oneshot};
+    let (tx, mut rx) = mpsc::channel::<(i64, oneshot::Sender<Decision>)>(1);
+    // A blocked stdin read must not keep the async runtime alive after Ctrl+C.
+    std::thread::Builder::new()
+        .name("optimal-approvals".into())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            while let Some((id, reply)) = rx.blocking_recv() {
+                let mut line = Vec::new();
+                if input
+                    .by_ref()
+                    .take(4097)
+                    .read_until(b'\n', &mut line)
+                    .is_err()
+                {
+                    break;
+                }
+                let Some(decision) = parse_approval(&line, id) else {
+                    break;
+                };
+                if reply.send(decision).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(tx)
+}
+
+#[cfg(any(
+    test,
+    all(
+        windows,
+        feature = "workspace",
+        feature = "openrouter",
+        feature = "persistence"
+    )
+))]
+fn parse_approval(line: &[u8], expected: i64) -> Option<Decision> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        approval_id: i64,
+        decision: Decision,
+    }
+    if line.len() > 4096 || !line.ends_with(b"\n") {
+        return None;
+    }
+    let reply: Reply = serde_json::from_slice(line).ok()?;
+    (reply.approval_id == expected).then_some(reply.decision)
+}
+
+#[test]
+fn stdin_decisions_are_bound_to_one_outstanding_approval() {
+    let line = b"{\"approval_id\":7,\"decision\":\"allow\"}\n";
+    assert_eq!(parse_approval(line, 7), Some(Decision::Allow));
+    assert_eq!(parse_approval(line, 8), None);
+    assert_eq!(parse_approval(&line[..line.len() - 1], 7), None);
+    assert_eq!(
+        parse_approval(b"{\"approval_id\":7,\"decision\":\"deny\"}\n", 7),
+        Some(Decision::Deny)
+    );
+    assert_eq!(
+        parse_approval(b"{\"approval_id\":7,\"decision\":\"yes\"}\n", 7),
+        None
+    );
+}
 use optimal_core::{
     agent::{Agent, RunEvent, RunLimits, RunQueue, RunState},
     model::{
@@ -225,11 +303,20 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
     use std::path::Path;
 
     let mut grant = WorkspaceGrant::default();
+    if std::env::var_os("OPTIMAL_BATCHED_BACKUP_FLUSH")
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    {
+        grant.batched_backup_flush = true;
+    }
     let mut limits = RunLimits::default();
     let mut show_tools = ToolOutput::default();
     let mut provider_id = optimal_providers::DEFAULT_PROVIDER;
     #[cfg(feature = "persistence")]
     let mut persistence = WorkspaceSession::default();
+    #[cfg(feature = "service")]
+    let mut reuse_service = false;
+    #[cfg(feature = "service")]
+    let mut instance = None;
     while let Some(flag) = args
         .first()
         .and_then(|arg| arg.to_str())
@@ -237,8 +324,13 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
     {
         args = &args[1..];
         match flag {
+            #[cfg(feature = "service")]
+            "--reuse-service" => reuse_service = true,
+            #[cfg(feature = "service")]
+            "--service-instance" => instance = Some(parse_value(&mut args, "a service instance")?),
             "--allow-write" => grant.allow_write = true,
             "--allow-shell" => grant.allow_shell = true,
+            "--batched-backup-flush" => grant.batched_backup_flush = true,
             "--wall-time-seconds" => {
                 let seconds = parse_value(&mut args, "a wall-time limit in seconds")?
                     .parse::<std::num::NonZeroU32>()
@@ -255,6 +347,8 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
                 grant.protected_paths.push(path.into());
                 args = &args[1..];
             }
+            #[cfg(feature = "persistence")]
+            "--approval-stdin" => persistence.approval_stdin = true,
             #[cfg(feature = "persistence")]
             "--db" => {
                 persistence.database =
@@ -299,16 +393,110 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
         let (model, prompt, follow_ups) = chat_args(args)?;
         (model, Some(prompt), follow_ups)
     };
+    #[cfg(feature = "service")]
+    if reuse_service {
+        anyhow::ensure!(
+            persistence.database.is_none()
+                && persistence.session.is_none()
+                && persistence.branch.is_none()
+                && !resume,
+            "--reuse-service creates a fresh service session and cannot take --db, --session, --branch or --resume"
+        );
+        let workspace = std::fs::canonicalize(root)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("service workspace must be Unicode"))?;
+        let configuration = optimal_runtime::protocol::desktop::SessionConfig {
+            workspace,
+            provider: provider_id.into(),
+            model: model.into(),
+            tokens: limits.tokens,
+            reasoning: limits.reasoning,
+            allow_write: grant.allow_write,
+            allow_shell: grant.allow_shell,
+            full_control: false,
+            protected: grant.protected_paths,
+        };
+        return service_client::run(
+            instance.unwrap_or(optimal_runtime::service::DEFAULT_INSTANCE),
+            configuration,
+            prompt.into_iter().chain(follow_ups).collect(),
+            persistence.approval_stdin,
+            show_tools,
+            limits.wall_time,
+        )
+        .await;
+    }
+    #[cfg(feature = "service")]
+    anyhow::ensure!(
+        instance.is_none(),
+        "--service-instance requires --reuse-service"
+    );
     #[cfg(feature = "persistence")]
-    let mut store = persistence.open(Path::new(root), &mut grant).await?;
+    let durable = persistence.database.is_some();
     #[cfg(not(feature = "persistence"))]
-    let mut store: Box<dyn SessionStore> = Box::new(MemorySessionStore::default());
-    let workspace = Workspace::open(
-        Path::new(root),
-        grant,
-        WorkspacePrograms::discover(optimal_providers::credential_environment),
-    )?;
-    let provider = optimal_providers::connect(provider_id, model).await?;
+    let durable = false;
+    #[cfg(feature = "persistence")]
+    let expected_db = persistence
+        .database
+        .as_deref()
+        .map(optimal_workspace::canonical_database_path);
+    #[cfg(not(feature = "persistence"))]
+    let expected_db: Option<std::path::PathBuf> = None;
+
+    let root_path = Path::new(root).to_owned();
+    let opening_grant = grant.clone();
+    let opening_db = expected_db.clone();
+    let opening = tokio::task::spawn_blocking(move || {
+        let _timer = optimal_core::perf::WORKSPACE_NS.timer();
+        let programs = if durable {
+            WorkspacePrograms::discover(optimal_providers::credential_environment)
+        } else {
+            WorkspacePrograms::in_process(optimal_providers::credential_environment)
+        };
+        #[cfg(feature = "persistence")]
+        {
+            Workspace::open_for_database(&root_path, opening_grant, programs, opening_db.as_deref())
+        }
+        #[cfg(not(feature = "persistence"))]
+        {
+            let _ = opening_db;
+            Workspace::open(&root_path, opening_grant, programs)
+        }
+    });
+    let provider_fut = async {
+        let _timer = optimal_core::perf::PROVIDER_NS.timer();
+        optimal_providers::connect(provider_id, model).await
+    };
+    #[cfg(feature = "persistence")]
+    let store_fut = persistence.open_store();
+    #[cfg(not(feature = "persistence"))]
+    let store_fut = async {
+        Ok::<_, anyhow::Error>((
+            Box::new(MemorySessionStore::default()) as Box<dyn SessionStore>,
+            None::<std::path::PathBuf>,
+        ))
+    };
+
+    let (store_res, workspace_res, provider_res) = tokio::join!(store_fut, opening, provider_fut);
+    let (mut store, actual_db) = store_res?;
+    let mut workspace = workspace_res??;
+    if actual_db != expected_db
+        && let Some(actual_path) = actual_db
+    {
+        grant.protect_database(Path::new(root), &actual_path)?;
+        let root_path = Path::new(root).to_owned();
+        workspace = tokio::task::spawn_blocking(move || {
+            let programs = if durable {
+                WorkspacePrograms::discover(optimal_providers::credential_environment)
+            } else {
+                WorkspacePrograms::in_process(optimal_providers::credential_environment)
+            };
+            Workspace::open(&root_path, grant, programs)
+        })
+        .await??;
+    }
+    let provider = provider_res?;
     run(
         provider.as_ref(),
         (model, limits),
@@ -333,6 +521,7 @@ struct WorkspaceSession {
     session: Option<String>,
     branch: Option<String>,
     resume: bool,
+    approval_stdin: bool,
 }
 
 #[cfg(all(
@@ -342,27 +531,28 @@ struct WorkspaceSession {
     feature = "persistence"
 ))]
 impl WorkspaceSession {
-    async fn open(
-        self,
-        root: &std::path::Path,
-        grant: &mut optimal_workspace::WorkspaceGrant,
-    ) -> Result<Box<dyn SessionStore>> {
+    async fn open_store(self) -> Result<(Box<dyn SessionStore>, Option<std::path::PathBuf>)> {
         match self.database {
             Some(path) => {
-                let db = optimal_runtime::storage::sqlite::Database::open(path).await?;
-                grant.protect_database(root, db.path())?;
-                Ok(Box::new(
-                    db.attach(
-                        self.session.as_deref().unwrap_or("default"),
-                        self.branch.as_deref().unwrap_or("main"),
-                    )
-                    .await?,
-                ))
+                let (db, store) = optimal_runtime::storage::sqlite::Database::open_and_attach(
+                    path,
+                    self.session.as_deref().unwrap_or("default"),
+                    self.branch.as_deref().unwrap_or("main"),
+                )
+                .await?;
+                let actual_path = db.path().to_owned();
+                let boxed: Box<dyn SessionStore> = if self.approval_stdin {
+                    Box::new(store.with_approval_input(approval_channel()?))
+                } else {
+                    Box::new(store)
+                };
+                Ok((boxed, Some(actual_path)))
             }
+            None if self.approval_stdin => anyhow::bail!("--approval-stdin requires --db"),
             None if self.resume || self.session.is_some() || self.branch.is_some() => {
                 anyhow::bail!("--resume, --session and --branch require --db")
             }
-            None => Ok(Box::new(MemorySessionStore::default())),
+            None => Ok((Box::new(MemorySessionStore::default()), None)),
         }
     }
 }

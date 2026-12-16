@@ -183,7 +183,7 @@ impl Service {
                     .iter()
                     .any(|tool| tool.name == "execute_command");
             let shell_guidance = if shell {
-                "Ordinary shell commands run on Windows with access to live files. Check copy_status before running an isolated subprocess in a large workspace. Use apply_patch to test a proposal in a copy when both tools are offered."
+                "Ordinary shell commands run on Windows with access to live files. Use list_files with include_copy_status: true to check copy_status before isolated runs in large workspaces. Use apply_patch to test a proposal in a copy when both tools are offered."
             } else {
                 "Shell commands and tests are unavailable. Continue with the available tools and report any checks you could not run."
             };
@@ -206,6 +206,7 @@ impl Service {
         let result = agent
             .run_message(&mut store, queue, prompt, cancellation, |event| {
                 let mut live = self.live.lock().expect("service live state");
+                self.changes.send_replace(());
                 let live = live.branches.get_mut(key).expect("active branch");
                 match event {
                     RunEvent::State(state) => {

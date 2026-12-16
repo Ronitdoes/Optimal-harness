@@ -19,6 +19,76 @@ mod isolated_shell;
 mod processes;
 mod security;
 
+#[tokio::test]
+async fn independent_reads_report_completion_before_the_batch_and_preserve_result_order() {
+    struct Gated<'a>(&'a WorkspaceRun, tokio::sync::Notify);
+    impl ToolRegistry for Gated<'_> {
+        fn definitions(&self) -> &[ToolDefinition] {
+            self.0.definitions()
+        }
+        fn supports_parallel(&self, call: &ValidatedCall) -> bool {
+            self.0.supports_parallel(call)
+        }
+        fn execute<'a>(
+            &'a self,
+            call: &'a ValidatedCall,
+            token: &'a CancellationToken,
+        ) -> BoxFuture<'a, ToolOutcome> {
+            Box::pin(async move {
+                if call.id() == "fixture-0" {
+                    self.1.notified().await;
+                }
+                self.0.execute(call, token).await
+            })
+        }
+    }
+    let dir = scratch();
+    fs::write(dir.path().join("a.txt"), "first").unwrap();
+    fs::write(dir.path().join("b.txt"), "second").unwrap();
+    let run = workspace(dir.path()).start_run();
+    let tools = Gated(&run, tokio::sync::Notify::new());
+    let script = Script::new(vec![
+        ("read_file", json!({"path":"a.txt"})),
+        ("read_file", json!({"path":"b.txt"})),
+    ]);
+    let mut agent = script.agent(&run, &run);
+    agent.tools = &tools;
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let mut finished = Vec::new();
+    let mut results = Vec::new();
+    let cancellation = CancellationToken::new();
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        agent.run(
+            &mut store,
+            &mut queue,
+            Some("Read both files.".into()),
+            &cancellation,
+            |event| match event {
+                RunEvent::ToolFinished { call_id } => {
+                    finished.push(call_id.to_owned());
+                    if call_id == "fixture-1" {
+                        tools.1.notify_one();
+                    }
+                }
+                RunEvent::ToolResult {
+                    call_id, result, ..
+                } => {
+                    assert_eq!(result["status"], "success");
+                    results.push(call_id.to_owned());
+                }
+                _ => (),
+            },
+        ),
+    )
+    .await
+    .expect("the second completion must release the first read");
+    assert_eq!(report.state, RunState::Completed, "{report:?}");
+    assert_eq!(finished, ["fixture-1", "fixture-0"]);
+    assert_eq!(results, ["fixture-0", "fixture-1"]);
+}
+
 fn scratch() -> tempfile::TempDir {
     crate::test_scratch()
 }
@@ -31,6 +101,7 @@ fn workspace(path: &Path) -> Workspace {
             allow_shell: true,
             full_control: false,
             protected_paths: vec!["protected.txt".into()],
+            ..Default::default()
         },
         WorkspacePrograms::discover(|_| false),
     )

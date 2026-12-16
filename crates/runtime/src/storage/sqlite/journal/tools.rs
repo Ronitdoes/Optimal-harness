@@ -107,22 +107,18 @@ pub(in crate::storage::sqlite) fn propose(
     #[derive(Serialize)]
     struct ApprovalPendingPayload<'a> {
         id: i64,
-        operation: &'a BoundCall,
+        operation: &'a serde_json::value::RawValue,
     }
     let mut bound_calls = Vec::with_capacity(calls.len());
     for (position, bound) in calls.into_iter().enumerate() {
+        let binding = serde_json::value::to_raw_value(&bound)?;
         let id = tx
             .prepare_cached(
                 "INSERT INTO tool_calls(batch_id,position,binding,manual,state)
                 VALUES (?1,?2,?3,?4,'pending') RETURNING id",
             )?
             .query_row(
-                params![
-                    batch,
-                    position,
-                    serde_json::to_string(&bound)?,
-                    bound.manual
-                ],
+                params![batch, position, binding.get(), bound.manual],
                 |row| row.get::<_, i64>(0),
             )?;
         if bound.call.name() == ASK_USER {
@@ -158,7 +154,7 @@ pub(in crate::storage::sqlite) fn propose(
                 "approval_pending",
                 &ApprovalPendingPayload {
                     id,
-                    operation: &bound,
+                    operation: &binding,
                 },
             )?;
         }

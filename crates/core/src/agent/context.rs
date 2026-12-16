@@ -9,6 +9,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 const DEFAULT_OUTPUT: u64 = 32_768;
 const IMAGE_TOKENS: u64 = 1_500;
@@ -89,9 +90,9 @@ impl Budget {
     }
 }
 
-pub(super) struct Prepared {
-    pub(super) messages: Vec<Message>,
-    pub(super) tools: Vec<ToolDefinition>,
+pub(super) struct Prepared<'a> {
+    pub(super) messages: Arc<Vec<Message>>,
+    pub(super) tools: std::borrow::Cow<'a, [ToolDefinition]>,
     pub(super) input: u64,
     pub(super) output: Option<u64>,
     pub(super) source: OutputLimitSource,
@@ -115,12 +116,137 @@ pub(super) struct Rejected {
     pub(super) prefix: [u8; 32],
 }
 
-pub(super) async fn prepare(
+// Only this run owns the projection. A changed prefix, schema or model forces
+// reconstruction. Compacted and incomplete transcripts use the full estimator.
+pub(super) struct Projection {
+    messages: Arc<Vec<Message>>,
+    provider: String,
+    model: String,
+    tools: Vec<ToolDefinition>,
+    choice: Option<ToolChoice>,
+    reasoning: ReasoningSetting,
+    local: u64,
+    digest: Sha256,
+    anchor: Option<(u64, u64)>,
+}
+
+impl Projection {
+    fn compatible(&self, prompt: &Prompt<'_>) -> bool {
+        self.provider == prompt.provider
+            && self.model == prompt.model
+            && self.tools == prompt.tools
+            && self.choice == prompt.choice
+            && self.reasoning == prompt.reasoning
+    }
+
+    fn extend(
+        slot: &mut Option<Self>,
+        history: &[Message],
+        prompt: &Prompt<'_>,
+    ) -> (Arc<Vec<Message>>, u64) {
+        let messages = || prompt.instructions.iter().chain(history);
+        if !slot.as_ref().is_some_and(|cache| {
+            cache.compatible(prompt)
+                && cache
+                    .messages
+                    .iter()
+                    .eq(messages().take(cache.messages.len()))
+        }) {
+            *slot = Some(Self {
+                messages: Arc::default(),
+                provider: prompt.provider.into(),
+                model: prompt.model.into(),
+                tools: prompt.tools.to_vec(),
+                choice: prompt.choice,
+                reasoning: prompt.reasoning,
+                local: 16 + tool_cost(prompt.tools),
+                digest: begin_digest(prompt),
+                anchor: None,
+            });
+        } else {
+            crate::perf::CACHE_HITS.add(1);
+        }
+        let cache = slot.as_mut().unwrap();
+        let prefix = Arc::make_mut(&mut cache.messages);
+        for m in messages().skip(prefix.len()) {
+            cache.local += cost(m, prompt);
+            hash_message(&mut cache.digest, m, prompt);
+            if let Some(usage) = &m.metadata.usage
+                && m.role == Role::Assistant
+                && replay_reasoning(m, prompt)
+                && matches!(
+                    m.metadata.finish_reason,
+                    Some(FinishReason::Stop | FinishReason::ToolCalls)
+                )
+                && usage.prompt_tokens > 0
+                && usage.completion_tokens > 0
+                && let Some(saved) = m.metadata.usage_prefix.as_ref()
+            {
+                let measured = usage
+                    .prompt_tokens
+                    .saturating_add(usage.completion_tokens)
+                    .max(usage.total_tokens);
+                cache.anchor = (saved == &format!("{:x}", cache.digest.clone().finalize()))
+                    .then_some((measured, cache.local));
+            }
+            prefix.push(m.clone());
+        }
+        let input = cache.anchor.map_or_else(
+            || pad(cache.local),
+            |(measured, base)| measured.saturating_add(pad(cache.local - base)),
+        );
+        (cache.messages.clone(), input)
+    }
+}
+
+pub(super) fn cached_usage_prefix(
+    cache: Option<&Projection>,
+    provider: &str,
+    request: &ModelRequest<'_>,
+    assistant: &Message,
+) -> String {
+    if let Some(cache) = cache
+        && std::ptr::eq(cache.messages.as_slice(), request.messages)
+        && cache.provider == provider
+        && cache.model == request.model
+        && cache.tools == request.tools
+        && cache.choice == request.tool_choice
+        && cache.reasoning == request.reasoning
+    {
+        let mut digest = cache.digest.clone();
+        let prompt = Prompt {
+            provider,
+            model: request.model,
+            instructions: &[],
+            tools: request.tools,
+            choice: request.tool_choice,
+            retrieval: false,
+            task_start: None,
+            reasoning: request.reasoning,
+        };
+        hash_message(&mut digest, assistant, &prompt);
+        return format!("{:x}", digest.finalize());
+    }
+    usage_prefix(provider, request, assistant)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) async fn prepare<'a>(
     store: &mut dyn SessionStore,
-    prompt: &Prompt<'_>,
+    prompt: &Prompt<'a>,
     budget: Budget,
     rejected: Option<Rejected>,
-) -> Result<Prepared, RunError> {
+) -> Result<Prepared<'a>, RunError> {
+    prepare_cached(store, prompt, budget, rejected, &mut None).await
+}
+
+pub(super) async fn prepare_cached<'a>(
+    store: &mut dyn SessionStore,
+    prompt: &Prompt<'a>,
+    budget: Budget,
+    rejected: Option<Rejected>,
+    cache: &mut Option<Projection>,
+) -> Result<Prepared<'a>, RunError> {
     let limit = budget.input_limit();
     if limit == 0 || budget.desired_output == 0 {
         return Err(RunError::Limit("context tokens"));
@@ -128,7 +254,7 @@ pub(super) async fn prepare(
     let target = limit.min(budget.room().saturating_sub(budget.reserve()));
     let target = rejected.map_or(target, |r| target.min(r.input.saturating_mul(85) / 100));
     let history = store.history();
-    let mut selected_tools = prompt.tools.to_vec();
+    let mut selected_tools = std::borrow::Cow::Borrowed(prompt.tools);
     if prompt.retrieval
         && history.iter().rev().any(|message| {
             message
@@ -137,7 +263,7 @@ pub(super) async fn prepare(
                 .any(|part| matches!(part, Content::ToolCall(call) if call.name == READ_OUTPUT))
         })
     {
-        selected_tools.push(read_output_definition());
+        selected_tools.to_mut().push(read_output_definition());
     }
     let original_prompt = prompt;
     let prepared_prompt = Prompt {
@@ -168,8 +294,17 @@ pub(super) async fn prepare(
     });
     let keep = newest_batch.map_or(tail, |batch| batch.min(tail));
     let existing = store.checkpoint().filter(|saved| saved.through <= keep);
-    let current = assemble(history, prompt.instructions, task_start, existing);
-    let input = estimate(&current, prompt, rejected.is_none());
+    let (current, input) = if existing.is_none()
+        && rejected.is_none()
+        && !history.iter().any(Message::is_incomplete)
+    {
+        Projection::extend(cache, history, prompt)
+    } else {
+        *cache = None;
+        let current = assemble(history, prompt.instructions, task_start, existing);
+        let input = estimate(&current, prompt, rejected.is_none());
+        (Arc::new(current), input)
+    };
     let compacted = if input > target {
         compact(history, prompt, task_start, existing, keep, target)
     } else {
@@ -177,7 +312,7 @@ pub(super) async fn prepare(
     };
     let (messages, input, checkpoint, replacement_tools) =
         if let Some((messages, input, checkpoint)) = compacted {
-            (messages, input, Some(checkpoint), None)
+            (Arc::new(messages), input, Some(checkpoint), None)
         } else if (input > limit || (rejected.is_some() && input > target))
             && let Some(batch) = newest_batch
             && let Some(preview) = preview_batch(
@@ -195,7 +330,7 @@ pub(super) async fn prepare(
             )
         {
             (
-                preview.messages,
+                Arc::new(preview.messages),
                 preview.input,
                 preview.checkpoint,
                 Some(preview.tools),
@@ -205,11 +340,13 @@ pub(super) async fn prepare(
         } else if let Some((messages, input, checkpoint)) =
             compact(history, prompt, task_start, existing, keep, limit)
         {
-            (messages, input, Some(checkpoint), None)
+            (Arc::new(messages), input, Some(checkpoint), None)
         } else {
             return Err(RunError::Limit("context tokens"));
         };
-    let selected_tools = replacement_tools.unwrap_or(selected_tools);
+    let selected_tools = replacement_tools
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(selected_tools);
     let prompt = original_prompt;
 
     let remaining = budget.room() - input;
@@ -259,12 +396,14 @@ fn assemble(
     task_start: usize,
     saved: Option<&Checkpoint>,
 ) -> Vec<Message> {
-    let mut messages = instructions.to_vec();
+    let suffix = &history[saved.map_or(0, |saved| saved.through)..];
+    let mut messages = Vec::with_capacity(instructions.len() + suffix.len());
+    messages.extend_from_slice(instructions);
     if let Some(saved) = saved {
         messages.extend(summary_context(history, task_start, saved));
     }
     messages.extend(
-        history[saved.map_or(0, |saved| saved.through)..]
+        suffix
             .iter()
             .filter(|message| !message.is_incomplete())
             .cloned(),
@@ -527,7 +666,7 @@ fn tool_cost(tools: &[ToolDefinition]) -> u64 {
         .iter()
         .map(|tool| {
             16 + estimate_tokens(
-                tool.name.len() + tool.description.len() + tool.schema().to_string().len(),
+                tool.name.len() + tool.description.len() + tool.shared_schema().to_string().len(),
             )
         })
         .sum()
@@ -614,11 +753,15 @@ fn begin_digest(prompt: &Prompt<'_>) -> Sha256 {
     let tools: Vec<_> = prompt
         .tools
         .iter()
-        .map(|tool| (&tool.name, &tool.description, tool.schema()))
+        .map(|tool| (&tool.name, &tool.description, tool.shared_schema()))
+        .collect();
+    let schemas: Vec<_> = tools
+        .iter()
+        .map(|(name, description, schema)| (name, description, schema.as_ref()))
         .collect();
     hash_json(
         &mut digest,
-        &(prompt.provider, prompt.model, prompt.choice, tools),
+        &(prompt.provider, prompt.model, prompt.choice, schemas),
     );
     if !prompt.reasoning.is_auto() {
         hash_json(&mut digest, &prompt.reasoning);
@@ -828,7 +971,7 @@ pub async fn prepare_fixture(
         None,
     )
     .await
-    .map(|p| p.messages)
+    .map(|p| Arc::unwrap_or_clone(p.messages))
 }
 
 #[cfg(test)]
@@ -839,6 +982,37 @@ mod tests {
         session::{MemorySessionStore, tool_message},
         tools::ToolOutcome,
     };
+
+    #[test]
+    fn incremental_history_matches_full_request_and_cost() {
+        let mut slot = None;
+        let instructions = [Message::text(Role::System, "instructions")];
+        let tools = [read_output_definition()];
+        let mut history = Vec::new();
+        let mut check = |history: &[Message], prompt: Prompt<'_>| {
+            let start = std::time::Instant::now();
+            let (messages, estimate_cached) = Projection::extend(&mut slot, history, &prompt);
+            let elapsed = start.elapsed();
+            let expected: Vec<_> = prompt.instructions.iter().chain(history).cloned().collect();
+            assert_eq!(messages.as_slice(), expected);
+            assert_eq!(estimate_cached, estimate(&expected, &prompt, true));
+            let digest: [u8; 32] = slot.as_ref().unwrap().digest.clone().finalize().into();
+            assert_eq!(digest, request_prefix(&expected, &prompt));
+            elapsed
+        };
+        for len in [100, 1000, 10000] {
+            history.extend(
+                (history.len()..len).map(|i| Message::text(Role::User, format!("message {i}"))),
+            );
+            let build = check(&history, prompt(&instructions, &tools));
+            let repeat = check(&history, prompt(&instructions, &tools));
+            eprintln!("{len} messages, append {build:?}, repeat {repeat:?}");
+        }
+        history[0] = Message::text(Role::User, "replacement");
+        check(&history, prompt(&instructions, &tools));
+        check(&history, prompt(&[], &tools));
+        check(&history[..100], prompt(&[], &[]));
+    }
 
     #[test]
     fn summary_fits_small_budgets_with_multibyte_text() {

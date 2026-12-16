@@ -185,6 +185,9 @@ pub(crate) fn git(
     if file.is_some_and(|file| file.text() == ".") {
         return Err(Error::Invalid);
     }
+    if let Some(native) = super::git_native::try_git(workspace, path, diff, file, cancel)? {
+        return Ok(native);
+    }
     let program = workspace
         .programs
         .git
@@ -204,7 +207,9 @@ pub(crate) fn git(
         .iter()
         .map(|p| format!(":(top,exclude,literal){}", p.text()))
         .collect();
+    let deadline = SubprocessDeadline::new(cancel, VIEW_TIMEOUT);
     let run_git = |args: &[&str]| -> Result<Captured> {
+        let _timer = optimal_core::perf::GIT_NS.timer();
         let mut command = arguments(&[
             "--no-pager",
             "--no-replace-objects",
@@ -232,7 +237,7 @@ pub(crate) fn git(
             &program,
             &command,
             GIT_ENV,
-            SubprocessDeadline::new(cancel, VIEW_TIMEOUT),
+            deadline,
             GIT_CAPTURE_LIMIT,
         )?;
         if output.truncated || output.code == Some(0) {
@@ -241,13 +246,49 @@ pub(crate) fn git(
             Err(Error::Git)
         }
     };
-    let status = run_git(&[
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=all",
+    let status = || {
+        run_git(&[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ])
+    };
+
+    let flags = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
         "--no-renames",
         "--ignore-submodules=all",
-    ])?;
+        "--color=never",
+    ];
+    // All commands disable optional locks. Join before releasing the pinned root
+    // even if a sibling fails. Prefer the status error, then the diff errors.
+    let (status, patches) = if diff {
+        std::thread::scope(|scope| {
+            let mut cached = flags.to_vec();
+            cached.push("--cached");
+            let pending_status = std::thread::Builder::new().spawn_scoped(scope, &status);
+            let pending_diff = std::thread::Builder::new().spawn_scoped(scope, || run_git(&flags));
+            let staged = run_git(&cached);
+            let unstaged = pending_diff.map_or_else(
+                |_| run_git(&flags),
+                |worker| worker.join().unwrap_or(Err(Error::Git)),
+            );
+            let status = pending_status.map_or_else(
+                |_| status(),
+                |worker| worker.join().unwrap_or(Err(Error::Git)),
+            );
+            (status, Some((unstaged, staged)))
+        })
+    } else {
+        (status(), None)
+    };
+    let status = status?;
+    let mut directories = std::collections::HashMap::<PathBuf, bool>::new();
+    let _filter = optimal_core::perf::GIT_FILTER_NS.timer();
     let porcelain_raw = String::from_utf8_lossy(&status.stdout);
     let porcelain_raw = if status.truncated {
         porcelain_raw
@@ -271,16 +312,27 @@ pub(crate) fn git(
             let mut cur = work.clone();
             for part in rel.parts() {
                 cur.push(part);
-                if let Ok(meta) = fs::symlink_metadata(&cur)
-                    && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                        || (meta.is_dir() && cur.join(".git").exists()))
-                {
-                    return false;
+                if let Some(allowed) = directories.get(&cur) {
+                    if !*allowed {
+                        return false;
+                    }
+                    continue;
+                }
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    let allowed = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                        && (!meta.is_dir() || !cur.join(".git").exists());
+                    if meta.is_dir() {
+                        directories.insert(cur.clone(), allowed);
+                    }
+                    if !allowed {
+                        return false;
+                    }
                 }
             }
             true
         })
         .collect();
+    drop(_filter);
     let mut result = json!({
         "porcelain": porcelain,
         "truncated": status.truncated,
@@ -293,19 +345,8 @@ pub(crate) fn git(
         "unstaged_truncated": false,
         "file": file.map(Relative::text),
     });
-    if diff {
-        let flags = [
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--ignore-submodules=all",
-            "--color=never",
-        ];
-        let unstaged = run_git(&flags)?;
-        let mut flags = flags.to_vec();
-        flags.push("--cached");
-        let staged = run_git(&flags)?;
+    if let Some((unstaged, staged)) = patches {
+        let (unstaged, staged) = (unstaged?, staged?);
         result["staged"] = captured_patch(&staged).into();
         result["unstaged"] = captured_patch(&unstaged).into();
         capture["staged_truncated"] = staged.truncated.into();

@@ -276,6 +276,8 @@ mod initialization;
 mod operations;
 mod policy;
 mod registry;
+#[cfg(feature = "persistence")]
+pub use grants::canonical_database_path;
 pub use grants::{WorkspaceGrant, WorkspacePrograms};
 use operations::Operation;
 use registry::definitions;
@@ -427,6 +429,7 @@ pub struct WorkspaceRun {
     workspace: Arc<WorkspaceInner>,
     mutation: Arc<Mutex<Mutation>>,
     worker: Arc<tokio::sync::Semaphore>,
+    path_locks: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
     recorder: Option<Arc<dyn BaselineRecorder>>,
 }
 
@@ -457,28 +460,48 @@ struct Mutation {
     command_output: output::History,
     baselines: BTreeMap<String, Option<Vec<u8>>>,
     omitted_baselines: BTreeSet<String>,
-    pending_baselines: Vec<(String, Option<Vec<u8>>)>,
     pre_shell_manifest: Option<BTreeMap<String, checkpoints::PreShellEntry>>,
     shell_ran: bool,
 }
 
 impl Mutation {
-    fn capture_baseline(&mut self, root: &Root, path: &Relative) {
+    fn has_baseline(&self, key: &str) -> bool {
+        self.baselines.contains_key(key) || self.omitted_baselines.contains(key)
+    }
+
+    fn record_text_baseline(
+        &mut self,
+        key: String,
+        bytes: Vec<u8>,
+    ) -> Option<(String, Option<Vec<u8>>)> {
+        if self.has_baseline(&key) {
+            return None;
+        }
+        self.baselines.insert(key.clone(), Some(bytes.clone()));
+        Some((key, Some(bytes)))
+    }
+
+    fn capture_baseline(
+        &mut self,
+        root: &Root,
+        path: &Relative,
+    ) -> Option<(String, Option<Vec<u8>>)> {
         let key = path.text().to_owned();
-        if self.baselines.contains_key(&key) || self.omitted_baselines.contains(&key) {
-            return;
+        if self.has_baseline(&key) {
+            return None;
         }
         match checkpoints::read_snapshot(root, path).ok() {
             Some(checkpoints::SnapshotData::Captured(bytes)) => {
                 self.baselines.insert(key.clone(), Some(bytes.clone()));
-                self.pending_baselines.push((key, Some(bytes)));
+                Some((key, Some(bytes)))
             }
             Some(checkpoints::SnapshotData::Missing) => {
                 self.baselines.insert(key.clone(), None);
-                self.pending_baselines.push((key, None));
+                Some((key, None))
             }
             Some(checkpoints::SnapshotData::Omitted { .. }) | None => {
                 self.omitted_baselines.insert(key);
+                None
             }
         }
     }

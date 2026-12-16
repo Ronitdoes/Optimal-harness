@@ -80,7 +80,8 @@ const STATEMENT_CACHE_CAPACITY: usize = 128;
 
 #[derive(Clone)]
 pub struct Database {
-    read_pool: Arc<ReadPool>,
+    read_pool: Arc<tokio::sync::OnceCell<ReadPool>>,
+    approval_updates: tokio::sync::watch::Sender<()>,
     worker: Arc<Worker>,
     path: PathBuf,
     question_updates: Arc<tokio::sync::Notify>,
@@ -155,6 +156,86 @@ impl Database {
         Self::open_with(path.as_ref(), true).await
     }
 
+    pub async fn open_and_attach(
+        path: impl AsRef<Path>,
+        session: &str,
+        branch: &str,
+    ) -> Result<(Self, SqliteSessionStore)> {
+        validate_name(session)?;
+        validate_name(branch)?;
+        let path = path.as_ref().to_owned();
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            return Err(error("a durable SQLite file path is required"));
+        }
+        let session_owned = session.to_owned();
+        let branch_owned = branch.to_owned();
+        let (jobs, mut worker) = mpsc::channel::<Job>(32);
+        let (ready, response) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name("optimal-sqlite".into())
+            .spawn(move || {
+                let init = (|| -> Result<(Connection, PathBuf, Arc<File>, i64, journal::Projection)> {
+                    let resolved = database_path(&path, true)?;
+                    let (mut db, fresh) = connect_with_freshness(&resolved, true)?;
+                    let lease = Arc::new(Self::take_owner_sync(&resolved)?);
+                    let worker_lease = Arc::clone(&lease);
+                    let _guard = worker_lease;
+                    let (branch_id, projection) = attach_session_on_worker(
+                        &mut db,
+                        &session_owned,
+                        &branch_owned,
+                        fresh,
+                        true,
+                    )?;
+                    Ok((db, resolved, lease, branch_id, projection))
+                })();
+                match init {
+                    Ok((mut db, resolved, lease, branch_id, projection)) => {
+                        if ready
+                            .send(Ok((resolved, lease, branch_id, projection)))
+                            .is_ok()
+                        {
+                            while let Some(job) = worker.blocking_recv() {
+                                job(&mut db);
+                            }
+                            let _ = db.execute_batch("PRAGMA optimize;");
+                        }
+                    }
+                    Err(reason) => {
+                        let _ = ready.send(Err(reason));
+                    }
+                }
+            })
+            .map_err(|_| error("could not start the SQLite worker"))?;
+        let worker = Arc::new(Worker {
+            jobs: Some(jobs),
+            thread: Some(thread),
+        });
+        let (resolved, lease, branch_id, projection) = response
+            .await
+            .map_err(|_| error("SQLite worker stopped"))??;
+        let database = Self {
+            read_pool: Arc::default(),
+            worker,
+            question_updates: Arc::default(),
+            path: resolved,
+            approval_updates: tokio::sync::watch::channel(()).0,
+        };
+        let store = SqliteSessionStore {
+            database: database.clone(),
+            branch: branch_id,
+            run: None,
+            last_run: None,
+            previews: false,
+            projection,
+            lease,
+            approval_input: None,
+            run_observer: None,
+            plan_id: None,
+        };
+        Ok((database, store))
+    }
+
     pub async fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with(path.as_ref(), false).await
     }
@@ -193,6 +274,16 @@ impl Database {
         let path = response
             .await
             .map_err(|_| error("SQLite worker stopped"))??;
+        Ok(Self {
+            read_pool: Arc::default(),
+            worker,
+            question_updates: Arc::default(),
+            path,
+            approval_updates: tokio::sync::watch::channel(()).0,
+        })
+    }
+
+    async fn start_readers(&self) -> Result<ReadPool> {
         let queue = Arc::new(ReadQueue {
             state: Mutex::new(ReadQueueState {
                 pending: VecDeque::new(),
@@ -200,10 +291,14 @@ impl Database {
             }),
             wake: Condvar::new(),
         });
-        let mut read_threads = Vec::with_capacity(READ_WORKERS);
+        let mut read_pool = ReadPool {
+            queue: queue.clone(),
+            permits: Arc::new(Semaphore::new(32)),
+            threads: Vec::with_capacity(READ_WORKERS),
+        };
         let mut read_ready_rx = Vec::with_capacity(READ_WORKERS);
         for index in 0..READ_WORKERS {
-            let read_path = path.clone();
+            let read_path = self.path.clone();
             let worker_queue = Arc::clone(&queue);
             let (read_ready, read_response) = oneshot::channel();
             read_ready_rx.push(read_response);
@@ -238,29 +333,20 @@ impl Database {
                     }
                 })
                 .map_err(|_| error("could not start the SQLite read worker"))?;
-            read_threads.push(handle);
+            read_pool.threads.push(handle);
         }
-        let read_pool = Arc::new(ReadPool {
-            queue,
-            permits: Arc::new(Semaphore::new(32)),
-            threads: read_threads,
-        });
         for rx in read_ready_rx {
             rx.await
                 .map_err(|_| error("SQLite read worker stopped"))??;
         }
-        Ok(Self {
-            read_pool,
-            worker,
-            question_updates: Arc::default(),
-            path,
-        })
+        Ok(read_pool)
     }
 
     async fn work<T: Send + 'static>(
         &self,
         run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let _timer = optimal_core::perf::SQLITE_NS.timer();
         Self::dispatch(&self.worker, run).await
     }
 
@@ -268,16 +354,19 @@ impl Database {
         &self,
         run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let _permit = self
+        let _timer = optimal_core::perf::SQLITE_NS.timer();
+        let pool = self
             .read_pool
+            .get_or_try_init(|| self.start_readers())
+            .await?;
+        let _permit = pool
             .permits
             .acquire()
             .await
             .map_err(|_| error("SQLite read worker stopped"))?;
         let (reply, response) = oneshot::channel();
         {
-            let mut state = self
-                .read_pool
+            let mut state = pool
                 .queue
                 .state
                 .lock()
@@ -289,7 +378,7 @@ impl Database {
                 let _ = reply.send(run(db));
             }));
         }
-        self.read_pool.queue.wake.notify_one();
+        pool.queue.wake.notify_one();
         response
             .await
             .map_err(|_| error("SQLite read worker stopped"))?
@@ -316,23 +405,26 @@ impl Database {
         &self.path
     }
 
-    async fn take_owner(&self) -> Result<File> {
-        let mut lock = self.path.clone().into_os_string();
+    fn take_owner_sync(db_path: &Path) -> Result<File> {
+        let mut lock = db_path.as_os_str().to_owned();
         lock.push(".runner.lock");
-        tokio::task::spawn_blocking(move || {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(lock)
-                .map_err(|_| error("could not open the database run lock"))?;
-            file.try_lock()
-                .map_err(|_| error("another client owns run execution for this database"))?;
-            Ok(file)
-        })
-        .await
-        .map_err(|_| error("could not acquire the database run lock"))?
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)
+            .map_err(|_| error("could not open the database run lock"))?;
+        file.try_lock()
+            .map_err(|_| error("another client owns run execution for this database"))?;
+        Ok(file)
+    }
+
+    async fn take_owner(&self) -> Result<File> {
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || Self::take_owner_sync(&path))
+            .await
+            .map_err(|_| error("could not acquire the database run lock"))?
     }
 
     /// This lease serializes live execution and crash reconciliation across processes.
@@ -382,25 +474,7 @@ impl Database {
         let (branch, projection) = self
             .work(move |db| {
                 let _lease = worker_lease;
-                if recover_all {
-                    journal::recover(db)?;
-                }
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.prepare_cached("INSERT OR IGNORE INTO sessions(name) VALUES (?)")?
-                    .execute([&session])?;
-                tx.prepare_cached(
-                    "INSERT OR IGNORE INTO branches(session_id,name)
-                SELECT id,'main' FROM sessions WHERE name=?",
-                )?
-                .execute([&session])?;
-                let branch = branch_id(&tx, &session, &name)?;
-                if !recover_all {
-                    // The service has reserved this branch. Other branches may be running.
-                    journal::recover_branch(&tx, Some(branch))?;
-                }
-                let projection = journal::load_branch(&tx, branch)?;
-                tx.commit()?;
-                Ok((branch, projection))
+                attach_session_on_worker(db, &session, &name, false, recover_all)
             })
             .await?;
         Ok(SqliteSessionStore {
@@ -411,6 +485,7 @@ impl Database {
             previews: false,
             projection,
             lease,
+            approval_input: None,
             run_observer: None,
             plan_id: None,
         })
@@ -481,8 +556,24 @@ impl Database {
     }
 
     pub async fn resolve(&self, id: i64, decision: Decision) -> Result<Decision> {
-        self.work(move |db| journal::resolve(db, id, decision))
-            .await
+        let result = self
+            .work(move |db| journal::resolve(db, id, decision))
+            .await?;
+        self.approval_updates.send_replace(());
+        Ok(result)
+    }
+
+    pub async fn resolve_bound(
+        &self,
+        id: i64,
+        bound: BoundCall,
+        decision: Decision,
+    ) -> Result<(Decision, CallState)> {
+        let result = self
+            .work(move |db| journal::resolve_bound(db, id, &bound, decision))
+            .await?;
+        self.approval_updates.send_replace(());
+        Ok(result)
     }
 
     pub async fn answer_question(
@@ -681,11 +772,20 @@ pub struct SqliteSessionStore {
     previews: bool,
     projection: journal::Projection,
     lease: Arc<File>,
+    approval_input: Option<mpsc::Sender<(i64, oneshot::Sender<Decision>)>>,
     run_observer: Option<Arc<AtomicI64>>,
     plan_id: Option<String>,
 }
 
 impl SqliteSessionStore {
+    pub fn with_approval_input(
+        mut self,
+        input: mpsc::Sender<(i64, oneshot::Sender<Decision>)>,
+    ) -> Self {
+        self.approval_input = Some(input);
+        self
+    }
+
     pub fn with_previews(mut self) -> Self {
         self.previews = true;
         self
@@ -727,6 +827,57 @@ impl SqliteSessionStore {
 }
 
 impl SessionStore for SqliteSessionStore {
+    fn approval_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.database.approval_updates.subscribe())
+    }
+    fn request_decision(&mut self, id: i64) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            if let Some(input) = self.approval_input.as_ref() {
+                let (tx, rx) = oneshot::channel();
+                input
+                    .send((id, tx))
+                    .await
+                    .map_err(|_| error("approval input closed"))?;
+                let decision = rx
+                    .await
+                    .map_err(|_| error("invalid, mismatched or closed approval input"))?;
+                let recorded = self.database.resolve(id, decision).await?;
+                if recorded != decision {
+                    return Err(error(
+                        "approval was already resolved with a different decision",
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+    fn resolve_decision_direct(
+        &mut self,
+        id: i64,
+        bound: &BoundCall,
+    ) -> BoxFuture<'_, StoreResult<Option<CallState>>> {
+        let bound = bound.clone();
+        store_future(async move {
+            if let Some(input) = self.approval_input.as_ref() {
+                let (tx, rx) = oneshot::channel();
+                input
+                    .send((id, tx))
+                    .await
+                    .map_err(|_| error("approval input closed"))?;
+                let decision = rx
+                    .await
+                    .map_err(|_| error("invalid, mismatched or closed approval input"))?;
+                let (recorded, state) = self.database.resolve_bound(id, bound, decision).await?;
+                if recorded != decision {
+                    return Err(error(
+                        "approval was already resolved with a different decision",
+                    ));
+                }
+                return Ok(Some(state));
+            }
+            Ok(None)
+        })
+    }
     fn history(&self) -> &[Message] {
         &self.projection.history
     }
@@ -821,6 +972,51 @@ impl SessionStore for SqliteSessionStore {
         store_future(async move {
             let run = self.run()?;
             self.work(move |db| journal::update(db, run, id, bound, update))
+                .await
+        })
+    }
+
+    fn claim_and_start(&mut self, id: i64, bound: BoundCall) -> BoxFuture<'_, StoreResult<()>> {
+        self.claim_and_start_batch(vec![(id, bound)])
+    }
+
+    fn inspect_calls(
+        &mut self,
+        calls: Vec<(i64, BoundCall)>,
+    ) -> BoxFuture<'_, StoreResult<Vec<CallState>>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::inspect_batch(db, run, calls))
+                .await
+        })
+    }
+
+    fn decide_calls(
+        &mut self,
+        decisions: Vec<(i64, BoundCall, Decision)>,
+    ) -> BoxFuture<'_, StoreResult<Vec<CallState>>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::decide_batch(db, run, decisions))
+                .await
+        })
+    }
+
+    fn claim_and_start_batch(
+        &mut self,
+        calls: Vec<(i64, BoundCall)>,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::claim_and_start_batch(db, run, calls))
+                .await
+        })
+    }
+
+    fn record_batch(&mut self, entries: Vec<ToolRecordEntry>) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::record_batch(db, run, entries))
                 .await
         })
     }
@@ -1017,7 +1213,43 @@ fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
     }
 }
 
+fn attach_session_on_worker(
+    db: &mut Connection,
+    session: &str,
+    name: &str,
+    was_fresh: bool,
+    recover_all: bool,
+) -> Result<(i64, journal::Projection)> {
+    if !was_fresh && recover_all {
+        journal::recover(db)?;
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.prepare_cached("INSERT OR IGNORE INTO sessions(name) VALUES (?)")?
+        .execute([session])?;
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO branches(session_id,name)
+         SELECT id,'main' FROM sessions WHERE name=?",
+    )?
+    .execute([session])?;
+    let branch = branch_id(&tx, session, name)?;
+    if !was_fresh && !recover_all {
+        // The service has reserved this branch. Other branches may be running.
+        journal::recover_branch(&tx, Some(branch))?;
+    }
+    let projection = if was_fresh {
+        journal::Projection::default()
+    } else {
+        journal::load_branch(&tx, branch)?
+    };
+    tx.commit()?;
+    Ok((branch, projection))
+}
+
 fn connect(path: &Path, create: bool) -> Result<Connection> {
+    connect_with_freshness(path, create).map(|(db, _)| db)
+}
+
+fn connect_with_freshness(path: &Path, create: bool) -> Result<(Connection, bool)> {
     let flags = if create {
         OpenFlags::default()
     } else {
@@ -1059,13 +1291,21 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
                     |row| row.get::<_, bool>(0),
                 )? =>
         {
-            tx.execute_batch(include_str!("sqlite/migrations/schema.sql"))?;
+            tx.execute_batch(include_str!("sqlite/migrations/schema_v11.sql"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-            tx.pragma_update(None, "user_version", 1)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+            return Ok((db, true));
         }
         (APPLICATION_ID, 1..=SCHEMA_VERSION) => (),
         _ => return Err(error("unsupported SQLite session schema version")),
     }
+    migrate_from_version(&tx, version)?;
+    tx.commit()?;
+    Ok((db, false))
+}
+
+fn migrate_from_version(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<()> {
     if version < 2 {
         tx.execute_batch(include_str!("sqlite/migrations/desktop.sql"))?;
         tx.pragma_update(None, "user_version", 2)?;
@@ -1114,8 +1354,52 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
         tx.execute_batch(include_str!("sqlite/migrations/opt_v11.sql"))?;
         tx.pragma_update(None, "user_version", 11)?;
     }
-    tx.commit()?;
-    Ok(db)
+    Ok(())
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn consolidated_schema_v11_matches_sequential_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let seq_path = dir.path().join("seq.sqlite");
+        let seq = Connection::open(&seq_path).unwrap();
+        seq.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+            .unwrap();
+        {
+            let tx = seq.unchecked_transaction().unwrap();
+            tx.execute_batch(include_str!("sqlite/migrations/schema.sql"))
+                .unwrap();
+            tx.pragma_update(None, "application_id", APPLICATION_ID)
+                .unwrap();
+            tx.pragma_update(None, "user_version", 1).unwrap();
+            migrate_from_version(&tx, 1).unwrap();
+            tx.commit().unwrap();
+        }
+        let fast_path = dir.path().join("fast.sqlite");
+        let fast = connect(&fast_path, true).unwrap();
+
+        let dump = |conn: &Connection| -> Vec<(String, String, String)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, name, COALESCE(sql, '') FROM sqlite_schema
+                     WHERE name NOT LIKE 'sqlite_autoindex%' AND name != 'sqlite_sequence'
+                     ORDER BY type, name",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(dump(&fast), dump(&seq));
+        let v_fast: i64 = fast.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        let v_seq: i64 = seq.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v_fast, SCHEMA_VERSION);
+        assert_eq!(v_fast, v_seq);
+    }
 }
 
 fn connect_read_only(path: &Path) -> Result<Connection> {

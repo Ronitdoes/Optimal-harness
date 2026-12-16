@@ -58,6 +58,8 @@ For provider setup and connection errors, see [Connect a model provider](docs/ph
 
 ## Rust workspace
 
+See [Windows performance benchmarks](docs/performance.md) to compare the CLI with Pi, OMP and OpenCode using a local scripted model.
+
 The [CLI](apps/cli/) and [desktop](apps/desktop/) are separate applications. Shared code lives in [crates](crates/). See the [architecture guide](docs/architecture.md) for package ownership.
 
     cargo run -p optimal-cli -- demo

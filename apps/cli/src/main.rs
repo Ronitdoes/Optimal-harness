@@ -1,4 +1,5 @@
 mod harness;
+mod perf;
 #[cfg(feature = "probes")]
 mod probes;
 
@@ -22,10 +23,47 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    run(args)
+    use optimal_core::perf;
+    if std::env::var_os("OPTIMAL_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        perf::enable();
+    }
+    let start = perf::INIT_NS.timer();
+    let command = args.first().and_then(|a| a.to_str());
+    match command {
+        Some("--help" | "-h") if args.len() == 1 => {
+            print_usage();
+            return Ok(());
+        }
+        Some("--version" | "-V") if args.len() == 1 => {
+            println!("optimal {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        None if args.is_empty() => {
+            print_usage();
+            return Ok(());
+        }
+        _ => {}
+    }
+    let mut builder = if matches!(
+        command,
+        Some("workspace-chat" | "chat" | "session" | "models" | "providers" | "demo")
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let runtime = builder.enable_all().build()?;
+    drop(start);
+    let result = runtime.block_on(run(args));
+    let shutdown = perf::SHUTDOWN_NS.timer();
+    drop(runtime);
+    drop(shutdown);
+    if perf::enabled() {
+        eprintln!("OPTIMAL_PROFILE {}", perf::snapshot());
+    }
+    result
 }
 
-#[tokio::main]
 async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let command = args.first().and_then(|arg| arg.to_str());
     match command {
@@ -98,6 +136,10 @@ fn print_usage() {
     println!("  optimal serve <database> [--instance <name>] [--demo]");
     #[cfg(all(windows, feature = "service"))]
     println!("  optimal service-stop [--instance <name>]");
+    #[cfg(all(windows, feature = "workspace", feature = "service"))]
+    println!(
+        "  workspace-chat --reuse-service [--service-instance <name>] creates a durable session on an existing service."
+    );
     #[cfg(feature = "persistence")]
     {
         println!("  optimal demo --db <database>");
@@ -133,7 +175,7 @@ fn print_usage() {
         println!("  Without --db, manual approvals require an interactive terminal.");
         #[cfg(all(windows, feature = "workspace", feature = "persistence"))]
         println!(
-            "  With workspace-chat use --db <database> [--session <name>] [--branch <name>] and --resume to continue an interrupted run without a prompt."
+            "  With workspace-chat use --db <database> [--approval-stdin] [--session <name>] [--branch <name>] and --resume to continue an interrupted run without a prompt."
         );
         println!(
             "  OpenRouter is the default provider. Run optimal providers for credential environment variables."
