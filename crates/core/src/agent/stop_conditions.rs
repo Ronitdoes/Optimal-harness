@@ -85,6 +85,13 @@ impl Agent<'_> {
                     if reason != FinishReason::Length {
                         message.metadata.finish_reason = Some(FinishReason::Stop);
                     }
+                    for part in &message.content {
+                        if let Content::Text { text } = part
+                            && let Some(issue) = run.evidence.conflict(text)
+                        {
+                            return Ok(Message::text(Role::Assistant, issue));
+                        }
+                    }
                     return Ok(message);
                 }
             }

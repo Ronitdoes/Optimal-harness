@@ -315,14 +315,13 @@ impl Chat {
                     false,
                 )
             } else {
-                let model = configured_model
-                    .as_deref()
-                    .with_context(|| {
-                        format!("Model {id}/{key} is unavailable. Select an available model.")
-                    })?;
-                let selected_route = route(id, definition.chat_policy, model).with_context(|| {
+                let model = configured_model.as_deref().with_context(|| {
                     format!("Model {id}/{key} is unavailable. Select an available model.")
                 })?;
+                let selected_route =
+                    route(id, definition.chat_policy, model).with_context(|| {
+                        format!("Model {id}/{key} is unavailable. Select an available model.")
+                    })?;
                 let format =
                     Format::from_route(id, selected_route).context("invalid provider route")?;
                 let base = provider_base(id, selected_route, format)?;

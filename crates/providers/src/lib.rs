@@ -265,7 +265,9 @@ pub fn validate_bundled_chat_model(id: &str, model: &str) -> Result<()> {
         .models
         .find(model)
         .filter(|entry| chat::route(id, definition.chat_policy, entry).is_some())
-        .with_context(|| format!("Model {id}/{model} is unavailable. Select an available model."))?;
+        .with_context(|| {
+            format!("Model {id}/{model} is unavailable. Select an available model.")
+        })?;
     let _ = selected;
     Ok(())
 }

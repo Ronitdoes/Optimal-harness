@@ -499,7 +499,7 @@ async fn byte_offsets_are_zero_based_utf8_indices_after_the_bom() {
 #[tokio::test]
 async fn oversized_utf8_line_has_a_forward_continuation() {
     let scratch = scratch();
-    let line = "界\\".repeat(6_000);
+    let line = "界\\".repeat(14_000);
     fs::write(
         scratch.path().join("long.txt"),
         format!("{line}\r\nafter\r\n"),
@@ -546,6 +546,143 @@ async fn oversized_utf8_line_has_a_forward_continuation() {
     );
     assert_eq!(tail["lines"], json!([{"number":2, "text":"after"}]));
     assert_eq!(tail["truncated"], false);
+}
+
+#[tokio::test]
+async fn typical_markdown_file_is_read_in_one_page_by_default() {
+    let scratch = scratch();
+    let lines: Vec<String> = (1..=238)
+        .map(|number| format!("- item {number}: {}", "x".repeat(140)))
+        .collect();
+    fs::write(scratch.path().join("notes.md"), lines.join("\n") + "\n").unwrap();
+    let run = workspace(scratch.path()).start_run();
+    let page = result(tool(&run, "read_file", json!({"path": "notes.md"})).await);
+    assert_eq!(page["truncated"], false);
+    assert!(page["next_line"].is_null());
+    assert!(page["next_byte_offset"].is_null());
+    let entries = page["lines"].as_array().unwrap();
+    assert_eq!(entries.len(), 238);
+    assert_eq!(entries[237]["number"], 238);
+    assert_eq!(entries[237]["text"], lines[237]);
+}
+
+#[tokio::test]
+async fn full_page_budget_exceeds_the_old_line_cap_and_continues() {
+    let scratch = scratch();
+    let lines: Vec<String> = (1..=1000)
+        .map(|number| format!("line {number}: {}", "y".repeat(100)))
+        .collect();
+    fs::write(scratch.path().join("large.txt"), lines.join("\n") + "\n").unwrap();
+    let run = workspace(scratch.path()).start_run();
+    let mut start = 1;
+    let mut collected = Vec::new();
+    let mut first_page = 0;
+    loop {
+        let page = result(
+            tool(
+                &run,
+                "read_file",
+                json!({"path": "large.txt", "start_line": start}),
+            )
+            .await,
+        );
+        let entries = page["lines"].as_array().unwrap();
+        if first_page == 0 {
+            first_page = entries.len();
+            assert!(
+                first_page > 400,
+                "page of {first_page} lines should exceed the old cap"
+            );
+            assert_eq!(page["truncated"], true);
+            assert_eq!(page["next_line"].as_u64().unwrap() as usize, first_page + 1);
+        }
+        for entry in entries {
+            assert_eq!(
+                entry["number"].as_u64().unwrap() as usize,
+                collected.len() + 1
+            );
+            collected.push(entry["text"].as_str().unwrap().to_owned());
+        }
+        let Some(next) = page["next_line"].as_u64() else {
+            assert_eq!(page["truncated"], false);
+            break;
+        };
+        start = next as usize;
+    }
+    assert_eq!(collected, lines);
+}
+
+#[tokio::test]
+async fn escaped_line_entries_stay_within_the_serialized_budget() {
+    let scratch = scratch();
+    let lines: Vec<String> = (1..=300)
+        .map(|number| format!("\"{number}{}", "\\".repeat(100)))
+        .collect();
+    fs::write(scratch.path().join("escaped.txt"), lines.join("\n") + "\n").unwrap();
+    let run = workspace(scratch.path()).start_run();
+    let mut start = 1;
+    let mut collected = Vec::new();
+    loop {
+        let page = result(
+            tool(
+                &run,
+                "read_file",
+                json!({"path": "escaped.txt", "start_line": start}),
+            )
+            .await,
+        );
+        let entries = page["lines"].as_array().unwrap();
+        let used: usize = entries
+            .iter()
+            .map(|entry| entry.to_string().len() + 1)
+            .sum();
+        assert!(
+            used <= files::READ_LINES_JSON_BYTES,
+            "serialized page of {used} bytes exceeds the budget"
+        );
+        for entry in entries {
+            collected.push(entry["text"].as_str().unwrap().to_owned());
+        }
+        let Some(next) = page["next_line"].as_u64() else {
+            break;
+        };
+        start = next as usize;
+    }
+    assert_eq!(collected, lines);
+}
+
+#[tokio::test]
+async fn read_file_line_limit_and_definition_match_page_constants() {
+    let scratch = scratch();
+    fs::write(scratch.path().join("small.txt"), "one\n").unwrap();
+    let run = workspace(scratch.path()).start_run();
+    assert_eq!(
+        tool(
+            &run,
+            "read_file",
+            json!({"path": "small.txt", "max_lines": files::READ_MAX_LINES + 1}),
+        )
+        .await,
+        Error::ReadLineLimit {
+            limit: files::READ_MAX_LINES,
+        }
+        .tool_failure()
+    );
+    let definition = run
+        .definitions()
+        .iter()
+        .find(|definition| definition.name == "read_file")
+        .unwrap();
+    assert!(
+        definition
+            .description
+            .contains(&files::READ_MAX_LINES.to_string())
+    );
+    assert!(
+        definition
+            .description
+            .contains(&files::READ_LINES_JSON_BYTES.to_string())
+    );
 }
 
 #[tokio::test]

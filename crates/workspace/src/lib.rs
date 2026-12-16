@@ -454,6 +454,8 @@ const EXCLUSIVE_UNITS: u32 = 16;
 
 #[derive(Default)]
 struct Mutation {
+    // Observations only. Never authorize a write from this cache.
+    read_revisions: BTreeMap<String, String>,
     lease: Option<OwnedHandle>,
     proposal: Option<Arc<files::Proposal>>,
     last_deleted: Option<files::DeletedFile>,

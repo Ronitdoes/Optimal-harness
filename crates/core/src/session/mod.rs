@@ -214,7 +214,9 @@ pub trait SessionStore: Send {
         Box::pin(async move {
             let mut states = Vec::with_capacity(decisions.len());
             for (id, bound, decision) in decisions {
-                let state = self.call(id, bound.clone(), CallUpdate::Decide(decision)).await?;
+                let state = self
+                    .call(id, bound.clone(), CallUpdate::Decide(decision))
+                    .await?;
                 let state = if state == CallState::Approved && decision == Decision::Deny {
                     self.call(id, bound, CallUpdate::Invalidate).await?
                 } else {

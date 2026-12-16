@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 
 // Budget the serialized line entries, including JSON escaping and separators.
-const READ_LINES_JSON_BYTES: usize = 8192;
-const READ_MAX_LINES: usize = 400;
+pub(super) const READ_LINES_JSON_BYTES: usize = 64 * 1024;
+pub(super) const READ_MAX_LINES: usize = 2000;
 const PATCH_OUTPUT: usize = 32 * 1024;
 
 struct Base {
@@ -132,6 +132,7 @@ pub(super) fn read(
         "revision": base.revision,
         "bom": text.len() != base.text.len(),
         "lines": lines,
+        "fully_read": start == 1 && offset == 0 && next_line.is_none(),
         "truncated": next_line.is_some(),
         "next_line": next_line,
     });

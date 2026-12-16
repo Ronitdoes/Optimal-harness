@@ -11,7 +11,10 @@ fn call_path_key(call: &ValidatedCall) -> Option<String> {
             .map(|rel| rel.text().to_ascii_lowercase()),
         "write_file" => {
             let args = call.arguments();
-            let propose = args.get("propose").and_then(Value::as_bool).unwrap_or(false);
+            let propose = args
+                .get("propose")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let restore = args
                 .get("restore_deleted")
                 .and_then(Value::as_bool)
@@ -97,9 +100,11 @@ impl ToolRegistry for WorkspaceRun {
                         let needs_pre_shell = operation.is_host_shell()
                             && !mutation.lock().expect("workspace mutation state").shell_ran;
                         if needs_pre_shell {
-                            pre_shell_manifest =
-                                checkpoints::capture_workspace_manifest(&sync_workspace, &sync_cancel)
-                                    .ok();
+                            pre_shell_manifest = checkpoints::capture_workspace_manifest(
+                                &sync_workspace,
+                                &sync_cancel,
+                            )
+                            .ok();
                         }
                         let mut state = mutation.lock().expect("workspace mutation state");
                         state.acquire(&sync_workspace.root)?;
@@ -263,7 +268,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
     let definitions: Vec<(&str, &str, Fields)> = vec![
         (
             "read_file",
-            "Read up to 400 lines of a UTF-8 workspace file with a revision for edits. Serialized line entries have an 8192-byte budget per page, including JSON escaping and line metadata. start_line is one-based. byte_offset is a zero-based UTF-8 character boundary on that line after any BOM. Continue with next_line and set byte_offset to next_byte_offset when present, or omit byte_offset for a new line.",
+            "Read up to 2000 lines of a UTF-8 workspace file with a revision for edits. Serialized line entries have a 65536-byte budget per page, including JSON escaping and line metadata. By default a read returns a full page. start_line is one-based. byte_offset is a zero-based UTF-8 character boundary on that line after any BOM. fully_read covers this response only. If revision_changed is true, discard earlier pages. Continue with next_line and set byte_offset to next_byte_offset when present, or omit byte_offset for a new line.",
             &[
                 ("path", Text, true),
                 ("start_line", Integer, false),
@@ -282,7 +287,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "search",
-            r"Search with a regular expression in content or filename mode (case-sensitive by default; use (?i) or case_sensitive: false for case-insensitive matching). Filename mode matches workspace-relative file paths. Use \.md$ for Markdown files. By default search skips target, node_modules, .next, .venv, __pycache__, nested Git checkouts, and lockfiles; set include_excluded: true or include_lockfiles: true to inspect them. Results default to 100 matches (max 1000 via max_matches).",
+            r"Search with a regular expression in content or filename mode (case-sensitive by default; use (?i) or case_sensitive: false for case-insensitive matching). Filename mode matches workspace-relative file paths. Use \.md$ for Markdown files. By default search skips target, node_modules, .next, .venv, __pycache__, nested Git checkouts, and lockfiles; set include_excluded: true or include_lockfiles: true to inspect them. When coverage_complete is false, check exclusions and limits before inferring absence. Results default to 100 matches (max 1000 via max_matches).",
             &[
                 ("path", Text, false),
                 ("pattern", Text, true),

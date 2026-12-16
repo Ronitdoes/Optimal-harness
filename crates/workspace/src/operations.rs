@@ -203,7 +203,7 @@ impl<'a> Operation<'a> {
             "read_file" => Ok(Self::Read(
                 path()?,
                 number("start_line", 1).map_err(|_| Error::InvalidStartLine)?,
-                number("max_lines", 200)?,
+                number("max_lines", files::READ_MAX_LINES)?,
                 number("byte_offset", 0).map_err(|_| Error::InvalidByteOffset)?,
             )),
             "list_files" => Ok(Self::List(
@@ -571,10 +571,20 @@ impl<'a> Operation<'a> {
         const SHELL_LIMIT: usize = 4096;
         let root = &workspace.root;
         match self {
-            Self::Read(path, start, count, offset) => Ok((
-                StepOutcome::Done(files::read(root, &path, start, count, offset)?, false),
-                None,
-            )),
+            Self::Read(path, start, count, offset) => {
+                let mut page = files::read(root, &path, start, count, offset)?;
+                if let Some(revision) = page["revision"].as_str() {
+                    let previous = mutation
+                        .lock()
+                        .expect("workspace mutation state")
+                        .read_revisions
+                        .insert(path.text().to_ascii_lowercase(), revision.to_owned());
+                    if let Some(previous) = previous {
+                        page["revision_changed"] = Value::Bool(previous != revision);
+                    }
+                }
+                Ok((StepOutcome::Done(page, false), None))
+            }
             Self::List(path, include_revisions, include_copy_status) => Ok((
                 StepOutcome::Done(
                     view::list(
@@ -698,30 +708,32 @@ impl<'a> Operation<'a> {
                             BatchOp::Create(path, contents) => {
                                 files::create(root, &path, contents, cancel)
                             }
-                            BatchOp::Edit(path, revision, change) => match files::apply_with_options(
-                                root,
-                                &path,
-                                &revision,
-                                change,
-                                batched_backup_flush,
-                                None,
-                                cancel,
-                            ) {
-                                Ok(res) => {
-                                    if res["edit"] == "applied" {
-                                        let mut state =
-                                            mutation.lock().expect("workspace mutation state");
-                                        if state.proposal.as_ref().is_some_and(|proposal| {
-                                            paths::is_prefix(&path, &proposal.path)
-                                                && paths::is_prefix(&proposal.path, &path)
-                                        }) {
-                                            state.proposal = None;
+                            BatchOp::Edit(path, revision, change) => {
+                                match files::apply_with_options(
+                                    root,
+                                    &path,
+                                    &revision,
+                                    change,
+                                    batched_backup_flush,
+                                    None,
+                                    cancel,
+                                ) {
+                                    Ok(res) => {
+                                        if res["edit"] == "applied" {
+                                            let mut state =
+                                                mutation.lock().expect("workspace mutation state");
+                                            if state.proposal.as_ref().is_some_and(|proposal| {
+                                                paths::is_prefix(&path, &proposal.path)
+                                                    && paths::is_prefix(&proposal.path, &path)
+                                            }) {
+                                                state.proposal = None;
+                                            }
                                         }
+                                        Ok(res)
                                     }
-                                    Ok(res)
+                                    Err(err) => Err(err),
                                 }
-                                Err(err) => Err(err),
-                            },
+                            }
                             BatchOp::Delete(path, revision) => {
                                 match files::delete(root, &path, revision, false, cancel) {
                                     Ok((res, deleted)) => {
@@ -860,7 +872,10 @@ impl<'a> Operation<'a> {
                 ))
             }
             Self::Git(path, diff, file) => Ok((
-                StepOutcome::Done(view::git(workspace, &path, diff, file.as_ref(), cancel)?, false),
+                StepOutcome::Done(
+                    view::git(workspace, &path, diff, file.as_ref(), cancel)?,
+                    false,
+                ),
                 None,
             )),
             Self::CommandOutput(reference, stream, offset, max_bytes, pattern) => Ok((

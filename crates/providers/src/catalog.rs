@@ -46,10 +46,14 @@ impl Models {
             return map.get(key).map(Cow::Borrowed);
         }
         if let Some(meta) = self.bundled {
-            let index = meta.entries.binary_search_by(|entry| entry.id.cmp(key)).ok()?;
+            let index = meta
+                .entries
+                .binary_search_by(|entry| entry.id.cmp(key))
+                .ok()?;
             let entry = meta.entries[index];
-            let model: CatalogModel = serde_json::from_slice(&CATALOG_BYTES[entry.start..entry.end])
-                .expect("valid bundled model definition");
+            let model: CatalogModel =
+                serde_json::from_slice(&CATALOG_BYTES[entry.start..entry.end])
+                    .expect("valid bundled model definition");
             return Some(Cow::Owned(model));
         }
         self.get(key).map(Cow::Borrowed)

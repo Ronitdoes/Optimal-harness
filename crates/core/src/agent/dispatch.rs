@@ -101,7 +101,9 @@ impl Run<'_> {
                 let claims: Vec<_> = group
                     .iter()
                     .filter(|(_, _, existing)| existing.is_none())
-                    .filter_map(|(_, entry, _)| entry.approval_id.map(|id| (id, entry.bound.clone())))
+                    .filter_map(|(_, entry, _)| {
+                        entry.approval_id.map(|id| (id, entry.bound.clone()))
+                    })
                     .collect();
                 if !claims.is_empty() {
                     store.claim_and_start_batch(claims).await?;
@@ -280,13 +282,18 @@ impl Run<'_> {
         } else {
             0
         };
-        for message in &store.history()[recorded_from..] {
+        for (index, message) in store.history().iter().enumerate().skip(recorded_from) {
             if let [Content::ToolResult { call_id, result }] = message.content.as_slice() {
-                let name = proposal
+                let bound = proposal
                     .calls
                     .iter()
                     .find(|entry| entry.bound.call.id() == call_id)
-                    .map_or("tool", |entry| entry.bound.call.name());
+                    .map(|entry| &entry.bound.call);
+                let name = bound.map_or("tool", ValidatedCall::name);
+                if let Some(call) = bound {
+                    self.evidence
+                        .observe(index, call_id, name, call.arguments(), result, false);
+                }
                 (self.emit)(RunEvent::ToolResult {
                     call_id,
                     name,

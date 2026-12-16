@@ -28,7 +28,7 @@ pub(super) fn check_transition(from: RunState, to: RunState) -> Result<(), RunEr
             | (WaitingForModel, StreamingResponse)
             | (StreamingResponse, ValidatingTools)
             | (
-                PreparingContext | WaitingForModel | StreamingResponse,
+                PreparingContext | WaitingForModel | StreamingResponse | ValidatingTools,
                 Completed
             )
             | (ValidatingTools, AwaitingApproval | WaitingForUser)

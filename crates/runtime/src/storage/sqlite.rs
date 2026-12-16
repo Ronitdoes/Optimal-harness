@@ -174,21 +174,22 @@ impl Database {
         let thread = thread::Builder::new()
             .name("optimal-sqlite".into())
             .spawn(move || {
-                let init = (|| -> Result<(Connection, PathBuf, Arc<File>, i64, journal::Projection)> {
-                    let resolved = database_path(&path, true)?;
-                    let (mut db, fresh) = connect_with_freshness(&resolved, true)?;
-                    let lease = Arc::new(Self::take_owner_sync(&resolved)?);
-                    let worker_lease = Arc::clone(&lease);
-                    let _guard = worker_lease;
-                    let (branch_id, projection) = attach_session_on_worker(
-                        &mut db,
-                        &session_owned,
-                        &branch_owned,
-                        fresh,
-                        true,
-                    )?;
-                    Ok((db, resolved, lease, branch_id, projection))
-                })();
+                let init =
+                    (|| -> Result<(Connection, PathBuf, Arc<File>, i64, journal::Projection)> {
+                        let resolved = database_path(&path, true)?;
+                        let (mut db, fresh) = connect_with_freshness(&resolved, true)?;
+                        let lease = Arc::new(Self::take_owner_sync(&resolved)?);
+                        let worker_lease = Arc::clone(&lease);
+                        let _guard = worker_lease;
+                        let (branch_id, projection) = attach_session_on_worker(
+                            &mut db,
+                            &session_owned,
+                            &branch_owned,
+                            fresh,
+                            true,
+                        )?;
+                        Ok((db, resolved, lease, branch_id, projection))
+                    })();
                 match init {
                     Ok((mut db, resolved, lease, branch_id, projection)) => {
                         if ready
@@ -1395,8 +1396,12 @@ mod schema_tests {
                 .collect()
         };
         assert_eq!(dump(&fast), dump(&seq));
-        let v_fast: i64 = fast.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        let v_seq: i64 = seq.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        let v_fast: i64 = fast
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let v_seq: i64 = seq
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
         assert_eq!(v_fast, SCHEMA_VERSION);
         assert_eq!(v_fast, v_seq);
     }

@@ -1,6 +1,8 @@
 mod authorization;
 mod cancellation;
 mod dispatch;
+mod evidence;
+pub use evidence::ToolEvidence;
 mod run;
 mod stop_conditions;
 mod transitions;
@@ -165,6 +167,8 @@ impl From<ModelError> for RunError {
 
 #[derive(Debug)]
 pub struct RunReport {
+    /// Ordered observations for this task. Resumes include prior committed calls.
+    pub evidence: Vec<ToolEvidence>,
     pub state: RunState,
     pub model_outcome: Option<ModelOutcome>,
     pub result: Result<(), RunError>,
@@ -257,6 +261,7 @@ struct Run<'a> {
     emit: &'a mut (dyn FnMut(RunEvent<'_>) + Send),
     fence: RunFence,
     reads: ReadProgress,
+    evidence: evidence::Ledger,
     partial: Option<Message>,
     task_start: Option<usize>,
     reasoning: ReasoningSetting,

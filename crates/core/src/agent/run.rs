@@ -34,6 +34,7 @@ impl Agent<'_> {
             emit: &mut emit,
             fence: RunFence::new(cancellation, self.limits.wall_time),
             reads: ReadProgress::default(),
+            evidence: evidence::Ledger::default(),
             partial: None,
             task_start: None,
             reasoning: self.limits.reasoning,
@@ -114,6 +115,7 @@ impl Agent<'_> {
         (run.emit)(RunEvent::State(state));
         self.tools.finish_run().await;
         RunReport {
+            evidence: run.evidence.records,
             state,
             model_outcome: run.model_outcome,
             result,

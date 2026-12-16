@@ -20,6 +20,49 @@ mod processes;
 mod security;
 
 #[tokio::test]
+async fn ledger_links_partial_reads_and_searches_to_committed_results() {
+    let dir = scratch();
+    let path = dir.path().join("note.txt");
+    fs::write(&path, "head\nneedle").unwrap();
+    fs::create_dir(dir.path().join("node_modules")).unwrap();
+    let run = workspace(dir.path()).start_run();
+    let script = Script::new(vec![
+        ("read_file", json!({"path":"note.txt","start_line":2})),
+        ("search", json!({"pattern":"needle"})),
+    ]);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = script
+        .agent(&run, &run)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Read and search".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(report.evidence.len(), 2);
+    for record in &report.evidence {
+        assert!(record.partial);
+        assert_eq!(record.status, "success");
+        assert!(matches!(
+            &store.history()[record.message_index].content[..],
+            [optimal_core::model::Content::ToolResult { call_id, .. }] if call_id == &record.call_id
+        ));
+    }
+    let read = &report.evidence[0];
+    assert_eq!(read.lines, Some((2, 2)));
+    assert_eq!(read.path.as_deref(), Some("note.txt"));
+    fs::write(&path, "different").unwrap();
+    let page = result(tool(&run, "read_file", json!({"path":"note.txt"})).await);
+    assert_eq!(page["revision_changed"], true);
+    assert_eq!(page["fully_read"], true);
+    assert_ne!(page["revision"].as_str(), read.revision.as_deref());
+}
+
+#[tokio::test]
 async fn independent_reads_report_completion_before_the_batch_and_preserve_result_order() {
     struct Gated<'a>(&'a WorkspaceRun, tokio::sync::Notify);
     impl ToolRegistry for Gated<'_> {

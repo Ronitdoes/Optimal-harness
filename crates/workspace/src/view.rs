@@ -221,7 +221,10 @@ fn walk_with_exclusions(
                 let result = walk_with_exclusions(
                     workspace,
                     &child,
-                    directory.descend(&workspace.root, child.parts().next_back().ok_or(Error::Denied)?)?,
+                    directory.descend(
+                        &workspace.root,
+                        child.parts().next_back().ok_or(Error::Denied)?,
+                    )?,
                     reparses,
                     include_excluded,
                     check,

@@ -9,6 +9,16 @@ impl Agent<'_> {
         resumed: Option<ToolBatch>,
         run: &mut Run<'_>,
     ) -> Result<Message, RunError> {
+        if prompt.is_none() {
+            let history = store.history();
+            let start = store.task_start().unwrap_or_else(|| {
+                history
+                    .iter()
+                    .rposition(|m| m.role == Role::User)
+                    .unwrap_or(history.len())
+            });
+            run.evidence.restore(history, start);
+        }
         if let Some(message) = prompt {
             run.task_start = Some(store.history().len());
             store.append(vec![message]).await?;
@@ -64,6 +74,8 @@ impl Agent<'_> {
             }
         }
 
+        let mut replay_warned = false;
+        let mut verification_warned = false;
         let mut recovering_length = false;
         let mut length_recovery_used = false;
         let mut tool_correction_used = false;
@@ -108,7 +120,7 @@ impl Agent<'_> {
                     "Reuse those results and only call tools for new evidence."
                 ))
             } else {
-                None
+                run.evidence.guidance()
             };
             let offered_tools = if recovering_length { &[] } else { tools };
             let correction = tool_correction.take();
@@ -176,6 +188,20 @@ impl Agent<'_> {
                         } else {
                             ModelError::Interrupted.into()
                         });
+                    }
+                    if let Some(issue) = assistant.content.iter().find_map(|part| match part {
+                        Content::Text { text } => run.evidence.conflict(text),
+                        _ => None,
+                    }) {
+                        if !verification_warned && !recovering_length {
+                            verification_warned = true;
+                            tool_correction = Some(format!(
+                                "The proposed answer contradicts recorded evidence. {issue} Correct the answer using observed results."
+                            ));
+                            continue;
+                        }
+                        run.premature_stop_exhausted = true;
+                        return Ok(Message::text(Role::Assistant, issue));
                     }
                     if let Some(instruction) = self
                         .evaluate_stop_gate(
@@ -247,6 +273,15 @@ impl Agent<'_> {
                         }
                         Err(error) => return Err(error),
                     };
+                    if let Some(warning) = run.evidence.replay_warning(&calls) {
+                        if replay_warned {
+                            run.premature_stop_exhausted = true;
+                            return Ok(Message::text(Role::Assistant, warning));
+                        }
+                        replay_warned = true;
+                        tool_correction = Some(warning.to_owned());
+                        continue;
+                    }
                     let batch = store.propose(assistant, calls).await?;
                     match run
                         .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
@@ -254,6 +289,7 @@ impl Agent<'_> {
                     {
                         Ok(()) => {
                             gate.tool_batches_executed += 1;
+                            run.evidence.advance();
                             gate.consecutive_reminders = 0;
                         }
                         Err(RunError::Limit(WALL_TIME)) => (),
@@ -381,6 +417,8 @@ impl Run<'_> {
         let mut response = Response::new(provider.name(), request.model);
         let mut requests = 0_u32;
         let mut state_error = None;
+        // Hold speculative text only when a contradictory final answer is possible.
+        let review = self.evidence.needs_review();
         let mut sink = |event| {
             if matches!(event, ModelEvent::RequestAttempted) {
                 requests = requests.saturating_add(1);
@@ -394,7 +432,11 @@ impl Run<'_> {
                 state_error = Some(error);
                 return Err(ModelError::Interrupted);
             }
-            response.apply(event, |event| (self.emit)(event))
+            response.apply(event, |event| {
+                if !review || !matches!(event, RunEvent::TextDelta(_)) {
+                    (self.emit)(event);
+                }
+            })
         };
         let started = Instant::now();
         let terminal = self
@@ -419,6 +461,15 @@ impl Run<'_> {
         let completed = terminal.and_then(|reason| {
             let mut message = response.into_message(reason.clone())?;
             message.metadata.stream_id = preview;
+            if review {
+                for block in &message.content {
+                    if let Content::Text { text } = block
+                        && self.evidence.conflict(text).is_none()
+                    {
+                        (self.emit)(RunEvent::TextDelta(text));
+                    }
+                }
+            }
             if matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)
                 && message
                     .metadata

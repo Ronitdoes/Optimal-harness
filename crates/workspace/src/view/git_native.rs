@@ -1,5 +1,7 @@
 use super::search::IgnoreRules;
-use super::{DirIgnorePresence, Error, MAX_COPY_FILE, Relative, Result, WorkspaceInner, check_cancel, paths};
+use super::{
+    DirIgnorePresence, Error, MAX_COPY_FILE, Relative, Result, WorkspaceInner, check_cancel, paths,
+};
 use optimal_core::presentation::diff::{
     RunFileStatus, consolidated_unified_diff, format_git_patch_section,
 };
@@ -124,7 +126,13 @@ pub(super) fn try_git(
         } else if let Ok((_p, f, _)) = workspace.root.file_with_size(target_file) {
             drop(f);
             let extra = read_git_small_file(workspace, &git_rel("info/exclude")?, 64 * 1024)?;
-            let ignored = is_git_ignored(workspace, target_file, false, &mut ignore_rules, extra.as_deref())?;
+            let ignored = is_git_ignored(
+                workspace,
+                target_file,
+                false,
+                &mut ignore_rules,
+                extra.as_deref(),
+            )?;
             if !ignored {
                 untracked.push(target_file.text().to_owned());
             }
@@ -187,7 +195,8 @@ pub(super) fn try_git(
                 }
                 if head_oid != entry.oid {
                     if diff {
-                        staged_candidates.insert(rel_str.clone(), (Some(head_oid), Some(entry.oid)));
+                        staged_candidates
+                            .insert(rel_str.clone(), (Some(head_oid), Some(entry.oid)));
                     }
                     'M'
                 } else {
@@ -364,7 +373,10 @@ where
 }
 
 trait DiffPair {
-    fn resolve(&self, objects: &mut ObjectStore) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>>;
+    fn resolve(
+        &self,
+        objects: &mut ObjectStore,
+    ) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>>;
 }
 
 impl DiffPair for (Option<[u8; 20]>, Option<[u8; 20]>) {
@@ -516,8 +528,12 @@ fn has_non_empty_gitattributes(
     root_dir: &paths::Directory,
     path: &Relative,
 ) -> Result<bool> {
-    if read_git_small_file(workspace, &Relative::parse(".git/info/attributes")?, 64 * 1024)?
-        .is_some_and(|b| !b.is_empty())
+    if read_git_small_file(
+        workspace,
+        &Relative::parse(".git/info/attributes")?,
+        64 * 1024,
+    )?
+    .is_some_and(|b| !b.is_empty())
     {
         return Ok(true);
     }
@@ -854,7 +870,12 @@ fn collect_untracked(
             continue;
         }
         if entry.is_dir {
-            if directory.path.join(entry.child.parts().next_back().unwrap_or("")).join(".git").exists() {
+            if directory
+                .path
+                .join(entry.child.parts().next_back().unwrap_or(""))
+                .join(".git")
+                .exists()
+            {
                 continue;
             }
             if is_git_ignored(workspace, &entry.child, true, rules, extra_exclude)? {
@@ -1198,8 +1219,11 @@ fn idx_lookup(idx: &[u8], oid: [u8; 20]) -> Option<u64> {
     let start = if first == 0 {
         0
     } else {
-        u32::from_be_bytes(idx[fanout_base + (first - 1) * 4..fanout_base + first * 4].try_into().ok()?)
-            as usize
+        u32::from_be_bytes(
+            idx[fanout_base + (first - 1) * 4..fanout_base + first * 4]
+                .try_into()
+                .ok()?,
+        ) as usize
     };
     let end = u32::from_be_bytes(
         idx[fanout_base + first * 4..fanout_base + (first + 1) * 4]
@@ -1613,7 +1637,10 @@ fn zlib_decompress(input: &[u8], limit: usize) -> Option<Vec<u8>> {
     }
     let cmf = input[0];
     let flg = input[1];
-    if (cmf & 0x0f) != 8 || (((u16::from(cmf) << 8) | u16::from(flg)) % 31) != 0 || (flg & 0x20) != 0 {
+    if (cmf & 0x0f) != 8
+        || (((u16::from(cmf) << 8) | u16::from(flg)) % 31) != 0
+        || (flg & 0x20) != 0
+    {
         return None;
     }
     let mut reader = BitReader::new(&input[2..]);
@@ -1709,14 +1736,14 @@ fn zlib_decompress(input: &[u8], limit: usize) -> Option<Vec<u8>> {
                         256 => break,
                         257..=285 => {
                             let li = usize::from(sym - 257);
-                            let len =
-                                usize::from(LEN_BASE[li]) + usize::from(reader.read_bits(LEN_EXTRA[li])?);
+                            let len = usize::from(LEN_BASE[li])
+                                + usize::from(reader.read_bits(LEN_EXTRA[li])?);
                             let di = usize::from(dist_tree.decode(&mut reader)?);
                             if di >= DIST_BASE.len() {
                                 return None;
                             }
-                            let dist =
-                                usize::from(DIST_BASE[di]) + usize::from(reader.read_bits(DIST_EXTRA[di])?);
+                            let dist = usize::from(DIST_BASE[di])
+                                + usize::from(reader.read_bits(DIST_EXTRA[di])?);
                             if dist == 0 || dist > out.len() || out.len() + len > limit {
                                 return None;
                             }
@@ -1747,7 +1774,10 @@ mod tests {
     fn sha1_and_git_blob_match_reference_vectors() {
         let mut h = Sha1::new();
         h.update(b"abc");
-        assert_eq!(hex_oid(h.finalize()), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            hex_oid(h.finalize()),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
         assert_eq!(
             hex_oid(git_blob_oid(b"hello\n")),
             "ce013625030ba8dba906f756967f9e9ca394464a"
@@ -1757,7 +1787,10 @@ mod tests {
     #[test]
     fn zlib_decompress_handles_fixed_and_stored_blocks() {
         // Zlib stored block for "hello"
-        let stored = [0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o', 0x06, 0x2c, 0x02, 0x15];
+        let stored = [
+            0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o', 0x06, 0x2c,
+            0x02, 0x15,
+        ];
         assert_eq!(zlib_decompress(&stored, 64).unwrap(), b"hello");
     }
 }

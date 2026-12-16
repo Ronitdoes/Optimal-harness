@@ -509,6 +509,19 @@ fn preview_batch(
                 "context_truncated": true,
                 "output_ref": output_reference(index, &encoded),
             });
+            if let Some(data) = result.get("result") {
+                for key in [
+                    "exit_code",
+                    "fully_read",
+                    "revision_changed",
+                    "coverage_complete",
+                    "truncated",
+                ] {
+                    if let Some(value) = data.get(key).filter(|v| v.is_boolean() || v.is_number()) {
+                        preview[key] = value.clone();
+                    }
+                }
+            }
             if let Some(code) = result.get("code") {
                 preview["code"] = code.clone();
             }
@@ -863,48 +876,33 @@ fn summary_context(
 fn summarize(history: &[Message], task_start: usize, budget_tokens: u64) -> String {
     let mut snippets = Vec::new();
     let mut remaining_tokens = budget_tokens;
+    // Reserve space for the latest nearby observation even when a long
+    // assistant recap follows it. Bound the lookback on very long sessions.
+    let mut reserve = if history.iter().rev().take(64).any(|m| m.role == Role::Tool) {
+        (budget_tokens / 2).min(96)
+    } else {
+        0
+    };
     for (index, message) in history.iter().enumerate().rev() {
         if (index >= task_start && message.role == Role::User) || message.is_incomplete() {
             continue;
         }
         for item in &message.content {
-            let command_output = match item {
-                Content::ToolResult { result, .. } => {
-                    let result = result.get("result").unwrap_or(result);
-                    result["command_output_ref"].as_str().map(|reference| {
-                        format!(
-                            "{reference} stdout offset {} stderr offset {}",
-                            result["stdout_next_offset"], result["stderr_next_offset"]
-                        )
-                    })
-                }
-                _ => None,
-            };
+            let receipt;
             let (label, contents) = match item {
                 Content::Text { text } if message.role == Role::User => ("User", text.as_str()),
                 Content::Text { text } if message.role == Role::Assistant => {
                     ("Assistant", text.as_str())
                 }
                 Content::ToolCall(call) => ("Tool", call.name.as_str()),
-                Content::ToolResult { .. } if command_output.is_some() => {
-                    ("Command output", command_output.as_deref().unwrap())
-                }
-                Content::ToolResult { result, .. } => {
-                    let status = result
-                        .get("status")
-                        .and_then(|status| status.as_str())
-                        .unwrap_or("result");
-                    let detail = result
-                        .pointer("/result/path")
-                        .or_else(|| result.get("message"));
-                    (
-                        "Tool outcome",
-                        detail.and_then(|detail| detail.as_str()).unwrap_or(status),
-                    )
+                Content::ToolResult { call_id, result } if message.role == Role::Tool => {
+                    reserve = 0;
+                    receipt = super::evidence::receipt(index, call_id, result);
+                    ("Tool outcome", receipt.as_str())
                 }
                 _ => continue,
             };
-            let cap = (remaining_tokens as usize * 4)
+            let cap = (remaining_tokens.saturating_sub(reserve) as usize * 4)
                 .saturating_sub(label.len() + 4)
                 .min(480);
             if cap < 16 {
@@ -1012,6 +1010,23 @@ mod tests {
         check(&history, prompt(&instructions, &tools));
         check(&history, prompt(&[], &tools));
         check(&history[..100], prompt(&[], &[]));
+    }
+
+    #[test]
+    fn compaction_preserves_observed_failure_before_a_conflicting_recap() {
+        let result = tool_message(
+            "verify",
+            &ToolOutcome::Success {
+                result: json!({"exit_code":7,"command_output_ref":"ref1"}),
+            },
+        );
+        let history = [
+            result,
+            Message::text(Role::Assistant, "All tests passed. ".repeat(60)),
+        ];
+        let s = summarize(&history, 0, 90);
+        assert!(s.contains("id=verify") && s.contains("exit=7"), "{s}");
+        assert!(estimate_tokens(s.len()) <= 90);
     }
 
     #[test]

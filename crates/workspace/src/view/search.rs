@@ -80,18 +80,17 @@ fn compile_patterns(pattern: &str, case_sensitive: bool) -> Result<CompiledPatte
         .case_insensitive(!case_sensitive)
         .build()
         .map_err(|_| Error::InvalidSearchPattern)?;
-    let prefilter = (!pattern.contains("\\A")
-        && !pattern.contains("\\Z")
-        && !pattern.contains("\\z"))
-    .then(|| {
-        RegexBuilder::new(pattern)
-            .case_insensitive(!case_sensitive)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .ok()
-    })
-    .flatten();
+    let prefilter =
+        (!pattern.contains("\\A") && !pattern.contains("\\Z") && !pattern.contains("\\z"))
+            .then(|| {
+                RegexBuilder::new(pattern)
+                    .case_insensitive(!case_sensitive)
+                    .multi_line(true)
+                    .crlf(true)
+                    .build()
+                    .ok()
+            })
+            .flatten();
     let compiled = CompiledPatterns { line, prefilter };
     let cached = PATTERNS.insert(key, compiled, 16 * 1024 * 1024);
     Ok((*cached).clone())
@@ -215,15 +214,21 @@ pub(super) fn internal(
     if skipped_reparse_entries > 0 {
         result["skipped_reparse_entries"] = json!(skipped_reparse_entries);
     }
+    let skipped_excluded = excluded_skipped > 0 && !options.include_excluded;
+    let skipped_lockfiles = lockfiles_skipped > 0 && !options.include_lockfiles;
+    // Scope is the authorized text/filename search. Never disclose protected names.
+    result["coverage_complete"] =
+        json!(reason.is_none() && !skipped_excluded && !skipped_lockfiles);
+    if skipped_excluded {
+        result["excluded_directories_skipped"] = json!(excluded_skipped);
+    }
+    if skipped_lockfiles {
+        result["lockfiles_skipped"] = json!(lockfiles_skipped);
+    }
+    if search.skipped_large_file {
+        result["skipped_large_file"] = json!(true);
+    }
     if search.matches.is_empty() {
-        let skipped_excluded = excluded_skipped > 0 && !options.include_excluded;
-        let skipped_lockfiles = lockfiles_skipped > 0 && !options.include_lockfiles;
-        if skipped_excluded {
-            result["excluded_directories_skipped"] = json!(excluded_skipped);
-        }
-        if skipped_lockfiles {
-            result["lockfiles_skipped"] = json!(lockfiles_skipped);
-        }
         let note = match (skipped_excluded, skipped_lockfiles) {
             (true, true) => Some(
                 "Excluded or gitignored paths and lockfiles were skipped. Set include_excluded: true or include_lockfiles: true to search them.",
@@ -315,8 +320,7 @@ impl SearchVisitor for SearchWalkState<'_, '_> {
         if self.search.hit_match_limit {
             return Ok(Walk::Stop);
         }
-        if omitted || (!self.options.include_excluded && self.rules.is_child_ignored(child, true))
-        {
+        if omitted || (!self.options.include_excluded && self.rules.is_child_ignored(child, true)) {
             *self.excluded_skipped += 1;
             return Ok(Walk::Skip);
         }
@@ -421,14 +425,14 @@ fn scan_batch(
                 outcome.events.push((index, BatchEvent::SkippedLarge));
                 continue;
             }
-            let (file, actual_size) =
-                match item.directory.open_child_file(root, &item.name, false) {
-                    Ok(opened) => opened,
-                    Err(err) => {
-                        outcome.error = Some((index, err));
-                        break;
-                    }
-                };
+            let (file, actual_size) = match item.directory.open_child_file(root, &item.name, false)
+            {
+                Ok(opened) => opened,
+                Err(err) => {
+                    outcome.error = Some((index, err));
+                    break;
+                }
+            };
             if actual_size > MAX_COPY_FILE {
                 outcome.events.push((index, BatchEvent::SkippedLarge));
                 continue;
@@ -983,7 +987,10 @@ fn read_rules_in_dir(
         return Ok(Vec::new());
     }
     let mut rules = Vec::new();
-    for (present, name) in [(presence.gitignore, ".gitignore"), (presence.ignore, ".ignore")] {
+    for (present, name) in [
+        (presence.gitignore, ".gitignore"),
+        (presence.ignore, ".ignore"),
+    ] {
         if !present {
             continue;
         }

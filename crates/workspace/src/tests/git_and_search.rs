@@ -821,16 +821,17 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
         ToolOutcome::Failed { message, code: Some(ToolFailureCode::LimitExceeded) }
         if message.contains("4096-byte input limit")
     ));
+    let limit = crate::files::READ_MAX_LINES;
     let read = tool(
         &run,
         "read_file",
-        json!({"path": "src/keep.tmp", "max_lines": 450}),
+        json!({"path": "src/keep.tmp", "max_lines": limit + 1}),
     )
     .await;
     assert!(matches!(
         read,
         ToolOutcome::Failed { message, code: Some(ToolFailureCode::LimitExceeded) }
-        if message.contains("400-line page limit")
+        if message == format!("max_lines exceeds the {limit}-line page limit. Use at most {limit} lines and continue with next_line.")
     ));
 }
 
@@ -972,6 +973,11 @@ async fn native_git_handles_packed_objects_and_autocrlf() {
     let view = result(tool(&run, "git_diff", json!({})).await);
     assert_eq!(view["porcelain"], expected_porcelain);
     assert!(view["staged"].as_str().unwrap().contains("STAGED_MARK"));
-    assert!(view["unstaged"].as_str().unwrap().contains("+    return value + 1"));
+    assert!(
+        view["unstaged"]
+            .as_str()
+            .unwrap()
+            .contains("+    return value + 1")
+    );
     assert_eq!(view["truncated"], false);
 }

@@ -75,7 +75,14 @@ impl Workspace {
         processes: ProcessRegistry,
     ) -> anyhow::Result<Self> {
         let root = Root::open(root)?;
-        Self::open_with_opened_root(root, grant, programs, definitions, inspection_shell, processes)
+        Self::open_with_opened_root(
+            root,
+            grant,
+            programs,
+            definitions,
+            inspection_shell,
+            processes,
+        )
     }
 
     fn open_with_opened_root(

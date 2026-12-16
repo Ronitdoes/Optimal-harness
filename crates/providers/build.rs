@@ -1,9 +1,4 @@
-use std::{
-    collections::BTreeSet,
-    env, fs,
-    io::Write,
-    path::PathBuf,
-};
+use std::{collections::BTreeSet, env, fs, io::Write, path::PathBuf};
 
 struct Scanner<'a> {
     bytes: &'a [u8],
@@ -29,7 +24,10 @@ impl<'a> Scanner<'a> {
 
     fn expect(&mut self, byte: u8) {
         self.skip_ws();
-        let actual = *self.bytes.get(self.pos).expect("unexpected EOF in catalog.json");
+        let actual = *self
+            .bytes
+            .get(self.pos)
+            .expect("unexpected EOF in catalog.json");
         assert_eq!(
             actual, byte,
             "expected '{}' at byte {}, found '{}'",
@@ -217,7 +215,8 @@ fn unescape_json(raw: &[u8]) -> String {
                     assert_eq!(&bytes[i..i + 2], b"\\u", "expected low surrogate");
                     let lo = parse_hex4(&bytes[i + 2..i + 6]);
                     i += 6;
-                    let code = 0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
+                    let code =
+                        0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
                     out.push(char::from_u32(code).expect("valid surrogate pair"));
                 } else {
                     out.push(char::from_u32(u32::from(hi)).expect("valid unicode scalar"));
@@ -351,7 +350,8 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let out_file = out_dir.join("catalog_index.rs");
-    let mut out = std::io::BufWriter::new(fs::File::create(out_file).expect("create catalog_index.rs"));
+    let mut out =
+        std::io::BufWriter::new(fs::File::create(out_file).expect("create catalog_index.rs"));
     writeln!(
         out,
         "pub(super) const CATALOG_BYTES: &[u8] = include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/catalog.json\"));"
@@ -390,7 +390,12 @@ fn main() {
             write!(out, "({k:?}, {v:?})").unwrap();
         }
         writeln!(out, "],").unwrap();
-        writeln!(out, "        models_span: ({}, {}),", p.models_span.0, p.models_span.1).unwrap();
+        writeln!(
+            out,
+            "        models_span: ({}, {}),",
+            p.models_span.0, p.models_span.1
+        )
+        .unwrap();
         writeln!(out, "        models: &[").unwrap();
         for (mid, start, end) in &p.models {
             writeln!(
