@@ -1,2 +1,9 @@
 /target/
 /references/
+/audit/
+nul
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+Thumbs.db
