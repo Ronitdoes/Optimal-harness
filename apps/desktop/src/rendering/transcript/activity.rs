@@ -191,37 +191,19 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .children(
-                    row.message
-                        .content
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(part, block)| {
-                            if let Content::Reasoning { text } = block
-                                && !has_text
-                                && !text.trim().is_empty()
-                            {
-                                Some(
-                                    div()
-                                        .p_2()
-                                        .rounded(px(7.))
-                                        .bg(rgba(CARD))
-                                        .border_1()
-                                        .border_color(rgba(LINE))
-                                        .text_color(rgb(MUTED))
-                                        .child(SelectableText::new(
-                                            SharedString::from(format!(
-                                                "activity-think-{}-{part}",
-                                                row.id
-                                            )),
-                                            text.trim().to_owned(),
-                                        )),
-                                )
-                            } else {
-                                None
-                            }
-                        }),
-                )
+                .when(!has_text, |col| {
+                    col.when_some(
+                        self.thinking(
+                            entity,
+                            row.id,
+                            row.message.content.iter().filter_map(|part| match part {
+                                Content::Reasoning { text } => Some(text.as_str()),
+                                _ => None,
+                            }),
+                        ),
+                        |col, thinking| col.child(thinking),
+                    )
+                })
                 .children(row.message.content.iter().filter_map(|part| match part {
                     Content::ToolCall(call) if !diff_calls.contains(&call.id) => {
                         let entry = crate::app::history::paired_tool_entry(
