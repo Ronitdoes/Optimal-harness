@@ -7,53 +7,8 @@ pub struct WorkspaceGrant {
     pub allow_shell: bool,
     pub full_control: bool,
     pub batched_backup_flush: bool,
+    /// Legacy configuration only. File tools no longer enforce exclusions.
     pub protected_paths: Vec<String>,
-}
-
-#[cfg(feature = "persistence")]
-impl WorkspaceGrant {
-    pub fn protect_database(&mut self, root: &Path, database: &Path) -> anyhow::Result<()> {
-        let root = Root::open(root)?;
-        self.protect_database_with_root(&root, database)
-    }
-
-    pub(crate) fn protect_database_with_root(
-        &mut self,
-        root: &Root,
-        database: &Path,
-    ) -> anyhow::Result<()> {
-        let resolved_database = canonicalize_or_parent(database);
-        if let Some(path) = root.relative_name(&resolved_database)? {
-            for suffix in ["", "-wal", "-shm", "-journal", ".runner.lock"] {
-                let protected = format!("{path}{suffix}");
-                Relative::parse(&protected)?;
-                self.protected_paths.push(protected);
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(feature = "persistence")]
-pub fn canonical_database_path(path: &Path) -> PathBuf {
-    canonicalize_or_parent(path)
-}
-
-#[cfg(feature = "persistence")]
-fn canonicalize_or_parent(path: &Path) -> PathBuf {
-    match std::fs::canonicalize(path) {
-        Ok(canonical) => canonical,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                std::fs::canonicalize(parent)
-                    .map(|dir| dir.join(name))
-                    .unwrap_or_else(|_| path.to_path_buf())
-            } else {
-                path.to_path_buf()
-            }
-        }
-        Err(_) => path.to_path_buf(),
-    }
 }
 
 /// Host-selected installed programs and portable shell runtime files.

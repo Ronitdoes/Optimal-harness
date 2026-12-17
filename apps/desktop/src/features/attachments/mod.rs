@@ -603,7 +603,13 @@ impl Desktop {
             )
     }
 
-    pub(crate) fn attachment_chips(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn has_image_attachments(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|attachment| matches!(attachment.content, AttachmentContent::Image(_)))
+    }
+
+    pub(crate) fn image_attachment_chips(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_wrap()
@@ -615,19 +621,22 @@ impl Desktop {
                 self.attachments
                     .iter()
                     .enumerate()
-                    .map(|(index, attachment)| match &attachment.content {
-                        AttachmentContent::Image(url) => {
-                            let preview_name = attachment.name.clone();
-                            let preview_url = url.clone();
-                            let tip_name = attachment.name.clone();
-                            let thumb = cached_data_url_image(url)
-                                .map(|image| {
-                                    img(image)
-                                        .size_full()
-                                        .object_fit(ObjectFit::Cover)
-                                        .into_any_element()
-                                })
-                                .unwrap_or_else(|| icon(FILE, 18.).into_any_element());
+                    .filter_map(|(index, attachment)| {
+                        let AttachmentContent::Image(url) = &attachment.content else {
+                            return None;
+                        };
+                        let preview_name = attachment.name.clone();
+                        let preview_url = url.clone();
+                        let tip_name = attachment.name.clone();
+                        let thumb = cached_data_url_image(url)
+                            .map(|image| {
+                                img(image)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element()
+                            })
+                            .unwrap_or_else(|| icon(FILE, 18.).into_any_element());
+                        Some(
                             div()
                                 .id(("attachment-image", index))
                                 .relative()
@@ -684,43 +693,61 @@ impl Desktop {
                                             ),
                                         ),
                                 )
-                                .into_any_element()
-                        }
-                        AttachmentContent::Text(_) => div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .rounded_md()
-                            .bg(rgba(PANEL))
-                            .child(icon(FILE, 13.))
-                            .child(
-                                div()
-                                    .max_w(px(175.))
-                                    .truncate()
-                                    .child(attachment.name.clone()),
-                            )
-                            .child(
-                                icon_button(
-                                    ("remove-attachment", index),
-                                    CLOSE,
-                                    "Remove attachment",
-                                )
-                                .accessibility_label(format!("Remove {}", attachment.name))
-                                .small()
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        if index < this.attachments.len() {
-                                            this.attachments.remove(index);
-                                        }
-                                        this.focus_prompt(window, cx);
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .into_any_element(),
+                                .into_any_element(),
+                        )
                     }),
             )
+    }
+
+    pub(crate) fn file_attachment_chips(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui_kit::AnyElement> {
+        self.attachments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, attachment)| {
+                let AttachmentContent::Text(_) = &attachment.content else {
+                    return None;
+                };
+                Some(
+                    div()
+                        .flex_none()
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .rounded_md()
+                        .bg(rgba(PANEL))
+                        .text_size(px(typography::BODY_SM_SIZE))
+                        .child(icon(FILE, 13.))
+                        .child(
+                            div()
+                                .max_w(px(175.))
+                                .truncate()
+                                .child(attachment.name.clone()),
+                        )
+                        .child(
+                            icon_button(
+                                ("remove-attachment", index),
+                                CLOSE,
+                                "Remove attachment",
+                            )
+                            .accessibility_label(format!("Remove {}", attachment.name))
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if index < this.attachments.len() {
+                                    this.attachments.remove(index);
+                                }
+                                this.focus_prompt(window, cx);
+                                cx.notify();
+                            })),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn paste_clipboard(

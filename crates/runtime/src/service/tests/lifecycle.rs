@@ -89,21 +89,38 @@ async fn plan_mode_creates_read_only_tools_for_a_full_control_session() {
             "read_file",
             "list_files",
             "search",
-            "inspect_command",
             "git_status",
-            "git_diff",
-            "read_command_output"
+            "git_diff"
         ]
     );
     assert_eq!(planning.approval_scope()["write"], false);
     assert_eq!(planning.approval_scope()["shell"], false);
     assert_eq!(
         planning.approval_scope()["shell_execution"],
-        "isolated_read_only"
+        serde_json::Value::Null
     );
     let normal = backend::tools(&configuration, &db).await.unwrap();
     assert_eq!(normal.approval_scope()["write"], true);
     assert_eq!(normal.approval_scope()["shell"], true);
+    let projected = backend::with_harness_tools(normal, true, None);
+    let offered: Vec<_> = projected
+        .definitions()
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(
+        offered
+            .iter()
+            .all(|name| optimal_core::planning::plan_tool_allowed(name))
+    );
+    for name in [
+        "ask_user",
+        "manage_tasks",
+        "submit_plan",
+        "finish_discussion",
+    ] {
+        assert!(offered.contains(&name));
+    }
     let shell_off = backend::tools(
         &SessionConfig {
             allow_shell: false,

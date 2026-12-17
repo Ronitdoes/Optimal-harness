@@ -169,8 +169,8 @@ impl Desktop {
                     .border_1()
                     .border_color(rgba(if focused { FOCUS } else { LINE }))
                     .bg(rgba(COMPOSER))
-                    .when(!self.attachments.is_empty(), |composer| {
-                        composer.child(self.attachment_chips(cx))
+                    .when(self.has_image_attachments(), |composer| {
+                        composer.child(self.image_attachment_chips(cx))
                     })
                     .when(plan, |composer| {
                         composer.child(
@@ -214,12 +214,18 @@ impl Desktop {
                             .min_h(px(43.))
                             .px_3()
                             .when(!plan, |box_div| box_div.pt_2())
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(self.file_attachment_chips(cx))
                             .child(
                                 Textarea::new(&self.fields.prompt)
                                     .appearance(false)
                                     .aria_label("Message")
                                     .text_size(px(UI_FONT_SIZE))
-                                    .w_full()
+                                    .flex_1()
+                                    .min_w(px(160.))
                                     .on_paste({
                                         let entity = cx.entity();
                                         move |clipboard, window, app| {

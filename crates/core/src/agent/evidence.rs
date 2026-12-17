@@ -74,7 +74,7 @@ fn mutation(name: &str, args: &Map<String, Value>) -> bool {
             .is_some_and(|m| !m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("HEAD")),
         "write_file" => !flag("propose"),
         "delete_file" => !flag("preview"),
-        "execute_command" => !flag("use_preview"),
+        "execute_command" => true,
         "edit_file" | "delete_directory" | "batch_file_ops" => true,
         _ => false,
     }

@@ -139,9 +139,9 @@ pub(super) fn try_git(
         }
     }
 
+    type StagedCandidate = (Option<[u8; 20]>, Option<[u8; 20]>);
     let mut porcelain_entries: BTreeMap<String, String> = BTreeMap::new();
-    let mut staged_candidates: BTreeMap<String, (Option<[u8; 20]>, Option<[u8; 20]>)> =
-        BTreeMap::new();
+    let mut staged_candidates: BTreeMap<String, StagedCandidate> = BTreeMap::new();
     let mut unstaged_candidates: BTreeMap<String, ([u8; 20], Option<Vec<u8>>)> = BTreeMap::new();
 
     for (rel_str, &(head_mode, head_blob_oid)) in &head_files {
@@ -372,18 +372,14 @@ where
     Ok(Some((out, truncated)))
 }
 
+type ResolvedDiffPair = Option<(Option<Vec<u8>>, Option<Vec<u8>>)>;
+
 trait DiffPair {
-    fn resolve(
-        &self,
-        objects: &mut ObjectStore,
-    ) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>>;
+    fn resolve(&self, objects: &mut ObjectStore) -> Result<ResolvedDiffPair>;
 }
 
 impl DiffPair for (Option<[u8; 20]>, Option<[u8; 20]>) {
-    fn resolve(
-        &self,
-        objects: &mut ObjectStore,
-    ) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>> {
+    fn resolve(&self, objects: &mut ObjectStore) -> Result<ResolvedDiffPair> {
         let old = match self.0 {
             Some(oid) => match objects.read_blob(oid)? {
                 Some(bytes) => Some(bytes),
@@ -403,10 +399,7 @@ impl DiffPair for (Option<[u8; 20]>, Option<[u8; 20]>) {
 }
 
 impl DiffPair for ([u8; 20], Option<Vec<u8>>) {
-    fn resolve(
-        &self,
-        objects: &mut ObjectStore,
-    ) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>> {
+    fn resolve(&self, objects: &mut ObjectStore) -> Result<ResolvedDiffPair> {
         let old = match objects.read_blob(self.0)? {
             Some(bytes) => Some(bytes),
             None => return Ok(None),
@@ -421,7 +414,7 @@ fn is_binary(bytes: &[u8]) -> bool {
 
 fn is_simple_ascii_path(path: &str) -> bool {
     path.bytes()
-        .all(|b| b >= 0x20 && b < 0x7f && b != b'"' && b != b'\\')
+        .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
 }
 
 fn is_path_allowed(
@@ -1268,10 +1261,9 @@ fn idx_lookup(idx: &[u8], oid: [u8; 20]) -> Option<u64> {
     None
 }
 
-fn load_head_tree(
-    objects: &mut ObjectStore,
-    commit_oid: [u8; 20],
-) -> Result<Option<BTreeMap<String, (u32, [u8; 20])>>> {
+type TreeFileMap = BTreeMap<String, (u32, [u8; 20])>;
+
+fn load_head_tree(objects: &mut ObjectStore, commit_oid: [u8; 20]) -> Result<Option<TreeFileMap>> {
     let Some(root_tree) = objects.read_commit_tree(commit_oid)? else {
         return Ok(None);
     };
@@ -1386,7 +1378,7 @@ fn parse_hex_oid(hex: &str) -> Option<[u8; 20]> {
         return None;
     }
     let mut out = [0u8; 20];
-    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         out[idx] = (hi << 4) | lo;

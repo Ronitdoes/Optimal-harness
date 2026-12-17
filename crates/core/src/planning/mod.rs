@@ -8,6 +8,33 @@ use std::{
 
 pub const MANAGE_TASKS_TOOL: &str = "manage_tasks";
 pub const SUBMIT_PLAN_TOOL: &str = "submit_plan";
+pub const FINISH_DISCUSSION: &str = "finish_discussion";
+
+pub fn discussion_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: FINISH_DISCUSSION.into(),
+        description: "Answer a purely informational question in Plan mode. Use alone. Never use for a change request, plan, revision, or unresolved decision.".into(),
+        fields: [("answer".into(), Field { kind: FieldType::String, required: true })].into(),
+    }
+}
+
+pub fn plan_tool_allowed(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_files"
+            | "search"
+            | "git_status"
+            | "git_diff"
+            | "read_tool_output"
+            | "read_compacted_record"
+            | "search_compacted_history"
+            | MANAGE_TASKS_TOOL
+            | SUBMIT_PLAN_TOOL
+            | FINISH_DISCUSSION
+            | crate::questions::ASK_USER
+    )
+}
 
 pub const MAX_TASKS_PER_LIST: usize = 64;
 pub const MAX_TASK_DESCRIPTION_BYTES: usize = 1024;
@@ -316,7 +343,7 @@ pub fn submit_plan_definition() -> ToolDefinition {
             "Submit a structured implementation plan in read-only Plan mode. ",
             "Pass a concise 'title' and the complete Markdown implementation plan in 'content'. ",
             "Optional 'status' can be 'drafting' or 'awaiting_approval' (default). ",
-            "Do not repeat the full plan in your final assistant text after calling this tool."
+            "Submit alone after closing investigation tasks. Awaiting approval ends planning and presents the plan card."
         )
         .into(),
         fields,

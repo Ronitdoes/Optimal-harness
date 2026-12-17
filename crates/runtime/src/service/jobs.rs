@@ -8,8 +8,19 @@ impl Service {
     pub(super) async fn start_job(
         &self,
         key: SessionKey,
+        input: Start,
+        expected_question_run: Option<i64>,
+    ) -> Result<()> {
+        self.start_with_revision(key, input, expected_question_run, None)
+            .await
+    }
+
+    pub(super) async fn start_with_revision(
+        &self,
+        key: SessionKey,
         mut input: Start,
         expected_question_run: Option<i64>,
+        mut revision: Option<String>,
     ) -> Result<()> {
         match &mut input {
             Start::Prompt { text } => {
@@ -74,11 +85,14 @@ impl Service {
         }
         let planning = match &input {
             Start::Plan { .. } | Start::Attached { plan: true, .. } => true,
-            Start::Continue | Start::Retry => self
-                .database
-                .latest_run_spec(&key)
-                .await?
-                .is_some_and(|spec| spec.scope["question_plan_mode"] == true),
+            Start::Continue | Start::Retry => {
+                let saved = self.database.latest_run_spec(&key).await?;
+                revision = saved
+                    .as_ref()
+                    .and_then(|spec| spec.scope["revision_plan_id"].as_str())
+                    .map(str::to_owned);
+                saved.is_some_and(|spec| spec.scope["question_plan_mode"] == true)
+            }
             _ => false,
         };
         let cancellation = CancellationToken::new();
@@ -109,6 +123,7 @@ impl Service {
             lease,
             configuration,
             input,
+            revision,
             planning,
             queue,
             cancellation,

@@ -1,14 +1,14 @@
 use super::*;
 use crate::operations::StepOutcome;
 
-fn call_path_key(call: &ValidatedCall) -> Option<String> {
+fn call_path_key(workspace: &WorkspaceInner, call: &ValidatedCall) -> Option<String> {
     match call.name() {
         "edit_file" => call
             .arguments()
             .get("path")
             .and_then(Value::as_str)
-            .and_then(|raw| Relative::parse(raw).ok())
-            .map(|rel| rel.text().to_ascii_lowercase()),
+            .and_then(|raw| workspace.scoped(raw).ok())
+            .map(|rel| rel.key(&workspace.root)),
         "write_file" => {
             let args = call.arguments();
             let propose = args
@@ -24,8 +24,8 @@ fn call_path_key(call: &ValidatedCall) -> Option<String> {
             } else {
                 args.get("path")
                     .and_then(Value::as_str)
-                    .and_then(|raw| Relative::parse(raw).ok())
-                    .map(|rel| rel.text().to_ascii_lowercase())
+                    .and_then(|raw| workspace.scoped(raw).ok())
+                    .map(|rel| rel.key(&workspace.root))
             }
         }
         _ => None,
@@ -40,7 +40,7 @@ impl ToolRegistry for WorkspaceRun {
     fn supports_parallel(&self, call: &ValidatedCall) -> bool {
         match call.name() {
             "read_file" | "list_files" | "search" | "git_status" | "git_diff" | "wait_for" => true,
-            "edit_file" | "write_file" => call_path_key(call).is_some(),
+            "edit_file" | "write_file" => call_path_key(&self.workspace, call).is_some(),
             "bg_process" => matches!(
                 call.arguments().get("action").and_then(Value::as_str),
                 Some("list" | "logs" | "port_owner")
@@ -50,13 +50,52 @@ impl ToolRegistry for WorkspaceRun {
     }
 
     fn exclusive_path_key(&self, call: &ValidatedCall) -> Option<String> {
-        call_path_key(call)
+        call_path_key(&self.workspace, call)
     }
 
     fn execute<'a>(
         &'a self,
         call: &'a ValidatedCall,
         cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        self.execute_inner(call, cancellation, None)
+    }
+
+    fn execute_with_output<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        cancellation: &'a CancellationToken,
+        on_output: Option<optimal_core::tools::ToolOutputSink<'a>>,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        self.execute_inner(call, cancellation, on_output)
+    }
+
+    fn awaits_cancellation(&self) -> bool {
+        true
+    }
+
+    fn finish_run(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            let _worker = self
+                .worker
+                .acquire_many(EXCLUSIVE_UNITS)
+                .await
+                .expect("workspace semaphore is never closed");
+            let mut state = self.mutation.lock().expect("workspace mutation state");
+            state.lease = None;
+            state.targets.clear();
+            state.last_deleted = None;
+            state.command_output = output::History::default();
+        })
+    }
+}
+
+impl WorkspaceRun {
+    fn execute_inner<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        cancellation: &'a CancellationToken,
+        on_output: Option<optimal_core::tools::ToolOutputSink<'a>>,
     ) -> BoxFuture<'a, ToolOutcome> {
         Box::pin(async move {
             let _timer = optimal_core::perf::TOOL_NS.timer();
@@ -82,6 +121,12 @@ impl ToolRegistry for WorkspaceRun {
             let call = call.clone();
             let sync_workspace = workspace.clone();
             let sync_cancel = cancel.clone();
+            let (output_tx, mut output_rx) = if on_output.is_some() {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
             let blocking = tokio::task::spawn_blocking(move || {
                 let path_mutex = path_key.map(|key| {
                     let mut locks = path_locks.lock().expect("workspace path locks");
@@ -108,6 +153,21 @@ impl ToolRegistry for WorkspaceRun {
                         }
                         let mut state = mutation.lock().expect("workspace mutation state");
                         state.acquire(&sync_workspace.root)?;
+                        match &operation {
+                            Operation::Edit(path, ..)
+                            | Operation::Create(path, _)
+                            | Operation::Restore(path)
+                            | Operation::Delete(path, ..)
+                            | Operation::DeleteDirectory(path) => {
+                                state.acquire_target(&sync_workspace.root, path)?
+                            }
+                            Operation::Batch(ops) => {
+                                for op in ops {
+                                    state.acquire_target(&sync_workspace.root, op.path())?
+                                }
+                            }
+                            _ => {}
+                        }
                         match &operation {
                             Operation::Edit(path, ..) => {
                                 if !state.has_baseline(path.text()) {
@@ -141,10 +201,18 @@ impl ToolRegistry for WorkspaceRun {
                             _ => {}
                         }
                     }
+                    let sink_fn = |stdout: &str, stderr: &str| {
+                        if let Some(tx) = &output_tx {
+                            let _ = tx.send((stdout.to_owned(), stderr.to_owned()));
+                        }
+                    };
+                    let sink: Option<optimal_core::tools::ToolOutputSink<'_>> =
+                        output_tx.as_ref().map(|_| &sink_fn as _);
                     let (outcome, edit_baseline) = operation.run_with_baseline(
                         &sync_workspace,
                         &mutation,
                         capture_edit_baseline,
+                        sink,
                         &sync_cancel,
                     )?;
                     if let Some((path_text, bytes)) = edit_baseline
@@ -161,8 +229,14 @@ impl ToolRegistry for WorkspaceRun {
                     mutation.lock().expect("workspace mutation state").poison();
                 }
                 (outcome, own_baselines)
-            })
-            .await;
+            });
+
+            if let (Some(sink), Some(rx)) = (on_output, output_rx.as_mut()) {
+                while let Some((stdout, stderr)) = rx.recv().await {
+                    sink(&stdout, &stderr);
+                }
+            }
+            let blocking = blocking.await;
 
             let (result, pending) = match blocking {
                 Ok((outcome, pending)) => (Ok(outcome), pending),
@@ -212,25 +286,6 @@ impl ToolRegistry for WorkspaceRun {
             }
         })
     }
-
-    fn awaits_cancellation(&self) -> bool {
-        true
-    }
-
-    fn finish_run(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {
-            let _worker = self
-                .worker
-                .acquire_many(EXCLUSIVE_UNITS)
-                .await
-                .expect("workspace semaphore is never closed");
-            let mut state = self.mutation.lock().expect("workspace mutation state");
-            state.lease = None;
-            state.proposal = None;
-            state.last_deleted = None;
-            state.command_output = output::History::default();
-        })
-    }
 }
 
 pub(super) fn definitions() -> Vec<ToolDefinition> {
@@ -268,7 +323,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
     let definitions: Vec<(&str, &str, Fields)> = vec![
         (
             "read_file",
-            "Read up to 2000 lines of a UTF-8 workspace file with a revision for edits. Serialized line entries have a 65536-byte budget per page, including JSON escaping and line metadata. By default a read returns a full page. start_line is one-based. byte_offset is a zero-based UTF-8 character boundary on that line after any BOM. fully_read covers this response only. If revision_changed is true, discard earlier pages. Continue with next_line and set byte_offset to next_byte_offset when present, or omit byte_offset for a new line.",
+            "Read up to 2000 lines of a UTF-8 file on a fixed local NTFS drive with a revision for edits. Serialized line entries have a 65536-byte budget per page, including JSON escaping and line metadata. By default a read returns a full page. start_line is one-based. byte_offset is a zero-based UTF-8 character boundary on that line after any BOM. fully_read covers this response only. If revision_changed is true, discard earlier pages. Continue with next_line and set byte_offset to next_byte_offset when present, or omit byte_offset for a new line.",
             &[
                 ("path", Text, true),
                 ("start_line", Integer, false),
@@ -278,16 +333,12 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "list_files",
-            "List allowed entries in one workspace directory (default '.'). Excluded directories have copy_status excluded. Set include_copy_status to scan subtrees for over_limit or unavailable copies. Set include_revisions for UTF-8 file SHA-256 revisions.",
-            &[
-                ("path", Text, false),
-                ("include_revisions", Boolean, false),
-                ("include_copy_status", Boolean, false),
-            ],
+            "List a directory on a fixed local NTFS drive. Paths can be absolute or relative to the workspace. Set include_revisions for file revisions.",
+            &[("path", Text, false), ("include_revisions", Boolean, false)],
         ),
         (
             "search",
-            r"Search with a regular expression in content or filename mode (case-sensitive by default; use (?i) or case_sensitive: false for case-insensitive matching). Filename mode matches workspace-relative file paths. Use \.md$ for Markdown files. By default search skips target, node_modules, .next, .venv, __pycache__, nested Git checkouts, and lockfiles; set include_excluded: true or include_lockfiles: true to inspect them. When coverage_complete is false, check exclusions and limits before inferring absence. Results default to 100 matches (max 1000 via max_matches).",
+            r"Search with a regular expression in content or filename mode (case-sensitive by default; use (?i) or case_sensitive: false for case-insensitive matching). Filename mode matches local file paths. Use \.md$ for Markdown files. By default search skips target, node_modules, .next, .venv, __pycache__, nested Git checkouts, and lockfiles; set include_excluded: true or include_lockfiles: true to inspect them. When coverage_complete is false, check exclusions and limits before inferring absence. Results default to 100 matches (max 1000 via max_matches).",
             &[
                 ("path", Text, false),
                 ("pattern", Text, true),
@@ -311,7 +362,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "propose_edit",
-            "Use a revision from read_file to propose a precise edit. Use apply_patch to test the proposal in an isolated copy, then edit_file to apply it to the existing file.",
+            "Use a revision from read_file to propose a precise edit. Review the diff, then use edit_file to apply it.",
             EDIT_FIELDS,
         ),
         (
@@ -330,7 +381,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "delete_directory",
-            "Delete one empty workspace directory. Requires write permission and follows the write approval rules. Non-empty directories are rejected.",
+            "Delete one empty local directory. Requires write permission and follows the write approval rules. Non-empty directories are rejected.",
             &[("path", Text, true)],
         ),
         (
@@ -339,38 +390,11 @@ fn build_definitions() -> Vec<ToolDefinition> {
             &[("operations", ObjectArray(BATCH_OP_FIELDS), true)],
         ),
         (
-            "apply_patch",
-            "Run a command with the latest edit proposal overlaid in a temporary workspace copy. Set path to the smallest directory containing the proposed file and test inputs. Supports shell: 'cmd' (default), 'powershell' (UTF-8 EncodedCommand), or 'argv' (program + args without shell quoting).",
-            &[
-                ("command", Text, false),
-                ("path", Text, false),
-                ("shell", Enum(SHELL_MODES), false),
-                ("program", Text, false),
-                ("args", StringArray, false),
-                ("unicode_output", Boolean, false),
-                ("timeout_seconds", Integer, false),
-            ],
-        ),
-        (
             "execute_command",
-            "Run an approved command on Windows using installed tools and a curated host environment (OS/toolchain essentials with provider credentials and secret patterns stripped). Supports shell: 'cmd' (default), 'powershell' (native UTF-8 EncodedCommand with UTF-8 Out-File defaults), or 'argv' (direct program + args without shell quoting). Group a FOR loop in parentheses before appending a separate command with &. Note that & runs subsequent commands even after an earlier failure (use && to stop on failure). Set timeout_seconds (default 240, max 600), unicode_output for UTF-16LE cmd built-ins, or use_preview to test an unapplied edit in a temporary copy. Continue with read_command_output if command_output_ref is present.",
+            "Run a live Windows command with the curated environment. Use cmd, powershell or argv. The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately.",
             &[
                 ("command", Text, false),
                 ("path", Text, false),
-                ("shell", Enum(SHELL_MODES), false),
-                ("program", Text, false),
-                ("args", StringArray, false),
-                ("use_preview", Boolean, false),
-                ("unicode_output", Boolean, false),
-                ("timeout_seconds", Integer, false),
-            ],
-        ),
-        (
-            "inspect_command",
-            "Run a command in a read-only temporary workspace copy. Supply the smallest relevant workspace directory in path. Copied workspace files are marked read-only. Supports shell: 'cmd', 'powershell', or 'argv'.",
-            &[
-                ("command", Text, false),
-                ("path", Text, true),
                 ("shell", Enum(SHELL_MODES), false),
                 ("program", Text, false),
                 ("args", StringArray, false),
@@ -380,12 +404,12 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "git_status",
-            "Show staged, unstaged and untracked file changes. Set path to limit the view to a workspace directory. Use list_files to find empty directories.",
+            "Show staged, unstaged and untracked file changes. Set path to limit the view to a local directory. Use list_files to find empty directories.",
             &[("path", Text, false)],
         ),
         (
             "git_diff",
-            "Show staged and unstaged patches and untracked status. Use path for a workspace directory or file for one exact workspace-relative file. If a directory result reaches the capture limit, request the relevant file directly.",
+            "Show staged and unstaged patches and untracked status. Use path for a local directory or file for one exact local file. If a directory result reaches the capture limit, request the relevant file directly.",
             &[("path", Text, false), ("file", Text, false)],
         ),
         (
@@ -438,7 +462,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "http_request",
-            "Send an HTTP/HTTPS request directly without shell quoting issues. Supports method, url, headers (JSON object string), inline body or workspace-relative body_file, timeout_seconds, and max_bytes.",
+            "Send an HTTP/HTTPS request directly without shell quoting issues. Supports method, url, headers (JSON object string), inline body or local body_file, timeout_seconds, and max_bytes.",
             &[
                 ("method", Enum(HTTP_METHODS), false),
                 ("url", Text, true),

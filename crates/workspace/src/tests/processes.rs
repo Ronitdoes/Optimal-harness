@@ -54,7 +54,8 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
     let scratch = scratch();
     let root = scratch.path();
     let port_file = root.join("server.port");
-    let body_file = root.join("payload.json");
+    let external = super::scratch();
+    let body_file = external.path().join("payload.json");
     fs::write(&body_file, r#"{"productId":"p1","qty":2}"#).unwrap();
 
     let processes = ProcessRegistry::new();
@@ -88,6 +89,7 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
             json!({
                 "action": "start",
                 "command": cmd,
+                "path":external.path(),
             }),
         )
         .await,
@@ -181,7 +183,7 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
             json!({
                 "method": "POST",
                 "url": format!("http://127.0.0.1:{port}/echo"),
-                "body_file": "payload.json",
+                "body_file": body_file,
             }),
         )
         .await,
@@ -343,4 +345,53 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
         saw_after_delay,
         "multi-line bg_process did not finish cleanly"
     );
+}
+
+#[tokio::test]
+async fn http_request_unreachable_port_returns_http_failed_and_bg_process_infers_argv() {
+    let dir = scratch();
+    let root = dir.path();
+    let grant = WorkspaceGrant {
+        allow_write: true,
+        allow_shell: true,
+        full_control: true,
+        ..Default::default()
+    };
+    let ws = Workspace::open(root, grant, WorkspacePrograms::discover(|_| false)).unwrap();
+    let run = ws.start_run();
+
+    let err = tool(
+        &run,
+        "http_request",
+        json!({
+            "method": "GET",
+            "url": "http://127.0.0.1:65530/",
+            "timeout_seconds": 1
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            err,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::HttpFailed),
+                ..
+            }
+        ),
+        "expected http_failed for unreachable port, got {err:?}"
+    );
+
+    let started = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({
+                "action": "start",
+                "program": "cmd",
+                "args": ["/C", "exit 0"]
+            }),
+        )
+        .await,
+    );
+    assert!(started["session_id"].as_str().is_some(), "{started}");
 }

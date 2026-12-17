@@ -116,7 +116,7 @@ pub(super) const BRANCH_TRAIL: &str = "WITH RECURSIVE trail(id,parent_id) AS (
 #[derive(Default)]
 pub(in crate::storage::sqlite) struct Projection {
     pub(in crate::storage::sqlite) history: Vec<Message>,
-    pub(in crate::storage::sqlite) checkpoint: Option<Checkpoint>,
+    pub(in crate::storage::sqlite) checkpoints: Vec<Checkpoint>,
     pub(in crate::storage::sqlite) task_start: Option<usize>,
 }
 
@@ -148,7 +148,7 @@ pub(in crate::storage::sqlite) fn load_branch(db: &Connection, branch: i64) -> R
                 if saved.through > projection.history.len() {
                     return Err(error("compaction boundary is outside its branch"));
                 }
-                projection.checkpoint = Some(saved);
+                projection.checkpoints.push(saved);
             }
             "run_started" => {
                 let payload: Value = serde_json::from_str(value)?;

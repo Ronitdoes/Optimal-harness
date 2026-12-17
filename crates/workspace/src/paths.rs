@@ -52,10 +52,7 @@ impl Relative {
             return Ok(Self(String::new()));
         }
         let value = value.replace('\\', "/");
-        if value.len() > 512
-            || value.split('/').count() > 32
-            || !value.split('/').all(safe_component)
-        {
+        if value.encode_utf16().count() > 32760 || !value.split('/').all(safe_component) {
             return Err(Error::Denied);
         }
         Ok(Self(value))
@@ -76,22 +73,36 @@ impl Relative {
         }
         // The parent was already validated. Only the aggregate limits can change.
         let len = self.0.len() + usize::from(!self.0.is_empty()) + name.len();
-        if len > 512 || self.parts().count() >= 32 {
+        if len > 32760 {
             return Err(Error::Denied);
         }
         let mut text = String::with_capacity(len);
         if !self.0.is_empty() {
             text.push_str(&self.0);
-            text.push('/');
+            if !text.ends_with('/') {
+                text.push('/');
+            }
         }
         text.push_str(name);
         Ok(Self(text))
     }
 
-    pub(super) fn join(&self, root: &Path) -> PathBuf {
-        let mut path = root.to_owned();
-        path.extend(self.parts());
-        path
+    pub(super) fn external(&self) -> bool {
+        self.0.as_bytes().get(1) == Some(&b':')
+    }
+
+    pub(super) fn absolute(&self, root: &Root) -> PathBuf {
+        if self.external() {
+            PathBuf::from(format!(r"\\?\{}", self.0.replace('/', "\\")))
+        } else {
+            let mut out = root.path.clone();
+            out.extend(self.parts());
+            out
+        }
+    }
+
+    pub(super) fn key(&self, root: &Root) -> String {
+        self.absolute(root).to_string_lossy().to_uppercase()
     }
 }
 
@@ -140,14 +151,6 @@ pub(super) fn same_name(left: &str, right: &str) -> bool {
     }
 }
 
-pub(super) fn is_prefix(prefix: &Relative, path: &Relative) -> bool {
-    prefix.parts().count() <= path.parts().count()
-        && prefix
-            .parts()
-            .zip(path.parts())
-            .all(|(left, right)| same_name(left, right))
-}
-
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) struct Identity(u64, [u8; 16]);
 
@@ -159,6 +162,76 @@ pub(super) struct Root {
 }
 
 impl Root {
+    pub(super) fn resolve(&self, value: &str) -> Result<Relative> {
+        if value.is_empty() {
+            return Err(Error::Denied);
+        }
+        let normalized = value.replace('/', "\\");
+        let path = Path::new(&normalized);
+        let mut absolute = if path.is_absolute() {
+            let Some(Component::Prefix(p)) = path.components().next() else {
+                return Err(Error::Denied);
+            };
+            let Prefix::Disk(letter) = p.kind() else {
+                return Err(Error::Denied);
+            };
+            PathBuf::from(format!(r"\\?\{}:\", letter as char))
+        } else {
+            if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
+                return Err(Error::Denied);
+            }
+            self.path.clone()
+        };
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    if !absolute.pop() {
+                        return Err(Error::Denied);
+                    }
+                }
+                Component::Normal(name) if name.to_str().is_some_and(safe_component) => {
+                    absolute.push(name)
+                }
+                Component::Normal(_) => return Err(Error::Denied),
+                _ => {}
+            }
+        }
+        if absolute.as_os_str().encode_wide().count() > 32760 {
+            return Err(Error::Denied);
+        }
+        if let Some(local) = self.relative_name(&absolute)? {
+            return Ok(Relative(local));
+        }
+        let text = absolute.to_str().ok_or(Error::Denied)?;
+        if unsafe { GetDriveTypeW(wide(&text[..7]).as_ptr()) } != DRIVE_FIXED {
+            return Err(Error::Denied);
+        }
+        Ok(Relative(text[4..].replace('\\', "/")))
+    }
+
+    // Pin the nearest existing parent without following junctions. Missing
+    // components remain relative to the pinned directory for atomic creation.
+    fn anchor(&self, path: &Relative, directory: bool) -> Result<(Root, Relative)> {
+        let full = path.absolute(self);
+        let mut base = if directory {
+            full.as_path()
+        } else {
+            full.parent().ok_or(Error::Denied)?
+        };
+        loop {
+            match Self::open_verbatim(base.to_owned()) {
+                Ok(root) => {
+                    let rest = root.relative_name(&full)?.ok_or(Error::Denied)?;
+                    return Ok((root, Relative(rest)));
+                }
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                    base = base.parent().ok_or(Error::Denied)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub(super) fn display_name(&self) -> String {
         self.path.to_string_lossy().into_owned()
     }
@@ -191,7 +264,7 @@ impl Root {
         Self::open_verbatim(fs::canonicalize(path)?)
     }
 
-    fn open_verbatim(path: PathBuf) -> Result<Self> {
+    pub(super) fn open_verbatim(path: PathBuf) -> Result<Self> {
         let mut components = path.components();
         let Some(Component::Prefix(prefix)) = components.next() else {
             return Err(Error::scope(
@@ -247,6 +320,17 @@ impl Root {
     }
 
     pub(super) fn directory(&self, path: &Relative) -> Result<Directory> {
+        if path.external() {
+            let (root, rest) = self.anchor(path, true)?;
+            if rest.text() != "." {
+                return Err(io::Error::from(io::ErrorKind::NotFound).into());
+            }
+            return Ok(Directory {
+                path: root.path,
+                _guards: root._ancestors,
+                _parent: None,
+            });
+        }
         self.pin_dirs(path.parts())
     }
 
@@ -267,6 +351,21 @@ impl Root {
     pub(super) fn target(&self, path: &Relative) -> Result<(Directory, PathBuf)> {
         let mut parts = path.parts();
         let name = parts.next_back().ok_or(Error::Denied)?;
+        if path.external() {
+            let (root, rest) = self.anchor(path, false)?;
+            if rest.parts().count() != 1 {
+                return Err(io::Error::from(io::ErrorKind::NotFound).into());
+            }
+            let target = root.path.join(name);
+            return Ok((
+                Directory {
+                    path: root.path,
+                    _guards: root._ancestors,
+                    _parent: None,
+                },
+                target,
+            ));
+        }
         let parent = self.pin_dirs(parts)?;
         let target = parent.path.join(name);
         Ok((parent, target))
@@ -279,6 +378,12 @@ impl Root {
     ) -> Result<(CreatedParents, PathBuf)> {
         let mut parts = path.parts();
         let name = parts.next_back().ok_or(Error::Denied)?;
+        if path.external() {
+            let (root, rest) = self.anchor(path, false)?;
+            let (mut created, target) = root.create_target(&rest, cancel)?;
+            created.ancestors = root._ancestors;
+            return Ok((created, target));
+        }
         let mut location = self.path.clone();
         let mut parents = CreatedParents::default();
         let root = open_directory(&location)?;
@@ -455,6 +560,7 @@ impl Root {
 
 #[derive(Default)]
 pub(super) struct CreatedParents {
+    ancestors: Vec<File>,
     guards: Vec<(File, bool)>,
     published: bool,
 }
@@ -533,7 +639,7 @@ fn open_child_directory(parent: &File, name: &str, create: bool) -> io::Result<F
         parent,
         OsStr::new(name),
         GENERIC_READ | if create { DELETE } else { 0 },
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         if create { FILE_CREATE } else { FILE_OPEN },
         FILE_DIRECTORY_FILE,
         OBJ_CASE_INSENSITIVE,
@@ -704,6 +810,16 @@ impl Directory {
     }
 }
 
+// Listing must not require exclusive content access to live databases or logs.
+pub(super) fn validate_listing(path: &Path) -> Result<()> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    validate_file(&file, path).map(|_| ())
+}
+
 pub(super) fn open_file(path: &Path) -> Result<File> {
     open_file_with_size(path).map(|(file, _)| file)
 }
@@ -736,7 +852,7 @@ fn open_file_with_access(path: &Path, access: u32) -> Result<(File, BY_HANDLE_FI
 
 fn validate_file(file: &File, path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION> {
     let info = info(file)?;
-    // Enforce the path policy on an unaliased file, including protected paths elsewhere on the volume.
+    // Multiple names would invalidate path-based mutation tracking.
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         return Err(Error::IsADirectory);
     }

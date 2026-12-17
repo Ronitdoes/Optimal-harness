@@ -40,7 +40,7 @@ pub(super) async fn validate(
         optimal_providers::environment_names(&config.provider)?;
     }
     ensure!(
-        config.workspace.len() <= 4096 && config.protected.len() <= 64,
+        config.workspace.len() <= 4096,
         "workspace settings exceed their size limit"
     );
     if !config.workspace.is_empty() {
@@ -71,17 +71,14 @@ pub(super) type Tracker = ();
 #[cfg(all(windows, feature = "workspace"))]
 fn build_grant(
     config: &SessionConfig,
-    database: &Path,
+    _database: &Path,
 ) -> Result<optimal_workspace::WorkspaceGrant> {
-    let path = Path::new(&config.workspace);
-    let mut grant = optimal_workspace::WorkspaceGrant {
+    let grant = optimal_workspace::WorkspaceGrant {
         allow_write: config.allow_write,
         allow_shell: config.allow_shell,
         full_control: config.full_control,
-        batched_backup_flush: false,
-        protected_paths: config.protected.clone(),
+        ..Default::default()
     };
-    grant.protect_database(path, database)?;
     Ok(grant)
 }
 
@@ -109,7 +106,7 @@ pub(super) async fn tools_with_tracker(
     );
     if config.workspace.is_empty() {
         ensure!(
-            !config.allow_write && !config.allow_shell && config.protected.is_empty(),
+            !config.allow_write && !config.allow_shell,
             "select a workspace before changing its grants"
         );
         return Ok((Box::new(Empty), None));
@@ -306,8 +303,18 @@ pub(super) async fn settings(demo: bool, load_models: bool, provider: &str) -> R
     })
 }
 
-pub(super) fn with_harness_tools(existing: Box<dyn Tools>, planning: bool) -> Box<dyn Tools> {
+pub(super) fn with_harness_tools(
+    existing: Box<dyn Tools>,
+    planning: bool,
+    revision: Option<String>,
+) -> Box<dyn Tools> {
     let mut definitions = existing.definitions().to_vec();
+    if planning {
+        definitions.retain(|tool| optimal_core::planning::plan_tool_allowed(&tool.name));
+        if revision.is_none() {
+            definitions.push(optimal_core::planning::discussion_definition());
+        }
+    }
     definitions.push(optimal_core::questions::definition());
     if !definitions
         .iter()
@@ -326,6 +333,7 @@ pub(super) fn with_harness_tools(existing: Box<dyn Tools>, planning: bool) -> Bo
         existing,
         definitions,
         planning,
+        revision,
     })
 }
 
@@ -333,17 +341,21 @@ struct HarnessTools {
     existing: Box<dyn Tools>,
     definitions: Vec<ToolDefinition>,
     planning: bool,
+    revision: Option<String>,
 }
 
 impl ToolPolicy for HarnessTools {
     fn unoffered_tool(&self, name: &str) -> optimal_core::tools::ToolError {
-        if self.planning && matches!(name, "execute_command" | "apply_patch" | "inspect_command") {
+        if self.planning && !optimal_core::planning::plan_tool_allowed(name) {
             optimal_core::tools::ToolError::PlanShellRestricted
         } else {
             self.existing.unoffered_tool(name)
         }
     }
     fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        if self.planning && !optimal_core::planning::plan_tool_allowed(call.name()) {
+            return Box::pin(async { Decision::Deny });
+        }
         if matches!(
             call.name(),
             optimal_core::planning::MANAGE_TASKS_TOOL | optimal_core::planning::SUBMIT_PLAN_TOOL
@@ -358,6 +370,9 @@ impl ToolPolicy for HarnessTools {
         let mut scope = self.existing.approval_scope();
         if self.planning {
             scope["question_plan_mode"] = true.into();
+            if let Some(id) = &self.revision {
+                scope["revision_plan_id"] = id.clone().into()
+            }
         }
         scope
     }
@@ -387,6 +402,9 @@ impl ToolRegistry for HarnessTools {
         call: &'a ValidatedCall,
         cancellation: &'a CancellationToken,
     ) -> BoxFuture<'a, ToolOutcome> {
+        if self.planning && !optimal_core::planning::plan_tool_allowed(call.name()) {
+            return Box::pin(async { ToolOutcome::Denied });
+        }
         self.existing.execute(call, cancellation)
     }
 
@@ -594,7 +612,7 @@ impl ModelProvider for Demo {
                     name: "manage_tasks".into(),
                 })?;
                 emit(ModelEvent::ToolArgumentsDelta { index: 0, delta:
-                    r#"{"action":"create","tasks":[{"description":"Proceed after clarification"}]}"#.into() })?;
+                    r#"{"action":"create","tasks":[{"description":"Gather clarification","status":"completed"}]}"#.into() })?;
                 emit(ModelEvent::ToolCallStarted {
                     index: 1,
                     id: "clarification-fixture".into(),
@@ -649,6 +667,19 @@ impl ModelProvider for Demo {
                 emit(ModelEvent::ToolCallStarted { index: 0, id: "demo-write".into(), name: "write_file".into() })?;
                 emit(ModelEvent::ToolArgumentsDelta { index: 0, delta:
                     serde_json::json!({"path":"optimal-demo.txt","content":"Written by the Optimal offline fixture.\n"}).to_string() })?;
+                return Ok(FinishReason::ToolCalls);
+            }
+            if request
+                .tools
+                .iter()
+                .any(|t| t.name == optimal_core::planning::SUBMIT_PLAN_TOOL)
+            {
+                emit(ModelEvent::ToolCallStarted {
+                    index: 0,
+                    id: "demo-plan".into(),
+                    name: "submit_plan".into(),
+                })?;
+                emit(ModelEvent::ToolArgumentsDelta{index:0,delta:serde_json::json!({"title":"Demo file","content":"## Changes\nCreate the requested demo file.\n\n## Verification\nRead the file and check its contents."}).to_string()})?;
                 return Ok(FinishReason::ToolCalls);
             }
             for word in DEMO_ANSWER.split_inclusive(' ') {

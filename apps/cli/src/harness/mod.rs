@@ -339,14 +339,6 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
             }
             "--show-tools" => show_tools = ToolOutput::parse(&mut args)?,
             "--provider" => provider_id = parse_value(&mut args, "a provider ID")?,
-            "--protect" => {
-                let path = args
-                    .first()
-                    .and_then(|arg| arg.to_str())
-                    .context("--protect needs a relative path")?;
-                grant.protected_paths.push(path.into());
-                args = &args[1..];
-            }
             #[cfg(feature = "persistence")]
             "--approval-stdin" => persistence.approval_stdin = true,
             #[cfg(feature = "persistence")]
@@ -436,17 +428,8 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
     let durable = persistence.database.is_some();
     #[cfg(not(feature = "persistence"))]
     let durable = false;
-    #[cfg(feature = "persistence")]
-    let expected_db = persistence
-        .database
-        .as_deref()
-        .map(optimal_workspace::canonical_database_path);
-    #[cfg(not(feature = "persistence"))]
-    let expected_db: Option<std::path::PathBuf> = None;
-
     let root_path = Path::new(root).to_owned();
     let opening_grant = grant.clone();
-    let opening_db = expected_db.clone();
     let opening = tokio::task::spawn_blocking(move || {
         let _timer = optimal_core::perf::WORKSPACE_NS.timer();
         let programs = if durable {
@@ -454,15 +437,7 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
         } else {
             WorkspacePrograms::in_process(optimal_providers::credential_environment)
         };
-        #[cfg(feature = "persistence")]
-        {
-            Workspace::open_for_database(&root_path, opening_grant, programs, opening_db.as_deref())
-        }
-        #[cfg(not(feature = "persistence"))]
-        {
-            let _ = opening_db;
-            Workspace::open(&root_path, opening_grant, programs)
-        }
+        Workspace::open(&root_path, opening_grant, programs)
     });
     let provider_fut = async {
         let _timer = optimal_core::perf::PROVIDER_NS.timer();
@@ -479,23 +454,8 @@ pub async fn workspace_chat(mut args: &[std::ffi::OsString]) -> Result<()> {
     };
 
     let (store_res, workspace_res, provider_res) = tokio::join!(store_fut, opening, provider_fut);
-    let (mut store, actual_db) = store_res?;
-    let mut workspace = workspace_res??;
-    if actual_db != expected_db
-        && let Some(actual_path) = actual_db
-    {
-        grant.protect_database(Path::new(root), &actual_path)?;
-        let root_path = Path::new(root).to_owned();
-        workspace = tokio::task::spawn_blocking(move || {
-            let programs = if durable {
-                WorkspacePrograms::discover(optimal_providers::credential_environment)
-            } else {
-                WorkspacePrograms::in_process(optimal_providers::credential_environment)
-            };
-            Workspace::open(&root_path, grant, programs)
-        })
-        .await??;
-    }
+    let (mut store, _) = store_res?;
+    let workspace = workspace_res??;
     let provider = provider_res?;
     run(
         provider.as_ref(),

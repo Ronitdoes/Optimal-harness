@@ -80,16 +80,6 @@ async fn delete_waits_for_a_compatible_reader_and_preserves_files_it_cannot_dele
         tool(&no_write, "delete_file", args.clone()).await,
         ToolOutcome::Denied
     );
-    fs::write(directory.path().join("protected.txt"), "protected").unwrap();
-    assert_eq!(
-        tool(
-            &run,
-            "delete_file",
-            json!({"path": "protected.txt", "revision": read["revision"]})
-        )
-        .await,
-        ToolOutcome::Denied
-    );
     let permissions = fs::metadata(&path).unwrap().permissions();
     let mut readonly = permissions.clone();
     readonly.set_readonly(true);
@@ -183,19 +173,6 @@ async fn nested_creation_respects_scope_and_publishes_once() {
             .count(),
         1
     );
-
-    for path in [
-        "../qa-outside/child/file.txt",
-        "protected.txt/nested/file.txt",
-        ".env/child/file.txt",
-    ] {
-        assert_eq!(
-            tool(&run, "write_file", json!({"path":path,"content":"blocked"})).await,
-            ToolOutcome::Denied
-        );
-    }
-    assert!(!scratch.path().join("protected.txt").exists());
-    assert!(!scratch.path().join(".env").exists());
 
     fs::create_dir(scratch.path().join("adir")).unwrap();
     let dir_read = tool(&run, "read_file", json!({"path":"adir"})).await;
@@ -308,7 +285,13 @@ async fn workspace_failures_distinguish_missing_paths_permissions_and_invalid_ar
     }
     assert_eq!(result(unrelated)["matches"], json!(["regular.txt"]));
     let protected = tool(&run, "read_file", json!({"path":"protected.txt"})).await;
-    assert_eq!(protected, ToolOutcome::Denied);
+    assert!(matches!(
+        protected,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::NotFound),
+            ..
+        }
+    ));
     fs::create_dir(scratch.path().join("adir")).unwrap();
     let dir_read = tool(&run, "read_file", json!({"path":"adir"})).await;
     assert_eq!(dir_read, Error::IsADirectory.tool_failure());
@@ -393,14 +376,7 @@ async fn delete_directory_only_removes_empty_granted_directories() {
         tool(&read_only, "delete_directory", args.clone()).await,
         ToolOutcome::Denied
     );
-    for path in [
-        ".",
-        "protected",
-        "reserved",
-        "junction",
-        "file.txt",
-        "../outside",
-    ] {
+    for path in [".", "junction", "file.txt"] {
         assert_eq!(
             tool(&run, "delete_directory", json!({"path": path})).await,
             ToolOutcome::Denied,
@@ -748,4 +724,45 @@ async fn list_revisions_returned_revisions_and_batch_file_ops_work() {
         .unwrap()
         .expect("batch edits tracked");
     assert_eq!(edits.files.len(), 3);
+}
+
+#[tokio::test]
+async fn parallel_writes_to_new_nested_directories_succeed() {
+    let dir = scratch();
+    let root = dir.path();
+    let run = workspace(root).start_run();
+
+    let (a, b, c) = tokio::join!(
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "tool-test/alpha.txt", "content": "alpha"}),
+        ),
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "tool-test/server.py", "content": "print('ok')"}),
+        ),
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "tool-test/nested/gamma.txt", "content": "gamma"}),
+        ),
+    );
+    let _ = result(a);
+    let _ = result(b);
+    let _ = result(c);
+
+    assert_eq!(
+        fs::read_to_string(root.join("tool-test/alpha.txt")).unwrap(),
+        "alpha"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("tool-test/server.py")).unwrap(),
+        "print('ok')"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("tool-test/nested/gamma.txt")).unwrap(),
+        "gamma"
+    );
 }

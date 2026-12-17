@@ -62,7 +62,6 @@ enum FinalAnswer {
 
 #[derive(Default)]
 struct StopGateState {
-    tool_batches_executed: usize,
     consecutive_reminders: usize,
     total_reminders: usize,
 }
@@ -113,6 +112,11 @@ pub enum RunEvent<'a> {
     ToolStarted {
         call: &'a ValidatedCall,
     },
+    ToolOutput {
+        call_id: &'a str,
+        stdout: &'a str,
+        stderr: &'a str,
+    },
     ToolFinished {
         call_id: &'a str,
     },
@@ -130,6 +134,8 @@ pub enum RunEvent<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
+    #[error("Planning ended without an approval-ready plan or a completed discussion.")]
+    IncompletePlan,
     #[error("run cancelled")]
     Cancelled,
     #[error("run suspended while waiting for user answers")]
@@ -180,7 +186,7 @@ pub struct RunLimits {
     pub reasoning: ReasoningSetting,
     /// Use `Duration::MAX` to run without an overall deadline.
     pub wall_time: Duration,
-    /// Expect `submit_plan` in this run once investigation tool batches have started.
+    /// Require a ready plan or an explicit informational response.
     pub expect_plan_submission: bool,
     /// Expect an execution task list (`manage_tasks`) when starting an approved plan.
     pub expect_task_list: bool,

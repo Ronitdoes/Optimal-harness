@@ -87,8 +87,9 @@ impl Render for Desktop {
             .overflow_hidden()
             .text_color(rgb(TEXT))
             .font_family(UI_FONT)
-            .text_size(px(UI_FONT_SIZE))
-            .line_height(px(22.))
+            .with_font_fallbacks(typography::ui_fallbacks())
+            .text_size(px(typography::UI_SIZE))
+            .line_height(px(typography::UI_LINE_HEIGHT))
             .on_key_down(cx.listener(Self::shortcuts))
             .on_drag_move(cx.listener(Self::resize_pane))
             .child(self.titlebar(window, layout.sessions, motion.sessions_width, cx))
@@ -430,8 +431,9 @@ impl Desktop {
                             .child(reveal(
                                 div()
                                     .pb_1()
-                                    .text_size(px(32.))
-                                    .line_height(px(40.))
+                                    .font_family(HEADING_FONT)
+                                    .text_size(px(typography::DISPLAY_SIZE))
+                                    .line_height(px(typography::DISPLAY_LINE_HEIGHT))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(if self.selected.is_some() {
                                         "Start a conversation"

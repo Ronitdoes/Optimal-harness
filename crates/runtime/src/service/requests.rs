@@ -441,11 +441,13 @@ impl Service {
                             updated.title,
                             feedback.trim()
                         );
-                        self.start(
+                        self.start_with_revision(
                             key,
                             Start::Plan {
                                 text: revision_prompt,
                             },
+                            None,
+                            Some(plan_id),
                         )
                         .await?;
                     }

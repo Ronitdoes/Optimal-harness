@@ -366,7 +366,7 @@ pub(in crate::storage::sqlite) fn current_run_has_plan(
     }
     let has: bool = db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM implementation_plans WHERE branch_id = ?1 AND run_id = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM implementation_plans WHERE branch_id = ?1 AND run_id = ?2 AND status='awaiting_approval')",
         )?
         .query_row(params![run.branch, run.id], |row| row.get(0))?;
     Ok(Some(has))

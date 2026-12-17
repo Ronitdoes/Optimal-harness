@@ -133,7 +133,7 @@ pub(super) fn internal(
     let result = match workspace.root.directory(path) {
         Ok(guard) => {
             let mut root_ignored = false;
-            if !options.include_excluded && path.text() != "." {
+            if !options.include_excluded && path.text() != "." && !path.external() {
                 let mut prefix = String::new();
                 for part in path.parts() {
                     if !prefix.is_empty() {
@@ -216,7 +216,7 @@ pub(super) fn internal(
     }
     let skipped_excluded = excluded_skipped > 0 && !options.include_excluded;
     let skipped_lockfiles = lockfiles_skipped > 0 && !options.include_lockfiles;
-    // Scope is the authorized text/filename search. Never disclose protected names.
+    // Describe the effective search coverage.
     result["coverage_complete"] =
         json!(reason.is_none() && !skipped_excluded && !skipped_lockfiles);
     if skipped_excluded {
@@ -755,19 +755,21 @@ impl<'a> Search<'a> {
     }
 
     fn finish(&mut self) -> Result<()> {
-        if !self.staged_items.is_empty() && !self.hit_match_limit {
-            if let Some(pool) = READERS.get().and_then(Option::as_ref) {
-                self.dispatch_staged(pool)?;
-            }
+        if !self.staged_items.is_empty()
+            && !self.hit_match_limit
+            && let Some(pool) = READERS.get().and_then(Option::as_ref)
+        {
+            self.dispatch_staged(pool)?;
         }
         self.flush()
     }
 
     fn flush(&mut self) -> Result<()> {
-        if !self.staged_items.is_empty() && !self.hit_match_limit {
-            if let Some(pool) = READERS.get().and_then(Option::as_ref) {
-                self.dispatch_staged(pool)?;
-            }
+        if !self.staged_items.is_empty()
+            && !self.hit_match_limit
+            && let Some(pool) = READERS.get().and_then(Option::as_ref)
+        {
+            self.dispatch_staged(pool)?;
         }
         while !self.hit_match_limit && !self.in_flight.is_empty() {
             self.recv_one()?;
@@ -997,7 +999,7 @@ fn read_rules_in_dir(
         let rel = if dir_key.is_empty() {
             Relative::parse(name)?
         } else {
-            Relative::parse(&format!("{dir_key}/{name}"))?
+            workspace.scoped(&format!("{dir_key}/{name}"))?
         };
         if !workspace.allows(&rel) {
             continue;
@@ -1062,7 +1064,7 @@ fn read_rules(workspace: &WorkspaceInner, directory: &str) -> Result<Vec<Rule>> 
         } else {
             format!("{directory}/{name}")
         };
-        let path = Relative::parse(&path)?;
+        let path = workspace.scoped(&path)?;
         if !workspace.allows(&path) {
             continue;
         }

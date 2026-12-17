@@ -17,11 +17,8 @@ impl Desktop {
             let call_id = call.id.clone();
             let raw_command = args
                 .as_ref()
-                .and_then(|v| v["command"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&call.name)
-                .to_owned();
+                .and_then(command_text_from_value)
+                .unwrap_or_else(|| call.name.clone());
             let summary_cmd =
                 compact_inline_text(&raw_command).unwrap_or_else(|| raw_command.clone());
             let expanded = self.expanded_commands.contains(&call_id);
@@ -76,8 +73,10 @@ impl Desktop {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
+                            .font_family(MONO_FONT)
+                            .with_font_fallbacks(typography::mono_fallbacks())
+                            .text_size(px(typography::BODY_SM_SIZE))
+                            .line_height(px(typography::COMPACT_LINE_HEIGHT))
                             .text_color(rgb(if expanded { TEXT } else { MUTED }))
                             .child(summary_cmd),
                     )
@@ -198,8 +197,10 @@ impl Desktop {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
+                                .font_family(MONO_FONT)
+                                .with_font_fallbacks(typography::mono_fallbacks())
+                                .text_size(px(typography::BODY_SM_SIZE))
+                                .line_height(px(typography::COMPACT_LINE_HEIGHT))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(TEXT))
                                 .child(basename.to_owned()),
@@ -268,8 +269,10 @@ impl Desktop {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
+                                .font_family(MONO_FONT)
+                                .with_font_fallbacks(typography::mono_fallbacks())
+                                .text_size(px(typography::BODY_SM_SIZE))
+                                .line_height(px(typography::COMPACT_LINE_HEIGHT))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(TEXT))
                                 .child(basename.to_owned()),
@@ -342,7 +345,7 @@ impl Desktop {
     }
 }
 pub(crate) fn is_command_tool(name: &str) -> bool {
-    matches!(name, "execute_command" | "inspect_command" | "apply_patch")
+    matches!(name, "execute_command")
 }
 
 pub(crate) fn compact_command_text(arguments: &str) -> Option<String> {
@@ -350,10 +353,34 @@ pub(crate) fn compact_command_text(arguments: &str) -> Option<String> {
     compact_inline_text(&raw)
 }
 
+pub(crate) fn command_text_from_value(value: &serde_json::Value) -> Option<String> {
+    if let Some(raw) = value["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(raw.to_owned());
+    }
+    let program = value["program"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut parts = vec![program.to_owned()];
+    if let Some(args) = value["args"].as_array() {
+        for arg in args.iter().filter_map(|item| item.as_str()) {
+            if arg.is_empty() || arg.chars().any(char::is_whitespace) {
+                parts.push(format!("\"{arg}\""));
+            } else {
+                parts.push(arg.to_owned());
+            }
+        }
+    }
+    Some(parts.join(" "))
+}
+
 pub(crate) fn raw_command_text(arguments: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
-    let raw = value["command"].as_str()?.trim();
-    (!raw.is_empty()).then(|| raw.to_owned())
+    command_text_from_value(&value)
 }
 
 pub(crate) fn command_subdir(arguments: &str) -> Option<String> {
@@ -460,14 +487,13 @@ pub(crate) fn non_root_path(value: &serde_json::Value) -> Option<String> {
 pub(crate) fn tool_call_summary(call: &ToolCall) -> Option<ToolCallSummary> {
     let value = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
     match call.name.as_str() {
-        "execute_command" | "inspect_command" => {
-            let raw = value["command"].as_str()?;
-            let primary = compact_inline_text(raw)?;
-            let trimmed = raw.trim();
-            let tooltip = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        "execute_command" => {
+            let raw = command_text_from_value(&value)?;
+            let primary = compact_inline_text(&raw)?;
+            let trimmed = raw.trim().to_owned();
             Some(ToolCallSummary {
                 primary,
-                tooltip,
+                tooltip: (!trimmed.is_empty()).then_some(trimmed),
                 context: non_root_path(&value),
                 is_command: true,
             })
@@ -600,7 +626,7 @@ mod tool_call_summary_tests {
         assert!(single.is_command);
 
         let multiline = tool_call_summary(&call(
-            "inspect_command",
+            "execute_command",
             r#"{"command":"git status\n  --short","path":"src"}"#,
         ))
         .unwrap();
@@ -637,8 +663,8 @@ mod tool_call_summary_tests {
     #[test]
     fn read_range_cwd_label_and_command_detection_format_cleanly() {
         assert!(is_command_tool("execute_command"));
-        assert!(is_command_tool("inspect_command"));
-        assert!(is_command_tool("apply_patch"));
+        assert!(!is_command_tool("inspect_command"));
+        assert!(!is_command_tool("apply_patch"));
         assert!(!is_command_tool("read_file"));
 
         let paired = serde_json::json!({
@@ -666,5 +692,14 @@ mod tool_call_summary_tests {
             command_cwd_label("OPTIMAL", Some("src/bin")),
             "...\\OPTIMAL\\src\\bin"
         );
+
+        let argv_args = r#"{"shell":"argv","program":"dotnet","args":["build","My Overlay.csproj"]}"#;
+        assert_eq!(
+            raw_command_text(argv_args).as_deref(),
+            Some(r#"dotnet build "My Overlay.csproj""#)
+        );
+        let argv_summary = tool_call_summary(&call("execute_command", argv_args)).unwrap();
+        assert_eq!(argv_summary.primary, r#"dotnet build "My Overlay.csproj""#);
+        assert!(argv_summary.is_command);
     }
 }

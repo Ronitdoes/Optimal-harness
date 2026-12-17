@@ -9,6 +9,9 @@ impl Agent<'_> {
         budget: Budget,
         final_answer: FinalAnswer,
     ) -> Result<Message, RunError> {
+        if self.limits.expect_plan_submission {
+            return Err(RunError::IncompletePlan);
+        }
         if matches!(final_answer, FinalAnswer::NoToolsOffered) {
             run.transition(RunState::PreparingContext)?;
         }
@@ -118,18 +121,15 @@ impl Agent<'_> {
         let offers_tasks = offered_tools
             .iter()
             .any(|tool| tool.name == MANAGE_TASKS_TOOL);
-        let offers_plan = offered_tools
-            .iter()
-            .any(|tool| tool.name == SUBMIT_PLAN_TOOL);
-        let open_tasks = store.current_run_open_tasks().await?;
+        let open_tasks = store
+            .current_run_open_tasks()
+            .await?
+            .filter(|tasks| !self.limits.expect_plan_submission || !tasks.from_prior_run);
         let has_open_tasks = open_tasks.as_ref().is_some_and(|s| s.total() > 0);
-        let missing_plan = self.limits.expect_plan_submission
-            && offers_plan
-            && gate.tool_batches_executed > 0
-            && store.current_run_has_plan().await? == Some(false);
+        let missing_plan =
+            self.limits.expect_plan_submission && store.current_run_has_plan().await? != Some(true);
         let missing_task_list = self.limits.expect_task_list
             && offers_tasks
-            && gate.tool_batches_executed == 0
             && store.current_run_has_task_list().await? == Some(false);
 
         let (pending, in_progress, from_prior_run) =
@@ -152,6 +152,9 @@ impl Agent<'_> {
             return Ok(None);
         }
 
+        if self.limits.expect_plan_submission && (recovering_length || run.fence.expired()) {
+            return Err(RunError::IncompletePlan);
+        }
         if recovering_length {
             store
                 .record_premature_stop_gate(make_event(
@@ -175,6 +178,9 @@ impl Agent<'_> {
             return Ok(None);
         }
         if has_open_tasks && !offers_tasks {
+            if self.limits.expect_plan_submission {
+                return Err(RunError::IncompletePlan);
+            }
             store
                 .record_premature_stop_gate(make_event(
                     "accepted",
@@ -218,6 +224,17 @@ impl Agent<'_> {
             return Ok(Some(instruction));
         }
 
+        if self.limits.expect_plan_submission {
+            store
+                .record_premature_stop_gate(make_event(
+                    "incomplete",
+                    "budget_exhausted",
+                    gate.consecutive_reminders,
+                    gate.total_reminders,
+                ))
+                .await?;
+            return Err(RunError::IncompletePlan);
+        }
         run.premature_stop_exhausted = true;
         store
             .record_premature_stop_gate(make_event(
@@ -306,17 +323,12 @@ pub(super) fn premature_stop_instruction(summary: &OpenTaskSummary) -> String {
 }
 
 pub(super) fn missing_plan_instruction() -> String {
-    concat!(
-        "Your previous response ended with text only and no tool calls, so Plan mode has not finished. ",
-        "You have not called `submit_plan` yet. Continue investigating with tools, call `submit_plan` ",
-        "with your complete Markdown implementation plan, or call `ask_user` if you need clarification."
-    )
-    .into()
+    "Plan mode is still active. Submit an actionable request with submit_plan (awaiting_approval), use ask_user for a material blocker, or finish_discussion when offered for a purely informational question.".into()
 }
 
 pub(super) fn missing_task_list_instruction() -> String {
     concat!(
-        "Your previous response ended with text only and no tool calls before starting the approved plan. ",
+        "The approved plan needs an execution task list before work starts. ",
         "Call `manage_tasks` (`action: \"create\"`) now to create the execution task list and begin ",
         "executing the plan with tool calls."
     )

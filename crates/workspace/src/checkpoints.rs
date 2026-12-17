@@ -72,35 +72,9 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub(super) fn is_sensitive_component(component: &str) -> bool {
+pub(super) fn is_internal_component(component: &str) -> bool {
     let lower = component.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        ".git"
-            | ".agents"
-            | ".codex"
-            | ".aws"
-            | ".ssh"
-            | ".gnupg"
-            | ".npmrc"
-            | ".pypirc"
-            | ".netrc"
-            | "_netrc"
-            | ".git-credentials"
-            | ".env"
-            | "id_ed25519"
-            | "id_rsa"
-            | "credentials.json"
-            | ".secrets"
-    ) || lower.starts_with(".env.")
-        || lower.starts_with("id_rsa.")
-        || lower.starts_with("id_ed25519.")
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
-        || lower.ends_with(".p12")
-        || lower.ends_with(".pfx")
-        || lower.starts_with(".optimal-stage-")
-        || lower.starts_with(super::paths::RECOVERY_PREFIX)
+    lower.starts_with(".optimal-stage-") || lower.starts_with(super::paths::RECOVERY_PREFIX)
 }
 
 pub(super) fn is_ignored_walk_dir(name: &str) -> bool {
@@ -202,7 +176,7 @@ fn walk_manifest_files(
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if is_sensitive_component(name_str) {
+            if is_internal_component(name_str) || optimal_core::tools::protected_dotenv(name_str) {
                 continue;
             }
             let path = entry.path();
@@ -616,7 +590,7 @@ fn collect_undo_conflicts(
         let Ok(rel) = workspace.scoped(&entry.path) else {
             conflicts.push(UndoConflict {
                 path: entry.path.clone(),
-                reason: "Path is outside the workspace grant or protected by policy.".into(),
+                reason: "Invalid or unsupported local path.".into(),
             });
             continue;
         };
@@ -663,6 +637,7 @@ pub async fn execute_cascade_undo(
         let workspace = Workspace::open(&root_path, grant, WorkspacePrograms::default())?.0;
         let mut mutation = Mutation::default();
         mutation.acquire(&workspace.root)?;
+        for entry in &entries { mutation.acquire_target(&workspace.root,&workspace.scoped(&entry.path)?)?; }
         let cancel = CancellationToken::new();
 
         let conflicts = collect_undo_conflicts(&workspace, &entries);

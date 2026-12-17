@@ -1,11 +1,7 @@
-use super::{
-    Error, Result, SubprocessDeadline,
-    paths::{Root, wide},
-};
+use super::{Error, Result, SubprocessDeadline, paths::wide};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs,
     io::{self, Write},
     os::windows::{
         ffi::OsStrExt,
@@ -16,7 +12,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio_util::sync::CancellationToken;
+
 use windows_sys::Win32::{
     Foundation::{
         ERROR_BROKEN_PIPE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
@@ -62,19 +58,20 @@ fn closing_the_runner_job_terminates_processes_without_normal_cleanup() {
         ids: [usize; 32],
     }
 
-    let sandbox = Sandbox::new().unwrap();
-    fs::write(
-        sandbox.work.join("hold.cmd"),
+    let temp = crate::test_scratch();
+    let work = temp.path();
+    std::fs::write(
+        work.join("hold.cmd"),
         "@echo off\r\nstart \"\" /b cmd.exe /d /c child.cmd\r\n:hold\r\ngoto hold\r\n",
     )
     .unwrap();
-    fs::write(
-        sandbox.work.join("child.cmd"),
+    std::fs::write(
+        work.join("child.cmd"),
         "@echo off\r\necho ready>child.ready\r\n:hold\r\ngoto hold\r\n",
     )
     .unwrap();
     let program = system32().unwrap().join("cmd.exe");
-    let environment = sandbox.environment(None, &[], &[]).unwrap();
+    let environment = host_environment(env::vars_os(), None);
     let mut line = command_line(&program, Arguments::Cmd("hold.cmd", false)).unwrap();
     let (stdin, stdin_write) = pipe(true).unwrap();
     let (_stdout, stdout) = pipe(false).unwrap();
@@ -82,13 +79,13 @@ fn closing_the_runner_job_terminates_processes_without_normal_cleanup() {
     drop(stdin_write);
     let job = Job::new().unwrap();
     let shell = Process {
-        work: &sandbox.work,
+        work,
         environment: &environment,
     }
     .launch(&job, &program, &mut line, [&stdin, &stdout, &stderr])
     .unwrap();
     drop((stdin, stdout, stderr));
-    let ready = sandbox.work.join("child.ready");
+    let ready = work.join("child.ready");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready.is_file() {
         assert!(Instant::now() < deadline, "runner descendant did not start");
@@ -118,149 +115,6 @@ fn closing_the_runner_job_terminates_processes_without_normal_cleanup() {
             unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) },
             WAIT_OBJECT_0
         );
-    }
-    let copy = sandbox.work.parent().unwrap().to_owned();
-    drop(sandbox);
-    assert!(!copy.exists());
-}
-
-pub(super) struct Sandbox {
-    pub(super) work: PathBuf,
-    pub(super) temp: PathBuf,
-    _guard: Root,
-    _directory: tempfile::TempDir,
-}
-
-impl Sandbox {
-    #[cfg(test)]
-    pub(super) fn new() -> Result<Self> {
-        Self::new_until(SubprocessDeadline::new(
-            &CancellationToken::new(),
-            Duration::from_secs(45),
-        ))
-    }
-
-    pub(super) fn new_until(deadline: SubprocessDeadline<'_>) -> Result<Self> {
-        let check = || deadline.check(Error::SetupTimeout("creating the command sandbox"));
-        check()?;
-        let directory = tempfile::Builder::new()
-            .prefix("optimal-phase2-")
-            .tempdir()?;
-        let guard = Root::open(directory.path())?;
-        let work = directory.path().join("work");
-        let temp = directory.path().join("temp");
-        for path in [&work, &temp] {
-            check()?;
-            fs::create_dir(path)?;
-        }
-        Ok(Self {
-            work,
-            temp,
-            _guard: guard,
-            _directory: directory,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run(
-        &self,
-        credential_filter: Option<fn(&OsStr) -> bool>,
-        program: &Path,
-        arguments: Arguments<'_>,
-        environment: &[(&str, &str)],
-        extra_paths: &[PathBuf],
-        cancellation: &CancellationToken,
-        timeout: Duration,
-        limit: usize,
-    ) -> Result<Captured> {
-        let captured = self.run_until(
-            credential_filter,
-            program,
-            arguments,
-            environment,
-            extra_paths,
-            SubprocessDeadline::new(cancellation, timeout),
-            limit,
-        )?;
-        match captured.stop {
-            Some(CommandStop::Cancelled) => Err(Error::Cancelled),
-            Some(CommandStop::Timeout) => Err(Error::Timeout),
-            None => Ok(captured),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_until(
-        &self,
-        credential_filter: Option<fn(&OsStr) -> bool>,
-        program: &Path,
-        arguments: Arguments<'_>,
-        environment: &[(&str, &str)],
-        extra_paths: &[PathBuf],
-        deadline: SubprocessDeadline<'_>,
-        limit: usize,
-    ) -> Result<Captured> {
-        let environment = self.environment(credential_filter, environment, extra_paths)?;
-        let (staged, _guard) = match arguments {
-            Arguments::Cmd(command, unicode) => {
-                if let Some((cmd_path, guard)) = prepare_cmd_script(command, Some(&self.temp))? {
-                    (Some((cmd_path, unicode)), Some(guard))
-                } else {
-                    (None, None)
-                }
-            }
-            Arguments::Argv(_) => (None, None),
-        };
-        let arguments = match &staged {
-            Some((cmd_path, unicode)) => Arguments::Cmd(cmd_path, *unicode),
-            None => arguments,
-        };
-        Process {
-            work: &self.work,
-            environment: &environment,
-        }
-        .run_until(program, arguments, deadline, limit)
-    }
-
-    pub(super) fn environment(
-        &self,
-        credential_filter: Option<fn(&OsStr) -> bool>,
-        extra: &[(&str, &str)],
-        extra_paths: &[PathBuf],
-    ) -> Result<Vec<u16>> {
-        let mut vars = curated_host_vars(env::vars_os(), credential_filter);
-        let system = system32()?;
-        set_var_case_insensitive(
-            &mut vars,
-            "ComSpec",
-            system.join("cmd.exe").into_os_string(),
-        );
-        set_var_case_insensitive(&mut vars, "PATHEXT", OsString::from(".COM;.EXE;.BAT;.CMD"));
-        set_var_case_insensitive(&mut vars, "TEMP", self.temp.clone().into_os_string());
-        set_var_case_insensitive(&mut vars, "TMP", self.temp.clone().into_os_string());
-        if !extra_paths.is_empty() {
-            let current = vars
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-                .map(|(_, value)| value.clone())
-                .unwrap_or_default();
-            let joined = env::join_paths(
-                extra_paths
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .map(Path::to_path_buf)
-                    .chain(env::split_paths(&current)),
-            )
-            .map_err(|_| Error::scope(None, "failed to assemble sandbox PATH"))?;
-            set_var_case_insensitive(&mut vars, "PATH", joined);
-        }
-        for &(key, value) in extra {
-            set_var_case_insensitive(&mut vars, key, OsString::from(value));
-        }
-        vars.sort_by_cached_key(|(name, _)| name.to_string_lossy().to_uppercase());
-        Ok(environment_block(vars.iter().map(|(name, value)| {
-            (name.as_os_str(), value.as_os_str())
-        })))
     }
 }
 
@@ -348,6 +202,7 @@ fn powershell_args(script: &str) -> Vec<OsString> {
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n\
          $OutputEncoding = [Console]::OutputEncoding\r\n\
          $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\r\n\
+         $ProgressPreference = 'SilentlyContinue'\r\n\
          {script}"
     );
     let mut bytes = Vec::with_capacity(wrapped.len() * 2);
@@ -461,7 +316,7 @@ pub(super) fn host_argv_with_env(
         work,
         environment: &environment,
     }
-    .run_until(program, Arguments::Argv(args), deadline, limit)
+    .run_until(program, Arguments::Argv(args), deadline, limit, None)
 }
 
 pub(super) fn host_invocation(
@@ -470,6 +325,7 @@ pub(super) fn host_invocation(
     invocation: ShellInvocation<'_>,
     deadline: SubprocessDeadline<'_>,
     limit: usize,
+    on_output: Option<optimal_core::tools::ToolOutputSink<'_>>,
 ) -> Result<Captured> {
     let vars = curated_host_vars(env::vars_os(), credential_filter);
     let path_val = vars
@@ -491,7 +347,7 @@ pub(super) fn host_invocation(
         work,
         environment: &environment,
     }
-    .run_until(&program, arguments, deadline, limit)
+    .run_until(&program, arguments, deadline, limit, on_output)
 }
 
 fn prepare_cmd_script(
@@ -706,6 +562,7 @@ impl Process<'_> {
         arguments: Arguments<'_>,
         deadline: SubprocessDeadline<'_>,
         limit: usize,
+        on_output: Option<optimal_core::tools::ToolOutputSink<'_>>,
     ) -> Result<Captured> {
         let started = Instant::now();
         let check = || deadline.check(Error::SetupTimeout("starting the command"));
@@ -724,7 +581,7 @@ impl Process<'_> {
             [&stdin_read, &stdout_write, &stderr_write],
         )?;
         drop((stdin_read, stdout_write, stderr_write));
-        let result = capture(&process, &stdout, &stderr, deadline, limit);
+        let result = capture(&process, &stdout, &stderr, deadline, limit, on_output);
         job.finish()?;
         let mut captured = result?;
         captured.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1029,12 +886,23 @@ pub(super) enum CommandStop {
     Timeout,
 }
 
+fn decode_live_tail(bytes: &[u8]) -> String {
+    const LIVE_TAIL_BYTES: usize = 16 * 1024;
+    let slice = if bytes.len() > LIVE_TAIL_BYTES {
+        &bytes[bytes.len() - LIVE_TAIL_BYTES..]
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
 fn capture(
     process: &OwnedHandle,
     stdout: &OwnedHandle,
     stderr: &OwnedHandle,
     deadline: SubprocessDeadline<'_>,
     limit: usize,
+    on_output: Option<optimal_core::tools::ToolOutputSink<'_>>,
 ) -> Result<Captured> {
     let mut captured = Captured {
         stdout: Vec::new(),
@@ -1045,6 +913,8 @@ fn capture(
         elapsed_ms: 0,
         timeout_seconds: 0,
     };
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+    let mut dirty = false;
     loop {
         if let Err(error) = deadline.check(Error::Timeout) {
             captured.stop = Some(match error {
@@ -1068,6 +938,20 @@ fn capture(
             let read_stderr = drain(stderr, &mut captured.stderr, remaining - read_stdout)?;
             read_stdout + read_stderr > 0
         };
+        if progress {
+            dirty = true;
+        }
+        if dirty
+            && let Some(sink) = on_output
+            && last_emit.elapsed() >= Duration::from_millis(120)
+        {
+            sink(
+                &decode_live_tail(&captured.stdout),
+                &decode_live_tail(&captured.stderr),
+            );
+            last_emit = Instant::now();
+            dirty = false;
+        }
         let wait = if progress { 0 } else { 10 };
         match unsafe { WaitForSingleObject(process.as_raw_handle(), wait) } {
             WAIT_OBJECT_0 if !progress && captured.code.is_some() => return Ok(captured),

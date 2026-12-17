@@ -13,10 +13,6 @@ use std::{path::Path, time::Duration};
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    #[cfg(all(windows, feature = "probes"))]
-    if let Some(code) = probes::isolation::fixture_exit_code(&args) {
-        std::process::exit(code);
-    }
     #[cfg(all(windows, feature = "service"))]
     let _running = if args.first().is_some_and(|arg| arg == "serve") {
         optimal_runtime::service::installation::protect_running_app()?
@@ -110,13 +106,12 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             tokio::time::timeout(Duration::from_secs(5), probes::http::run()).await??;
         }
         #[cfg(feature = "probes")]
-        Some("sqlite" | "files" | "isolation") if args.len() <= 2 => {
+        Some("sqlite" | "files") if args.len() <= 2 => {
             let current = std::env::current_dir()?;
             let root = args.get(1).map(Path::new).unwrap_or(&current);
             match command {
                 Some("sqlite") => probes::sqlite::run(root).await?,
-                Some("files") => probes::files::run(root)?,
-                _ => probes::isolation::run(root)?,
+                _ => probes::files::run(root)?,
             }
         }
         None if args.is_empty() => print_usage(),
@@ -167,7 +162,7 @@ fn print_usage() {
         );
         #[cfg(all(windows, feature = "workspace"))]
         println!(
-            "  optimal workspace-chat [--provider ID] [token options] [--wall-time-seconds N] [--allow-write] [--allow-shell] [--protect <path>] <workspace> <model-id> <prompt> [follow-up ...]"
+            "  optimal workspace-chat [--provider ID] [token options] [--wall-time-seconds N] [--allow-write] [--allow-shell] <workspace> <model-id> <prompt> [follow-up ...]"
         );
         #[cfg(all(windows, feature = "workspace"))]
         println!("  --wall-time-seconds sets an optional per-run workspace chat deadline.");
@@ -183,9 +178,9 @@ fn print_usage() {
     }
     #[cfg(feature = "probes")]
     {
-        println!("  optimal <events|http|sqlite|files|isolation> [scratch-parent]");
+        println!("  optimal <events|http|sqlite|files> [scratch-parent]");
         println!(
-            "  sqlite, files, and isolation use a temporary directory under the current directory or scratch-parent."
+            "  sqlite and files use a temporary directory under the current directory or scratch-parent."
         );
     }
 }

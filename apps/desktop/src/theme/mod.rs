@@ -1,4 +1,5 @@
 pub(crate) mod assets;
+pub mod typography;
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, Theme, ThemeMode,
     button::{Button, ButtonCustomVariant, ButtonVariants},
@@ -7,14 +8,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::{App, Div, ElementId, FontWeight, SharedString, div, prelude::*, px, rgb, rgba};
 
+pub use typography::{
+    FontFallbackExt, HEADING_FONT, MONO_FONT, UI_FONT, UI_SIZE as UI_FONT_SIZE,
+};
+
 pub const SHELL: u32 = 0x00000000;
 pub const WORKSPACE: u32 = 0x161617;
 pub const NAV_HOVER: u32 = 0xffffff0c;
 pub const NAV_SELECTED: u32 = 0xffffff18;
 pub const TAB_OUTLINE: u32 = 0xffffff17;
 pub const SURFACE_RADIUS: f32 = 11.;
-pub const UI_FONT: &str = "Segoe UI Variable";
-pub const UI_FONT_SIZE: f32 = 14.;
 pub const TEXT: u32 = 0xfafafa;
 pub const MUTED: u32 = 0xa3a3a3;
 pub const DIM: u32 = 0x8a8a8a;
@@ -80,10 +83,13 @@ pub const PLAN_ICON: &str = "icons/list-todo.svg";
 pub const BRAND_SVG: &[u8] = include_bytes!("../../assets/theta.svg");
 
 pub fn init(app: &mut App) {
+    typography::register_fonts(app);
     Theme::change(ThemeMode::Dark, None, app);
     Theme::update(app, |theme| {
         theme.font_family = UI_FONT.into();
         theme.font_size = px(UI_FONT_SIZE);
+        theme.mono_font_family = MONO_FONT.into();
+        theme.mono_font_size = px(typography::CODE_SIZE);
         theme.radius = px(7.);
         theme.radius_lg = px(12.);
         theme.shadow = false;

@@ -59,7 +59,8 @@ Optimal is compiled to native x64 machine code with no browser engine or JS VM:
 ## Work with a Project
 
 - **Set the workspace.** Open a project folder, start a chat, and choose file and shell permissions for the session.
-- **Plan before editing.** Enter **/plan** to prepare a read-only plan. Sessions with shell access can use scoped, read-only command inspection in the Windows sandbox.
+- **Plan before editing.** Enter **/plan** to inspect files and Git changes without shell access or file edits.
+- **Review access before starting.** File tools can access sensitive files anywhere on fixed local NTFS drives, including outside the selected project. Commands run as your Windows user and change live files.
 - **Give the agent context.** Type **@** to select a project file, or use **+** to add media (image input depends on the selected model).
 - **Review what changed.** Inspect diffs, tool output, and approvals in the desktop. Reopen prior chats from the project sidebar.
 
@@ -75,9 +76,11 @@ Omit `--offline` the first time if Cargo needs to fetch dependencies.
 
 ## Build from Source
 
-Follow the [Windows toolchain setup](docs/phase-0.md#reproduce-on-windows-x64), then build the desktop and CLI together:
+Follow the [Windows toolchain setup](docs/phase-0.md#reproduce-on-windows-x64) and set the GNU toolchain variables in PowerShell before running `cargo`:
 
 ```powershell
+$env:RUSTUP_TOOLCHAIN = '1.100.0-x86_64-pc-windows-gnu'
+$env:RUSTFLAGS = '-C link-self-contained=yes'
 cargo build --locked --release -p optimal-cli -p optimal-desktop --features optimal-cli/service --bins
 ```
 

@@ -15,7 +15,7 @@ mod edits;
 mod files;
 mod git_and_search;
 mod host_shell;
-mod isolated_shell;
+mod local_paths;
 mod processes;
 mod security;
 
@@ -174,19 +174,6 @@ async fn tool(run: &WorkspaceRun, name: &str, args: Value) -> ToolOutcome {
     run.execute(&call, &CancellationToken::new()).await
 }
 
-fn isolated_command(run: &WorkspaceRun, path: &str, command: &str) -> Result<Value> {
-    let cancel = CancellationToken::new();
-    let output = view::isolated_shell_until(
-        &run.workspace,
-        &Relative::parse(path)?,
-        command,
-        None,
-        view::ShellOptions::default(),
-        SubprocessDeadline::new(&cancel, Duration::from_secs(45)),
-    )?;
-    Ok(output::History::default().result(output, None))
-}
-
 fn result(outcome: ToolOutcome) -> Value {
     match outcome {
         ToolOutcome::Success { result } | ToolOutcome::Applied { result } => result,
@@ -324,39 +311,5 @@ impl ModelProvider for Script {
             }
             Ok(FinishReason::ToolCalls)
         })
-    }
-}
-
-#[tokio::test]
-#[ignore = "measures a caller-selected Windows workspace"]
-async fn measure_shell_startup_on_windows_workspace() {
-    let root = PathBuf::from(
-        std::env::var_os("OPTIMAL_SHELL_BENCHMARK_ROOT").expect("set OPTIMAL_SHELL_BENCHMARK_ROOT"),
-    );
-    let workspace = workspace(&root);
-    let scope = std::env::var("OPTIMAL_SHELL_BENCHMARK_PATH").unwrap_or_else(|_| ".".into());
-    let path = workspace
-        .0
-        .scoped(&scope)
-        .expect("valid workspace directory");
-    let run = workspace.start_run();
-    for _ in 0..2 {
-        let [audit, sandbox, snapshot] =
-            view::measure_shell_setup(&workspace.0, &path, &CancellationToken::new()).unwrap();
-        println!(
-            "setup path={} source_audit={:.3}ms sandbox_creation={:.3}ms snapshot_copy={:.3}ms",
-            path.text(),
-            audit.as_secs_f64() * 1000.0,
-            sandbox.as_secs_f64() * 1000.0,
-            snapshot.as_secs_f64() * 1000.0,
-        );
-        let start = Instant::now();
-        let output = isolated_command(&run, path.text(), "echo RETEST_ALIVE").unwrap();
-        println!(
-            "execute_command elapsed {:.2}s",
-            start.elapsed().as_secs_f64()
-        );
-        assert_eq!(output["exit_code"], 0);
-        assert_eq!(output["stdout"].as_str().unwrap().trim(), "RETEST_ALIVE");
     }
 }

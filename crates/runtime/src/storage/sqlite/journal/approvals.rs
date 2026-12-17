@@ -286,12 +286,13 @@ pub(in crate::storage::sqlite) fn inspect_batch(
         if let Some(state) = cached {
             out.push(state);
         } else {
-            let res = update_in_tx(&tx, run, id, bound, CallUpdate::Inspect);
-            if res.is_err() {
-                tx.commit()?;
-                return Err(res.unwrap_err());
+            match update_in_tx(&tx, run, id, bound, CallUpdate::Inspect) {
+                Ok(state) => out.push(state),
+                Err(err) => {
+                    tx.commit()?;
+                    return Err(err);
+                }
             }
-            out.push(res.unwrap());
         }
     }
     tx.commit()?;
@@ -362,8 +363,8 @@ pub(in crate::storage::sqlite) fn record_batch(
     let tx = immediate(db)?;
     let run = active(&tx, run_id)?;
     for entry in entries {
-        if let Some(id) = entry.approval_id {
-            if let Err(err) = update_in_tx(
+        if let Some(id) = entry.approval_id
+            && let Err(err) = update_in_tx(
                 &tx,
                 run,
                 id,
@@ -372,10 +373,10 @@ pub(in crate::storage::sqlite) fn record_batch(
                     outcome: entry.outcome,
                     context_omitted: entry.context_omitted,
                 },
-            ) {
-                tx.commit()?;
-                return Err(err);
-            }
+            )
+        {
+            tx.commit()?;
+            return Err(err);
         }
         if let Some(dispatch) = entry.dispatch {
             event(&tx, run, "tool_dispatch", &dispatch)?;

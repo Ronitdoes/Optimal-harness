@@ -12,6 +12,7 @@ impl PlanningTools {
                 inner.def[0].clone(),
                 optimal_core::planning::manage_tasks_definition(),
                 optimal_core::planning::submit_plan_definition(),
+                optimal_core::planning::discussion_definition(),
             ],
             inner,
         }
@@ -667,7 +668,7 @@ async fn premature_stop_does_not_gate_when_tools_unavailable_during_length_recov
 
     assert_eq!(report.state, RunState::Completed);
     assert_eq!(provider.requests.lock().unwrap().len(), 3);
-    assert_eq!(*provider.offered_tools.lock().unwrap(), [3, 3, 0]);
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [4, 4, 0]);
 }
 
 #[tokio::test]
@@ -871,7 +872,6 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
                 "content": "## Steps\n1. Fix it."
             }),
         )]),
-        Turn::stop("Submitted the plan."),
     ]);
     let mut plan_runner = planning_agent(&plan_provider, &tools);
     plan_runner.limits.expect_plan_submission = true;
@@ -887,12 +887,13 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
         )
         .await;
     assert_eq!(report.state, RunState::Completed);
-    assert_eq!(plan_provider.requests.lock().unwrap().len(), 4);
+    assert_eq!(plan_provider.requests.lock().unwrap().len(), 3);
     assert_eq!(store.plans().len(), 1);
 
     // ExecutePlan: text-only Stop on turn 1 before creating task list -> nudged.
     let exec_provider = Provider::new([
         Turn::stop("I will now start the approved plan."),
+        Turn::calls(&[("premature", ARGS)]),
         mixed_turn(&[(
             "t1",
             MANAGE_TASKS_TOOL,
@@ -916,6 +917,79 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
         )
         .await;
     assert_eq!(report.state, RunState::Completed);
-    assert_eq!(exec_provider.requests.lock().unwrap().len(), 3);
+    assert_eq!(exec_provider.requests.lock().unwrap().len(), 4);
     assert_eq!(store.task_lists().len(), 1);
+}
+
+#[tokio::test]
+async fn plan_mode_accepts_explicit_discussion_and_rejects_premature_text() {
+    use optimal_core::planning::{FINISH_DISCUSSION, SUBMIT_PLAN_TOOL};
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    for (turns, ready, expected) in [
+        (
+            vec![mixed_turn(&[(
+                "answer",
+                FINISH_DISCUSSION,
+                json!({"answer":"The cache is local."}),
+            )])],
+            false,
+            1,
+        ),
+        (
+            vec![
+                Turn::stop("I will make a plan."),
+                mixed_turn(&[(
+                    "ready",
+                    SUBMIT_PLAN_TOOL,
+                    json!({"title":"Fix","content":"## Change\nFix the cache."}),
+                )]),
+            ],
+            true,
+            2,
+        ),
+        (
+            vec![
+                mixed_turn(&[(
+                    "draft",
+                    SUBMIT_PLAN_TOOL,
+                    json!({"title":"Draft","content":"Investigating","status":"drafting"}),
+                )]),
+                Turn::stop("Drafted."),
+                mixed_turn(&[(
+                    "ready",
+                    SUBMIT_PLAN_TOOL,
+                    json!({"title":"Fix","content":"## Change\nFix the cache."}),
+                )]),
+            ],
+            true,
+            3,
+        ),
+    ] {
+        let provider = Provider::new(turns);
+        let mut agent = planning_agent(&provider, &tools);
+        agent.limits.expect_plan_submission = true;
+        let mut store = MemorySessionStore::default();
+        let report = agent
+            .run(
+                &mut store,
+                &mut RunQueue::new().1,
+                Some("Review the cache".into()),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+        assert_eq!(report.state, RunState::Completed, "{report:?}");
+        assert_eq!(provider.requests.lock().unwrap().len(), expected);
+        assert_eq!(
+            store
+                .plans()
+                .iter()
+                .any(|p| p.status == optimal_core::planning::PlanStatus::AwaitingApproval),
+            ready
+        );
+        let last = store.history().last().unwrap();
+        assert!(
+            matches!(last.content.as_slice(),[Content::Text{text}] if text.contains(if ready {"ready for review"} else {"cache is local"}))
+        );
+    }
 }

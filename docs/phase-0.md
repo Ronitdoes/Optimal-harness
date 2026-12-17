@@ -6,7 +6,7 @@ The workspace has one package with a GPUI-independent protocol library, a CLI, a
 
 ## Reproduce on Windows x64
 
-Run the native harness qualification suites on the Windows host, where the tests can create AppContainer profiles and Job Objects. Ordinary shell commands can use the [installed Windows toolchain](phase-2.md#installed-windows-runtimes).
+Run the native harness qualification suites on the Windows host, where the tests can create Job Objects. Ordinary shell commands can use the [installed Windows toolchain](phase-2.md#installed-windows-runtimes).
 
 Install Rustup and put the 64-bit compiler before any older MinGW installations on `PATH`. The Windows reference build uses [w64devkit 2.11.0](https://github.com/skeeto/w64devkit/releases/tag/v2.11.0) for C dependencies and native build tools. The Rust toolchain is selected by `rust-toolchain.toml`. Both debug and release desktop builds compile Direct3D shaders. Install the Windows SDK and set `GPUI_FXC_PATH` to the full path of its x64 `fxc.exe` if automatic detection fails.
 
@@ -40,13 +40,12 @@ cargo run -p optimal-cli --locked -- events
 cargo run -p optimal-cli --locked -- http
 cargo run -p optimal-cli --locked -- sqlite
 cargo run -p optimal-cli --locked -- files
-cargo run -p optimal-cli --locked -- isolation
 cargo run -p optimal-desktop --locked -- --smoke
 ```
 
 Run the desktop command without `--smoke` to keep the window open. Click **Check responsiveness** while progress is streaming. Smoke mode verifies that the window renders multiple times while receiving events, checks the final sequence and exits automatically. Use a Windows session with a display and a working Direct3D driver. For the installed release build, see [Phase 5](phase-5.md#build-and-install).
 
-The SQLite, filesystem and isolation probes accept a scratch parent as an optional argument. They create temporary files below that directory, which defaults to the current working directory. Choose a parent on the filesystem under evaluation. Use the debug build for the desktop check.
+The SQLite and filesystem probes accept a scratch parent as an optional argument. They create temporary files below that directory, which defaults to the current working directory. Choose a parent on the filesystem under evaluation. Use the debug build for the desktop check.
 
 ## What each probe checks
 
@@ -56,7 +55,6 @@ The SQLite, filesystem and isolation probes accept a scratch parent as an option
 | `http` | Reqwest reads the first part of a local chunked response while the server withholds the second part. The fixture validates the complete body and has a five-second timeout. |
 | `sqlite` | A blocking worker writes events in WAL transactions. A duplicate sequence is rejected and a reopened connection replays the exact event stream. |
 | `files` | Two creators race to publish synced, staged bytes. Exactly one wins. The Windows check tests an in-place save and a same-bytes save by rename before acquiring the guard, then checks the effect of both saves with the guard held. |
-| `isolation` | An AppContainer with zero capabilities reads a staged fixture and receives access denied on protected paths and writes. The TCP attempt must be denied or time out without reaching the host listener, which accepts unrestricted connections before and after the attempt. Closing the Job Object must terminate the reported descendant. |
 | Desktop `--smoke` | A native GPUI window renders multiple times during the Tokio run and observes all sequenced events through completion. |
 
 ## Filesystem strategy
@@ -69,11 +67,10 @@ The follow-up Windows x64 NTFS probe used `FILE_SHARE_READ | FILE_SHARE_DELETE`.
 
 Revision-checked deletion uses a handle with read and delete access that shares reads. The tool validates the revision and sets delete disposition on the same handle. A reader that shares delete access can keep the name pending until it closes. [Tool contract](phase-2.md#files-commands-and-git)
 
-## Isolation strategy
+## Windows process management
 
-The Windows candidate uses a temporary, capability-free AppContainer with an ACL grant on a staged read-only directory. The probe launches its own fixture executable in a kill-on-close Job Object via process creation attributes. It supplies only the Windows-required `LOCALAPPDATA` and `SystemRoot` environment entries and inherits no handles. Setup or verification failure returns an error and leaves tool execution unavailable. The runner only launches the probe fixture. [AppContainer isolation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation), [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+The command runner launches live Windows processes with a curated environment. Job Objects provide timeouts and descendant cleanup. See [Workspace tools](phase-2.md).
 
-The evidence covers the staged ACL, a protected sibling file, a reachable loopback endpoint and process-tree cleanup. Release qualification still needs a sanitized filesystem view for real repositories, testing of external network restrictions and the release checks in the roadmap.
 
 ## Verification record
 
@@ -85,4 +82,3 @@ Ran on November 22, 2026 on Windows x64, build 26300, with a local NTFS scratch 
 | Streaming HTTP | The client consumed the first body part while the server held the second. |
 | SQLite | Reopening the database reproduced all seven events. SQLite rejected a duplicate sequence. |
 | NTFS create and replace | Exactly one hard link published. A write and a same-bytes rename before the guard were both detected. While guarded, both competing saves and the proposed replacement were blocked. The original bytes were preserved and the patch was printed as unapplied. |
-| AppContainer and Job Object | The staged read succeeded. The protected read, protected write and staged write received access denied. The restricted loopback connection timed out while both host controls succeeded. The reported descendant was live in the job and terminated when its handle closed. |

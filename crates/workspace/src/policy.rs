@@ -20,8 +20,10 @@ impl ToolPolicy for WorkspaceRun {
     }
 
     fn requires_approval(&self, call: &ValidatedCall) -> bool {
-        !self.workspace.grant.full_control
-            && Operation::parse(&self.workspace, call).is_ok_and(|operation| operation.mutates())
+        call.targets_dotenv()
+            || !self.workspace.grant.full_control
+                && Operation::parse(&self.workspace, call)
+                    .is_ok_and(|operation| operation.mutates())
     }
 
     fn approval_scope(&self) -> Value {
@@ -33,9 +35,8 @@ impl ToolPolicy for WorkspaceRun {
             "workspace_path": workspace.root.display_name(),
             "write": workspace.grant.allow_write,
             "shell": workspace.grant.allow_shell,
-            "shell_execution": if workspace.inspection_shell { Some("isolated_read_only") }
-                else { workspace.grant.allow_shell.then_some("host") },
-            "protected": workspace.grant.protected_paths,
+            "shell_execution": workspace.grant.allow_shell.then_some("host"),
+            "path_scope":"fixed_local_ntfs",
             "ripgrep": workspace.programs.ripgrep.as_deref().map(encoded),
             "git": workspace.programs.git.as_deref().map(encoded),
             "command_files": workspace.programs.command_files.iter().map(|path| encoded(path)).collect::<Vec<_>>(),

@@ -138,11 +138,26 @@ async fn compacted_history_survives_reopen_and_fork_with_original_messages() {
     let mut alternative = reopened.attach(SESSION, "alternative").await.unwrap();
     assert_eq!(alternative.history().len(), 4);
     assert_eq!(alternative.checkpoint().unwrap().through, 2);
+    assert_eq!(alternative.checkpoints().len(), 1);
+    assert_eq!(
+        alternative
+            .checkpoint()
+            .unwrap()
+            .ledger
+            .as_ref()
+            .unwrap()
+            .version,
+        1
+    );
     alternative.begin(spec(), false).await.unwrap();
     alternative
         .append(vec![Message::text(Role::User, "Try a branch.")])
         .await
         .unwrap();
+    let mut folded = alternative.checkpoint().unwrap().clone();
+    folded.through = 4;
+    folded.summary = "L1 Earlier: Branch-only summary".into();
+    alternative.save_checkpoint(folded).await.unwrap();
     alternative
         .finish(
             RunStatus::Completed,
@@ -151,22 +166,25 @@ async fn compacted_history_survives_reopen_and_fork_with_original_messages() {
         .await
         .unwrap();
     drop(alternative);
-    assert_eq!(
-        reopened
-            .attach(SESSION, "main")
-            .await
-            .unwrap()
-            .history()
-            .len(),
-        4
+    let branch = reopened.attach(SESSION, "alternative").await.unwrap();
+    assert_eq!(branch.checkpoints().len(), 2);
+    assert!(
+        branch.checkpoints()[0]
+            .summary
+            .contains("Preserve this earlier constraint")
     );
+    drop(branch);
+    let main = reopened.attach(SESSION, "main").await.unwrap();
+    assert_eq!(main.checkpoints().len(), 1);
+    assert_eq!(main.history().len(), 4);
+    drop(main);
     let journal = reopened.replay(SESSION, 0).await.unwrap();
     assert_eq!(
         journal
             .iter()
             .filter(|event| event.kind == "compaction")
             .count(),
-        1
+        2
     );
     assert!(journal.iter().any(|event| event.branch == "alternative"
         && event.kind == "message"

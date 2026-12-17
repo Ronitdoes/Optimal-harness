@@ -66,8 +66,8 @@ impl RenderOnce for Markdown {
         let mut out = div().min_w_0().flex().flex_col().gap_2();
         let Some(document) = &display.document else {
             return out
-                .text_size(px(15.))
-                .line_height(px(24.))
+                .text_size(px(typography::PROSE_SIZE))
+                .line_height(px(typography::PROSE_LINE_HEIGHT))
                 .text_color(rgb(TEXT))
                 .child(SelectableText::new(
                     SharedString::from(format!("{}-plain", self.scope)),
@@ -449,8 +449,8 @@ fn prose(scope: &str, offset: usize, text: &str, definitions: &str, style: &Text
             definitions,
             style.clone(),
         )
-        .text_size(px(15.))
-        .line_height(px(24.)),
+        .text_size(px(typography::PROSE_SIZE))
+        .line_height(px(typography::PROSE_LINE_HEIGHT)),
     )
 }
 
@@ -486,13 +486,14 @@ fn refinement(mut element: Div) -> StyleRefinement {
 
 fn heading_style(level: u8) -> StyleRefinement {
     let (size, weight, color, space) = match level {
-        1 => (22., FontWeight::BOLD, TEXT, 8.),
-        2 => (18., FontWeight::SEMIBOLD, TEXT, 12.),
-        3 => (15., FontWeight::SEMIBOLD, GOLD, 10.),
-        _ => (14., FontWeight::SEMIBOLD, MUTED, 8.),
+        1 => (typography::H1_SIZE, FontWeight::BOLD, TEXT, 8.),
+        2 => (typography::H2_SIZE, FontWeight::SEMIBOLD, TEXT, 12.),
+        3 => (typography::H3_SIZE, FontWeight::SEMIBOLD, GOLD, 10.),
+        _ => (typography::H4_SIZE, FontWeight::SEMIBOLD, MUTED, 8.),
     };
     refinement(
         div()
+            .when(level <= 2, |heading| heading.font_family(HEADING_FONT))
             .text_size(px(size))
             .font_weight(weight)
             .text_color(rgb(color))
@@ -519,7 +520,8 @@ fn markdown_style() -> TextViewStyle {
         })
         .with_inline_code_style(refinement(
             div()
-                .font_family("Consolas")
+                .font_family(MONO_FONT)
+                .with_font_fallbacks(typography::mono_fallbacks())
                 .rounded(px(3.))
                 .bg(rgba(0x00000066))
                 .px(px(3.)),

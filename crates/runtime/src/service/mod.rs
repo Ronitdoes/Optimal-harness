@@ -83,6 +83,7 @@ struct RunJob {
     lease: Arc<File>,
     configuration: SessionConfig,
     input: Start,
+    revision: Option<String>,
     planning: bool,
     queue: RunQueue,
     cancellation: CancellationToken,

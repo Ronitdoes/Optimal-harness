@@ -33,8 +33,13 @@ impl Agent<'_> {
             &[]
         };
         self.limits.tokens.validate().map_err(ModelError::Request)?;
-        if tools.iter().any(|tool| tool.name == context::READ_OUTPUT) {
-            return Err(ModelError::Request("read_tool_output is reserved by the session").into());
+        if tools
+            .iter()
+            .any(|tool| tool.name == context::READ_OUTPUT || context::records::reserved(&tool.name))
+        {
+            return Err(
+                ModelError::Request("history retrieval tools are reserved by the session").into(),
+            );
         }
         let budget = Budget::resolve(
             &self.limits,
@@ -42,6 +47,13 @@ impl Agent<'_> {
             self.provider.allows_provider_selected_output(self.model),
         );
 
+        let planning = self.limits.expect_plan_submission;
+        if planning && !tools.iter().any(|tool| tool.name == SUBMIT_PLAN_TOOL) {
+            return Err(ModelError::Request(
+                "Plan mode requires a tool-capable model with submit_plan",
+            )
+            .into());
+        }
         let mut gate = StopGateState::default();
         if let Some(batch) = resumed {
             run.transition(RunState::ValidatingTools)?;
@@ -54,7 +66,15 @@ impl Agent<'_> {
             {
                 resume_tools.push(context::read_output_definition());
             }
-            let calls = self.bind_calls(&batch.assistant, &resume_tools)?;
+            if capabilities.supports_tools
+                && batch
+                    .calls
+                    .iter()
+                    .any(|entry| context::records::reserved(entry.bound.call.name()))
+            {
+                resume_tools.extend(context::records::definitions());
+            }
+            let calls = self.bind_calls(store.history(), &batch.assistant, &resume_tools)?;
             if !calls
                 .iter()
                 .eq(batch.calls.iter().map(|entry| &entry.bound))
@@ -68,7 +88,7 @@ impl Agent<'_> {
                 .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
                 .await
             {
-                Ok(()) => gate.tool_batches_executed += 1,
+                Ok(()) => (),
                 Err(RunError::Limit(WALL_TIME)) => (),
                 Err(error) => return Err(error),
             }
@@ -103,6 +123,9 @@ impl Agent<'_> {
                 .any(|message| message.role == Role::User)
             {
                 return Err(RunError::EmptySession);
+            }
+            if planning && wall_time_reached {
+                return Err(RunError::Limit(WALL_TIME));
             }
             if wall_time_reached {
                 return self
@@ -200,6 +223,9 @@ impl Agent<'_> {
                             ));
                             continue;
                         }
+                        if planning {
+                            return Err(RunError::IncompletePlan);
+                        }
                         run.premature_stop_exhausted = true;
                         return Ok(Message::text(Role::Assistant, issue));
                     }
@@ -213,7 +239,9 @@ impl Agent<'_> {
                         )
                         .await?
                     {
-                        store.append(vec![assistant]).await?;
+                        if !planning {
+                            store.append(vec![assistant]).await?;
+                        }
                         tool_correction = Some(instruction);
                         continue;
                     }
@@ -232,7 +260,7 @@ impl Agent<'_> {
                 }
                 FinishReason::ToolCalls => {
                     run.transition(RunState::ValidatingTools)?;
-                    let calls = match self.bind_calls(&assistant, &offered_tools) {
+                    let calls = match self.bind_calls(store.history(), &assistant, &offered_tools) {
                         Ok(calls) => calls,
                         Err(
                             error @ RunError::Tool {
@@ -273,8 +301,79 @@ impl Agent<'_> {
                         }
                         Err(error) => return Err(error),
                     };
+                    if self.limits.expect_task_list
+                        && store.current_run_has_task_list().await? == Some(false)
+                        && !(calls.len() == 1
+                            && (calls[0].call.name() == ASK_USER
+                                || (calls[0].call.name() == MANAGE_TASKS_TOOL
+                                    && calls[0]
+                                        .call
+                                        .arguments()
+                                        .get("action")
+                                        .and_then(serde_json::Value::as_str)
+                                        == Some("create"))))
+                    {
+                        if gate.total_reminders >= MAX_TOTAL_PREMATURE_STOP_REMINDERS {
+                            return Err(RunError::Limit("execution task list required"));
+                        }
+                        gate.total_reminders += 1;
+                        tool_correction = Some(format!(
+                            "No calls were executed. Issue the task list creation call alone. {}",
+                            missing_task_list_instruction()
+                        ));
+                        continue;
+                    }
+                    let mut ready_title = None;
+                    if planning {
+                        let finish = calls.iter().find(|entry| {
+                            matches!(
+                                entry.call.name(),
+                                SUBMIT_PLAN_TOOL | crate::planning::FINISH_DISCUSSION
+                            )
+                        });
+                        if let Some(entry) = finish {
+                            let pending = store
+                                .current_run_open_tasks()
+                                .await?
+                                .is_some_and(|tasks| !tasks.from_prior_run && tasks.total() > 0);
+                            let discussion =
+                                entry.call.name() == crate::planning::FINISH_DISCUSSION;
+                            let answer = entry
+                                .call
+                                .arguments()
+                                .get("answer")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .trim();
+                            if calls.len() != 1 || pending || (discussion && answer.is_empty()) {
+                                if gate.total_reminders >= MAX_TOTAL_PREMATURE_STOP_REMINDERS {
+                                    return Err(RunError::IncompletePlan);
+                                }
+                                gate.total_reminders += 1;
+                                tool_correction=Some("No calls were executed. Close investigation tasks first, then issue one final call alone with a complete plan or informational answer.".into());
+                                continue;
+                            }
+                            if discussion {
+                                assistant.content = vec![Content::Text {
+                                    text: answer.to_owned(),
+                                }];
+                                assistant.metadata.finish_reason = Some(FinishReason::Stop);
+                                assistant.metadata.continuation = None;
+                                assistant.metadata.usage_prefix = None;
+                                return Ok(assistant);
+                            }
+                            if let Ok(cmd) = parse_plan_command(&entry.call)
+                                && cmd.status == crate::planning::PlanStatus::AwaitingApproval
+                            {
+                                ready_title = Some(cmd.title);
+                            }
+                        }
+                    }
                     if let Some(warning) = run.evidence.replay_warning(&calls) {
                         if replay_warned {
+                            if planning {
+                                return Err(RunError::IncompletePlan);
+                            }
                             run.premature_stop_exhausted = true;
                             return Ok(Message::text(Role::Assistant, warning));
                         }
@@ -288,7 +387,16 @@ impl Agent<'_> {
                         .await
                     {
                         Ok(()) => {
-                            gate.tool_batches_executed += 1;
+                            if let Some(title) = ready_title
+                                && store.current_run_has_plan().await? == Some(true)
+                                && queue.steering.is_empty()
+                            {
+                                run.transition(RunState::PreparingContext)?;
+                                return Ok(Message::text(
+                                    Role::Assistant,
+                                    format!("The plan for {title} is ready for review."),
+                                ));
+                            }
                             run.evidence.advance();
                             gate.consecutive_reminders = 0;
                         }
@@ -345,6 +453,11 @@ impl Run<'_> {
                 budget,
                 rejected,
                 &mut self.projection,
+                Some(context::Writer {
+                    provider,
+                    fence: &self.fence,
+                    deadline,
+                }),
             )
             .await
             {

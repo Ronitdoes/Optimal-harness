@@ -150,8 +150,7 @@ impl TerminalPane {
     }
 
     fn sync_size(&mut self, bounds: Bounds<Pixels>, window: &Window) {
-        let mut mono = window.text_style().font();
-        mono.family = "Consolas".into();
+        let mono = typography::mono_font(FontWeight::NORMAL);
         let font_id = window.text_system().resolve_font(&mono);
         if let Ok(adv) = window.text_system().advance(font_id, px(FONT_SIZE_PX), 'M') {
             let w = f32::from(adv.width);
@@ -220,7 +219,8 @@ impl TerminalPane {
             .h(px(LINE_HEIGHT_PX))
             .w_full()
             .whitespace_nowrap()
-            .font_family("Consolas")
+            .font_family(MONO_FONT)
+            .with_font_fallbacks(typography::mono_fallbacks())
             .text_size(px(FONT_SIZE_PX))
             .line_height(px(LINE_HEIGHT_PX))
             .text_color(rgb(TEXT))

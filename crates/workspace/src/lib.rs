@@ -52,7 +52,7 @@ pub fn argv_command_line(program: &Path, args: &[std::ffi::OsString]) -> io::Res
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
-    #[error("Operation is outside the workspace grant.")]
+    #[error("Invalid local path or operation denied by the current permissions.")]
     Denied,
     #[error("The workspace changed while the operation was in progress.")]
     Conflict,
@@ -78,23 +78,6 @@ enum Error {
         "byte_offset must be a UTF-8 character boundary on start_line, within that line's byte length and excluding its line ending and any BOM."
     )]
     InvalidByteOffset,
-    #[error(
-        "There is no pending proposal in this run. Use propose_edit or write_file with propose enabled first."
-    )]
-    PreviewMissing,
-    #[error(
-        "The source changed after the proposal was created. Read the file and create a fresh proposal before testing it."
-    )]
-    PreviewStale,
-    #[error(
-        "The preview copy does not include the proposal or the selected directory. Set path to a directory that can be copied and contains the proposed file."
-    )]
-    PreviewPathOutsideCopy,
-    #[error("{}", preview_isolation_message(.path.as_deref(), detail))]
-    PreviewIsolationUnavailable {
-        path: Option<String>,
-        detail: String,
-    },
     #[error("The file is in use. Close handles to it, re-read the file, and retry the edit.")]
     FileInUse,
     #[error(
@@ -106,15 +89,13 @@ enum Error {
         path: Option<String>,
         detail: String,
     },
-    #[error("{}", reparse_snapshot_message(.0.as_deref()))]
-    ReparseInSnapshot(Option<String>),
     #[error("Another run holds the workspace mutation lock.")]
     Busy,
-    #[error("The command runner could not start in isolation.")]
+    #[error("The command runner could not start on Windows.")]
     Runner(#[source] io::Error),
     #[error("The command runner could not confirm process cleanup.")]
     Cleanup,
-    #[error("Workspace I/O failed.")]
+    #[error("Workspace I/O failed: {0}")]
     Io(#[from] io::Error),
     #[error(
         "The workspace copy exceeds {limit} entries at '{path}'. Search a narrower path or remove large directories from the copy."
@@ -161,6 +142,8 @@ enum Error {
     AmbiguousEdit,
     #[error("The command exceeded its time limit.")]
     Timeout,
+    #[error("HTTP request failed: {0}")]
+    HttpFailed(String),
     #[error("Timed out waiting for readiness: {0}")]
     WaitTimeout(String),
     #[error("The workspace subprocess timed out while {0}.")]
@@ -175,28 +158,10 @@ enum Error {
     CommandInterrupted(Value),
 }
 
-fn preview_isolation_message(path: Option<&str>, detail: &str) -> String {
-    match path {
-        Some(path) => format!(
-            "The preview runner could not prepare an isolated workspace copy at '{path}' ({detail}). Review the proposal diff directly, narrow 'path', or remove reparse points."
-        ),
-        None => format!(
-            "The preview runner could not prepare an isolated workspace copy ({detail}). Review the proposal diff directly, or try execute_command with use_preview: true and a narrower 'path'."
-        ),
-    }
-}
-
 fn scope_unavailable_message(path: Option<&str>, detail: &str) -> String {
     match path {
         Some(path) => format!("Workspace operation could not prepare '{path}': {detail}"),
-        None => format!("Required workspace isolation is unavailable: {detail}"),
-    }
-}
-
-fn reparse_snapshot_message(path: Option<&str>) -> String {
-    match path {
-        Some(path) => format!("The workspace copy contains a reparse point at '{path}'."),
-        None => "The workspace copy contains a reparse point.".to_owned(),
+        None => format!("Local path is unavailable: {detail}"),
     }
 }
 
@@ -235,24 +200,18 @@ impl Error {
             Self::DirectoryNotEmpty => (Some(DirectoryNotEmpty), self.to_string()),
             Self::StartLineOutOfRange(_) => (Some(StartLineOutOfRange), self.to_string()),
             Self::InvalidByteOffset => (Some(InvalidByteOffset), self.to_string()),
-            Self::PreviewMissing => (Some(PreviewMissing), self.to_string()),
-            Self::PreviewStale => (Some(PreviewStale), self.to_string()),
-            Self::PreviewPathOutsideCopy => (Some(PreviewPathOutsideCopy), self.to_string()),
-            Self::PreviewIsolationUnavailable { .. } => {
-                (Some(PreviewIsolationUnavailable), self.to_string())
-            }
             Self::FileInUse => (Some(FileInUse), self.to_string()),
             Self::RecoveryRequired(_) => (Some(RecoveryRequired), self.to_string()),
             Self::OutputUnavailable => (Some(NotFound), self.to_string()),
             Self::Busy => (Some(Busy), self.to_string()),
             Self::Timeout | Self::WaitTimeout(_) => (Some(CommandTimeout), self.to_string()),
+            Self::HttpFailed(_) => (Some(HttpFailed), self.to_string()),
             Self::SetupTimeout(_) => (Some(CommandTimeout), self.to_string()),
             Self::Git => (Some(GitFailed), self.to_string()),
             Self::ProgramUnavailable => (Some(ProgramUnavailable), self.to_string()),
-            Self::ScopeUnavailable { .. }
-            | Self::ReparseInSnapshot(_)
-            | Self::Runner(_)
-            | Self::Cleanup => (Some(ScopeUnavailable), self.to_string()),
+            Self::ScopeUnavailable { .. } | Self::Runner(_) | Self::Cleanup => {
+                (Some(ScopeUnavailable), self.to_string())
+            }
             Self::TreeLimit { .. }
             | Self::CopyFileLimit { .. }
             | Self::CopyBytesLimit { .. }
@@ -276,8 +235,6 @@ mod initialization;
 mod operations;
 mod policy;
 mod registry;
-#[cfg(feature = "persistence")]
-pub use grants::canonical_database_path;
 pub use grants::{WorkspaceGrant, WorkspacePrograms};
 use operations::Operation;
 use registry::definitions;
@@ -287,10 +244,8 @@ pub struct Workspace(Arc<WorkspaceInner>);
 struct WorkspaceInner {
     root: Arc<Root>,
     grant: WorkspaceGrant,
-    protected: Vec<Relative>,
     programs: WorkspacePrograms,
     definitions: Vec<ToolDefinition>,
-    inspection_shell: bool,
     processes: ProcessRegistry,
 }
 
@@ -349,6 +304,7 @@ impl RunEditTracker {
                 )
             };
             for (path, baseline) in prior_baselines {
+                all_baselines.retain(|current, _| !paths::same_name(current, &path));
                 all_baselines.insert(path, baseline);
             }
             let mut discovered_baselines = Vec::new();
@@ -361,6 +317,12 @@ impl RunEditTracker {
                     &cancel,
                 ) {
                     for (path, baseline) in extra {
+                        if all_baselines
+                            .keys()
+                            .any(|known| paths::same_name(known, &path))
+                        {
+                            continue;
+                        }
                         if let std::collections::btree_map::Entry::Vacant(slot) =
                             all_baselines.entry(path)
                         {
@@ -371,7 +333,7 @@ impl RunEditTracker {
                 }
             }
             for omitted in &omitted_baselines {
-                all_baselines.remove(omitted);
+                all_baselines.retain(|known, _| !paths::same_name(known, omitted));
             }
             let Some(consolidated) = checkpoints::consolidate_turn(&workspace, all_baselines)?
             else {
@@ -408,16 +370,14 @@ pub async fn undo_run_edits(
 
 impl WorkspaceInner {
     fn allows(&self, path: &Relative) -> bool {
-        !self
-            .protected
-            .iter()
-            .any(|prefix| paths::is_prefix(prefix, path))
-            && !path.parts().any(checkpoints::is_sensitive_component)
+        !path.parts().any(|part| {
+            checkpoints::is_internal_component(part) || optimal_core::tools::protected_dotenv(part)
+        })
     }
 
     fn scoped(&self, value: &str) -> Result<Relative> {
-        let path = Relative::parse(value)?;
-        if self.allows(&path) {
+        let path = self.root.resolve(value)?;
+        if !path.parts().any(checkpoints::is_internal_component) {
             Ok(path)
         } else {
             Err(Error::Denied)
@@ -457,7 +417,7 @@ struct Mutation {
     // Observations only. Never authorize a write from this cache.
     read_revisions: BTreeMap<String, String>,
     lease: Option<OwnedHandle>,
-    proposal: Option<Arc<files::Proposal>>,
+    targets: BTreeMap<String, OwnedHandle>,
     last_deleted: Option<files::DeletedFile>,
     command_output: output::History,
     baselines: BTreeMap<String, Option<Vec<u8>>>,
@@ -468,7 +428,10 @@ struct Mutation {
 
 impl Mutation {
     fn has_baseline(&self, key: &str) -> bool {
-        self.baselines.contains_key(key) || self.omitted_baselines.contains(key)
+        self.baselines
+            .keys()
+            .chain(self.omitted_baselines.iter())
+            .any(|path| paths::same_name(path, key))
     }
 
     fn record_text_baseline(
@@ -529,7 +492,31 @@ impl Mutation {
         Ok(())
     }
 
+    fn acquire_target(&mut self, root: &Root, path: &Relative) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let key = path.key(root);
+        if self.targets.contains_key(&key) {
+            return Ok(());
+        }
+        let name = paths::wide(format!(
+            "Local\\Optimal.Target.{:x}",
+            Sha256::digest(key.as_bytes())
+        ));
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        let error = unsafe { GetLastError() };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if error == ERROR_ALREADY_EXISTS {
+            return Err(Error::Busy);
+        }
+        self.targets.insert(key, handle);
+        Ok(())
+    }
+
     fn poison(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.targets));
         if let Some(lease) = self.lease.take() {
             // Continue denying writes if Windows could not confirm that the job is empty.
             std::mem::forget(lease);

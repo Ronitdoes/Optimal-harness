@@ -68,7 +68,7 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
     let client = reqwest::Client::builder()
         .timeout(req.timeout)
         .build()
-        .map_err(|error| Error::scope(None, error.to_string()))?;
+        .map_err(|error| Error::HttpFailed(error.to_string()))?;
 
     let mut builder = client.request(req.method, req.url).headers(req.headers);
     if let Some(body) = req.body {
@@ -80,9 +80,9 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
         () = cancel.cancelled() => return Err(Error::Cancelled),
         res = builder.send() => res.map_err(|err| {
             if err.is_timeout() {
-                Error::Timeout
+                Error::HttpFailed(format!("timed out after {}s ({err})", req.timeout.as_secs()))
             } else {
-                Error::scope(None, err.to_string())
+                Error::HttpFailed(err.to_string())
             }
         })?,
     };
@@ -101,7 +101,7 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
         let chunk = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::Cancelled),
-            res = response.chunk() => res.map_err(|err| Error::scope(None, err.to_string()))?,
+            res = response.chunk() => res.map_err(|err| Error::HttpFailed(err.to_string()))?,
         };
         let Some(chunk) = chunk else {
             break;

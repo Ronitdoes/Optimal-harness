@@ -72,7 +72,7 @@ async fn tools_apply_to_the_same_file_and_keep_revision_and_approval_checks() {
         paths::identity(&fs::File::open(&path).unwrap()).unwrap(),
         id
     );
-    assert_eq!(tool(&run, "edit_file", json!({"path":"protected.txt", "revision":read["revision"], "old_text":"private", "new_text":"changed"})).await, ToolOutcome::Denied);
+    assert_eq!(tool(&run, "edit_file", json!({"path":"protected.txt", "revision":read["revision"], "old_text":"private", "new_text":"changed"})).await, Error::RevisionMismatch.tool_failure());
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
 }
 
@@ -303,13 +303,7 @@ async fn interrupted_edit_preserves_recovery_and_refuses_to_overwrite_an_externa
                 .contains(&backup)
         );
     }
-    let shell = isolated_command(
-        &run,
-        ".",
-        &format!("if exist {backup} (exit /b 1) else (exit /b 0)"),
-    )
-    .unwrap();
-    assert_eq!(shell["exit_code"], 0);
+    assert!(root.join(backup).exists());
 }
 
 #[tokio::test]

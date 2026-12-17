@@ -25,7 +25,7 @@ fn prototype_deleted_paths_matches_git_for_simple_index() {
                 return None;
             }
             let relative = crate::paths::Relative::parse(name).ok()?;
-            match fs::symlink_metadata(relative.join(root)) {
+            match fs::symlink_metadata(root.join(relative.text())) {
                 Ok(meta) if meta.is_file() && !meta.is_symlink() => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(name.to_owned()),
                 _ => return None,
@@ -66,7 +66,6 @@ async fn live_search_invalidates_ignore_rules_and_preserves_literal_semantics() 
         fs::write(base.join("b.txt"), "needle\n").unwrap();
         fs::write(base.join("bad.txt"), b"needle\xff").unwrap();
         fs::write(base.join("binary"), b"needle\0").unwrap();
-        fs::write(base.join("protected.txt"), "needle").unwrap();
     }
     let run = workspace(root).start_run();
     let alternate = workspace(other.path()).start_run();
@@ -113,7 +112,7 @@ async fn filename_search_only_opens_candidates_and_still_validates_explicit_file
         )
         .await,
     );
-    assert_eq!(names["matches"], json!(["visible.txt"]));
+    assert_eq!(names["matches"], json!(["protected.txt", "visible.txt"]));
     assert_eq!(names["truncated"], false);
     for args in [
         json!({"mode":"filename","pattern":"busy"}),
@@ -162,9 +161,9 @@ async fn filename_search_limits_count_only_matching_visible_files() {
     }
     let run = workspace(root).start_run();
     let query = |limit| json!({"mode":"filename","pattern":r"\.txt$","max_matches":limit});
-    let all = result(tool(&run, "search", query(3)).await);
+    let all = result(tool(&run, "search", query(4)).await);
     let hits = all["matches"].as_array().unwrap();
-    assert_eq!(hits.len(), 3);
+    assert_eq!(hits.len(), 4);
     assert_eq!(all["truncated"], false);
     let page = result(tool(&run, "search", query(2)).await);
     assert_eq!(page["matches"], json!(&hits[..2]));
@@ -276,95 +275,6 @@ fn compare_bounded_search_reads() {
             (sample[4] + sample[5]) / 2
         );
     }
-}
-
-#[tokio::test]
-async fn an_unapplied_edit_can_fix_a_test_in_isolation_and_preserve_user_changes() {
-    let scratch = scratch();
-    let path = scratch.path();
-    git(path, &["init", "-q"]);
-    fs::write(path.join("code.txt"), "incorrect\r\nexisting\r\n").unwrap();
-    fs::write(path.join("staged.txt"), "baseline\n").unwrap();
-    fs::write(
-        path.join("check.cmd"),
-        "@echo off\r\nset /p value=<code.txt\r\nif \"%value%\"==\"correct\" exit /b 0\r\nexit /b 3\r\n",
-    )
-    .unwrap();
-    git(path, &["add", "."]);
-    git(path, &["commit", "-qm", "fixture baseline"]);
-    fs::write(
-        path.join("code.txt"),
-        "incorrect\r\nuser unrelated change\r\n",
-    )
-    .unwrap();
-    fs::write(path.join("staged.txt"), "user staged change\n").unwrap();
-    git(path, &["add", "staged.txt"]);
-    fs::write(path.join("untracked.txt"), "user untracked change\n").unwrap();
-    let index = fs::read(path.join(".git/index")).unwrap();
-    let run = workspace(path).start_run();
-
-    let before = result(tool(&run, "execute_command", json!({"command":"check.cmd"})).await);
-    assert_eq!(before["exit_code"], 3, "{before}");
-    let base = result(tool(&run, "read_file", json!({"path":"code.txt"})).await);
-    let edit = result(tool(&run, "propose_edit", json!({
-        "path":"code.txt","revision":base["revision"],"old_text":"incorrect","new_text":"correct"
-    })).await);
-    assert_eq!(edit["edit"], "unapplied");
-    let patch = edit["diff"].as_str().unwrap();
-    assert!(patch.contains("\n-incorrect\r\n+correct\r\n"));
-    assert!(patch.contains("\n user unrelated change\r\n"));
-    assert!(!patch.contains("\n+user") && !patch.contains("\n-user"));
-
-    let test = result(tool(&run, "apply_patch", json!({"command":"check.cmd"})).await);
-    assert_eq!(test["exit_code"], 0, "{test}");
-    assert_eq!(test["preview"], "code.txt");
-    let created = result(
-        tool(
-            &run,
-            "write_file",
-            json!({"path":"agent.txt","content":"agent created\n"}),
-        )
-        .await,
-    );
-    assert_eq!(created["edit"], "applied");
-    assert!(
-        created["diff"]
-            .as_str()
-            .unwrap()
-            .contains("\n+agent created\n")
-    );
-    let diff = result(tool(&run, "git_diff", json!({})).await);
-    let status = diff["porcelain"].as_str().unwrap();
-    for expected in [
-        " M code.txt",
-        "M  staged.txt",
-        "?? agent.txt",
-        "?? untracked.txt",
-    ] {
-        assert!(status.contains(expected), "{diff}");
-    }
-    assert!(
-        diff["staged"]
-            .as_str()
-            .unwrap()
-            .contains("+user staged change")
-    );
-    assert!(
-        diff["unstaged"]
-            .as_str()
-            .unwrap()
-            .contains("+user unrelated change")
-    );
-    assert!(!diff["unstaged"].as_str().unwrap().contains("+correct"));
-    assert_eq!(
-        fs::read(path.join("code.txt")).unwrap(),
-        b"incorrect\r\nuser unrelated change\r\n"
-    );
-    assert_eq!(
-        fs::read(path.join("untracked.txt")).unwrap(),
-        b"user untracked change\n"
-    );
-    assert_eq!(fs::read(path.join(".git/index")).unwrap(), index);
 }
 
 #[tokio::test]
@@ -490,21 +400,18 @@ async fn plan_git_diff_keeps_complete_patches_and_can_recover_an_omitted_file() 
     assert_eq!(broad["git_capture"]["status_truncated"], false);
     assert_eq!(broad["git_capture"]["limit_bytes"], 262144);
     let patches: Vec<_> = file_patches(broad["unstaged"].as_str().unwrap()).collect();
-    assert_eq!(patches.len(), 1);
+    assert_eq!(patches.len(), 2);
+    assert!(patches[1].contains("protected.txt"));
     assert!(patches[0].contains(files[0]));
     assert!(side_by_side_rows(patches[0]).is_ok());
     assert!(broad["staged"].as_str().unwrap().contains(files[1]));
     assert!(
-        !broad["porcelain"]
+        broad["porcelain"]
             .as_str()
             .unwrap()
             .contains("protected.txt")
     );
-    assert!(matches!(
-        tool(&run, "git_diff", json!({"file": "protected.txt"})).await,
-        ToolOutcome::Denied
-    ));
-
+    result(tool(&run, "git_diff", json!({"file":"protected.txt"})).await);
     let recovered = result(tool(&run, "git_diff", json!({"file": files[3]})).await);
     assert_eq!(recovered["truncated"], false);
     let wrapped = json!({"result": recovered});
@@ -528,7 +435,7 @@ async fn plan_git_diff_keeps_complete_patches_and_can_recover_an_omitted_file() 
 }
 
 #[tokio::test]
-async fn search_reports_reparse_omissions_while_copy_planning_rejects_them() {
+async fn search_reports_reparse_omissions() {
     let scratch = scratch();
     let root = scratch.path().join("repo");
     let outside = scratch.path().join("outside");
@@ -572,8 +479,6 @@ async fn search_reports_reparse_omissions_while_copy_planning_rejects_them() {
         json!([{"path": "src/visible.txt", "kind": "file"}])
     );
     assert_eq!(listing["skipped_reparse_entries"], 1);
-    let root_listing = result(tool(&run, "list_files", json!({"include_copy_status":true})).await);
-    assert_eq!(root_listing["entries"][0]["copy_status"], "unavailable");
 }
 
 #[tokio::test]
@@ -604,7 +509,7 @@ async fn large_generated_tree_does_not_block_scoped_search_shell_or_git() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["path"] == "target" && entry["copy_status"] == "excluded")
+            .any(|entry| entry["path"] == "target")
     );
     let search = result(
         tool(
@@ -660,100 +565,6 @@ async fn large_generated_tree_does_not_block_scoped_search_shell_or_git() {
 }
 
 #[tokio::test]
-async fn shell_and_git_scope_copy_to_one_directory_and_still_audit_the_source() {
-    let scratch = scratch();
-    let root = scratch.path();
-    fs::create_dir_all(root.join("project/child")).unwrap();
-    fs::create_dir(root.join("project/docs")).unwrap();
-    git(root, &["init", "-q"]);
-    fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
-    fs::write(root.join("project/.gitattributes"), "*.txt text\n").unwrap();
-    fs::write(root.join("project/child/file.txt"), "base\n").unwrap();
-    fs::write(root.join("other.txt"), "outside\n").unwrap();
-    git(root, &["add", "."]);
-    git(root, &["commit", "-qm", "fixture baseline"]);
-    fs::write(root.join("project/child/file.txt"), "staged\n").unwrap();
-    git(root, &["add", "project/child/file.txt"]);
-    fs::write(root.join("project/child/file.txt"), "unstaged\n").unwrap();
-    fs::write(root.join("other.txt"), "outside changed\n").unwrap();
-    fs::write(root.join("project/child/skip.ignored"), "ignored\n").unwrap();
-    let large = root.join("oversized.bin");
-    fs::File::create(&large)
-        .unwrap()
-        .set_len(33 * 1024 * 1024)
-        .unwrap();
-    let run = workspace(root).start_run();
-    let command = "type file.txt & if exist ..\\..\\other.txt echo unexpected";
-    let shell = isolated_command(&run, "PROJECT/child", command).unwrap();
-    assert_eq!(shell["stdout"].as_str().unwrap().trim(), "unstaged");
-    assert_eq!(shell["copy_scope"], "project/child");
-    assert_eq!(shell["execution_mode"], "isolated");
-    assert!(shell.get("scope_note").is_none());
-    let failed = isolated_command(&run, "project/child", r"cd ..\docs").unwrap();
-    assert_ne!(failed["exit_code"], 0);
-    assert_eq!(failed["copy_scope"], "project/child");
-    let note = failed["scope_note"].as_str().unwrap();
-    assert!(note.contains("outside") && note.contains("common parent"));
-    for stream in ["stdout", "stderr"] {
-        assert!(!failed[stream].as_str().unwrap().contains(note));
-    }
-    assert!(root.join("project/docs").is_dir());
-    let diff = result(tool(&run, "git_diff", json!({"path":"project/child"})).await);
-    assert!(
-        diff["porcelain"]
-            .as_str()
-            .unwrap()
-            .contains("MM project/child/file.txt")
-    );
-    assert!(diff["staged"].as_str().unwrap().contains("+staged"));
-    assert!(diff["unstaged"].as_str().unwrap().contains("+unstaged"));
-    assert!(!diff.to_string().contains("other.txt"));
-    assert!(!diff.to_string().contains("skip.ignored"));
-    let inside = result(tool(&run, "read_file", json!({"path":"project/child/file.txt"})).await);
-    result(tool(&run, "propose_edit", json!({
-        "path":"project/child/file.txt", "revision":inside["revision"], "old_text":"unstaged", "new_text":"preview"
-    })).await);
-    let preview = result(
-        tool(
-            &run,
-            "execute_command",
-            json!({
-                "path":"project/child", "command":"type file.txt", "use_preview":true
-            }),
-        )
-        .await,
-    );
-    assert_eq!(preview["stdout"].as_str().unwrap().trim(), "preview");
-    assert_eq!(
-        fs::read_to_string(root.join("project/child/file.txt")).unwrap(),
-        "unstaged\n"
-    );
-    assert!(matches!(
-        isolated_command(&run, ".", "echo full"),
-        Err(Error::CopyFileLimit { .. })
-    ));
-    assert!(matches!(
-        tool(&run, "git_status", json!({"path":"."})).await,
-        ToolOutcome::Success { .. }
-    ));
-    let read = result(tool(&run, "read_file", json!({"path":"other.txt"})).await);
-    assert_eq!(result(tool(&run, "propose_edit", json!({
-        "path":"other.txt", "revision":read["revision"], "old_text":"changed", "new_text":"preview"
-    })).await)["edit"], "unapplied");
-    assert_eq!(
-        tool(
-            &run,
-            "execute_command",
-            json!({
-                "path":"project/child", "command":"echo preview", "use_preview":true
-            })
-        )
-        .await,
-        Error::PreviewPathOutsideCopy.tool_failure()
-    );
-}
-
-#[tokio::test]
 async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
     let scratch = scratch();
     let path = scratch.path();
@@ -785,14 +596,6 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
             .iter()
             .any(|e| e["path"] == "large" && e.get("copy_status").is_none())
     );
-    let listing = result(tool(&run, "list_files", json!({"include_copy_status":true})).await);
-    assert!(
-        listing["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["path"] == "large" && entry["copy_status"] == "over_limit")
-    );
     let names = result(
         tool(
             &run,
@@ -806,10 +609,6 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
     assert_eq!(content["matches"], json!(["src/keep.tmp:1:fixture_match"]));
     assert_eq!(content["truncated"], true);
     assert_eq!(content["truncation_reason"], "file_size_limit");
-    assert!(matches!(
-        isolated_command(&run, ".", "echo hi"),
-        Err(Error::CopyFileLimit { path, .. }) if path == "large/data.bin"
-    ));
     let output = tool(
         &run,
         "execute_command",

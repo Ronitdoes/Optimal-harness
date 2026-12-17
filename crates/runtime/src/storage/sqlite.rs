@@ -736,6 +736,41 @@ impl Database {
     }
 
     #[cfg(feature = "service")]
+    pub(crate) async fn plan_objective(&self, run_id: i64) -> Result<String> {
+        self.read_work(move |db| {
+            let mut current = run_id;
+            // A revision points back to an earlier run on the same branch.
+            loop {
+                let prior: Option<i64> = db.query_row(
+                    "SELECT p.run_id FROM runs r LEFT JOIN implementation_plans p
+                     ON p.branch_id = r.branch_id AND p.id = json_extract(r.spec, '$.scope.revision_plan_id')
+                     WHERE r.id = ?1",
+                    [current],
+                    |row| row.get(0),
+                )?;
+                match prior {
+                    Some(id) if id < current => current = id,
+                    _ => break,
+                }
+            }
+            let mut stmt = db.prepare_cached(
+                "SELECT payload FROM events WHERE run_id = ?1 AND kind = 'message' ORDER BY id"
+            )?;
+            let mut rows = stmt.query([current])?;
+            while let Some(row) = rows.next()? {
+                let message: Message = serde_json::from_str(&row.get::<_, String>(0)?)?;
+                if message.role == Role::User {
+                    return Ok(message.content.into_iter().filter_map(|block| match block {
+                        optimal_core::model::Content::Text { text } => Some(text),
+                        _ => None,
+                    }).collect::<Vec<_>>().join("\n"));
+                }
+            }
+            Ok(String::new())
+        }).await
+    }
+
+    #[cfg(feature = "service")]
     pub(crate) async fn load_plan(
         &self,
         key: SessionKey,
@@ -1087,8 +1122,8 @@ impl SessionStore for SqliteSessionStore {
         })
     }
 
-    fn checkpoint(&self) -> Option<&Checkpoint> {
-        self.projection.checkpoint.as_ref()
+    fn checkpoints(&self) -> &[Checkpoint] {
+        &self.projection.checkpoints
     }
 
     fn record_model_attempt(&mut self, attempt: ModelAttempt) -> BoxFuture<'_, StoreResult<()>> {
@@ -1124,7 +1159,7 @@ impl SessionStore for SqliteSessionStore {
                     Ok(checkpoint)
                 })
                 .await?;
-            self.projection.checkpoint = Some(saved);
+            self.projection.checkpoints.push(saved);
             Ok(())
         })
     }
@@ -1358,55 +1393,6 @@ fn migrate_from_version(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<
     Ok(())
 }
 
-#[cfg(test)]
-mod schema_tests {
-    use super::*;
-
-    #[test]
-    fn consolidated_schema_v11_matches_sequential_migrations() {
-        let dir = tempfile::tempdir().unwrap();
-        let seq_path = dir.path().join("seq.sqlite");
-        let seq = Connection::open(&seq_path).unwrap();
-        seq.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-            .unwrap();
-        {
-            let tx = seq.unchecked_transaction().unwrap();
-            tx.execute_batch(include_str!("sqlite/migrations/schema.sql"))
-                .unwrap();
-            tx.pragma_update(None, "application_id", APPLICATION_ID)
-                .unwrap();
-            tx.pragma_update(None, "user_version", 1).unwrap();
-            migrate_from_version(&tx, 1).unwrap();
-            tx.commit().unwrap();
-        }
-        let fast_path = dir.path().join("fast.sqlite");
-        let fast = connect(&fast_path, true).unwrap();
-
-        let dump = |conn: &Connection| -> Vec<(String, String, String)> {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT type, name, COALESCE(sql, '') FROM sqlite_schema
-                     WHERE name NOT LIKE 'sqlite_autoindex%' AND name != 'sqlite_sequence'
-                     ORDER BY type, name",
-                )
-                .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
-        };
-        assert_eq!(dump(&fast), dump(&seq));
-        let v_fast: i64 = fast
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        let v_seq: i64 = seq
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(v_fast, SCHEMA_VERSION);
-        assert_eq!(v_fast, v_seq);
-    }
-}
-
 fn connect_read_only(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(5))?;
@@ -1454,5 +1440,54 @@ impl From<rusqlite::Error> for StorageError {
 impl From<serde_json::Error> for StorageError {
     fn from(_: serde_json::Error) -> Self {
         error("invalid session journal payload")
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn consolidated_schema_v11_matches_sequential_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let seq_path = dir.path().join("seq.sqlite");
+        let seq = Connection::open(&seq_path).unwrap();
+        seq.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+            .unwrap();
+        {
+            let tx = seq.unchecked_transaction().unwrap();
+            tx.execute_batch(include_str!("sqlite/migrations/schema.sql"))
+                .unwrap();
+            tx.pragma_update(None, "application_id", APPLICATION_ID)
+                .unwrap();
+            tx.pragma_update(None, "user_version", 1).unwrap();
+            migrate_from_version(&tx, 1).unwrap();
+            tx.commit().unwrap();
+        }
+        let fast_path = dir.path().join("fast.sqlite");
+        let fast = connect(&fast_path, true).unwrap();
+
+        let dump = |conn: &Connection| -> Vec<(String, String, String)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, name, COALESCE(sql, '') FROM sqlite_schema
+                     WHERE name NOT LIKE 'sqlite_autoindex%' AND name != 'sqlite_sequence'
+                     ORDER BY type, name",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(dump(&fast), dump(&seq));
+        let v_fast: i64 = fast
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let v_seq: i64 = seq
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v_fast, SCHEMA_VERSION);
+        assert_eq!(v_fast, v_seq);
     }
 }

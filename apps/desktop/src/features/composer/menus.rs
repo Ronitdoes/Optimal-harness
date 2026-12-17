@@ -873,7 +873,7 @@ impl Desktop {
                     .child(
                         div().px(px(10.)).py(px(6.)).text_size(px(12.5)).line_height(px(16.))
                             .text_color(rgb(MUTED))
-                            .child("Proposal tests run in isolated copies. Ordinary shell commands run as your Windows user and can reach paths protected by the file tools."),
+                            .child("File tools can access sensitive files on fixed local NTFS drives. Shell commands run as your Windows user and change live files."),
                     )
             })
     }

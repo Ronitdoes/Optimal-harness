@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
-    fs::{self, File},
+    fs::File,
     io::{self, Seek, SeekFrom, Write},
     path::Path,
 };
@@ -364,14 +364,13 @@ fn prepare(path: &Relative, revision: &str, change: Change<'_>, base: Base) -> R
     })
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn apply_with_options(
     root: &Root,
     path: &Relative,
     revision: &str,
     change: Change<'_>,
     batched_backup_flush: bool,
-    mut baseline_out: Option<&mut Vec<u8>>,
+    baseline_out: Option<&mut Vec<u8>>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     apply_with_impl(
@@ -380,7 +379,7 @@ pub(super) fn apply_with_options(
         revision,
         change,
         !batched_backup_flush,
-        baseline_out.as_deref_mut(),
+        baseline_out,
         cancel,
         write_contents,
     )
@@ -655,31 +654,10 @@ impl Proposal {
         });
         if changed {
             result["apply_guidance"] = json!(
-                "Review the diff, then use edit_file or write_file with the current revision to apply it. If shell access and an isolated copy are available, test first using execute_command with use_preview set to true and path set to the smallest directory containing the proposal and its test inputs."
+                "Review the diff, then use edit_file or write_file with the current revision to apply it."
             );
         }
         Ok((result, changed.then_some(self)))
-    }
-
-    pub(super) fn validate_source(&self, root: &Root) -> Result<()> {
-        check_base(root, &self.path, &self.base.revision)
-    }
-
-    pub(super) fn apply_in_copy(&self, root: &Root, copy: &Path) -> Result<()> {
-        self.validate_source(root)?;
-        let target = self.path.join(copy);
-        let observed = File::open(&target).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => Error::PreviewPathOutsideCopy,
-            _ => conflict_if_changed(error.into()),
-        })?;
-        if paths::read(&observed, MAX_FILE).map_err(conflict_if_changed)?
-            != self.base.text.as_bytes()
-        {
-            return Err(Error::RevisionMismatch);
-        }
-        drop(observed);
-        fs::write(target, &self.content)?;
-        Ok(())
     }
 }
 

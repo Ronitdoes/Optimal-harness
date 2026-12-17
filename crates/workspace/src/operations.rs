@@ -77,7 +77,7 @@ pub(super) enum StepOutcome {
 
 pub(super) enum Operation<'a> {
     Read(Relative, usize, usize, usize),
-    List(Relative, bool, bool),
+    List(Relative, bool),
     Search(Relative, &'a str, bool, view::SearchOptions),
     Create(Relative, &'a str),
     Restore(Relative),
@@ -86,8 +86,7 @@ pub(super) enum Operation<'a> {
     Delete(Relative, &'a str, bool),
     DeleteDirectory(Relative),
     Batch(Vec<BatchOp<'a>>),
-    Shell(Relative, ShellInput<'a>, bool, view::ShellOptions),
-    InspectCommand(Relative, ShellInput<'a>, view::ShellOptions),
+    Shell(Relative, ShellInput<'a>, view::ShellOptions),
     Git(Relative, bool, Option<Relative>),
     CommandOutput(&'a str, output::Stream, usize, usize, Option<&'a str>),
     BgProcess(BgOp<'a>),
@@ -109,7 +108,15 @@ fn parse_shell_input<'a>(
 ) -> Result<ShellInput<'a>> {
     let string = |name: &str| args.get(name).and_then(Value::as_str);
     let flag = |name: &str| args.get(name) == Some(&Value::Bool(true));
-    let kind = match string("shell").unwrap_or("cmd") {
+    let inferred = if string("shell").is_none()
+        && string("command").is_none()
+        && string("program").is_some()
+    {
+        "argv"
+    } else {
+        "cmd"
+    };
+    let kind = match string("shell").unwrap_or(inferred) {
         "cmd" => ShellKind::Cmd,
         "powershell" => ShellKind::PowerShell,
         "argv" => ShellKind::Argv,
@@ -167,6 +174,8 @@ fn parse_shell_input<'a>(
     }
 }
 
+type BaselineOutput = Option<(String, Vec<u8>)>;
+
 impl<'a> Operation<'a> {
     pub(super) fn parse(workspace: &WorkspaceInner, call: &'a ValidatedCall) -> Result<Self> {
         let string = |name: &str| call.arguments().get(name).and_then(Value::as_str);
@@ -206,11 +215,7 @@ impl<'a> Operation<'a> {
                 number("max_lines", files::READ_MAX_LINES)?,
                 number("byte_offset", 0).map_err(|_| Error::InvalidByteOffset)?,
             )),
-            "list_files" => Ok(Self::List(
-                folder()?,
-                flag("include_revisions"),
-                flag("include_copy_status"),
-            )),
+            "list_files" => Ok(Self::List(folder()?, flag("include_revisions"))),
             "search" => {
                 let pattern = required("pattern")?;
                 if pattern.is_empty() {
@@ -280,12 +285,7 @@ impl<'a> Operation<'a> {
             }
             "delete_directory" if workspace.grant.allow_write => {
                 let target = path()?;
-                if target.text() == "."
-                    || workspace
-                        .protected
-                        .iter()
-                        .any(|path| paths::is_prefix(&target, path))
-                {
+                if target.text() == "." || (target.external() && target.text().len() == 3) {
                     return Err(Error::Denied);
                 }
                 Ok(Self::DeleteDirectory(target))
@@ -353,14 +353,12 @@ impl<'a> Operation<'a> {
                 }
                 Ok(Self::Batch(ops))
             }
-            "execute_command" | "apply_patch" if workspace.grant.allow_shell => {
+            "execute_command" if workspace.grant.allow_shell => {
                 let shell = parse_shell_input(call.arguments(), true)?;
-                let use_preview = call.name() == "apply_patch" || flag("use_preview");
-                let max_timeout = if use_preview { 300 } else { 600 };
                 let options = view::ShellOptions {
-                    timeout: optional_timeout(max_timeout)?,
+                    timeout: optional_timeout(600)?,
                 };
-                Ok(Self::Shell(folder()?, shell, use_preview, options))
+                Ok(Self::Shell(folder()?, shell, options))
             }
             "git_status" => Ok(Self::Git(folder()?, false, None)),
             "git_diff" => {
@@ -372,22 +370,13 @@ impl<'a> Operation<'a> {
                 }
                 Ok(Self::Git(folder()?, true, file))
             }
-            "inspect_command" if workspace.inspection_shell => {
-                let shell = parse_shell_input(call.arguments(), true)?;
-                let options = view::ShellOptions {
-                    timeout: optional_timeout(300)?,
-                };
-                Ok(Self::InspectCommand(path()?, shell, options))
-            }
-            "read_command_output" if workspace.grant.allow_shell || workspace.inspection_shell => {
-                Ok(Self::CommandOutput(
-                    required("output_ref")?,
-                    output::Stream::parse(required("stream")?)?,
-                    number("offset", 0)?,
-                    number("max_bytes", output::MAX_PAGE)?,
-                    string("pattern"),
-                ))
-            }
+            "read_command_output" if workspace.grant.allow_shell => Ok(Self::CommandOutput(
+                required("output_ref")?,
+                output::Stream::parse(required("stream")?)?,
+                number("offset", 0)?,
+                number("max_bytes", output::MAX_PAGE)?,
+                string("pattern"),
+            )),
             "bg_process" if workspace.grant.allow_shell => {
                 let action = required("action")?;
                 let op = match action {
@@ -557,8 +546,7 @@ impl<'a> Operation<'a> {
     }
 
     pub(super) fn is_host_shell(&self) -> bool {
-        matches!(self, Self::Shell(_, _, false, _))
-            || matches!(self, Self::BgProcess(BgOp::Start { .. }))
+        matches!(self, Self::Shell(..)) || matches!(self, Self::BgProcess(BgOp::Start { .. }))
     }
 
     pub(super) fn run_with_baseline(
@@ -566,8 +554,9 @@ impl<'a> Operation<'a> {
         workspace: &WorkspaceInner,
         mutation: &Mutex<Mutation>,
         capture_edit_baseline: bool,
+        on_output: Option<optimal_core::tools::ToolOutputSink<'_>>,
         cancel: &CancellationToken,
-    ) -> Result<(StepOutcome, Option<(String, Vec<u8>)>)> {
+    ) -> Result<(StepOutcome, BaselineOutput)> {
         const SHELL_LIMIT: usize = 4096;
         let root = &workspace.root;
         match self {
@@ -578,22 +567,16 @@ impl<'a> Operation<'a> {
                         .lock()
                         .expect("workspace mutation state")
                         .read_revisions
-                        .insert(path.text().to_ascii_lowercase(), revision.to_owned());
+                        .insert(path.key(root), revision.to_owned());
                     if let Some(previous) = previous {
                         page["revision_changed"] = Value::Bool(previous != revision);
                     }
                 }
                 Ok((StepOutcome::Done(page, false), None))
             }
-            Self::List(path, include_revisions, include_copy_status) => Ok((
+            Self::List(path, include_revisions) => Ok((
                 StepOutcome::Done(
-                    view::list(
-                        workspace,
-                        &path,
-                        include_revisions,
-                        include_copy_status,
-                        cancel,
-                    )?,
+                    view::list(workspace, &path, include_revisions, cancel)?,
                     false,
                 ),
                 None,
@@ -672,7 +655,7 @@ impl<'a> Operation<'a> {
                         };
                         let path_text = path.text().to_owned();
                         match files::StagedEdit::prepare(
-                            root, &path, &revision, change, false, cancel,
+                            root, &path, revision, change, false, cancel,
                         ) {
                             Ok(files::PreparedEdit::Unchanged { value, .. }) => {
                                 outcomes[idx] = Some((path_text, Ok(value)));
@@ -689,15 +672,6 @@ impl<'a> Operation<'a> {
                     let commit_results = files::apply_batched_writes(root, staged_edits);
                     for ((idx, path), res) in staged_indices.into_iter().zip(commit_results) {
                         let path_text = path.text().to_owned();
-                        if res.as_ref().is_ok_and(|val| val["edit"] == "applied") {
-                            let mut state = mutation.lock().expect("workspace mutation state");
-                            if state.proposal.as_ref().is_some_and(|proposal| {
-                                paths::is_prefix(&path, &proposal.path)
-                                    && paths::is_prefix(&proposal.path, &path)
-                            }) {
-                                state.proposal = None;
-                            }
-                        }
                         outcomes[idx] = Some((path_text, res));
                     }
                 } else {
@@ -712,25 +686,13 @@ impl<'a> Operation<'a> {
                                 match files::apply_with_options(
                                     root,
                                     &path,
-                                    &revision,
+                                    revision,
                                     change,
                                     batched_backup_flush,
                                     None,
                                     cancel,
                                 ) {
-                                    Ok(res) => {
-                                        if res["edit"] == "applied" {
-                                            let mut state =
-                                                mutation.lock().expect("workspace mutation state");
-                                            if state.proposal.as_ref().is_some_and(|proposal| {
-                                                paths::is_prefix(&path, &proposal.path)
-                                                    && paths::is_prefix(&proposal.path, &path)
-                                            }) {
-                                                state.proposal = None;
-                                            }
-                                        }
-                                        Ok(res)
-                                    }
+                                    Ok(res) => Ok(res),
                                     Err(err) => Err(err),
                                 }
                             }
@@ -788,10 +750,7 @@ impl<'a> Operation<'a> {
                 ))
             }
             Self::Preview(path, revision, change) => {
-                mutation.lock().expect("workspace mutation state").proposal = None;
-                let (result, proposal) = files::preview(root, &path, revision, change, cancel)?;
-                mutation.lock().expect("workspace mutation state").proposal =
-                    proposal.map(Arc::new);
+                let (result, _) = files::preview(root, &path, revision, change, cancel)?;
                 Ok((StepOutcome::Done(result, false), None))
             }
             Self::Edit(path, revision, change) => {
@@ -799,75 +758,26 @@ impl<'a> Operation<'a> {
                 let result = files::apply_with_options(
                     root,
                     &path,
-                    &revision,
+                    revision,
                     change,
                     workspace.grant.batched_backup_flush,
                     capture_edit_baseline.then_some(&mut baseline_bytes),
                     cancel,
                 )?;
                 let applied = result["edit"] == "applied";
-                if applied {
-                    let mut state = mutation.lock().expect("workspace mutation state");
-                    if state.proposal.as_ref().is_some_and(|proposal| {
-                        paths::is_prefix(&path, &proposal.path)
-                            && paths::is_prefix(&proposal.path, &path)
-                    }) {
-                        state.proposal = None;
-                    }
-                }
                 Ok((
                     StepOutcome::Done(result, applied),
                     capture_edit_baseline.then(|| (path.text().to_owned(), baseline_bytes)),
                 ))
             }
-            Self::Shell(path, shell, use_preview, options) => {
+            Self::Shell(path, shell, options) => {
                 let invocation = shell.as_invocation();
                 if invocation.summary().len() > SHELL_LIMIT {
                     return Err(Error::ShellCommandLimit { limit: SHELL_LIMIT });
                 }
-                let preview = if use_preview {
-                    Some(
-                        mutation
-                            .lock()
-                            .expect("workspace mutation state")
-                            .proposal
-                            .clone()
-                            .ok_or(Error::PreviewMissing)?,
-                    )
-                } else {
-                    None
-                };
-                if preview
-                    .as_ref()
-                    .is_some_and(|preview| !paths::is_prefix(&path, &preview.path))
-                {
-                    return Err(Error::PreviewPathOutsideCopy);
-                }
-                let captured = view::shell(
-                    workspace,
-                    &path,
-                    invocation,
-                    preview.as_deref(),
-                    options,
-                    cancel,
-                )?;
+                let captured = view::shell(workspace, &path, invocation, options, on_output, cancel)?;
                 Ok((
-                    StepOutcome::Done(
-                        record_command(mutation, captured, preview.as_deref())?,
-                        false,
-                    ),
-                    None,
-                ))
-            }
-            Self::InspectCommand(path, shell, options) => {
-                let invocation = shell.as_invocation();
-                if invocation.summary().len() > SHELL_LIMIT {
-                    return Err(Error::ShellCommandLimit { limit: SHELL_LIMIT });
-                }
-                let captured =
-                    view::inspect_command(workspace, &path, invocation, options, cancel)?;
-                Ok((
-                    StepOutcome::Done(record_command(mutation, captured, None)?, false),
+                    StepOutcome::Done(record_command(mutation, captured)?, false),
                     None,
                 ))
             }
@@ -934,17 +844,13 @@ impl<'a> Operation<'a> {
     }
 }
 
-fn record_command(
-    mutation: &Mutex<Mutation>,
-    captured: output::Command,
-    preview: Option<&files::Proposal>,
-) -> Result<Value> {
+fn record_command(mutation: &Mutex<Mutation>, captured: output::Command) -> Result<Value> {
     let interrupted = captured.stop.is_some();
     let result = mutation
         .lock()
         .expect("workspace mutation state")
         .command_output
-        .result(captured, preview);
+        .result(captured);
     if interrupted {
         Err(Error::CommandInterrupted(result))
     } else {

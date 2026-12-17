@@ -23,17 +23,29 @@ The engine assembles a request from the task, steering, session history, model c
 
 Independent read-only tools can run together. Mutating operations acquire a workspace lease keyed to the resolved NTFS directory identity. The lease survives process cleanup until run termination. The engine limits tool calls, model turns, output, elapsed time, and context size, and defers a text-only final answer up to a bounded number of reminders while the current run still has open tasks. Compaction reduces model context while preserving durable history and the current task’s original instructions. [Headless harness](phase-1.md)
 
+### Plan mode
+
+Plan mode filters tools before prompting and enforces read-only access at dispatch, even in a full-control session. The agent can inspect files and Git, show investigation tasks, ask questions, and answer informational requests. Shell, network, background processes and file mutations are unavailable. A change request ends with a structured plan awaiting approval and a brief chat summary. Drafts stay unfinished. Revisions carry forward the original request and prior plan. Approving starts an implementation run with a separate execution task list and the session's usual permissions.
+
+### Automatic context compaction
+
+The agent [selects a conversation window](../crates/core/src/agent/context/compactor.rs) at 80% of the input space left after reserving output, instructions and tool schemas. The target after compaction is 20% of usable input. Up to four recent turns share 40% of the conversation portion of that target. The active task's user messages and latest tool batch can require more space. A provider overflow triggers an earlier, smaller retry.
+
+The active model writes notes about the newly archived turns and folds the preceding ledger into a short history. These requests use no tools and consume additional provider tokens. Each attempt is recorded with usage when available, separately from visible conversation messages. Invalid notes or an oversized request allow one retry. For very small windows, unavailable models or failed retries, local excerpts and observed tool outcomes provide a fallback. Cancellation leaves the last committed checkpoint intact.
+
+The session journal retains originals and earlier checkpoints on each branch. A checkpoint stores its message boundary, up to 64 KiB of summary text and optional versioned rules, status and open items. Legacy checkpoints remain readable. When tools are enabled and there is space, `search_compacted_history` ranks matches for a `query` and `read_compacted_record` reads an `id` in 2 KiB pages using `offset` and `next_offset`. M identifiers address turns, T identifiers address tool calls with results and L identifiers address previous summaries. Provider reasoning and replay metadata are excluded from retrieved turns.
+
 ## Workspace and command boundaries
 
 | Surface | Access model |
 |---|---|
-| File tools | Relative paths in the granted workspace. Pinned NTFS handles and built-in exclusions protect paths. Writes require the write grant and follow the configured approval policy. `batch_file_ops` executes multiple revision-checked writes/edits/deletes under one approval. |
+| File tools | Workspace-relative, parent-relative and absolute paths on fixed local NTFS drives use pinned directory handles. Direct access to .env and .env.* (except .env.example) requires an explicit request naming the file and fresh approval per call, including in Full Control. Broad scans omit these protected files. Live programs can still load files independently. Writes and batches retain the session’s approval policy, revision checks, per-target leases, recovery records and undo tracking. |
 | Ordinary `execute_command` | Runs `cmd.exe` (default), `powershell.exe` (UTF-8 `-EncodedCommand`), or direct `argv` in the live workspace with a curated OS/toolchain environment allowlist plus secret-pattern stripping (`AWS_*`, `GH_*`, `GITHUB_*`, SSH agent vars, `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PAT`, `*_PASSWORD`, `*_PASSPHRASE`). Reports `elapsed_ms` and configurable `timeout_seconds`. |
-| Proposal testing | `apply_patch` and `execute_command` with `use_preview: true` overlay the latest proposal in a private temporary copy of the scoped workspace directory (omitting protected paths and `.git`), rechecking the source revision and leaving live files untouched. `inspect_command` marks copied files read-only. |
+| Proposals and planning | Proposals return unapplied diffs. Plan mode exposes file and Git inspection without shell or file mutations. |
 | Background processes & HTTP | `bg_process` manages session-scoped Job/ConPTY background processes (`start`/`list`/`logs`/`write`/`stop`/`port_owner`) across tool calls and turns; `wait_for` waits on TCP ports, HTTP health endpoints, or sleep with early exit if a watched session dies; `http_request` sends HTTP/HTTPS requests without shell quoting. |
-| Search and Git | `search` uses the in-process Rust walker (default cap 100 matches, skips build directories and lockfiles unless `include_excluded` / `include_lockfiles` is set). Git tools use a sanitized temporary copy and allowlisted Git config, keeping staged, unstaged, and untracked changes separate. |
+| Search and Git | `search` uses the in-process Rust walker (default cap 100 matches, skips build directories and lockfiles unless `include_excluded` / `include_lockfiles` is set). Git tools use live read-only inspection with optional Git locks disabled, keeping staged, unstaged, and untracked changes separate. |
 
-Host commands, background processes, and HTTP requests require the shell grant. Per-operation approval is the default for write-capable operations. The desktop’s Full Control mode permits automatic execution. Protected paths apply to file tools and temporary copies. Command modes use Job Objects for descendant cleanup, deadlines, UTF-8/UTF-16LE output decoding, bounded output, and paging/regex search. [Tool contracts and Windows runtimes](phase-2.md)
+Host commands, background processes, and HTTP requests require the shell grant. Per-operation approval is the default for write-capable operations. The desktop’s Full Control mode permits automatic execution. Command modes use Job Objects for descendant cleanup, deadlines, UTF-8/UTF-16LE output decoding, bounded output, and paging/regex search. [Tool contracts and Windows runtimes](phase-2.md)
 
 ## Editing and recovery
 

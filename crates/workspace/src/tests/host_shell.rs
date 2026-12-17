@@ -220,6 +220,13 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
     );
     assert_eq!(ps["exit_code"], 0, "{ps}");
     assert!(
+        !ps["stderr"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("#< CLIXML"),
+        "unexpected PowerShell CLIXML noise on stderr: {ps}"
+    );
+    assert!(
         ps["stdout"]
             .as_str()
             .unwrap()
@@ -372,4 +379,156 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
             .contains("PS-ASCII-CLEAN"),
         "{ps_with_unicode_flag}"
     );
+}
+
+#[tokio::test]
+async fn shell_preserves_native_grouping_batch_redirection_and_unicode() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let scratch = scratch();
+    let workspace = workspace(scratch.path());
+    let run = workspace.start_run();
+    fs::write(
+        scratch.path().join("child script.cmd"),
+        "@echo off\r\necho child\r\n1>&2 echo stderr\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+    fs::write(scratch.path().join("parent script.cmd"), concat!(
+        "@echo off\r\n",
+        "call \"child script.cmd\" >\"nested result.txt\" 2>&1\r\n",
+        "if errorlevel 1 exit /b 3\r\n",
+        "for /f \"delims=\" %%L in ('type \"nested result.txt\" 2^>nul') do @echo nested=%%L\r\n",
+        "exit /b 17\r\n",
+    )).unwrap();
+
+    let program = runner::system32().unwrap().join("cmd.exe");
+    let tail =
+        r#"(for %c in (alpha beta) do @echo %c) & echo TAIL_ONCE & call "parent script.cmd""#;
+    let line = runner::command_line(&program, runner::Arguments::Cmd(tail, false)).unwrap();
+    assert_eq!(
+        String::from_utf16(&line).unwrap(),
+        format!("\"{}\" /D /S /C \"{tail}\"\0", program.display())
+    );
+    let output = result(tool(&run, "execute_command", json!({"command":tail})).await);
+    assert_eq!(output["exit_code"], 17);
+    assert_eq!(
+        output["stdout"],
+        "alpha\r\nbeta\r\nTAIL_ONCE \r\nnested=child\r\nnested=stderr\r\n"
+    );
+    assert_eq!(output["stderr"], "");
+    assert!(scratch.path().join("nested result.txt").is_file());
+    let native = Command::new(program)
+        .current_dir(scratch.path())
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/D", "/S", "/C"])
+        .raw_arg(format!("\"{tail}\""))
+        .output()
+        .unwrap();
+    assert_eq!(native.status.code(), Some(17));
+    assert_eq!(native.stdout, output["stdout"].as_str().unwrap().as_bytes());
+    assert_eq!(native.stderr, output["stderr"].as_str().unwrap().as_bytes());
+    fs::remove_file(scratch.path().join("nested result.txt")).unwrap();
+
+    let unicode = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "command":"(echo café 東京 🧪) & (1>&2 echo café 東京 🧪)", "unicode_output":true,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        unicode["stdout"].as_str().unwrap().trim_end(),
+        "café 東京 🧪"
+    );
+    assert_eq!(
+        unicode["stderr"].as_str().unwrap().trim_end(),
+        "café 東京 🧪"
+    );
+    assert_eq!(
+        runner::decode_shell_output(&[b'a', 0, 0x3e, 0xd8, 0xea], true, true),
+        "a"
+    );
+}
+
+#[tokio::test]
+async fn shell_output_pages_reconstruct_both_streams_and_expire_with_the_run() {
+    let scratch = scratch();
+    let run = workspace(scratch.path()).start_run();
+    let outcome = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "command":"for /L %i in (1,1,1800) do @(echo Aé東京🧪& 1>&2 echo Bé東京🧪)",
+                "unicode_output":true
+            }),
+        )
+        .await,
+    );
+    assert_eq!(outcome["exit_code"], 0);
+    assert_eq!(outcome["truncated"], true);
+    assert_eq!(outcome["capture_truncated"], false);
+    let reference = outcome["command_output_ref"].as_str().unwrap();
+    for (stream, line) in [("stdout", "Aé東京🧪\r\n"), ("stderr", "Bé東京🧪\r\n")] {
+        let mut text = outcome[stream].as_str().unwrap().to_owned();
+        let mut next = outcome[format!("{stream}_next_offset")].as_u64();
+        assert_eq!(next, Some(text.len() as u64));
+        while let Some(offset) = next {
+            let page = result(
+                tool(
+                    &run,
+                    "read_command_output",
+                    json!({
+                        "output_ref":reference, "stream":stream, "offset":offset, "max_bytes":2047
+                    }),
+                )
+                .await,
+            );
+            text.push_str(page["text"].as_str().unwrap());
+            next = page["next_offset"].as_u64();
+        }
+        assert_eq!(text, line.repeat(1800));
+    }
+    let capped = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "command": "for /L %i in (1,1,40000) do @echo 012345678901234567890123456789"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(capped["capture_truncated"], true);
+    let page = result(
+        tool(
+            &run,
+            "read_command_output",
+            json!({
+                "output_ref":capped["command_output_ref"], "stream":"stdout", "offset":1032192, "max_bytes": 16384
+            }),
+        )
+        .await,
+    );
+    assert_eq!(page["text"].as_str().unwrap().len(), 16384);
+    assert_eq!(page["capture_truncated"], true);
+    run.finish_run().await;
+    assert!(matches!(
+        tool(
+            &run,
+            "read_command_output",
+            json!({
+                "output_ref":reference, "stream":"stdout"
+            })
+        )
+        .await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::NotFound),
+            ..
+        }
+    ));
 }

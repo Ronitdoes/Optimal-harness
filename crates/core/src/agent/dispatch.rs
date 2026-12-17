@@ -200,27 +200,71 @@ impl Run<'_> {
             }
             let fence = &self.fence;
             let history = store.history();
+            let checkpoints = store.checkpoints();
+            let (out_tx, mut out_rx) =
+                tokio::sync::mpsc::unbounded_channel::<(String, String, String)>();
             let run_call = |index: usize| {
                 let pending = group.get(index).and_then(|(_, entry, existing)| {
                     existing.is_none().then_some(&entry.bound.call)
                 });
+                let tx = out_tx.clone();
                 async move {
                     match pending {
-                        Some(call) if call.name() == context::READ_OUTPUT => match fence.check() {
-                            Ok(()) => {
-                                let started = Instant::now();
-                                let outcome = context::read_output(history, call);
-                                Some((outcome, Some(elapsed_ms(started)), None))
+                        Some(call)
+                            if call.name() == context::READ_OUTPUT
+                                || context::records::reserved(call.name()) =>
+                        {
+                            match fence.check() {
+                                Ok(()) => {
+                                    let started = Instant::now();
+                                    let outcome = if call.name() == context::READ_OUTPUT {
+                                        context::read_output(history, call)
+                                    } else {
+                                        context::records::retrieve(history, checkpoints, call)
+                                    };
+                                    Some((outcome, Some(elapsed_ms(started)), None))
+                                }
+                                Err(error) => Some((ToolOutcome::Skipped, None, Some(error))),
                             }
-                            Err(error) => Some((ToolOutcome::Skipped, None, Some(error))),
-                        },
-                        Some(call) => Some(dispatch(fence, tools, call).await),
+                        }
+                        Some(call) => {
+                            let sink = |stdout: &str, stderr: &str| {
+                                let _ = tx.send((
+                                    call.id().to_owned(),
+                                    stdout.to_owned(),
+                                    stderr.to_owned(),
+                                ));
+                            };
+                            Some(dispatch(fence, tools, call, Some(&sink)).await)
+                        }
                         None => None,
                     }
                 }
             };
             let outcomes = if group.len() == 1 {
-                let value = run_call(0).await;
+                let exec = run_call(0);
+                tokio::pin!(exec);
+                let value = loop {
+                    tokio::select! {
+                        biased;
+                        Some((call_id, stdout, stderr)) = out_rx.recv() => {
+                            (self.emit)(RunEvent::ToolOutput {
+                                call_id: &call_id,
+                                stdout: &stdout,
+                                stderr: &stderr,
+                            });
+                        }
+                        value = &mut exec => break value,
+                    }
+                };
+                drop(out_tx);
+                while let Ok((call_id, stdout, stderr)) = out_rx.try_recv() {
+                    (self.emit)(RunEvent::ToolOutput {
+                        call_id: &call_id,
+                        stdout: &stdout,
+                        stderr: &stderr,
+                    });
+                }
                 if value.is_some() {
                     (self.emit)(RunEvent::ToolFinished {
                         call_id: group[0].1.bound.call.id(),
@@ -235,13 +279,36 @@ impl Run<'_> {
                     pending.push(async move { (index, call.await) });
                 }
                 let mut results: Vec<Option<_>> = (0..group.len()).map(|_| None).collect();
-                while let Some((index, value)) = pending.next().await {
-                    if value.is_some() {
-                        (self.emit)(RunEvent::ToolFinished {
-                            call_id: group[index].1.bound.call.id(),
-                        });
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some((call_id, stdout, stderr)) = out_rx.recv() => {
+                            (self.emit)(RunEvent::ToolOutput {
+                                call_id: &call_id,
+                                stdout: &stdout,
+                                stderr: &stderr,
+                            });
+                        }
+                        next = pending.next() => {
+                            let Some((index, value)) = next else {
+                                break;
+                            };
+                            if value.is_some() {
+                                (self.emit)(RunEvent::ToolFinished {
+                                    call_id: group[index].1.bound.call.id(),
+                                });
+                            }
+                            results[index] = Some(value);
+                        }
                     }
-                    results[index] = Some(value);
+                }
+                drop(out_tx);
+                while let Ok((call_id, stdout, stderr)) = out_rx.try_recv() {
+                    (self.emit)(RunEvent::ToolOutput {
+                        call_id: &call_id,
+                        stdout: &stdout,
+                        stderr: &stderr,
+                    });
                 }
                 results.into_iter().map(Option::unwrap).collect()
             };
@@ -329,13 +396,14 @@ async fn dispatch(
     fence: &RunFence,
     tools: &dyn ToolRegistry,
     call: &ValidatedCall,
+    on_output: Option<crate::tools::ToolOutputSink<'_>>,
 ) -> (ToolOutcome, Option<u64>, Option<RunError>) {
     if let Err(error) = fence.check() {
         return (ToolOutcome::Skipped, None, Some(error));
     }
     let started = Instant::now();
     let cancellation = fence.cancellation.child_token();
-    let execution = tools.execute(call, &cancellation);
+    let execution = tools.execute_with_output(call, &cancellation, on_output);
     tokio::pin!(execution);
     let (outcome, stopped) = match fence.wait(&mut execution).await {
         Ok(outcome) => (outcome, None),

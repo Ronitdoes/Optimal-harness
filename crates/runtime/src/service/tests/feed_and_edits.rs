@@ -150,7 +150,7 @@ async fn desktop_reopens_an_incomplete_response_and_continues_the_same_prompt() 
 
 #[cfg(all(windows, feature = "workspace"))]
 #[tokio::test]
-async fn workspace_browser_lists_and_pages_only_granted_paths() {
+async fn workspace_browser_lists_live_files_and_pages_local_paths() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("service.sqlite");
     let service = Harness::start(&database, &instance(&dir)).await;
@@ -181,13 +181,8 @@ async fn workspace_browser_lists_and_pages_only_granted_paths() {
         panic!("expected the workspace listing")
     };
     assert!(!truncated);
-    assert_eq!(
-        entries
-            .iter()
-            .map(|entry| entry.path.as_str())
-            .collect::<Vec<_>>(),
-        ["example.rs"]
-    );
+    assert!(entries.iter().any(|entry| entry.path == "example.rs"));
+    assert!(entries.iter().any(|entry| entry.path == "notes.txt"));
     let Frame::WorkspaceFile {
         lines,
         truncated: true,
@@ -208,7 +203,7 @@ async fn workspace_browser_lists_and_pages_only_granted_paths() {
     assert_eq!(lines[0].number, 1);
     assert_eq!(lines[0].text, "pub fn example() {}");
     assert_eq!(next_line, 161);
-    for path in ["notes.txt", "service.sqlite", "../example.rs"] {
+    for path in ["example.rs:stream", "missing-file.txt"] {
         assert!(
             command(
                 &service.endpoint,

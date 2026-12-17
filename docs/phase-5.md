@@ -39,15 +39,15 @@ After a crash, check Activity and replay before repeating a write or shell comma
 
 For a managed service, `%LOCALAPPDATA%\Optimal\service.log` and `service.log.1` each hold up to 256 KiB. A custom `--data-dir` keeps the logs there. Entries include startup stages, version numbers, and failure categories. They omit prompts, command arguments, output, workspace paths, and credentials. The first managed startup replaces legacy raw stderr logs. For a missing `optimal.exe`, repair the install. If the service exits before it can write a log, check access to the state directory and available disk space.
 
-The managed service starts with the desktop's Windows environment and leaves the caller's output pipe free to close when the desktop exits. The service allows four active runs, including runs awaiting approval. A fifth submission can be retried when a run finishes. Commands use a 32-process Windows Job Object with descendant cleanup. Host commands have a four-minute deadline. Isolated proposal runs allow up to 120 seconds for setup and 45 seconds for execution. The runner captures up to 256 KiB of output and returns up to 48 KiB in the initial response. Desktop IPC frames are capped at 8 MiB. [Workspace limits](phase-2.md) · [Desktop history](phase-4.md#replay-and-recovery)
+The managed service starts with the desktop's Windows environment and leaves the caller's output pipe free to close when the desktop exits. The service allows four active runs, including runs awaiting approval. A fifth submission can be retried when a run finishes. Commands use a 32-process Windows Job Object with descendant cleanup. Host commands have a four-minute deadline. The runner captures up to 1 MiB of output and returns up to 48 KiB in the initial response. Desktop IPC frames are capped at 8 MiB. [Workspace limits](phase-2.md) · [Desktop history](phase-4.md#replay-and-recovery)
 
 | Desktop permission | Behavior |
 | --- | --- |
-| **Shell off** | File writes require approval. Windows shell and isolated proposal tests are disabled. |
-| **Shell on** | File writes, ordinary Windows shell commands, and isolated proposal tests require approval. |
+| **Shell off** | File writes require approval. Shell commands are disabled. |
+| **Shell on** | File writes and live Windows commands require approval. |
 | **Full control** | Allowed writes and shell operations run without an approval prompt. |
 
-Ordinary commands run in the live workspace as your Windows user. They can reach files outside the workspace, including paths protected by the file tools, and their writes persist. `apply_patch` and `execute_command` with `use_preview: true` test an unapplied proposal in an isolated copy. The approval card shows which execution mode applies. [Workspace tool contracts](phase-2.md#files-commands-and-git)
+File tools can access sensitive files anywhere on fixed local NTFS drives, including outside the selected project. Commands run as your Windows user and change live files. Plan mode disables command execution and file changes.
 
 ## Release qualification
 
@@ -91,7 +91,7 @@ To exercise the failed-upgrade path on a disposable profile, compile a fixture w
 
 Record each run's exact Windows build, installer SHA-256, and observed outcomes. Qualify the release only after the supported Windows configurations have passing records.
 
-On December 2, 2026, Windows 11 26H2 x64 build 26300.9974 passed 136 service tests and 173 desktop tests with zero failures. Each suite reported three ignored tests. The runs covered the fifth-run rejection, approval restoration through the history window feed, SQLite backup and schema migration, and recovery after an interrupted tool claim.
+On December 2, 2026, Windows 11 26H2 x64 build 26300.9974 passed 136 service tests and 173 desktop tests with zero failures (prior to splitting `optimal-workspace` and `optimal-core` into separate crates; see [phases.md](phases.md#native-verification) for current per-crate counts). Each suite reported three ignored tests. The runs covered the fifth-run rejection, approval restoration through the history window feed, SQLite backup and schema migration, and recovery after an interrupted tool claim.
 
 The desktop library and binary rerun passed 156 tests after the final process-launch changes. Native installer tests with a non-elevated account passed clean installation, an upgrade blocked by a running installed service, rejection of a bad payload before registration, migration of version 2 history, two-window approval recovery, and preservation of history across uninstall and reinstall. The piped desktop smoke returned while its managed service kept running, using a scratch data path with spaces and Unicode characters. The tested installer SHA-256 was `29ed72f36e162d11ea5694c3149336ce02f08f13f4038cae5153a53190f58ce0`.
 

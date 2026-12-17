@@ -44,6 +44,11 @@ async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_dele
     .unwrap();
     drop(main);
 
+    assert_eq!(
+        db.plan_objective(plan1.run_id).await.unwrap(),
+        "/plan design feature"
+    );
+
     // Fork into `forked` before approving on `main` -> verify isolated approval & content loading.
     let sk = |branch: &str| SessionKey {
         session: SESSION.into(),

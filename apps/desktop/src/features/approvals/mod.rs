@@ -10,18 +10,6 @@ impl Desktop {
                 let id = approval.id;
                 let operation = &approval.operation;
                 let execution = match operation.name() {
-                    "apply_patch" => {
-                        Some("Isolated proposal test · Changes stay in a private copy")
-                    }
-                    "execute_command"
-                        if operation
-                            .arguments()
-                            .get("use_preview")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true) =>
-                    {
-                        Some("Isolated proposal test · Changes stay in a private copy")
-                    }
                     "execute_command" => {
                         Some("Windows shell · Runs as your user with access to live files")
                     }

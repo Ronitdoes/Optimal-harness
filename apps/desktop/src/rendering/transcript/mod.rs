@@ -160,7 +160,8 @@ impl Desktop {
                         })
                         .children(live_commands.into_iter().filter_map(|tool| {
                             let shimmer = desktop.live_tool_shimmers.get(&tool.id)?.clone();
-                            let raw_command = raw_command_text(&tool.arguments)?;
+                            let raw_command = raw_command_text(&tool.arguments)
+                                .unwrap_or_else(|| tool.name.clone());
                             let subdir = command_subdir(&tool.arguments);
                             let cwd_label =
                                 command_cwd_label(&desktop.workspace_name(), subdir.as_deref());
@@ -224,8 +225,8 @@ impl Desktop {
                                             SharedString::from(format!("live-cmd-{}", tool.id)),
                                             cwd_label,
                                             raw_command,
-                                            String::new(),
-                                            String::new(),
+                                            tool.stdout.clone(),
+                                            tool.stderr.clone(),
                                             None,
                                         ))
                                     }),

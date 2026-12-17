@@ -301,7 +301,11 @@ pub enum ToolError {
     #[error("tool was not offered to the model")]
     UnknownTool,
     #[error(
-        "Plan mode keeps the live workspace read-only. Use inspect_command if offered. To run commands against the live workspace, exit Plan mode and select a permission setting with shell access."
+        "Access to protected .env files requires an explicit user request naming each file and separate approval. Leave it untouched."
+    )]
+    DotenvNotRequested,
+    #[error(
+        "Plan mode is read-only. Use the available inspection tools and leave implementation for approval."
     )]
     PlanShellRestricted,
     #[error("tool arguments in this turn were not a valid JSON object with unique keys ({detail})")]
@@ -328,7 +332,66 @@ pub struct ValidatedCall {
     arguments: Map<String, Value>,
 }
 
+pub fn protected_dotenv(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".env")
+        || (name
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env."))
+            && !name.eq_ignore_ascii_case(".env.example"))
+}
+
 impl ValidatedCall {
+    pub fn targets_dotenv(&self) -> bool {
+        self.dotenv_targets().next().is_some()
+    }
+
+    pub(crate) fn dotenv_targets(&self) -> impl Iterator<Item = &str> {
+        fn path(value: &Value) -> impl Iterator<Item = &str> {
+            value
+                .as_str()
+                .into_iter()
+                .flat_map(|s| s.split(['/', '\\']))
+                .filter(|name| protected_dotenv(name))
+        }
+        fn command<'a>(value: &'a Value, names: &mut Vec<&'a str>) {
+            match value {
+                Value::String(s) => names.extend(
+                    s.split(|c: char| c.is_whitespace() || "/\\\"'|&;()<>=$".contains(c))
+                        .filter(|name| protected_dotenv(name)),
+                ),
+                Value::Array(args) => {
+                    for arg in args {
+                        command(arg, names)
+                    }
+                }
+                Value::Object(obj) => {
+                    for arg in obj.values() {
+                        command(arg, names)
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut names = Vec::new();
+        for (key, value) in &self.arguments {
+            match key.as_str() {
+                "path" | "file" | "body_file" | "cwd" => names.extend(path(value)),
+                "operations" => {
+                    if let Some(ops) = value.as_array() {
+                        for op in ops {
+                            names.extend(path(&op["path"]));
+                        }
+                    }
+                }
+                _ if matches!(self.name(), "execute_command" | "bg_process") => {
+                    command(value, &mut names)
+                }
+                _ => {}
+            }
+        }
+        names.into_iter()
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -393,6 +456,7 @@ pub enum ToolFailureCode {
     PermissionAuditTimedOut,
     Busy,
     CommandTimeout,
+    HttpFailed,
     GitFailed,
     ProgramUnavailable,
     ScopeUnavailable,
@@ -419,6 +483,8 @@ pub enum Decision {
     Allow,
     Deny,
 }
+
+pub type ToolOutputSink<'a> = &'a (dyn Fn(&str, &str) + Send + Sync);
 
 pub trait ToolPolicy: Send + Sync {
     fn unoffered_tool(&self, _name: &str) -> ToolError {
@@ -460,6 +526,15 @@ pub trait ToolRegistry: Send + Sync {
         call: &'a ValidatedCall,
         cancellation: &'a CancellationToken,
     ) -> BoxFuture<'a, ToolOutcome>;
+
+    fn execute_with_output<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        cancellation: &'a CancellationToken,
+        _on_output: Option<ToolOutputSink<'a>>,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        self.execute(call, cancellation)
+    }
 
     /// Release run-scoped resources after the terminal state has been published.
     fn finish_run(&self) -> BoxFuture<'_, ()> {

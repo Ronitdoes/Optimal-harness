@@ -5,7 +5,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Context, Div, Entity, HighlightStyle, ListHorizontalSizingBehavior, SharedString, TextRun,
-    UniformListScrollHandle, Window, WindowTextSystem, base::SelectableText, div, font, prelude::*,
+    UniformListScrollHandle, Window, WindowTextSystem, base::SelectableText, div, prelude::*,
     px, rgb, rgba, uniform_list,
 };
 use optimal_runtime::protocol::desktop::{DirectoryEntry, EntryKind, Frame, Request, SourceLine};
@@ -250,7 +250,7 @@ impl Files {
                             // Measure with the same font and highlight runs used to paint
                             // the preview, including Unicode fallback fonts.
                             let text_system = WindowTextSystem::new(fonts);
-                            let font = font("Consolas");
+                            let font = typography::mono_font(gpui_kit::FontWeight::NORMAL);
                             let widest_line = lines
                                 .iter()
                                 .map(|line| {
@@ -714,7 +714,12 @@ impl Desktop {
             .flex_1()
             .when(lines.is_empty(), |editor| {
                 editor.child(
-                    div().flex_1().py_2().font_family("Consolas").child(
+                    div()
+                        .flex_1()
+                        .py_2()
+                        .font_family(MONO_FONT)
+                        .with_font_fallbacks(typography::mono_fallbacks())
+                        .child(
                         muted(if source.truncated {
                             "This line exceeds the preview limit."
                         } else {
@@ -738,9 +743,10 @@ impl Desktop {
                 .min_h_0()
                 .flex_1()
                 .py_2()
-                .font_family("Consolas")
+                .font_family(MONO_FONT)
+                .with_font_fallbacks(typography::mono_fallbacks())
                 .text_size(px(UI_FONT_SIZE))
-                .line_height(px(22.));
+                .line_height(px(typography::CODE_LINE_HEIGHT));
                 editor.child(
                     tab.wheel
                         .pane(list, tab.scroll.0.borrow().base_handle.clone(), true),

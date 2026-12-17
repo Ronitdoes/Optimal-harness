@@ -195,7 +195,7 @@ async fn replay_measures_provider_retries_and_tool_dispatch_without_payloads() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn live_session_database_is_excluded_from_workspace_tools() {
+async fn local_paths_are_authorized_independently_of_database_location() {
     use optimal_core::{
         model::ToolCall,
         tools::{Decision, ToolPolicy, ToolRegistry},
@@ -207,8 +207,7 @@ async fn live_session_database_is_excluded_from_workspace_tools() {
         .await
         .unwrap();
     let _store = database.attach("fixture", "main").await.unwrap();
-    let mut grant = WorkspaceGrant::default();
-    grant.protect_database(root, database.path()).unwrap();
+    let grant = WorkspaceGrant::default();
     let run = Workspace::open(root, grant, WorkspacePrograms::default())
         .unwrap()
         .start_run();
@@ -225,13 +224,6 @@ async fn live_session_database_is_excluded_from_workspace_tools() {
                 arguments: json!({"path":format!("conversation.sqlite{suffix}")}).to_string(),
             })
             .unwrap();
-        assert!(
-            run.authorize(&call).await == Decision::Deny
-                || matches!(
-                    run.execute(&call, &tokio_util::sync::CancellationToken::new())
-                        .await,
-                    ToolOutcome::Denied
-                )
-        );
+        assert_eq!(run.authorize(&call).await, Decision::Allow);
     }
 }

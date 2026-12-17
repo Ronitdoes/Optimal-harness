@@ -26,7 +26,7 @@ To run a service in its own terminal with a separate database, give both command
 
 Run the desktop command in a second terminal. An explicit instance uses that running service. Add `--data-dir <directory>` to the desktop command if you want it to manage an isolated service and database there.
 
-Choose **New** to set a workspace directory, session name, model and any protected paths. Use **Models and providers** to select a provider and save its key to Windows Credential Manager. Enable the workspace write or shell grant when the session needs it. Approve individual operations in the Activity pane. Click **Inspect output** on a tool result to view captured output, exit status and diffs. [Provider setup](phase-1.md#connect-a-model-provider)
+Choose **New** to set a workspace directory, session name and model. Use **Models and providers** to select a provider and save its key to Windows Credential Manager. Enable the workspace write or shell grant when the session needs it. Approve individual operations in the Activity pane. Click **Inspect output** on a tool result to view captured output, exit status and diffs. [Provider setup](phase-1.md#connect-a-model-provider)
 
 Tool results with captured file changes put collapsed diff cards in the conversation. Open a file to see old and new line numbers and highlighted changes. **Copy file patch** copies that file’s captured patch. Proposed edits and staged and unstaged Git changes have separate labels. **Show more files** loads the next group of cards. The Activity pane uses the same diff viewer and also shows Git status and command output.
 

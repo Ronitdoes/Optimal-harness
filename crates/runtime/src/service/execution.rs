@@ -7,6 +7,7 @@ impl Service {
             lease,
             configuration: config,
             input,
+            revision,
             planning,
             queue,
             cancellation,
@@ -78,7 +79,7 @@ impl Service {
         } else {
             backend::with_media_tools(tools, config, self.database.clone(), self.demo)?
         };
-        let tools = backend::with_harness_tools(tools, planning);
+        let tools = backend::with_harness_tools(tools, planning, revision.clone());
         let mut store = self
             .database
             .attach_service(&key.session, &key.branch, Arc::clone(lease))
@@ -130,17 +131,7 @@ impl Service {
             ),
         };
         let guidance = if planning {
-            concat!(
-                "You are in read-only plan mode. Use the available inspection tools to understand ",
-                "the task and relevant workspace files. Ask for clarification if needed. ",
-                "Use `manage_tasks` to track investigation steps while exploring. ",
-                "When ready, call `submit_plan` with a concise `title` and the complete Markdown `content` ",
-                "of the implementation plan (including verification steps). ",
-                "After `submit_plan` succeeds, write only a brief summary sentence instead of repeating the full plan in Markdown. ",
-                "If inspect_command is offered, use it for offline checks in a read-only copy of a narrow directory. ",
-                "Commands that need to write build outputs or use the network must be run later. ",
-                "Do not implement the plan or claim that changes were made."
-            )
+            include_str!("planning.md")
         } else {
             concat!(
                 "Write one short, user-facing sentence before each tool batch. After reviewing ",
@@ -156,7 +147,13 @@ impl Service {
                 "results and answer once you have enough evidence."
             )
         };
-        let mut instructions = vec![Message::text(Role::System, guidance)];
+        let mut instructions = vec![
+            Message::text(Role::System, guidance),
+            Message::text(
+                Role::System,
+                "Local paths may be workspace-relative, parent-relative or absolute on fixed NTFS drives. Never access .env or .env.* files unless the user explicitly requests each filename. Only .env.example is exempt. Each access requires separate approval, even in Full Control. Never use commands or indirect methods to bypass this. File tools can access sensitive files. Stay within the user's requested scope and avoid disclosing secrets.",
+            ),
+        ];
         instructions.push(Message::text(Role::System, concat!(
             "Investigate first. Use ask_user for material ambiguity, consequential architectural or product decisions, ",
             "or essential information unavailable from the workspace. Batch related questions, offer meaningful ",
@@ -164,13 +161,25 @@ impl Service {
             "Do not ask for information the user already supplied or that inspection can reveal. ",
             "Questions do not replace permission checks or implementation plan approval."
         )));
+        if let Some(id) = revision {
+            let previous = self.database.load_plan(key.clone(), id.clone()).await?;
+            let objective = self.database.plan_objective(previous.run_id).await?;
+            instructions.push(Message::text(
+                Role::User,
+                format!(
+                    "Revise the previous plan. Preserve the original objective and incorporate the latest feedback. Submit a complete replacement.\n\n\
+                     Original objective\n{objective}\n\n# {}\n\n{}\n\nFeedback\n{}",
+                    previous.title, previous.content, previous.feedback.as_deref().unwrap_or_default()
+                ),
+            ));
+        }
         if let Some(plan) = &execute_plan {
             instructions.push(Message::text(
                 Role::System,
                 format!(
                     "The user approved the following implementation plan:\n\n# {}\n\n{}\n\n\
                      Immediately create an execution task list using `manage_tasks` (`action: \"create\"`) \
-                     reflecting the plan steps, mark the first task `in_progress`, and execute the plan \
+                     in a separate tool call reflecting the plan steps, mark the first task `in_progress`, and execute the plan \
                      step by step while keeping task statuses updated in real time. Before writing your final answer, close every remaining task with a terminal status: completed, failed, or skipped. A text-only response ends the run. If you announce a next action, include the corresponding tool call in the same response; never send an announcement-only message as a substitute for the tool call.",
                     plan.title, plan.content
                 ),
@@ -183,7 +192,7 @@ impl Service {
                     .iter()
                     .any(|tool| tool.name == "execute_command");
             let shell_guidance = if shell {
-                "Ordinary shell commands run on Windows with access to live files. Use list_files with include_copy_status: true to check copy_status before isolated runs in large workspaces. Use apply_patch to test a proposal in a copy when both tools are offered."
+                "Commands run as the Windows user on live files. Proposals are diffs only. Verify actual changes after applying them."
             } else {
                 "Shell commands and tests are unavailable. Continue with the available tools and report any checks you could not run."
             };
@@ -237,7 +246,24 @@ impl Service {
                                 name: call.name().to_owned(),
                                 arguments: serde_json::to_string(call.arguments())
                                     .unwrap_or_default(),
+                                stdout: String::new(),
+                                stderr: String::new(),
                             });
+                        }
+                    }
+                    RunEvent::ToolOutput {
+                        call_id,
+                        stdout,
+                        stderr,
+                    } => {
+                        if let Some(tool) = live
+                            .activity
+                            .active_tools
+                            .iter_mut()
+                            .find(|tool| tool.id == call_id)
+                        {
+                            tool.stdout = stdout.to_owned();
+                            tool.stderr = stderr.to_owned();
                         }
                     }
                     RunEvent::ToolFinished { call_id } => {

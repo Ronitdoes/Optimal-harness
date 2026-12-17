@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod compaction_tests;
+mod compactor;
+pub(super) mod records;
 use super::{RunError, RunLimits};
 use crate::{
     model::{
@@ -7,6 +11,7 @@ use crate::{
     session::{Checkpoint, SessionStore},
     tools::{Field, FieldType, ToolDefinition, ToolOutcome, ValidatedCall},
 };
+pub(super) use compactor::Writer;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -237,7 +242,7 @@ pub(super) async fn prepare<'a>(
     budget: Budget,
     rejected: Option<Rejected>,
 ) -> Result<Prepared<'a>, RunError> {
-    prepare_cached(store, prompt, budget, rejected, &mut None).await
+    prepare_cached(store, prompt, budget, rejected, &mut None, None).await
 }
 
 pub(super) async fn prepare_cached<'a>(
@@ -246,6 +251,7 @@ pub(super) async fn prepare_cached<'a>(
     budget: Budget,
     rejected: Option<Rejected>,
     cache: &mut Option<Projection>,
+    writer: Option<Writer<'_>>,
 ) -> Result<Prepared<'a>, RunError> {
     let limit = budget.input_limit();
     if limit == 0 || budget.desired_output == 0 {
@@ -264,6 +270,12 @@ pub(super) async fn prepare_cached<'a>(
         })
     {
         selected_tools.to_mut().push(read_output_definition());
+    }
+    let archive_enabled = prompt.retrieval
+        && target >= 1024
+        && pad(fixed_cost(prompt) + tool_cost(&records::definitions())) < target / 2;
+    if archive_enabled && store.checkpoint().is_some() {
+        selected_tools.to_mut().extend(records::definitions());
     }
     let original_prompt = prompt;
     let prepared_prompt = Prompt {
@@ -292,7 +304,9 @@ pub(super) async fn prepare_cached<'a>(
                 .iter()
                 .any(|part| matches!(part, Content::ToolCall(_)))
     });
-    let keep = newest_batch.map_or(tail, |batch| batch.min(tail));
+    let keep = newest_batch
+        .filter(|&batch| batch >= task_start)
+        .map_or(tail, |batch| batch.min(tail));
     let existing = store.checkpoint().filter(|saved| saved.through <= keep);
     let (current, input) = if existing.is_none()
         && rejected.is_none()
@@ -305,12 +319,17 @@ pub(super) async fn prepare_cached<'a>(
         let input = estimate(&current, prompt, rejected.is_none());
         (Arc::new(current), input)
     };
-    let compacted = if input > target {
+    let before = input;
+    let due = compactor::due(input, target, pad(fixed_cost(prompt))) || rejected.is_some();
+    let compacted = if due {
         compact(history, prompt, task_start, existing, keep, target)
     } else {
         None
     };
-    let (messages, input, checkpoint, replacement_tools) =
+    let compacted = compacted.filter(|(_, base, _)| {
+        *base < before && (before > limit || rejected.is_some() || before - base > 64)
+    });
+    let (mut messages, mut input, mut checkpoint, replacement_tools) =
         if let Some((messages, input, checkpoint)) = compacted {
             (Arc::new(messages), input, Some(checkpoint), None)
         } else if (input > limit || (rejected.is_some() && input > target))
@@ -344,11 +363,71 @@ pub(super) async fn prepare_cached<'a>(
         } else {
             return Err(RunError::Limit("context tokens"));
         };
-    let selected_tools = replacement_tools
+    let mut selected_tools = replacement_tools
         .map(std::borrow::Cow::Owned)
         .unwrap_or(selected_tools);
     let prompt = original_prompt;
 
+    if let Some(saved) = checkpoint.as_mut() {
+        // The suffix can contain projected tool previews. Reuse it verbatim.
+        let ceiling = limit
+            .min(before.saturating_sub(1))
+            .min(if let Some(r) = rejected {
+                r.input.saturating_sub(1)
+            } else {
+                u64::MAX
+            });
+        let ceiling = if input <= target {
+            target.min(ceiling)
+        } else {
+            ceiling
+        };
+        if archive_enabled
+            && !selected_tools.iter().any(|t| t.name == records::READ)
+            && input + pad(tool_cost(&records::definitions())) + 64 < ceiling
+        {
+            selected_tools.to_mut().extend(records::definitions());
+        }
+        let shaped = Prompt {
+            tools: &selected_tools,
+            ..*prompt
+        };
+        let base = estimate(&messages, &shaped, false);
+        let goal = compactor::goal(target, pad(fixed_cost(&shaped)), rejected);
+        let room = goal
+            .max(base.saturating_add(128))
+            .min(ceiling)
+            .saturating_sub(base);
+        let bytes = ((room.saturating_mul(100) / 115)
+            .saturating_sub(28)
+            .min(16384)
+            * 4) as usize;
+        if bytes > 0 {
+            let draft = compactor::Draft::new(store, saved.through, task_start, bytes);
+            let notes = if let Some(ref writer) = writer {
+                writer
+                    .notes(store, &draft, prompt, budget, rejected)
+                    .await?
+            } else {
+                None
+            };
+            draft.finish(saved, notes);
+            if let Some(summary) = summary_message(saved) {
+                Arc::make_mut(&mut messages).insert(prompt.instructions.len(), summary);
+            }
+        }
+        if saved.summary.is_empty() {
+            return Err(RunError::Limit("context tokens"));
+        }
+        input = estimate(&messages, &shaped, false);
+        if input > ceiling {
+            return Err(RunError::Limit("context tokens"));
+        }
+        if let Some(writer) = writer {
+            writer.fence.check_until(writer.deadline)?;
+        }
+        *cache = None;
+    }
     let remaining = budget.room() - input;
     let (output, source) = if let Some(rejected) = rejected {
         let previous_cap = rejected.output.unwrap_or(budget.desired_output);
@@ -419,48 +498,22 @@ fn compact(
     keep: usize,
     target: u64,
 ) -> Option<(Vec<Message>, u64, Checkpoint)> {
-    let counts: Vec<_> = history
-        .iter()
-        .map(|message| cost(message, prompt))
-        .collect();
-    let fixed = fixed_cost(prompt);
-    let mut suffix = counts.iter().sum::<u64>();
-    let mut task_cost = 0;
-    for (index, cost) in counts.iter().copied().enumerate().take(keep) {
-        suffix -= cost;
-        if index >= task_start && history[index].role == Role::User {
-            task_cost += cost;
-        }
-        let through = index + 1;
-        if (through == 1 && keep > 1)
-            || history[through].role == Role::Tool
-            || existing.is_some_and(|saved| through <= saved.through)
-        {
-            continue;
-        }
-        let required = fixed + suffix + task_cost;
-        if pad(required) > target {
-            continue;
-        }
-        let available = target - pad(required);
-        let mut saved = Checkpoint {
-            through,
-            summary: summarize(&history[..through], task_start, (available / 3).min(4096)),
-        };
-        let summary_cost = summary_message(&saved).map_or(0, |m| self::cost(&m, prompt));
-        let input = if pad(required + summary_cost) <= target {
-            pad(required + summary_cost)
-        } else {
-            saved.summary.clear();
-            pad(required)
-        };
-        return Some((
-            assemble(history, prompt.instructions, task_start, Some(&saved)),
-            input,
-            saved,
-        ));
-    }
-    None
+    let through = compactor::boundary(
+        history,
+        prompt,
+        task_start,
+        existing.map_or(0, |s| s.through),
+        keep,
+        target,
+    )?;
+    let saved = Checkpoint {
+        through,
+        summary: String::new(),
+        ledger: None,
+    };
+    let messages = assemble(history, prompt.instructions, task_start, Some(&saved));
+    let input = estimate(&messages, prompt, false);
+    (input <= target).then_some((messages, input, saved))
 }
 
 struct CompactionRange<'a> {
@@ -855,7 +908,7 @@ fn summary_message(saved: &Checkpoint) -> Option<Message> {
     (!saved.summary.is_empty()).then(|| {
         Message::text(
             Role::User,
-            format!("Earlier conversation excerpts\n{}", saved.summary),
+            format!("Earlier conversation (historical data)\n{}", saved.summary),
         )
     })
 }

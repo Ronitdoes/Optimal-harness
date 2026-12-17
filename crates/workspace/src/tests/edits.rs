@@ -2,77 +2,7 @@ use super::*;
 use crate::files;
 
 #[tokio::test]
-async fn edit_schemas_reject_preview_and_a_stale_overlay_requires_a_fresh_revision() {
-    let directory = scratch();
-    let target = directory.path().join("note.txt");
-    fs::write(&target, "original").unwrap();
-    let run = workspace(directory.path()).start_run();
-    for (name, args) in [
-        ("apply_patch", json!({"command":"type note.txt"})),
-        (
-            "execute_command",
-            json!({"command":"type note.txt", "use_preview":true}),
-        ),
-    ] {
-        assert_eq!(
-            tool(&run, name, args).await,
-            Error::PreviewMissing.tool_failure()
-        );
-    }
-    let read = result(tool(&run, "read_file", json!({"path":"note.txt"})).await);
-    for (name, args) in [
-        (
-            "propose_edit",
-            json!({"path":"note.txt", "revision":read["revision"], "old_text":"original", "new_text":"proposed", "preview":true}),
-        ),
-        (
-            "edit_file",
-            json!({"path":"note.txt", "revision":read["revision"], "old_text":"original", "new_text":"proposed", "preview":false}),
-        ),
-        (
-            "write_file",
-            json!({"path":"note.txt", "revision":read["revision"], "content":"proposed", "preview":true}),
-        ),
-    ] {
-        let definition = run
-            .definitions()
-            .iter()
-            .find(|definition| definition.name == name)
-            .unwrap();
-        assert!(matches!(
-            definition.validate(&optimal_core::model::ToolCall {
-                id: name.into(),
-                name: name.into(),
-                arguments: args.to_string(),
-            }),
-            Err(optimal_core::tools::ToolError::UnknownField(name)) if name == "preview"
-        ));
-    }
-    result(tool(&run, "propose_edit", json!({
-        "path":"note.txt", "revision":read["revision"], "old_text":"original", "new_text":"overlay"
-    })).await);
-    fs::write(&target, "external save").unwrap();
-    let apply = json!({"command":"type note.txt"});
-    assert_eq!(
-        tool(&run, "apply_patch", apply.clone()).await,
-        Error::PreviewStale.tool_failure()
-    );
-    let fresh = result(tool(&run, "read_file", json!({"path":"note.txt"})).await);
-    result(
-        tool(
-            &run,
-            "write_file",
-            json!({"path":"note.txt", "revision":fresh["revision"], "content":"overlay", "propose":true}),
-        )
-        .await,
-    );
-    let applied = result(tool(&run, "apply_patch", apply).await);
-    assert_eq!(applied["stdout"], "overlay");
-    assert_eq!(fs::read_to_string(&target).unwrap(), "external save");
-}
-
-#[tokio::test]
-async fn qa_ledger_detects_the_withdrawal_defect_and_passes_with_the_preview() {
+async fn qa_ledger_detects_the_withdrawal_defect_and_passes_after_applying_the_edit() {
     const LEDGER: &str = include_str!("../../../../tests/fixtures/qa-ledger/ledger.cmd");
     const CHECKS: &str = include_str!("../../../../tests/fixtures/qa-ledger/checks.cmd");
     const CORRECT: &str = "if /i \"!verb!\"==\"withdraw\" set /a next=balance-amount";
@@ -85,7 +15,14 @@ async fn qa_ledger_detects_the_withdrawal_defect_and_passes_with_the_preview() {
     fs::write(path.join("ledger.cmd"), &defective).unwrap();
     fs::write(path.join("checks.cmd"), batch(CHECKS)).unwrap();
     let run = workspace(path).start_run();
-    let red = isolated_command(&run, ".", "call checks.cmd").unwrap();
+    let red = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({"command":"call checks.cmd"}),
+        )
+        .await,
+    );
     let red_text = red["stdout"].as_str().unwrap();
     assert_eq!(red["exit_code"], 1, "{red}");
     assert!(
@@ -100,11 +37,18 @@ async fn qa_ledger_detects_the_withdrawal_defect_and_passes_with_the_preview() {
         "path":"ledger.cmd", "revision":source["revision"], "old_text":DEFECT, "new_text":CORRECT,
     })).await);
     assert_eq!(preview["edit"], "unapplied");
+    assert_eq!(
+        fs::read_to_string(path.join("ledger.cmd")).unwrap(),
+        defective
+    );
+    result(tool(&run,"edit_file",json!({"path":"ledger.cmd","revision":source["revision"],"old_text":DEFECT,"new_text":CORRECT})).await);
+    // Both invocations use the live fixture. Reset its generated state.
+    fs::remove_file(path.join("ledger.tsv")).unwrap();
     let green = result(
         tool(
             &run,
             "execute_command",
-            json!({"command":"call checks.cmd", "use_preview":true}),
+            json!({"command":"call checks.cmd"}),
         )
         .await,
     );
@@ -121,13 +65,11 @@ async fn qa_ledger_detects_the_withdrawal_defect_and_passes_with_the_preview() {
             .count(),
         13
     );
+    assert_eq!(green["execution_mode"], "host");
     assert_eq!(
         fs::read_to_string(path.join("ledger.cmd")).unwrap(),
-        defective
+        batch(LEDGER)
     );
-    assert_eq!(green["execution_mode"], "isolated");
-    assert!(!path.join("ledger.tsv").exists());
-    assert!(!path.join("ledger-capture.txt").exists());
 }
 
 #[tokio::test]
@@ -245,7 +187,7 @@ async fn existing_file_tools_explain_how_to_apply_their_proposals() {
         assert!(proposal["diff"].as_str().unwrap().contains("+proposed"));
         let guidance = proposal["apply_guidance"].as_str().unwrap();
         assert!(guidance.contains("edit_file"));
-        assert!(guidance.contains("use_preview"));
+        assert!(guidance.contains("write_file"));
         assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
 
         let mut no_op = args.clone();

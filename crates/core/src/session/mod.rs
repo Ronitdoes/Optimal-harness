@@ -82,6 +82,16 @@ pub enum CallUpdate {
 pub struct Checkpoint {
     pub through: usize,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<Ledger>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ledger {
+    pub version: u8,
+    pub rules: Vec<String>,
+    pub status: Vec<String>,
+    pub open: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -312,8 +322,12 @@ pub trait SessionStore: Send {
         Box::pin(async { Ok(()) })
     }
 
+    fn checkpoints(&self) -> &[Checkpoint] {
+        &[]
+    }
+
     fn checkpoint(&self) -> Option<&Checkpoint> {
-        None
+        self.checkpoints().last()
     }
 
     fn save_checkpoint(&mut self, _checkpoint: Checkpoint) -> BoxFuture<'_, StoreResult<()>> {
@@ -375,7 +389,7 @@ pub struct SessionError(pub String);
 #[derive(Debug, Default)]
 pub struct MemorySessionStore {
     messages: Vec<Message>,
-    checkpoint: Option<Checkpoint>,
+    checkpoints: Vec<Checkpoint>,
     task_start: Option<usize>,
     run_id: i64,
     active_run: bool,
@@ -426,13 +440,13 @@ impl SessionStore for MemorySessionStore {
         })
     }
 
-    fn checkpoint(&self) -> Option<&Checkpoint> {
-        self.checkpoint.as_ref()
+    fn checkpoints(&self) -> &[Checkpoint] {
+        &self.checkpoints
     }
 
     fn save_checkpoint(&mut self, checkpoint: Checkpoint) -> BoxFuture<'_, StoreResult<()>> {
         Box::pin(async move {
-            self.checkpoint = Some(checkpoint);
+            self.checkpoints.push(checkpoint);
             Ok(())
         })
     }
@@ -649,9 +663,10 @@ impl SessionStore for MemorySessionStore {
             if !self.active_run {
                 return Ok(None);
             }
-            Ok(Some(
-                self.plans.iter().any(|plan| plan.run_id == self.run_id),
-            ))
+            Ok(Some(self.plans.iter().any(|plan| {
+                plan.run_id == self.run_id
+                    && plan.status == crate::planning::PlanStatus::AwaitingApproval
+            })))
         })
     }
 }
