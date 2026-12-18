@@ -53,6 +53,225 @@ impl ToolRegistry for WorkspaceRun {
         call_path_key(&self.workspace, call)
     }
 
+    fn execute_batch_edits<'a>(
+        &'a self,
+        calls: &'a [ValidatedCall],
+        cancellation: &'a CancellationToken,
+    ) -> Option<BoxFuture<'a, Vec<ToolOutcome>>> {
+        if calls.len() < 2 || !calls.iter().all(|call| call.name() == "edit_file") {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let _timer = optimal_core::perf::TOOL_NS.timer();
+            let worker = self
+                .worker
+                .clone()
+                .acquire_many_owned(EXCLUSIVE_UNITS)
+                .await
+                .expect("workspace semaphore is never closed");
+            let workspace = self.workspace.clone();
+            let mutation = self.mutation.clone();
+            let calls_owned = calls.to_vec();
+            let cancel = cancellation.clone();
+            let recorder = self.recorder.clone();
+
+            let staged_step = tokio::task::spawn_blocking(move || {
+                let mut outcomes: Vec<Option<ToolOutcome>> =
+                    (0..calls_owned.len()).map(|_| None).collect();
+                let mut parsed_edits = Vec::with_capacity(calls_owned.len());
+                let mut lock_err: Option<Error> = None;
+                {
+                    let mut state = mutation.lock().expect("workspace mutation state");
+                    if let Err(err) = state.acquire(&workspace.root) {
+                        lock_err = Some(err);
+                    } else {
+                        for (idx, call) in calls_owned.iter().enumerate() {
+                            match Operation::parse(&workspace, call) {
+                                Ok(Operation::Edit(path, revision, change)) => {
+                                    if let Err(err) = state.acquire_target(&workspace.root, &path) {
+                                        outcomes[idx] = Some(err.tool_failure());
+                                    } else {
+                                        parsed_edits.push((idx, path, revision, change));
+                                    }
+                                }
+                                Ok(_) => outcomes[idx] = Some(Error::Invalid.tool_failure()),
+                                Err(err) => outcomes[idx] = Some(err.tool_failure()),
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = lock_err {
+                    let failure = err.tool_failure();
+                    for slot in &mut outcomes {
+                        if slot.is_none() {
+                            *slot = Some(failure.clone());
+                        }
+                    }
+                    return (outcomes, Vec::new(), Vec::new(), Vec::new(), worker);
+                }
+                let root = &workspace.root;
+                let staged_results: Vec<_> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = parsed_edits
+                        .iter()
+                        .map(|(idx, path, revision, change)| {
+                            let idx = *idx;
+                            let cancel = &cancel;
+                            scope.spawn(move || {
+                                (
+                                    idx,
+                                    path.text().to_owned(),
+                                    files::StagedEdit::prepare(
+                                        root, path, revision, *change, false, cancel,
+                                    ),
+                                )
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("staged edit worker"))
+                        .collect()
+                });
+                let mut ready = Vec::new();
+                let mut baselines_to_record = Vec::new();
+                {
+                    let mut state = mutation.lock().expect("workspace mutation state");
+                    for (idx, path_text, res) in staged_results {
+                        match res {
+                            Ok(files::PreparedEdit::Unchanged { value, baseline }) => {
+                                if !state.has_baseline(&path_text)
+                                    && let Some(entry) =
+                                        state.record_text_baseline(path_text, baseline)
+                                {
+                                    baselines_to_record.push(entry);
+                                }
+                                outcomes[idx] = Some(ToolOutcome::Success { result: value });
+                            }
+                            Ok(files::PreparedEdit::Ready(staged)) => {
+                                if !state.has_baseline(&path_text)
+                                    && let Some(entry) = state.record_text_baseline(
+                                        path_text,
+                                        staged.base_bytes().to_vec(),
+                                    )
+                                {
+                                    baselines_to_record.push(entry);
+                                }
+                                ready.push((idx, staged));
+                            }
+                            Err(err) => {
+                                outcomes[idx] = Some(err.tool_failure());
+                            }
+                        }
+                    }
+                }
+                // Sync every recovery record in parallel before any target file write begins.
+                let sync_results: Vec<_> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = ready
+                        .iter()
+                        .map(|(_, item)| scope.spawn(move || item.backup_handle().sync_all()))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err(io::Error::other("backup sync failed")))
+                        })
+                        .collect()
+                });
+                let mut synced = Vec::with_capacity(ready.len());
+                for ((idx, item), sync_res) in ready.into_iter().zip(sync_results) {
+                    if let Err(io_err) = sync_res {
+                        let fail = match item.abort_unsynced() {
+                            Ok(()) => Error::Io(io_err),
+                            Err(err) => err,
+                        };
+                        outcomes[idx] = Some(fail.tool_failure());
+                    } else {
+                        synced.push((idx, item));
+                    }
+                }
+                let synced_indices: Vec<_> = synced.iter().map(|(idx, _)| *idx).collect();
+                let synced_edits: Vec<_> = synced.into_iter().map(|(_, item)| item).collect();
+                (
+                    outcomes,
+                    baselines_to_record,
+                    synced_indices,
+                    synced_edits,
+                    worker,
+                )
+            })
+            .await;
+
+            let (mut outcomes, baselines, synced_indices, synced_edits, worker) = match staged_step
+            {
+                Ok(tuple) => tuple,
+                Err(_) => {
+                    return calls
+                        .iter()
+                        .map(|_| ToolOutcome::Failed {
+                            message: "Workspace edit batch stopped unexpectedly.".into(),
+                            code: Some(ToolFailureCode::ScopeUnavailable),
+                        })
+                        .collect();
+                }
+            };
+            // Persist every pre-edit baseline in one SQLite transaction before writing targets.
+            if let Some(recorder) = &recorder
+                && !baselines.is_empty()
+            {
+                recorder.record_batch(baselines).await;
+            }
+            if !synced_edits.is_empty() {
+                let workspace = self.workspace.clone();
+                let committed = tokio::task::spawn_blocking(move || {
+                    let root = &workspace.root;
+                    let results: Vec<_> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = synced_edits
+                            .into_iter()
+                            .map(|item| scope.spawn(move || item.commit_default(root)))
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or(Err(Error::Conflict)))
+                            .collect()
+                    });
+                    (results, worker)
+                })
+                .await;
+                match committed {
+                    Ok((results, _worker)) => {
+                        for (idx, res) in synced_indices.into_iter().zip(results) {
+                            outcomes[idx] = Some(match res {
+                                Ok(result) => {
+                                    if result["edit"] == "applied" {
+                                        ToolOutcome::Applied { result }
+                                    } else {
+                                        ToolOutcome::Success { result }
+                                    }
+                                }
+                                Err(err) => err.tool_failure(),
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        for idx in synced_indices {
+                            outcomes[idx] = Some(ToolOutcome::Failed {
+                                message: "Workspace edit commit stopped unexpectedly.".into(),
+                                code: Some(ToolFailureCode::ScopeUnavailable),
+                            });
+                        }
+                    }
+                }
+            } else {
+                drop(worker);
+            }
+            outcomes
+                .into_iter()
+                .map(|slot| slot.expect("populated batch edit outcome"))
+                .collect()
+        }))
+    }
+
     fn execute<'a>(
         &'a self,
         call: &'a ValidatedCall,
@@ -329,7 +548,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ("old_text", Text, true),
         ("new_text", Text, true),
     ];
-    const SHELL_MODES: &[&str] = &["cmd", "powershell", "argv"];
+    use optimal_core::tools::SHELL_MODES;
     const BATCH_OP_FIELDS: &[(&str, FieldType, bool)] = &[
         ("action", Enum(&["write", "edit", "delete"]), true),
         ("path", Text, true),
@@ -413,7 +632,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "execute_command",
-            "Run a live Windows command with the curated environment. Use cmd, powershell or argv. The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately.",
+            "Run a live Windows command with the curated environment. Use command with cmd (default), powershell (Windows PowerShell) or pwsh (PowerShell 7 if installed). For other interpreters use shell=argv with program and args only. The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately.",
             &[
                 ("command", Text, false),
                 ("path", Text, false),
@@ -447,7 +666,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bg_process",
-            "Manage persistent session-scoped background processes and ConPTY terminals that survive across tool calls and turns until stopped or session shutdown. Actions: 'start' (command/shell/program/args, path?, pty?), 'list', 'logs' (session_id, stream?, offset?, max_bytes?, pattern?), 'write' (session_id, input, append_newline?), 'stop' (session_id), 'port_owner' (port).",
+            "Manage persistent session-scoped background processes and ConPTY terminals that survive across tool calls and turns until stopped or session shutdown. Shell modes are cmd, powershell, pwsh (if installed), or argv. Actions: 'start' (command/shell/program/args, path?, pty?), 'list', 'logs' (session_id, stream?, offset?, max_bytes?, pattern?), 'write' (session_id, input, append_newline?), 'stop' (session_id), 'port_owner' (port).",
             &[
                 ("action", Enum(BG_ACTIONS), true),
                 ("session_id", Text, false),

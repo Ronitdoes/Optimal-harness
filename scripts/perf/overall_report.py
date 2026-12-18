@@ -38,10 +38,11 @@ def render(data):
     summary, count = checked_summary(data)
     complete = summary["completed"]
     measured = len(data["samples"])
+    fixture = (f' The search fixture adds {cfg["large"]:,} files.'
+               if any(c.startswith("search") for c in cfg["cases"]) else '')
     lines = [f'# Optimal {cfg["mode"]} performance', '',
              f'{measured} of {count} launches verified, including warm-ups. '
-             f'Each workload has {cfg["warmups"]} warm-ups and {cfg["runs"]} measured runs per build. '
-             f'The search fixture adds {cfg["large"]:,} files.', '']
+             f'Each workload has {cfg["warmups"]} warm-ups and {cfg["runs"]} measured runs per build.{fixture}', '']
     if measured != count:
         lines += ['**In progress.** Only completed workloads are shown. The overall score is pending.', '']
         for case in cfg["cases"]:
@@ -72,7 +73,7 @@ def render(data):
         lines.append('')
     lines += ['## Process and transport details', '',
               'Each cell shows median / nearest-rank p95. Startup ends at the first provider request. '
-              'Peak working set covers the CLI process. Round times include transport and request preparation.', '',
+              'Peak working set covers the desktop host. Round times include transport and request preparation.', '',
               '| Workload | Build | Total (ms) | Startup (ms) | Peak (MiB) | Request bytes |',
               '|---|---|---:|---:|---:|---:|']
     def pair(v, scale=1, places=2):

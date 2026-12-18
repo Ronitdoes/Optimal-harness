@@ -1,10 +1,8 @@
-//! The headless agent service. Desktop windows communicate through local IPC.
+//! Agent runtime hosted inside the desktop application.
 
 mod backend;
 #[cfg(windows)]
 pub mod installation;
-#[cfg(all(windows, feature = "desktop"))]
-pub mod managed_process;
 pub mod startup_log;
 #[cfg(test)]
 mod tests;
@@ -140,6 +138,19 @@ impl optimal_workspace::BaselineRecorder for ServiceBaselineRecorder {
         Box::pin(async move {
             if run_id > 0 {
                 let _ = database.record_run_baseline(run_id, path, baseline).await;
+            }
+        })
+    }
+
+    fn record_batch(
+        &self,
+        entries: Vec<(String, Option<Vec<u8>>)>,
+    ) -> optimal_core::model::BoxFuture<'_, ()> {
+        let database = self.database.clone();
+        let run_id = self.run_id.load(Ordering::Acquire);
+        Box::pin(async move {
+            if run_id > 0 && !entries.is_empty() {
+                let _ = database.record_run_baselines_batch(run_id, entries).await;
             }
         })
     }

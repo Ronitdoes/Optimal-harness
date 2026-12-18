@@ -1,6 +1,66 @@
 use super::*;
 
 #[tokio::test]
+async fn shell_selectors_are_canonical_before_approval_and_execution() {
+    let directory = scratch();
+    let run = workspace(directory.path()).start_run();
+    for name in ["execute_command", "bg_process"] {
+        for (input, expected) in [
+            (" CMD.EXE ", "cmd"),
+            ("PowerShell.exe", "powershell"),
+            ("PWSH", "pwsh"),
+            ("Argv", "argv"),
+        ] {
+            let mut args = json!({"shell":input});
+            if name == "bg_process" {
+                args["action"] = json!("start");
+            }
+            let validated = call(&run, name, args);
+            assert_eq!(validated.arguments()["shell"], expected);
+        }
+        let definition = run
+            .definitions()
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap();
+        for invalid in ["bash", "cmd /c", "argv.exe", "C:/other/powershell.exe", ""] {
+            let error = definition
+                .validate(&optimal_core::model::ToolCall {
+                    id: "invalid".into(),
+                    name: name.into(),
+                    arguments: json!({"shell":invalid}).to_string(),
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("interpreter"));
+        }
+    }
+    let mut cases = vec![
+        (" CMD.EXE ", "echo selector_ok"),
+        ("PowerShell.EXE", "Write-Output selector_ok"),
+    ];
+    if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .any(|dir| dir.is_absolute() && dir.join("pwsh.exe").is_file())
+    {
+        cases.push((
+            "PwSh.exe",
+            "if ($PSVersionTable.PSEdition -eq 'Core') { Write-Output selector_ok }",
+        ));
+    }
+    for (shell, command) in cases {
+        let output = result(
+            tool(
+                &run,
+                "execute_command",
+                json!({"shell":shell, "command":command}),
+            )
+            .await,
+        );
+        assert_eq!(output["exit_code"], 0, "{output}");
+        assert_eq!(output["stdout"].as_str().unwrap().trim(), "selector_ok");
+    }
+}
+
+#[tokio::test]
 async fn host_shell_writes_to_the_starting_directory_and_reports_missing_commands() {
     let directory = scratch();
     let root = directory.path();

@@ -115,22 +115,26 @@ fn safe_component(part: &str) -> bool {
     {
         return false;
     }
-    let stem = part
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    !matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|suffix| {
-            suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit()
-                || matches!(suffix, "¹" | "²" | "³")
-        })
+    let stem = part.split('.').next().unwrap_or_default().trim_end();
+    let bytes = stem.as_bytes();
+    if bytes.len() <= 7 {
+        if stem.eq_ignore_ascii_case("CON")
+            || stem.eq_ignore_ascii_case("PRN")
+            || stem.eq_ignore_ascii_case("AUX")
+            || stem.eq_ignore_ascii_case("NUL")
+            || stem.eq_ignore_ascii_case("CONIN$")
+            || stem.eq_ignore_ascii_case("CONOUT$")
+        {
+            return false;
+        }
+        if bytes.len() >= 4
+            && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        {
+            return !(bytes.len() == 4 && bytes[3].is_ascii_digit()
+                || bytes.len() == 5 && matches!(&bytes[3..], [0xc2, 0xb9 | 0xb2 | 0xb3]));
+        }
+    }
+    true
 }
 
 pub(super) fn same_name(left: &str, right: &str) -> bool {
@@ -472,13 +476,17 @@ impl Root {
     }
 
     pub(super) fn recovery_name(file: &File) -> Result<String> {
+        Ok(Self::recovery_name_for_identity(identity(file)?))
+    }
+
+    pub(super) fn recovery_name_for_identity(id: Identity) -> String {
         use std::fmt::Write as _;
         let mut name = RECOVERY_PREFIX.to_owned();
-        for byte in identity(file)?.bytes() {
+        for byte in id.bytes() {
             write!(name, "{byte:02x}").expect("write to string");
         }
         name.push_str(".json");
-        Ok(name)
+        name
     }
 
     pub(super) fn check_recovery(&self, name: &str) -> Result<()> {
@@ -655,8 +663,23 @@ fn open_child(
     kind: u32,
     attributes: u32,
 ) -> io::Result<File> {
-    let mut name: Vec<u16> = name.encode_wide().collect();
-    let length = (name.len() * size_of::<u16>()) as u16;
+    // A directory entry fits on the stack on NTFS. Retain support for
+    // longer names and reject lengths that would wrap in UNICODE_STRING.
+    let mut component = [0u16; 256];
+    let mut long;
+    let name = if name.len() <= component.len() {
+        let mut len = 0;
+        for unit in name.encode_wide() {
+            component[len] = unit;
+            len += 1;
+        }
+        &mut component[..len]
+    } else {
+        long = name.encode_wide().collect::<Vec<_>>();
+        long.as_mut_slice()
+    };
+    let length = u16::try_from(std::mem::size_of_val(name))
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let mut name = UNICODE_STRING {
         Length: length,
         MaximumLength: length,
@@ -839,7 +862,10 @@ pub(super) fn open_deletable_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn open_file_with_access(path: &Path, access: u32) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
+pub(super) fn open_file_with_access(
+    path: &Path,
+    access: u32,
+) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
     optimal_core::perf::FILE_OPENS.add(1);
     let file = OpenOptions::new()
         .access_mode(access)

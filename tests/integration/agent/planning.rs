@@ -891,19 +891,21 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
     assert_eq!(store.plans().len(), 1);
 
     // ExecutePlan: text-only Stop on turn 1 before creating task list -> nudged.
-    let exec_provider = Provider::new([
-        Turn::stop("I will now start the approved plan."),
-        Turn::calls(&[("premature", ARGS)]),
-        mixed_turn(&[(
-            "t1",
-            MANAGE_TASKS_TOOL,
-            json!({
-                "action": "create",
-                "tasks": [{"description": "Apply fix", "status": "completed"}]
-            }),
-        )]),
-        Turn::stop("Approved plan executed."),
-    ]);
+    let exec_provider = Provider::new(
+        std::iter::once(Turn::stop("I will now start the approved plan."))
+            .chain((0..8).map(|_| Turn::calls(&[("premature", ARGS)])))
+            .chain([
+                mixed_turn(&[(
+                    "t1",
+                    MANAGE_TASKS_TOOL,
+                    json!({
+                        "action": "create",
+                        "tasks": [{"description": "Apply fix", "status": "completed"}]
+                    }),
+                )]),
+                Turn::stop("Approved plan executed."),
+            ]),
+    );
     let mut exec_runner = planning_agent(&exec_provider, &tools);
     exec_runner.limits.expect_task_list = true;
     let mut store = MemorySessionStore::default();
@@ -917,7 +919,7 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
         )
         .await;
     assert_eq!(report.state, RunState::Completed);
-    assert_eq!(exec_provider.requests.lock().unwrap().len(), 4);
+    assert_eq!(exec_provider.requests.lock().unwrap().len(), 11);
     assert_eq!(store.task_lists().len(), 1);
 }
 

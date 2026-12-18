@@ -55,6 +55,15 @@ pub struct ToolBatch {
     pub calls: Vec<BatchCall>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PreparedBatch {
+    pub batch: ToolBatch,
+    /// Pre-populated decisions when all calls were authorized atomically.
+    pub decisions: Option<Vec<Option<ToolOutcome>>>,
+    /// True when every allowed call is already Claimed and Started in storage.
+    pub claimed_and_started: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallState {
     Pending,
@@ -187,6 +196,27 @@ pub trait SessionStore: Send {
         })
     }
 
+    fn propose_and_prepare(
+        &mut self,
+        assistant: Message,
+        calls: Vec<BoundCall>,
+        attempt: Option<ModelAttempt>,
+        _auto_decisions: Option<Vec<Decision>>,
+        _claim_and_start: bool,
+    ) -> BoxFuture<'_, StoreResult<PreparedBatch>> {
+        Box::pin(async move {
+            if let Some(attempt) = attempt {
+                self.record_model_attempt(attempt).await?;
+            }
+            let batch = self.propose(assistant, calls).await?;
+            Ok(PreparedBatch {
+                batch,
+                decisions: None,
+                claimed_and_started: false,
+            })
+        })
+    }
+
     fn call(
         &mut self,
         _id: i64,
@@ -276,6 +306,19 @@ pub trait SessionStore: Send {
         self.append(messages)
     }
 
+    fn record_and_close_batch(
+        &mut self,
+        entries: Vec<ToolRecordEntry>,
+        messages: Vec<Message>,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async move {
+            if !entries.is_empty() {
+                self.record_batch(entries).await?;
+            }
+            self.close_batch(messages).await
+        })
+    }
+
     fn wait_for_question(&mut self, _id: i64) -> BoxFuture<'_, StoreResult<()>> {
         Box::pin(async {
             Err(SessionError(
@@ -313,9 +356,13 @@ pub trait SessionStore: Send {
         Box::pin(async { Ok(()) })
     }
 
-    /// Claim a correction allowance so a durable run cannot exceed its budget after resuming.
-    fn claim_tool_correction(&mut self, _kind: CorrectionKind) -> BoxFuture<'_, StoreResult<bool>> {
-        Box::pin(async { Ok(true) })
+    /// Record a rejected call's one-based position without storing raw arguments.
+    fn record_tool_correction(
+        &mut self,
+        _kind: CorrectionKind,
+        _position: usize,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn record_tool_dispatch(&mut self, _dispatch: ToolDispatch) -> BoxFuture<'_, StoreResult<()>> {

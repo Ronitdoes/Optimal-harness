@@ -780,3 +780,93 @@ async fn native_git_handles_packed_objects_and_autocrlf() {
     );
     assert_eq!(view["truncated"], false);
 }
+
+#[tokio::test]
+async fn external_search_fast_path_preserves_security_ignore_and_truncation_invariants() {
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::write(root.join("a.txt"), "λ needle\r\n").unwrap();
+    fs::write(root.join("b.txt"), "needle\n").unwrap();
+    fs::write(root.join("bad.txt"), b"needle\xff").unwrap();
+    fs::write(root.join("binary"), b"needle\0").unwrap();
+    fs::write(root.join(".env"), "needle secret\n").unwrap();
+    fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::write(root.join("ignored.txt"), "needle ignored\n").unwrap();
+
+    let base_ws = workspace(root);
+    let root_rel = Relative::parse(".").unwrap();
+    let opts = crate::view::SearchOptions {
+        max_matches: 100,
+        include_excluded: false,
+        include_lockfiles: false,
+        case_sensitive: true,
+    };
+
+    // Exercise git.exe grep fast path (no .ignore file yet).
+    if base_ws.0.programs.git.is_some() {
+        let mut git_only = WorkspaceInner {
+            root: base_ws.0.root.clone(),
+            grant: base_ws.0.grant.clone(),
+            programs: WorkspacePrograms {
+                credential_filter: base_ws.0.programs.credential_filter,
+                ripgrep: None,
+                git: base_ws.0.programs.git.clone(),
+                command_files: vec![],
+            },
+            definitions: vec![],
+            processes: base_ws.0.processes.clone(),
+        };
+        let found = crate::view::external_search_for_test(&git_only, &root_rel, "needle", opts)
+            .unwrap()
+            .expect("git grep fast path should run on literal without .ignore");
+        assert_eq!(
+            found["matches"],
+            json!(["a.txt:1:λ needle", "b.txt:1:needle"])
+        );
+        // Hardlink must still be denied by post-validation.
+        fs::hard_link(root.join("a.txt"), root.join("alias.txt")).unwrap();
+        let denied = crate::view::external_search_for_test(&git_only, &root_rel, "needle", opts);
+        assert!(matches!(denied, Err(Error::Denied)), "{denied:?}");
+        fs::remove_file(root.join("alias.txt")).unwrap();
+        // Adding .ignore forces fallback (returns None) for git grep.
+        fs::write(root.join(".ignore"), "b.txt\n").unwrap();
+        assert!(
+            crate::view::external_search_for_test(&git_only, &root_rel, "needle", opts)
+                .unwrap()
+                .is_none()
+        );
+        // Reset git_only ref cleanly.
+        let _ = &mut git_only;
+    }
+
+    // Exercise rg.exe fast path when configured via OPTIMAL_RG or PATH.
+    if base_ws.0.programs.ripgrep.is_some() {
+        fs::write(root.join(".ignore"), "b.txt\n").unwrap();
+        let found = crate::view::external_search_for_test(&base_ws.0, &root_rel, "needle", opts)
+            .unwrap()
+            .expect("rg fast path should run");
+        assert_eq!(found["matches"], json!(["a.txt:1:λ needle"]));
+        // Live .ignore invalidation.
+        fs::write(root.join(".ignore"), "a.txt\n").unwrap();
+        let found2 = crate::view::external_search_for_test(&base_ws.0, &root_rel, "needle", opts)
+            .unwrap()
+            .expect("rg fast path should reread .ignore");
+        assert_eq!(found2["matches"], json!(["b.txt:1:needle"]));
+        // Hardlink denial.
+        fs::hard_link(root.join("b.txt"), root.join("alias.txt")).unwrap();
+        let denied = crate::view::external_search_for_test(&base_ws.0, &root_rel, "needle", opts);
+        assert!(matches!(denied, Err(Error::Denied)), "{denied:?}");
+        fs::remove_file(root.join("alias.txt")).unwrap();
+        // Excess matches (> max_matches) fall back cleanly for deterministic walk order.
+        fs::remove_file(root.join(".ignore")).unwrap();
+        let limited = crate::view::SearchOptions {
+            max_matches: 1,
+            ..opts
+        };
+        assert!(
+            crate::view::external_search_for_test(&base_ws.0, &root_rel, "needle", limited)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -10,6 +10,7 @@ mod platform {
             io::{AsRawHandle, FromRawHandle, OwnedHandle},
         },
         ptr::null_mut,
+        sync::Arc,
     };
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
@@ -31,20 +32,61 @@ mod platform {
         },
     };
 
-    #[derive(Clone, Debug)]
+    struct SecurityDescriptor(HANDLE);
+    // Windows security descriptors returned by ConvertStringSecurityDescriptorToSecurityDescriptorW
+    // are immutable after creation and only read by CreateNamedPipeW.
+    unsafe impl Send for SecurityDescriptor {}
+    unsafe impl Sync for SecurityDescriptor {}
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+
+    #[derive(Clone)]
     pub struct Endpoint {
         name: String,
         user: String,
+        descriptor: Arc<SecurityDescriptor>,
+    }
+
+    impl std::fmt::Debug for Endpoint {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Endpoint")
+                .field("name", &self.name)
+                .field("user", &self.user)
+                .finish()
+        }
     }
 
     pub type Client = NamedPipeClient;
     pub type Peer = NamedPipeServer;
 
     impl Endpoint {
+        pub fn pipe_name(&self) -> &str {
+            &self.name
+        }
+
         pub(super) fn new(instance: &str) -> io::Result<Self> {
             let user = user_sid(unsafe { GetCurrentProcess() })?;
             let name = format!(r"\\.\pipe\optimal-v1-{user}-{instance}");
-            Ok(Self { name, user })
+            let rules = wide(format!("D:P(A;;GA;;;{})", user));
+            let mut descriptor = null_mut();
+            check(unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    rules.as_ptr(),
+                    1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            })?;
+            Ok(Self {
+                name,
+                user,
+                descriptor: Arc::new(SecurityDescriptor(descriptor.cast())),
+            })
         }
 
         pub async fn connect(&self) -> io::Result<Client> {
@@ -67,20 +109,9 @@ mod platform {
         }
 
         fn pipe(&self, first: bool) -> io::Result<NamedPipeServer> {
-            let rules = wide(format!("D:P(A;;GA;;;{})", self.user));
-            let mut descriptor = null_mut();
-            check(unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    rules.as_ptr(),
-                    1,
-                    &mut descriptor,
-                    null_mut(),
-                )
-            })?;
-            let descriptor = Local(descriptor.cast());
             let mut attributes = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor.0.cast(),
+                lpSecurityDescriptor: self.descriptor.0.cast(),
                 bInheritHandle: 0,
             };
             // CreateNamedPipe copies the descriptor during this call.

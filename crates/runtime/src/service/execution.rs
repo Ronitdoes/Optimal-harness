@@ -17,22 +17,6 @@ impl Service {
         } = job;
         let planning = *planning;
         let may_have_prior_baselines = matches!(input, Start::Continue | Start::Retry);
-        let provider = tokio::select! {
-            () = cancellation.cancelled() => bail!("run cancelled"),
-            provider = backend::provider(self.demo, &config.provider, &config.model) => provider?,
-        };
-        let capabilities = provider
-            .capabilities(&config.model)
-            .context("the configured model is unavailable")?;
-        if let Start::Attached { prompt, .. } = &input {
-            ensure!(
-                capabilities.accepts_images()
-                    || !prompt.attachments.iter().any(|attachment| {
-                        matches!(attachment.content, wire::AttachmentContent::Image(_))
-                    }),
-                "The selected model does not accept images. Choose an image-capable model or remove the images."
-            );
-        }
         let run_id_slot = Arc::new(AtomicI64::new(0));
         #[cfg(all(windows, feature = "workspace"))]
         let recorder = Some(Arc::new(ServiceBaselineRecorder {
@@ -66,14 +50,32 @@ impl Service {
         let processes = Some(self.process_registry(key));
         #[cfg(not(all(windows, feature = "workspace")))]
         let processes = None;
-        let (tools, tracker) = backend::tools_with_tracker(
+        // Opening and validating the workspace is independent of connecting
+        // the provider. Neither may dispatch tools until both have succeeded.
+        let workspace = backend::tools_with_tracker(
             config,
             self.database.path(),
             recorder,
             planning,
             processes,
-        )
-        .await?;
+        );
+        let provider = backend::provider(self.demo, &config.provider, &config.model);
+        let ((tools, tracker), provider) = tokio::select! {
+            () = cancellation.cancelled() => bail!("run cancelled"),
+            ready = async { tokio::try_join!(workspace, provider) } => ready?,
+        };
+        let capabilities = provider
+            .capabilities(&config.model)
+            .context("the configured model is unavailable")?;
+        if let Start::Attached { prompt, .. } = &input {
+            ensure!(
+                capabilities.accepts_images()
+                    || !prompt.attachments.iter().any(|attachment| {
+                        matches!(attachment.content, wire::AttachmentContent::Image(_))
+                    }),
+                "The selected model does not accept images. Choose an image-capable model or remove the images."
+            );
+        }
         let tools = if planning {
             tools
         } else {
@@ -366,10 +368,10 @@ impl Service {
             .unwrap_or_default();
         let finalize_cancel = CancellationToken::new();
         if let Ok(Some(edits)) = tracker.finalize(prior, &finalize_cancel).await {
-            for (path, baseline) in edits.discovered_baselines {
+            if !edits.discovered_baselines.is_empty() {
                 let _ = self
                     .database
-                    .record_run_baseline(run_id, path, baseline)
+                    .record_run_baselines_batch(run_id, edits.discovered_baselines)
                     .await;
             }
             let Some(execution_status) = terminal else {

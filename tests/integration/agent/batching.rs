@@ -86,6 +86,87 @@ async fn parallel_reads_overlap_and_record_in_order_before_a_mutation() {
     assert_eq!(tools.dispatches.lock().unwrap().last().unwrap(), "mutate");
 }
 
+#[tokio::test]
+async fn manual_calls_overlap_only_after_approval_and_with_disjoint_keys() {
+    struct Keyed<'a>(&'a Tools);
+    impl ToolRegistry for Keyed<'_> {
+        fn definitions(&self) -> &[ToolDefinition] {
+            self.0.definitions()
+        }
+
+        fn supports_parallel(&self, _: &ValidatedCall) -> bool {
+            true
+        }
+
+        fn exclusive_path_key(&self, call: &ValidatedCall) -> Option<String> {
+            call.arguments()["text"].as_str().map(str::to_lowercase)
+        }
+
+        fn execute<'a>(
+            &'a self,
+            call: &'a ValidatedCall,
+            _: &'a CancellationToken,
+        ) -> BoxFuture<'a, ToolOutcome> {
+            Box::pin(async move {
+                assert_eq!(
+                    self.0
+                        .manual_decisions
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .len(),
+                    3
+                );
+                if call.id() == "again" {
+                    assert_eq!(self.0.completed_reads.load(Ordering::SeqCst), 2);
+                } else {
+                    self.0.read_group.as_ref().unwrap().wait().await;
+                    self.0.completed_reads.fetch_add(1, Ordering::SeqCst);
+                }
+                ToolOutcome::Success {
+                    result: json!(call.id()),
+                }
+            })
+        }
+    }
+
+    let provider = Provider::new([
+        Turn::calls(&[
+            ("first", r#"{"text":"a"}"#),
+            ("second", r#"{"text":"b"}"#),
+            ("again", r#"{"text":"A"}"#),
+        ]),
+        Turn::stop("done"),
+    ]);
+    let mut tools = Tools::new(Decision::Allow);
+    tools.manual_decisions = Some(Mutex::default());
+    tools.read_group = Some(tokio::sync::Barrier::new(2));
+    let keyed = Keyed(&tools);
+    let mut agent = agent(&provider, &tools);
+    agent.tools = &keyed;
+    let mut results = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        agent.run(
+            &mut MemorySessionStore::default(),
+            &mut RunQueue::new().1,
+            Some("Run the batch".into()),
+            &CancellationToken::new(),
+            |event| {
+                if let RunEvent::ToolResult { call_id, .. } = event {
+                    results.push(call_id.to_owned());
+                }
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .result
+    .unwrap();
+    assert_eq!(results, ["first", "second", "again"]);
+}
+
 struct ManualPolicy;
 
 impl ToolPolicy for ManualPolicy {

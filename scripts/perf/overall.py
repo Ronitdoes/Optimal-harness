@@ -6,14 +6,14 @@ import platform
 import subprocess
 import tempfile
 import time
-import uuid
+from desktop_api import benchmark
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from statistics import median, geometric_mean
 from types import SimpleNamespace
 
 from report import p95
-from run import PERF, ROOT, TrialJob, configure, dump, environment, freeze, suite_lock, trial
+from run import PERF, ROOT, configure, dump, environment, freeze, suite_lock, trial
 from workloads import CASES, Peer, SEARCH_PAIRS
 
 CORE = tuple(case for case in CASES if case != "cancel")
@@ -35,6 +35,16 @@ def summarize(config, rows):
             metrics = results[build] = {k: stats([s[k] for s in measured]) for k in
                 ("total_ms", "startup_ms", "warm_ms", "peak_bytes", "request_bytes") if k in measured[0]}
             metrics["tool_round_ms"] = [stats(v) for v in zip(*(s.get("tool_round_ms", []) for s in measured), strict=True)]
+            if case == "history" and len(metrics["tool_round_ms"]) >= 3:
+                round_meds = [r["median"] for r in metrics["tool_round_ms"]]
+                baseline_med = median(round_meds[1:])
+                spikes = [
+                    {"round": idx, "median_ms": round(val, 3), "baseline_ms": round(baseline_med, 3)}
+                    for idx, val in enumerate(round_meds)
+                    if baseline_med > 0 and val > baseline_med * 3.0
+                ]
+                if spikes:
+                    metrics["history_spikes"] = spikes
         else:
             by_case[case] = results
     result = {"completed": by_case, "recheck": []}
@@ -61,39 +71,21 @@ def warm_service(exe, tmp):
     home = tmp / "server"
     env = environment(home)
     db = tmp / "server.sqlite"
-    name = "bench-" + uuid.uuid4().hex[:12]
     with Peer("optimal", "parallel") as peer:
         configure("optimal", env, home, db, f"http://127.0.0.1:{peer.server_port}/v1", "parallel")
-        job = TrialJob()
-        with subprocess.Popen([exe, "serve", db, "--instance", name], cwd=tmp, env=env,
-                              stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
-            try:
-                job.attach(proc)
-                # Service initialization and warm-ups are outside the client timer.
-                time.sleep(1)
-                if proc.poll() is not None:
-                    raise RuntimeError("Service startup failed")
-                yield SimpleNamespace(name=name, peer=peer)
-            finally:
-                try:
-                    if proc.poll() is None:
-                        subprocess.run([exe, "service-stop", "--instance", name], cwd=tmp, env=env, timeout=10, check=True)
-                        proc.wait(timeout=10)
-                finally:
-                    job.close()
-                    if proc.poll() is None:
-                        proc.kill()
+        with benchmark(exe, env, tmp) as api:
+            yield SimpleNamespace(api=api, peer=peer)
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--baseline", type=Path, default=PERF / "overall/baseline/optimal.exe")
-    p.add_argument("--candidate", type=Path, default=ROOT / "target/release/optimal.exe")
+    p.add_argument("--baseline", type=Path, default=PERF / "overall/baseline/optimal-desktop.exe")
+    p.add_argument("--candidate", type=Path, default=ROOT / "target/release/optimal-desktop.exe")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--runs", type=int, default=30)
     p.add_argument("--warmups", type=int, default=3)
     p.add_argument("--large", type=int, default=50000)
-    p.add_argument("--cases", nargs="+", choices=(*CORE, *SEARCH_PAIRS, "launch"), default=CORE)
+    p.add_argument("--cases", nargs="+", choices=(*CORE, "cancel", *SEARCH_PAIRS, "launch"), default=CORE)
     p.add_argument("--mode", choices=["cold", "service", "legacy", "profile"], default="cold")
     p.add_argument("--resume", action="store_true")
     args = p.parse_args()
@@ -107,7 +99,8 @@ def main():
                   cases=list(args.cases), warmups=args.warmups, runs=args.runs, large=args.large,
                   host=platform.node(), os=platform.platform(),
                   runner=hashlib.sha256(b"".join(Path(__file__).with_name(name).read_bytes()
-                                               for name in ("overall.py", "run.py", "workloads.py", "report.py"))).hexdigest())
+                                               for name in ("overall.py", "run.py", "desktop_api.py",
+                                                            "workloads.py", "report.py"))).hexdigest())
     args.out.parent.mkdir(parents=True, exist_ok=True)
     data = {"config": config, "samples": []}
     if args.resume and args.out.exists():
@@ -134,7 +127,7 @@ def main():
                         sample = dict(total_ms=(time.perf_counter()-start)*1000, peak_bytes=0)
                     else:
                         sample = trial("optimal", case, exe, tmp / build, Path(folder), args.large, 600,
-                                       approval_stdin=build == "candidate" and args.mode != "legacy",
+                                       polling=args.mode == "legacy",
                                        profile=args.mode == "profile", service=service)
                 rows.append(dict(case=case, iteration=iteration, build=build, **sample))
                 data["summary"] = summarize(config, rows)

@@ -39,10 +39,11 @@ def report(data, out, baseline):
     full = (cfg["runs"] >= 30 and cfg["warmups"] >= 3 and cfg.get("large") == 50000
             and data.get("release_binary") and not cfg.get("stream_tail_ms")
             and len(common) == 7 and len(scores) == 4 and "cancel" in rows["optimal"])
+    fixture = (f' Generated search tree of {cfg.get("large", 0):,} files.'
+               if "search" in cfg["cases"] else "")
     lines = ["# Windows harness timings", "",
              "Full comparison" if full else "Diagnostic run. No competitive target can be certified.",
-             "", f'{cfg["warmups"]} warm-ups, {cfg["runs"]} measured trials per task. '
-             f'Generated search tree of {cfg.get("large", 0):,} files.',
+             "", f'{cfg["warmups"]} warm-ups, {cfg["runs"]} measured trials per task.{fixture}',
              "", "All times in ms. Cancellation is a separate diagnostic.",
              "", "| Task | CLI | Median | p95 | Startup | Warm | First output | Peak MiB | Request KiB |",
              "|---|---|---:|---:|---:|---:|---:|---:|---:|"]

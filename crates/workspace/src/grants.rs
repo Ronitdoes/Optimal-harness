@@ -25,13 +25,24 @@ impl WorkspacePrograms {
         Self::in_process(credential_filter)
     }
 
-    /// Ephemeral workspaces never launch rg. Durable approval bindings still
-    /// include the discovered path for compatibility with existing sessions.
+    /// Content search may use an audited, post-validated `rg.exe` fast path
+    /// (falling back to in-process search when unavailable or unsupported).
+    /// Durable approval bindings include the discovered path.
     pub fn in_process(credential_filter: fn(&OsStr) -> bool) -> Self {
         use std::env;
+        let find_on_path = |name: &str| {
+            env::var_os("PATH").and_then(|value| {
+                env::split_paths(&value)
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.join(name))
+                    .find(|exe| exe.is_file())
+            })
+        };
         Self {
             credential_filter: Some(credential_filter),
-            ripgrep: env::var_os("OPTIMAL_RG").map(PathBuf::from),
+            ripgrep: env::var_os("OPTIMAL_RG")
+                .map(PathBuf::from)
+                .or_else(|| find_on_path("rg.exe")),
             git: env::var_os("OPTIMAL_GIT").map(PathBuf::from).or_else(|| {
                 let directory = PathBuf::from(env::var_os("ProgramFiles")?);
                 let git = directory.join("Git/mingw64/bin/git.exe");

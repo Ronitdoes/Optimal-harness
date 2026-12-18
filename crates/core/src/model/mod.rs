@@ -326,6 +326,9 @@ pub enum ModelError {
     Interrupted,
     #[error("model stream was cancelled")]
     Cancelled,
+    /// A malformed tool proposal, detected before any operation can run.
+    #[error("invalid tool call: {0}")]
+    InvalidToolCall(&'static str),
     #[error("invalid provider protocol: {0}")]
     Protocol(&'static str),
     #[error("invalid model request: {0}")]

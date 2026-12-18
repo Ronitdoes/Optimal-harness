@@ -19,6 +19,31 @@ pub(in crate::storage::sqlite) fn record_run_baseline(
 }
 
 #[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn record_run_baselines_batch(
+    db: &mut Connection,
+    run_id: i64,
+    entries: &[(String, Option<Vec<u8>>)],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let tx = immediate(db)?;
+    for (path, bytes) in entries {
+        let digest = bytes
+            .as_deref()
+            .map(|bytes| artifact(&tx, bytes))
+            .transpose()?;
+        let existed = i64::from(digest.is_some());
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO run_baselines(run_id,path,existed,digest) VALUES (?1,?2,?3,?4)",
+        )?
+        .execute(params![run_id, path, existed, digest])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(feature = "service")]
 pub(in crate::storage::sqlite) fn load_run_baselines(
     db: &Connection,
     run_id: i64,

@@ -24,14 +24,25 @@ struct Base {
     identity: paths::Identity,
 }
 
-fn revision_for_bytes(file: &File, id: paths::Identity, bytes: &[u8]) -> Result<String> {
-    let stamp = paths::info(file)?.ftLastWriteTime;
+fn revision_for_bytes(
+    stamp: windows_sys::Win32::Foundation::FILETIME,
+    id: paths::Identity,
+    bytes: &[u8],
+) -> String {
     let mut hash = Sha256::new();
     hash.update(id.bytes());
     hash.update(stamp.dwHighDateTime.to_le_bytes());
     hash.update(stamp.dwLowDateTime.to_le_bytes());
     hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+    format!("{:x}", hash.finalize())
+}
+
+fn identity_and_stamp(
+    file: &File,
+) -> Result<(paths::Identity, windows_sys::Win32::Foundation::FILETIME)> {
+    let stamp = paths::info(file)?.ftLastWriteTime;
+    let id = paths::identity(file)?;
+    Ok((id, stamp))
 }
 
 impl Base {
@@ -41,14 +52,57 @@ impl Base {
     }
 
     fn from_file(file: &File) -> Result<Self> {
+        let (identity, stamp) = identity_and_stamp(file)?;
+        Self::from_file_with_identity(file, identity, stamp)
+    }
+
+    fn from_file_with_identity(
+        file: &File,
+        identity: paths::Identity,
+        stamp: windows_sys::Win32::Foundation::FILETIME,
+    ) -> Result<Self> {
         let bytes = paths::read(file, MAX_FILE)?;
-        let identity = paths::identity(file)?;
-        let revision = revision_for_bytes(file, identity, &bytes)?;
+        let revision = revision_for_bytes(stamp, identity, &bytes);
         Ok(Self {
             revision,
             text: text(bytes)?,
             identity,
         })
+    }
+}
+
+fn json_str_escaped_len(text: &str) -> usize {
+    let mut extra = 0usize;
+    for b in text.bytes() {
+        match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => extra += 1,
+            0..=0x1f => extra += 5,
+            _ => {}
+        }
+    }
+    text.len() + extra
+}
+
+fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1usize;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn json_line_entry_len(number: usize, byte_offset: usize, text: &str) -> usize {
+    // Matches `serde_json::to_string(&json!({"number": number, "text": text, ...})).len() + 1`
+    // compact JSON format (`{"number":1,"text":"..."}` plus optional `,"byte_offset":N`).
+    let base = "{\"number\":,\"text\":\"\"}".len()
+        + decimal_digits(number)
+        + json_str_escaped_len(text)
+        + 1;
+    if byte_offset > 0 {
+        base + ",\"byte_offset\":".len() + decimal_digits(byte_offset)
+    } else {
+        base
     }
 }
 
@@ -99,11 +153,10 @@ pub(super) fn read(
             break;
         }
         if remaining.len() < READ_LINES_JSON_BYTES - size {
-            let whole = entry(remaining);
-            let bytes = whole.to_string().len() + 1;
+            let bytes = json_line_entry_len(index + 1, byte_offset, remaining);
             if size + bytes <= READ_LINES_JSON_BYTES {
                 size += bytes;
-                lines.push(whole);
+                lines.push(entry(remaining));
                 continue;
             }
         }
@@ -297,6 +350,7 @@ impl Drop for StagedFile {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Change<'a> {
     Replace(&'a str),
     Edit { old: &'a str, new: &'a str },
@@ -448,13 +502,14 @@ impl StagedEdit {
     ) -> Result<PreparedEdit> {
         check_cancel(cancel)?;
         let (parent, target) = root.editable_file(path)?;
-        let name = Root::recovery_name(&target)?;
+        let (identity, stamp) = identity_and_stamp(&target)?;
+        let name = Root::recovery_name_for_identity(identity);
         root.check_recovery(&name)?;
         let edit = prepare(
             path,
             revision,
             change,
-            Base::from_file(&target).map_err(conflict_if_changed)?,
+            Base::from_file_with_identity(&target, identity, stamp).map_err(conflict_if_changed)?,
         )?;
         check_cancel(cancel)?;
         if edit.diff.is_empty() {
@@ -482,7 +537,9 @@ impl StagedEdit {
         });
         let mut backup = root.create_recovery(&name)?;
         let prepare_write = (|| -> Result<()> {
-            serde_json::to_writer(&mut backup, &record).map_err(io::Error::other)?;
+            // JSON emits many small fragments, especially for escaped source text.
+            // Write one complete record before the existing durability barrier.
+            backup.write_all(&serde_json::to_vec(&record).map_err(io::Error::other)?)?;
             if sync_backup {
                 backup.sync_all()?;
             }
@@ -504,6 +561,19 @@ impl StagedEdit {
 
     pub(super) fn backup_handle(&self) -> &File {
         &self.backup
+    }
+
+    pub(super) fn base_bytes(&self) -> &[u8] {
+        self.edit.base.text.as_bytes()
+    }
+
+    pub(super) fn abort_unsynced(self) -> Result<()> {
+        paths::set_delete_on_close(&self.backup).map_err(|_| Error::RecoveryRequired(self.name))?;
+        Ok(())
+    }
+
+    pub(super) fn commit_default(self, root: &Root) -> Result<Value> {
+        self.commit(root, write_contents)
     }
 
     pub(super) fn commit(
@@ -539,11 +609,12 @@ impl StagedEdit {
             "diff": self.edit.diff,
             "bytes": self.edit.content.len(),
         });
-        if let Ok(updated_revision) = revision_for_bytes(
-            &self.target,
-            self.edit.base.identity,
-            self.edit.content.as_bytes(),
-        ) {
+        if let Ok(info) = paths::info(&self.target) {
+            let updated_revision = revision_for_bytes(
+                info.ftLastWriteTime,
+                self.edit.base.identity,
+                self.edit.content.as_bytes(),
+            );
             result["revision"] = json!(updated_revision);
         }
         Ok(result)

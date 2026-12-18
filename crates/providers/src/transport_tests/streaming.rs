@@ -128,10 +128,6 @@ async fn complete_arguments_do_not_dispatch_on_unclean_or_unsupported_finishes()
             )),
         ),
         (
-            format!("{}{DONE}", finish("length")),
-            ModelOutcome::Finished(FinishReason::Length),
-        ),
-        (
             format!("{}{DONE}", finish("content_filter")),
             ModelOutcome::Finished(FinishReason::ContentFilter),
         ),
@@ -140,16 +136,8 @@ async fn complete_arguments_do_not_dispatch_on_unclean_or_unsupported_finishes()
             ModelOutcome::Finished(FinishReason::Unknown("fixture-unknown".into())),
         ),
         (
-            format!("{}{DONE}", finish("stop")),
-            ModelOutcome::Finished(FinishReason::Stop),
-        ),
-        (
             format!("{MALFORMED}\n{DONE}"),
             ModelOutcome::Failed(ModelError::Protocol("malformed chat chunk")),
-        ),
-        (
-            format!("{DUPLICATE}\n{}{DONE}", finish("tool_calls")),
-            ModelOutcome::Failed(ModelError::Protocol("invalid or repeated tool header")),
         ),
         (
             format!("{}{DONE}{ERROR}", finish("tool_calls")),
@@ -157,11 +145,7 @@ async fn complete_arguments_do_not_dispatch_on_unclean_or_unsupported_finishes()
         ),
     ];
     for (tail, outcome) in cases {
-        let truncated = outcome == ModelOutcome::Finished(FinishReason::Length);
-        let mut replies = vec![Reply::sse(with_arguments(&tail))];
-        if truncated {
-            replies.push(Reply::sse(format!("{}{DONE}", finish("length"))));
-        }
+        let replies = vec![Reply::sse(with_arguments(&tail))];
         let (base, server) = server(replies).await;
         let provider = fixture_router(base, 1);
         let tools = CountingTool::new();
@@ -180,17 +164,45 @@ async fn complete_arguments_do_not_dispatch_on_unclean_or_unsupported_finishes()
         assert_eq!(report.model_outcome.as_ref(), Some(&outcome), "{tail}");
         assert_eq!(tools.authorizations.load(Ordering::Relaxed), 0, "{tail}");
         assert_eq!(tools.dispatches.load(Ordering::Relaxed), 0, "{tail}");
-        let expected = if truncated {
-            assert!(matches!(
-                store.history()[1].content.as_slice(),
-                [Content::Text { text }] if text == "Looking up the sample."
-            ));
-            2
-        } else {
-            1
-        };
-        assert_eq!(store.history().len(), expected);
-        assert_eq!(requests(server).await.len(), if truncated { 2 } else { 1 });
+        assert_eq!(store.history().len(), 1);
+        assert_eq!(requests(server).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn malformed_tool_streams_request_a_fresh_batch_without_executing_partial_calls() {
+    for tail in [
+        format!("{}{DONE}", finish("stop")),
+        format!("{}{DONE}", finish("length")),
+        format!("{DUPLICATE}\n{}{DONE}", finish("tool_calls")),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":false}]}}]}\n\n"
+            .to_owned(),
+    ] {
+        let (base, server) = server(vec![
+            Reply::sse(with_arguments(&tail)),
+            Reply::sse(with_arguments(&format!("{}{DONE}", finish("tool_calls")))),
+            Reply::sse(STOP),
+        ])
+        .await;
+        let provider = fixture_router(base, 1);
+        let tools = CountingTool::new();
+        let mut store = MemorySessionStore::default();
+        let report = agent(&provider, &tools, TOOL_MODEL)
+            .run(
+                &mut store,
+                &mut RunQueue::new().1,
+                Some("Look it up".into()),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+        report.result.unwrap();
+        let requests = requests(server).await;
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].body["messages"].to_string().contains("ran."));
+        assert_eq!(tools.authorizations.load(Ordering::Relaxed), 1);
+        assert_eq!(tools.dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(store.history().len(), 4);
     }
 }
 

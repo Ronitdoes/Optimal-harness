@@ -77,6 +77,18 @@ pub(in crate::storage::sqlite) fn propose(
     assistant: Message,
     calls: Vec<BoundCall>,
 ) -> Result<ToolBatch> {
+    propose_and_prepare(db, id, assistant, calls, None, None, false).map(|prepared| prepared.batch)
+}
+
+pub(in crate::storage::sqlite) fn propose_and_prepare(
+    db: &mut Connection,
+    id: i64,
+    assistant: Message,
+    calls: Vec<BoundCall>,
+    attempt: Option<ModelAttempt>,
+    auto_decisions: Option<Vec<Decision>>,
+    claim_and_start: bool,
+) -> Result<PreparedBatch> {
     let raw = assistant
         .content
         .iter()
@@ -88,22 +100,22 @@ pub(in crate::storage::sqlite) fn propose(
     if assistant.role != Role::Assistant
         || calls.is_empty()
         || raw.len() != calls.len()
-        || !raw.iter().zip(&calls).all(|(issued, bound)| {
-            issued.id == bound.call.id()
-                && issued.name == bound.call.name()
-                && serde_json::from_str::<serde_json::Map<String, Value>>(&issued.arguments)
-                    .is_ok_and(|values| &values == bound.call.arguments())
-        })
+        || !raw
+            .iter()
+            .zip(&calls)
+            .all(|(issued, bound)| bound.call.matches_issued(issued))
     {
         return Err(error("tool batch does not match its validated operations"));
     }
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
+    let mut events = EventBatch::open(&tx, run)?;
+    if let Some(attempt) = &attempt {
+        events.push(&tx, "model_attempt", attempt)?;
+    }
     let batch = tx
-        .prepare_cached("INSERT INTO batches(run_id,assistant) VALUES (?1,?2) RETURNING id")?
-        .query_row(params![id, serde_json::to_string(&assistant)?], |row| {
-            row.get::<_, i64>(0)
-        })?;
+        .prepare_cached("INSERT INTO batches(run_id,assistant) VALUES (?1,?2)")?
+        .insert(params![id, serde_json::to_string(&assistant)?])?;
     #[derive(Serialize)]
     struct ApprovalPendingPayload<'a> {
         id: i64,
@@ -112,23 +124,16 @@ pub(in crate::storage::sqlite) fn propose(
     let mut bound_calls = Vec::with_capacity(calls.len());
     for (position, bound) in calls.into_iter().enumerate() {
         let binding = serde_json::value::to_raw_value(&bound)?;
-        let id = tx
+        let call_id = tx
             .prepare_cached(
                 "INSERT INTO tool_calls(batch_id,position,binding,manual,state)
-                VALUES (?1,?2,?3,?4,'pending') RETURNING id",
+                VALUES (?1,?2,?3,?4,'pending')",
             )?
-            .query_row(
-                params![batch, position, binding.get(), bound.manual],
-                |row| row.get::<_, i64>(0),
-            )?;
+            .insert(params![batch, position, binding.get(), bound.manual])?;
         if bound.call.name() == ASK_USER {
-            let sequence = tx
-                .prepare_cached(
-                    "SELECT s.next_sequence FROM sessions s JOIN branches b ON b.session_id=s.id WHERE b.id=?",
-                )?
-                .query_row([run.branch], |row| row.get(0))?;
+            let sequence = events.next_sequence();
             let card = QuestionCard {
-                id,
+                id: call_id,
                 run_id: run.id,
                 tool_call_id: bound.call.id().into(),
                 created_sequence: sequence,
@@ -140,33 +145,65 @@ pub(in crate::storage::sqlite) fn propose(
             };
             tx.prepare_cached("INSERT INTO user_questions VALUES (?1,?2,?3,?4,'pending',?5)")?
                 .execute(params![
-                    id,
+                    call_id,
                     run.id,
                     run.branch,
                     sequence,
                     serde_json::to_string(&card)?
                 ])?;
-            event(&tx, run, "question_updated", &card)?;
+            events.push(&tx, "question_updated", &card)?;
         } else {
-            event(
+            events.push(
                 &tx,
-                run,
                 "approval_pending",
                 &ApprovalPendingPayload {
-                    id,
+                    id: call_id,
                     operation: &binding,
                 },
             )?;
         }
         bound_calls.push(BatchCall {
-            approval_id: Some(id),
+            approval_id: Some(call_id),
             bound,
         });
     }
+    let mut pre_decisions = None;
+    let mut pre_claimed = false;
+    // Never auto-decide or pre-claim manual calls or user questions in SQLite.
+    if let Some(decisions) = auto_decisions
+        && decisions.len() == bound_calls.len()
+        && bound_calls
+            .iter()
+            .all(|entry| !entry.bound.manual && entry.bound.call.name() != ASK_USER)
+    {
+        let mut outcomes = Vec::with_capacity(bound_calls.len());
+        for (entry, decision) in bound_calls.iter().zip(decisions) {
+            let call_id = entry.approval_id.expect("inserted tool call id");
+            let state = decide_in_batch(&tx, &mut events, call_id, decision)?;
+            match state {
+                CallState::Approved => {
+                    if claim_and_start {
+                        change_in_batch(&tx, &mut events, call_id, "claimed", "dispatch_claimed")?;
+                        change_in_batch(&tx, &mut events, call_id, "started", "dispatch_started")?;
+                    }
+                    outcomes.push(None);
+                }
+                CallState::Denied => outcomes.push(Some(ToolOutcome::Denied)),
+                _ => return Err(error("unexpected auto-decision state")),
+            }
+        }
+        pre_decisions = Some(outcomes);
+        pre_claimed = claim_and_start;
+    }
+    events.finish(&tx)?;
     tx.commit()?;
-    Ok(ToolBatch {
-        assistant,
-        calls: bound_calls,
+    Ok(PreparedBatch {
+        batch: ToolBatch {
+            assistant,
+            calls: bound_calls,
+        },
+        decisions: pre_decisions,
+        claimed_and_started: pre_claimed,
     })
 }
 

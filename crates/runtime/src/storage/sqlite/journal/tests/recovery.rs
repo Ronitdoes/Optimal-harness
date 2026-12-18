@@ -2,6 +2,73 @@ use super::*;
 use std::{env, fs, process::Command};
 
 #[tokio::test]
+async fn shell_aliases_survive_batch_validation_and_reopen_without_relaxing_command_checks() {
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("shell-alias.sqlite");
+    let (database, mut store) = setup(&path).await;
+    store.begin(spec(), false).await.unwrap();
+    let mut assistant = assistant_call();
+    assistant.content.clear();
+    let mut calls = Vec::new();
+    for (name, alias, canonical) in [
+        ("bg_process", " PowerShell.EXE ", "powershell"),
+        ("execute_command", "CMD.exe", "cmd"),
+    ] {
+        let definition = ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            fields: [
+                (
+                    "shell".into(),
+                    Field {
+                        kind: FieldType::Enum(&["cmd", "powershell"]),
+                        required: true,
+                    },
+                ),
+                (
+                    "command".into(),
+                    Field {
+                        kind: FieldType::String,
+                        required: true,
+                    },
+                ),
+            ]
+            .into(),
+        };
+        let issued = ToolCall {
+            id: name.into(),
+            name: name.into(),
+            arguments: json!({"shell":alias,"command":"echo original"}).to_string(),
+        };
+        let call = definition.validate(&issued).unwrap();
+        assert_eq!(call.arguments()["shell"], canonical);
+        calls.push(BoundCall { call, manual: true });
+        assistant.content.push(Content::ToolCall(issued));
+    }
+    for replacement in [
+        r#"{"shell":"powershell","command":"echo changed"}"#,
+        r#"{"shell":"cmd","command":"echo original"}"#,
+        r#"{"shell":"cmd","shell":"powershell","command":"echo original"}"#,
+    ] {
+        let mut altered = assistant.clone();
+        let Content::ToolCall(first) = &mut altered.content[0] else {
+            unreachable!()
+        };
+        first.arguments = replacement.into();
+        assert!(store.propose(altered, calls.clone()).await.is_err());
+    }
+    store
+        .propose(assistant.clone(), calls.clone())
+        .await
+        .unwrap();
+    drop((store, database));
+    let (_, mut reopened) = setup(&path).await;
+    let batch = reopened.begin(spec(), true).await.unwrap().unwrap();
+    assert_eq!(batch.assistant, assistant);
+    assert!(batch.calls.iter().map(|entry| &entry.bound).eq(&calls));
+}
+
+#[tokio::test]
 async fn forced_exit_fixture() {
     let (Some(path), Ok(stage)) = (
         env::var_os("OPTIMAL_PHASE3_CRASH_DB"),
@@ -250,41 +317,21 @@ async fn crash_recovery_distinguishes_transactions_and_never_runs_a_claim_again(
 }
 
 #[tokio::test]
-async fn tool_correction_is_claimed_once_across_suspension_and_reopen() {
+async fn tool_corrections_remain_available_across_suspension_and_reopen() {
     let scratch = crate::test_scratch();
     let path = scratch.path().join("correction.sqlite");
     let (database, mut store) = setup(&path).await;
     store.begin(spec(), false).await.unwrap();
-    assert!(
+    for position in 1..=3 {
         store
-            .claim_tool_correction(CorrectionKind::Schema)
+            .record_tool_correction(CorrectionKind::Schema, position)
             .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .claim_tool_correction(CorrectionKind::Schema)
-            .await
-            .unwrap()
-    );
-    assert!(
+            .unwrap();
         store
-            .claim_tool_correction(CorrectionKind::Parse)
+            .record_tool_correction(CorrectionKind::Parse, position)
             .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .claim_tool_correction(CorrectionKind::Parse)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .claim_tool_correction(CorrectionKind::Parse)
-            .await
-            .unwrap()
-    );
+            .unwrap();
+    }
     store
         .propose(assistant_call(), vec![bound("exact.txt")])
         .await
@@ -294,16 +341,124 @@ async fn tool_correction_is_claimed_once_across_suspension_and_reopen() {
     let reopened = Database::open(&path).await.unwrap();
     let mut store = reopened.attach(SESSION, "main").await.unwrap();
     assert!(store.begin(spec(), true).await.unwrap().is_some());
-    assert!(
-        !store
-            .claim_tool_correction(CorrectionKind::Schema)
+    for position in 1..=3 {
+        store
+            .record_tool_correction(CorrectionKind::Schema, position)
             .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .claim_tool_correction(CorrectionKind::Parse)
+            .unwrap();
+        store
+            .record_tool_correction(CorrectionKind::Parse, position)
             .await
-            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn coalesced_propose_and_close_never_auto_approve_manual_calls_and_keep_sequences_contiguous()
+{
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("coalesced.sqlite");
+    let (db, mut store) = setup(&path).await;
+    store.begin(spec(), false).await.unwrap();
+
+    // Manual call must remain pending even when auto_decisions = Allow and claim_and_start = true.
+    let prepared_manual = store
+        .propose_and_prepare(
+            assistant_call(),
+            vec![bound("exact.txt")],
+            Some(ModelAttempt {
+                requested_output_tokens: Some(128),
+                output_limit_source: optimal_core::model::OutputLimitSource::Default,
+                estimated_input_tokens: Some(10),
+                context_window_tokens: Some(1000),
+                context_limit_fallback: false,
+                context_overflow: false,
+                usage: None,
+                finish_reason: Some(FinishReason::ToolCalls),
+                duration_ms: Some(1),
+                provider_requests: 1,
+                provider_retries: 0,
+                outcome: Some(optimal_core::model::ModelAttemptOutcome::Finished),
+            }),
+            Some(vec![Decision::Allow]),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(prepared_manual.decisions.is_none());
+    assert!(!prepared_manual.claimed_and_started);
+    let pending = db.pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].call.arguments()["path"], "exact.txt");
+    // Approve and close manually.
+    let manual_id = pending[0].id;
+    db.resolve(manual_id, Decision::Allow).await.unwrap();
+    store
+        .claim_and_start(manual_id, bound("exact.txt"))
+        .await
+        .unwrap();
+    store
+        .record_and_close_batch(
+            vec![ToolRecordEntry {
+                approval_id: Some(manual_id),
+                bound: bound("exact.txt"),
+                outcome: outcome(),
+                context_omitted: false,
+                dispatch: Some(ToolDispatch {
+                    position: 0,
+                    duration_ms: 1,
+                    outcome: "success",
+                }),
+            }],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Non-manual call is authorized, claimed, started, and recorded+closed in two transactions.
+    let mut auto_bound = bound("exact.txt");
+    auto_bound.manual = false;
+    let prepared_auto = store
+        .propose_and_prepare(
+            assistant_call(),
+            vec![auto_bound.clone()],
+            None,
+            Some(vec![Decision::Allow]),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared_auto.decisions, Some(vec![None]));
+    assert!(prepared_auto.claimed_and_started);
+    let auto_id = prepared_auto.batch.calls[0].approval_id.unwrap();
+    store
+        .record_and_close_batch(
+            vec![ToolRecordEntry {
+                approval_id: Some(auto_id),
+                bound: auto_bound,
+                outcome: outcome(),
+                context_omitted: false,
+                dispatch: Some(ToolDispatch {
+                    position: 0,
+                    duration_ms: 1,
+                    outcome: "success",
+                }),
+            }],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let events = db.replay(SESSION, 0).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .enumerate()
+            .all(|(i, event)| event.sequence == i as i64 + 1)
     );
+    assert!(db.pending().await.unwrap().is_empty());
+    store
+        .finish(RunStatus::Completed, Some(answer()))
+        .await
+        .unwrap();
 }

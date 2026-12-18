@@ -343,5 +343,3 @@ BEGIN
     FROM runs r
     WHERE r.id = NEW.run_id;
 END;
-
-ANALYZE;

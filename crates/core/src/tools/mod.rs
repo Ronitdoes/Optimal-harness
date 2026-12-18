@@ -218,17 +218,11 @@ impl ToolDefinition {
     }
 
     pub fn validate(&self, call: &ToolCall) -> Result<ValidatedCall, ToolError> {
-        let mut duplicate_key = None;
-        let mut de = serde_json::Deserializer::from_str(&call.arguments);
-        let Arguments(arguments) = ArgumentsSeed(&mut duplicate_key)
-            .deserialize(&mut de)
-            .and_then(|parsed| de.end().map(|()| parsed))
-            .map_err(|error| ToolError::InvalidJson {
-                detail: match duplicate_key.take() {
-                    Some(key) => format!("duplicate key `{key}`"),
-                    None => format!("line {} column {}", error.line(), error.column()),
-                },
-            })?;
+        let shell_modes = match self.fields.get("shell").map(|field| field.kind) {
+            Some(FieldType::Enum(modes)) => Some(modes),
+            _ => None,
+        };
+        let arguments = parse_arguments(call, shell_modes)?;
         for (name, value) in &arguments {
             let field = self
                 .fields
@@ -247,6 +241,50 @@ impl ToolDefinition {
             arguments,
         })
     }
+}
+
+pub const SHELL_MODES: &[&str] = &["cmd", "powershell", "pwsh", "argv"];
+
+// Validation, durable proposals and replay checks must interpret the issued JSON
+// identically, including duplicate-key rejection and shell spelling aliases.
+pub(crate) fn parse_arguments(
+    call: &ToolCall,
+    shell_modes: Option<&[&str]>,
+) -> Result<Map<String, Value>, ToolError> {
+    let mut duplicate_key = None;
+    let mut de = serde_json::Deserializer::from_str(&call.arguments);
+    let Arguments(mut arguments) = ArgumentsSeed(&mut duplicate_key)
+        .deserialize(&mut de)
+        .and_then(|parsed| de.end().map(|()| parsed))
+        .map_err(|error| ToolError::InvalidJson {
+            detail: match duplicate_key.take() {
+                Some(key) => format!("duplicate key `{key}`"),
+                None => format!("line {} column {}", error.line(), error.column()),
+            },
+        })?;
+    // Normalize only known shell selectors before policy and approval.
+    // Never interpret paths, executable arguments or foreign shell syntax as cmd.
+    if matches!(call.name.as_str(), "execute_command" | "bg_process")
+        && let Some(modes) = shell_modes
+        && let Some(Value::String(shell)) = arguments.get_mut("shell")
+    {
+        let supplied = shell.trim().to_ascii_lowercase();
+        let canonical = modes.iter().find(|mode| {
+            supplied == **mode
+                || (matches!(**mode, "cmd" | "powershell" | "pwsh")
+                    && supplied.strip_suffix(".exe") == Some(*mode))
+        });
+        match canonical {
+            Some(mode) => *shell = (*mode).to_owned(),
+            None => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "Unsupported Windows shell. Use {}. For Windows PowerShell set `shell` to `powershell` with `command`. For another installed interpreter use `argv` with `program` and `args` and omit `command`.",
+                    modes.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(arguments)
 }
 
 pub(crate) fn diagnostic_name(name: &str) -> String {
@@ -341,6 +379,17 @@ pub fn protected_dotenv(name: &str) -> bool {
 }
 
 impl ValidatedCall {
+    /// Compare with the original model call without rewriting the transcript.
+    pub fn matches_issued(&self, issued: &ToolCall) -> bool {
+        if self.id != issued.id || self.name != issued.name {
+            return false;
+        }
+        // The only acceptable shell is the one already bound for approval.
+        let shell = self.arguments.get("shell").and_then(Value::as_str);
+        parse_arguments(issued, shell.as_ref().map(std::slice::from_ref))
+            .is_ok_and(|arguments| arguments == self.arguments)
+    }
+
     pub fn targets_dotenv(&self) -> bool {
         self.dotenv_targets().next().is_some()
     }
@@ -535,6 +584,16 @@ pub trait ToolRegistry: Send + Sync {
         _on_output: Option<ToolOutputSink<'a>>,
     ) -> BoxFuture<'a, ToolOutcome> {
         self.execute(call, cancellation)
+    }
+
+    /// Optional fast path for parallel disjoint edits sharing a single backup
+    /// sync barrier and baseline transaction before any target write begins.
+    fn execute_batch_edits<'a>(
+        &'a self,
+        _calls: &'a [ValidatedCall],
+        _cancellation: &'a CancellationToken,
+    ) -> Option<BoxFuture<'a, Vec<ToolOutcome>>> {
+        None
     }
 
     /// Release run-scoped resources after the terminal state has been published.

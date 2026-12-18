@@ -331,7 +331,7 @@ async fn repeated_reads_trigger_a_nudge_and_keep_tools_available() {
 }
 
 #[tokio::test]
-async fn truncation_recovers_once_without_replaying_or_dispatching_tools() {
+async fn truncated_tool_batches_recover_without_replaying_and_text_has_its_own_retry() {
     for truncates_again in [false, true] {
         let mut truncated = Turn::calls(&[("unfinished", r#"{"text":"#)]);
         truncated
@@ -342,7 +342,14 @@ async fn truncation_recovers_once_without_replaying_or_dispatching_tools() {
         if truncates_again {
             recovery.finish = FinishReason::Length;
         }
-        let mut provider = Provider::new([Turn::calls(&[("finished", ARGS)]), truncated, recovery]);
+        let mut turns = vec![Turn::calls(&[("finished", ARGS)]), truncated];
+        if truncates_again {
+            let mut partial = Turn::stop("First text cutoff.");
+            partial.finish = FinishReason::Length;
+            turns.push(partial);
+        }
+        turns.push(recovery);
+        let mut provider = Provider::new(turns);
         provider.capabilities.context_tokens = Some(4_096);
         provider.capabilities.max_output_tokens = Some(2_048);
         let tools = Tools::new(Decision::Allow);
@@ -359,8 +366,20 @@ async fn truncation_recovers_once_without_replaying_or_dispatching_tools() {
             .await;
         assert_eq!(*tools.dispatches.lock().unwrap(), ["finished"]);
         assert_eq!(tools.approvals.load(Ordering::Relaxed), 1);
-        assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1, 0]);
-        assert_eq!(*provider.output_caps.lock().unwrap(), [2_048; 3]);
+        let mut offered = vec![1, 1, 1];
+        if truncates_again {
+            offered.push(0);
+        }
+        assert_eq!(*provider.offered_tools.lock().unwrap(), offered);
+        assert_eq!(
+            *provider.output_caps.lock().unwrap(),
+            vec![2_048; offered.len()]
+        );
+        assert!(
+            serde_json::to_string(&provider.requests.lock().unwrap()[2])
+                .unwrap()
+                .contains("smaller calls")
+        );
         assert_eq!(store.history().len(), 4);
         assert_eq!(
             provider.requests.lock().unwrap()[2].last(),

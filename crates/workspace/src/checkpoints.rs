@@ -73,8 +73,13 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub(super) fn is_internal_component(component: &str) -> bool {
-    let lower = component.to_ascii_lowercase();
-    lower.starts_with(".optimal-stage-") || lower.starts_with(super::paths::RECOVERY_PREFIX)
+    [".optimal-stage-", super::paths::RECOVERY_PREFIX]
+        .iter()
+        .any(|prefix| {
+            component
+                .get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
 }
 
 pub(super) fn is_ignored_walk_dir(name: &str) -> bool {

@@ -394,8 +394,19 @@ impl StreamCodec {
             self.done = true;
             return Ok(());
         }
-        let chunk: Chunk =
-            serde_json::from_str(data).map_err(|_| ModelError::Protocol("malformed chat chunk"))?;
+        let chunk: Chunk = serde_json::from_str(data).map_err(|_| {
+            // Only a valid envelope with a malformed tool payload is correctable.
+            if let Ok(value) = serde_json::from_str::<Value>(data)
+                && let Some(calls) = value.pointer("/choices/0/delta/tool_calls")
+                && !calls.is_null()
+                && serde_json::from_value::<Vec<ToolDelta>>(calls.clone()).is_err()
+            {
+                return ModelError::InvalidToolCall(
+                    "malformed tool list, index or function arguments",
+                );
+            }
+            ModelError::Protocol("malformed chat chunk")
+        })?;
         if let Some(error) = chunk.error {
             return Err(error.into_error());
         }
@@ -456,6 +467,11 @@ impl StreamCodec {
         let reason = match choice.finish_reason.as_deref() {
             Some("stop") => Some(FinishReason::Stop),
             Some("tool_calls") => Some(FinishReason::ToolCalls),
+            Some("function_call") => {
+                return Err(ModelError::InvalidToolCall(
+                    "legacy function call. Use the offered tools instead",
+                ));
+            }
             Some("length") => Some(FinishReason::Length),
             Some("content_filter") => Some(FinishReason::ContentFilter),
             Some("error") => return Err(ModelError::Provider { code: None }),
@@ -509,14 +525,16 @@ impl StreamCodec {
         const MAX_HEADER_BYTES: usize = 1024;
 
         if tool.kind.as_deref().is_some_and(|kind| kind != "function") {
-            return Err(ModelError::Protocol("unsupported tool call type"));
+            return Err(ModelError::InvalidToolCall("unsupported tool call type"));
         }
         let header = self.calls.entry(tool.index).or_default();
         let function = tool.function.unwrap_or_default();
         for (slot, value) in [(&mut header.id, tool.id), (&mut header.name, function.name)] {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
                 if slot.is_some() || value.len() > MAX_HEADER_BYTES {
-                    return Err(ModelError::Protocol("invalid or repeated tool header"));
+                    return Err(ModelError::InvalidToolCall(
+                        "invalid or repeated tool header",
+                    ));
                 }
                 *slot = Some(value);
             }
@@ -531,7 +549,7 @@ impl StreamCodec {
         }
         if let Some(delta) = function.arguments.filter(|value| !value.is_empty()) {
             if !header.announced {
-                return Err(ModelError::Protocol(
+                return Err(ModelError::InvalidToolCall(
                     "tool arguments arrived before a complete header",
                 ));
             }
@@ -556,7 +574,7 @@ impl StreamCodec {
         if matches!(reason, FinishReason::ToolCalls | FinishReason::Stop)
             && self.calls.values().any(|call| !call.announced)
         {
-            return Err(ModelError::Protocol(
+            return Err(ModelError::InvalidToolCall(
                 "finish with an incomplete tool header",
             ));
         }

@@ -1,6 +1,50 @@
 use super::*;
 
+#[cfg(feature = "desktop")]
+#[derive(serde::Serialize)]
+pub struct RunStatus {
+    active: bool,
+    state: Option<RunState>,
+    pending: Vec<crate::storage::sqlite::PendingApproval>,
+}
+
 impl Service {
+    /// Wait on the live branch without repeatedly loading the session list.
+    /// Subscribe before inspecting it so a fast completion cannot be missed.
+    #[cfg(feature = "desktop")]
+    pub async fn wait_run(&self, key: &SessionKey, timeout: Duration) -> Result<RunStatus> {
+        let mut changes = self.changes.subscribe();
+        let deadline = time::Instant::now() + timeout;
+        loop {
+            let (active, state) = {
+                let live = self.live.lock().expect("service live state");
+                let branch = live
+                    .branches
+                    .get(key)
+                    .context("No run for this branch in this process")?;
+                (branch.activity.active, branch.activity.state)
+            };
+            let mut pending = Vec::new();
+            if active && state == Some(RunState::AwaitingApproval) {
+                pending = self.database.pending().await?;
+                pending.retain(|p| p.session == key.session && p.branch == key.branch);
+            }
+            if !active
+                || !pending.is_empty()
+                || state == Some(RunState::WaitingForUser)
+                || time::Instant::now() >= deadline
+            {
+                return Ok(RunStatus {
+                    active,
+                    state,
+                    pending,
+                });
+            }
+            // Take a final snapshot on timeout as well.
+            let _ = time::timeout_at(deadline, changes.changed()).await;
+        }
+    }
+
     pub async fn new(database: Database, demo: bool) -> Result<Self> {
         database.recover().await?;
         Ok(Self {
@@ -13,6 +57,47 @@ impl Service {
             run_slots: Arc::new(Semaphore::new(MAX_ACTIVE_RUNS)),
             stop_requested: CancellationToken::new(),
         })
+    }
+
+    /// The desktop talks to its private service without publishing an IPC endpoint.
+    #[cfg(feature = "desktop")]
+    pub fn local_client(&self) -> tokio::io::DuplexStream {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let service = self.clone();
+        tokio::spawn(async move {
+            let _ = service.connection(peer).await;
+        });
+        client
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    pub fn desktop_activity(&self) -> (bool, bool) {
+        let live = self.live.lock().expect("service live state");
+        let pending = live
+            .branches
+            .values()
+            .any(|b| b.activity.state == Some(RunState::AwaitingApproval));
+        let busy = live
+            .branches
+            .values()
+            .any(|b| b.controls.is_some() || b.activity.active)
+            || live.process_registries.values().any(|r| r.has_running());
+        (busy || pending, pending)
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    pub fn stop_background(&self) {
+        let registries: Vec<_> = self
+            .live
+            .lock()
+            .expect("service live state")
+            .process_registries
+            .values()
+            .cloned()
+            .collect();
+        for registry in registries {
+            registry.shutdown_all();
+        }
     }
 
     pub async fn serve(&self, endpoint: Endpoint, shutdown: CancellationToken) -> Result<()> {

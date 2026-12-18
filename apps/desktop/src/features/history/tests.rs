@@ -91,6 +91,24 @@ fn live_commits_do_not_repeat_paged_messages_or_append_across_a_gap() {
 }
 
 #[test]
+fn paging_does_not_follow_the_end_of_the_next_page() {
+    let list = ListState::new(10, ListAlignment::Top, EDGE);
+    let mut history = WindowState::default();
+    list.set_follow_mode(FollowMode::Tail);
+    history.prepare_page_scroll(&list, HistoryCursor::After { sequence: 10 });
+    assert!(!list.is_following_tail());
+
+    list.set_follow_mode(FollowMode::Tail);
+    history.auto_fill = true;
+    history.prepare_page_scroll(&list, HistoryCursor::Before { sequence: 10 });
+    assert!(list.is_following_tail());
+    history.direction = -1;
+    history.prepare_page_scroll(&list, HistoryCursor::Before { sequence: 10 });
+    assert!(!history.auto_fill);
+    assert!(!list.is_following_tail());
+}
+
+#[test]
 fn paged_splice_keeps_the_measured_anchor_during_prepend_and_tail_eviction() {
     let old: Vec<_> = (20..35).map(RowKey::Message).collect();
     let new: Vec<_> = (10..30).map(RowKey::Message).collect();
@@ -127,6 +145,23 @@ fn evicts_the_opposite_edge_while_preserving_the_viewport() {
         assert!(items.iter().any(|item| item.sequence == 42));
         assert!(items.iter().any(|item| item.sequence == 50));
     }
+}
+
+#[test]
+fn late_older_page_keeps_the_readers_new_position_after_reversing() {
+    let mut items: Vec<_> = (1..=110)
+        .map(|seq| item(seq, 1, Message::text(Role::User, "message")))
+        .collect();
+    let mut bytes = items.len();
+    let viewport = Viewport {
+        following: false,
+        anchor: None,
+        visible: Some((94, 102)),
+    };
+    assert!(trim(&mut items, &mut bytes, 80, viewport, true));
+    assert_eq!(items.first().unwrap().sequence, 23);
+    assert_eq!(items.last().unwrap().sequence, 102);
+    assert_eq!(bytes, 80);
 }
 
 #[test]

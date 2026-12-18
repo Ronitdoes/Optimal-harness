@@ -74,7 +74,13 @@ impl Agent<'_> {
             {
                 resume_tools.extend(context::records::definitions());
             }
-            let calls = self.bind_calls(store.history(), &batch.assistant, &resume_tools)?;
+            let calls = match self.bind_calls(store.history(), &batch.assistant, &resume_tools) {
+                validation::Binding::Ready(calls) => calls,
+                // Never rewrite a previously approved or partially executed batch.
+                validation::Binding::Rejected(errors) => {
+                    return Err(errors.into_iter().next().unwrap().1);
+                }
+            };
             if !calls
                 .iter()
                 .eq(batch.calls.iter().map(|entry| &entry.bound))
@@ -85,7 +91,15 @@ impl Agent<'_> {
                 .into());
             }
             match run
-                .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
+                .execute_batch(
+                    self.tools,
+                    self.policy,
+                    store,
+                    batch,
+                    None,
+                    false,
+                    &queue.suspend,
+                )
                 .await
             {
                 Ok(()) => (),
@@ -94,14 +108,12 @@ impl Agent<'_> {
             }
         }
 
-        let mut replay_warned = false;
         let mut verification_warned = false;
         let mut recovering_length = false;
         let mut length_recovery_used = false;
-        let mut tool_correction_used = false;
-        let mut parse_corrections_used = 0usize;
         let mut empty_stop_retries_used = 0usize;
         let mut tool_correction: Option<String> = None;
+        let mut consecutive_rejections = 0usize;
         loop {
             let wall_time_reached = match run.fence.check() {
                 Ok(()) => false,
@@ -164,11 +176,26 @@ impl Agent<'_> {
                 task_start: run.task_start,
                 reasoning: run.reasoning,
             };
-            let (mut assistant, reason, offered_tools) = match run
+            let (mut assistant, reason, offered_tools, pending_attempt) = match run
                 .request_turn(self.provider, store, &prompt, budget, run.fence.deadline)
                 .await
             {
                 Ok(turn) => turn,
+                Err(RunError::Model(ModelError::InvalidToolCall(detail))) => {
+                    if run.fence.expired() || !queue.steering.is_empty() {
+                        continue;
+                    }
+                    if offered_tools.is_empty() {
+                        return self
+                            .finish_with_text(store, run, &[], budget, FinalAnswer::NoToolsOffered)
+                            .await;
+                    }
+                    consecutive_rejections += 1;
+                    tool_correction = Some(format!(
+                        "Invalid tool call ({consecutive_rejections} consecutive rejected batches): {detail}. No calls from this response ran. Send a fresh complete batch with unique IDs, offered names and JSON object arguments, or answer with text. Do not repeat completed actions."
+                    ));
+                    continue;
+                }
                 Err(RunError::Limit(WALL_TIME)) => continue,
                 Err(RunError::Limit("context tokens")) if run.fence.expired() => {
                     return self
@@ -178,19 +205,16 @@ impl Agent<'_> {
                 Err(error) => return Err(error),
             };
             if run.fence.cancellation.is_cancelled() {
+                store.record_model_attempt(pending_attempt).await?;
                 return Err(RunError::Cancelled);
             }
 
-            let calls: Vec<_> = assistant
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    Content::ToolCall(call) => Some(call),
-                    _ => None,
-                })
-                .collect();
+            let mut defer_attempt = Some(pending_attempt);
             match reason {
-                FinishReason::Stop if calls.is_empty() => {
+                FinishReason::Stop => {
+                    if let Some(attempt) = defer_attempt.take() {
+                        store.record_model_attempt(attempt).await?;
+                    }
                     if !queue.steering.is_empty() {
                         store.append(vec![assistant]).await?;
                         if recovering_length {
@@ -247,13 +271,23 @@ impl Agent<'_> {
                     }
                     return Ok(assistant);
                 }
-                FinishReason::ToolCalls if run.fence.expired() => continue,
-                FinishReason::ToolCalls if calls.is_empty() => {
-                    return Err(ModelError::Protocol("tool finish without offered calls").into());
+                FinishReason::ToolCalls if run.fence.expired() => {
+                    if let Some(attempt) = defer_attempt.take() {
+                        store.record_model_attempt(attempt).await?;
+                    }
+                    continue;
                 }
                 // Steering received while streaming can supersede a proposed batch before approval.
-                FinishReason::ToolCalls if !queue.steering.is_empty() => continue,
+                FinishReason::ToolCalls if !queue.steering.is_empty() => {
+                    if let Some(attempt) = defer_attempt.take() {
+                        store.record_model_attempt(attempt).await?;
+                    }
+                    continue;
+                }
                 FinishReason::ToolCalls if offered_tools.is_empty() => {
+                    if let Some(attempt) = defer_attempt.take() {
+                        store.record_model_attempt(attempt).await?;
+                    }
                     return self
                         .finish_with_text(store, run, &[], budget, FinalAnswer::NoToolsOffered)
                         .await;
@@ -261,45 +295,41 @@ impl Agent<'_> {
                 FinishReason::ToolCalls => {
                     run.transition(RunState::ValidatingTools)?;
                     let calls = match self.bind_calls(store.history(), &assistant, &offered_tools) {
-                        Ok(calls) => calls,
-                        Err(
-                            error @ RunError::Tool {
-                                source: ToolError::InvalidJson { .. },
-                                ..
-                            },
-                        ) if parse_corrections_used < MAX_PARSE_CORRECTIONS
-                            && store.claim_tool_correction(CorrectionKind::Parse).await? =>
-                        {
-                            parse_corrections_used += 1;
-                            tool_correction = Some(format!(
-                                "The entire previous tool batch was rejected before any approval or execution. \
-                                 {error}. Re-emit the complete tool batch as valid JSON objects using only \
-                                 currently offered tools and fields, or answer with text explaining what could \
-                                 not be verified. Continue from completed tool results and avoid repeating \
-                                 earlier completed actions."
-                            ));
+                        validation::Binding::Ready(calls) => calls,
+                        validation::Binding::Rejected(errors) => {
+                            if let Some(attempt) = defer_attempt.take() {
+                                store.record_model_attempt(attempt).await?;
+                            }
+                            consecutive_rejections += 1;
+                            let mut feedback = String::from(
+                                "The entire previous tool batch was rejected before any approval or execution.",
+                            );
+                            for (position, error) in errors {
+                                let kind = if matches!(
+                                    &error,
+                                    RunError::Tool {
+                                        source: ToolError::InvalidJson { .. },
+                                        ..
+                                    }
+                                ) {
+                                    CorrectionKind::Parse
+                                } else {
+                                    CorrectionKind::Schema
+                                };
+                                store.record_tool_correction(kind, position).await?;
+                                feedback.push_str(&format!("\nCall {position}: {error}"));
+                            }
+                            if consecutive_rejections > 1 {
+                                feedback.push_str(&format!(
+                                    "\n{consecutive_rejections} consecutive batches failed validation. Do not repeat an unchanged call. Try a simpler call or another offered tool, or explain what could not be verified."
+                                ));
+                            }
+                            feedback.push_str(
+                                "\nIf retrying, correct the rejected calls and re-emit the complete batch as valid JSON objects using only offered tools and fields. Do not repeat completed actions."
+                            );
+                            tool_correction = Some(feedback);
                             continue;
                         }
-                        Err(error @ RunError::Tool { .. })
-                            if !matches!(
-                                error,
-                                RunError::Tool {
-                                    source: ToolError::InvalidJson { .. },
-                                    ..
-                                }
-                            ) && !tool_correction_used
-                                && store.claim_tool_correction(CorrectionKind::Schema).await? =>
-                        {
-                            tool_correction_used = true;
-                            tool_correction = Some(format!(
-                                "The entire previous tool batch was rejected before any approval or execution. \
-                                 {error}. Correct the batch using tools currently offered, or answer with text \
-                                 and explain any verification you could not perform. \
-                                 Continue from completed tool results and avoid repeating completed actions."
-                            ));
-                            continue;
-                        }
-                        Err(error) => return Err(error),
                     };
                     if self.limits.expect_task_list
                         && store.current_run_has_task_list().await? == Some(false)
@@ -313,14 +343,13 @@ impl Agent<'_> {
                                         .and_then(serde_json::Value::as_str)
                                         == Some("create"))))
                     {
-                        if gate.total_reminders >= MAX_TOTAL_PREMATURE_STOP_REMINDERS {
-                            return Err(RunError::Limit("execution task list required"));
-                        }
-                        gate.total_reminders += 1;
                         tool_correction = Some(format!(
                             "No calls were executed. Issue the task list creation call alone. {}",
                             missing_task_list_instruction()
                         ));
+                        if let Some(attempt) = defer_attempt.take() {
+                            store.record_model_attempt(attempt).await?;
+                        }
                         continue;
                     }
                     let mut ready_title = None;
@@ -346,14 +375,16 @@ impl Agent<'_> {
                                 .unwrap_or_default()
                                 .trim();
                             if calls.len() != 1 || pending || (discussion && answer.is_empty()) {
-                                if gate.total_reminders >= MAX_TOTAL_PREMATURE_STOP_REMINDERS {
-                                    return Err(RunError::IncompletePlan);
-                                }
-                                gate.total_reminders += 1;
                                 tool_correction=Some("No calls were executed. Close investigation tasks first, then issue one final call alone with a complete plan or informational answer.".into());
+                                if let Some(attempt) = defer_attempt.take() {
+                                    store.record_model_attempt(attempt).await?;
+                                }
                                 continue;
                             }
                             if discussion {
+                                if let Some(attempt) = defer_attempt.take() {
+                                    store.record_model_attempt(attempt).await?;
+                                }
                                 assistant.content = vec![Content::Text {
                                     text: answer.to_owned(),
                                 }];
@@ -370,20 +401,52 @@ impl Agent<'_> {
                         }
                     }
                     if let Some(warning) = run.evidence.replay_warning(&calls) {
-                        if replay_warned {
-                            if planning {
-                                return Err(RunError::IncompletePlan);
-                            }
-                            run.premature_stop_exhausted = true;
-                            return Ok(Message::text(Role::Assistant, warning));
-                        }
-                        replay_warned = true;
                         tool_correction = Some(warning.to_owned());
+                        if let Some(attempt) = defer_attempt.take() {
+                            store.record_model_attempt(attempt).await?;
+                        }
                         continue;
                     }
-                    let batch = store.propose(assistant, calls).await?;
+                    consecutive_rejections = 0;
+                    let can_pre_authorize = store.is_durable()
+                        && calls
+                            .iter()
+                            .all(|entry| !entry.manual && !is_harness_tool(entry.call.name()));
+                    let (auto_decisions, can_pre_claim) = if can_pre_authorize {
+                        let mut decisions = Vec::with_capacity(calls.len());
+                        for entry in &calls {
+                            decisions
+                                .push(run.fence.wait(self.policy.authorize(&entry.call)).await?);
+                        }
+                        let single_parallel_group = calls.len() == 1
+                            || (calls.len() <= 16
+                                && calls.iter().all(|entry| {
+                                    self.tools.supports_parallel(&entry.call)
+                                        && self.tools.exclusive_path_key(&entry.call).is_none()
+                                }));
+                        (Some(decisions), single_parallel_group)
+                    } else {
+                        (None, false)
+                    };
+                    let prepared = store
+                        .propose_and_prepare(
+                            assistant,
+                            calls,
+                            defer_attempt.take(),
+                            auto_decisions,
+                            can_pre_claim,
+                        )
+                        .await?;
                     match run
-                        .execute_batch(self.tools, self.policy, store, batch, &queue.suspend)
+                        .execute_batch(
+                            self.tools,
+                            self.policy,
+                            store,
+                            prepared.batch,
+                            prepared.decisions,
+                            prepared.claimed_and_started,
+                            &queue.suspend,
+                        )
                         .await
                     {
                         Ok(()) => {
@@ -404,9 +467,6 @@ impl Agent<'_> {
                         Err(error) => return Err(error),
                     }
                 }
-                FinishReason::Stop => {
-                    return Err(ModelError::Protocol("stop contained tool calls").into());
-                }
                 FinishReason::Length => {
                     assistant.content.retain(
                         |part| matches!(part, Content::Text { text } if !text.trim().is_empty()),
@@ -421,8 +481,21 @@ impl Agent<'_> {
                     recovering_length = true;
                     length_recovery_used = true;
                 }
-                FinishReason::ContentFilter => return Err(RunError::Filtered),
-                FinishReason::Unknown(_) => return Err(RunError::UnsupportedFinish),
+                FinishReason::ContentFilter => {
+                    if let Some(attempt) = defer_attempt.take() {
+                        store.record_model_attempt(attempt).await?;
+                    }
+                    return Err(RunError::Filtered);
+                }
+                FinishReason::Unknown(_) => {
+                    if let Some(attempt) = defer_attempt.take() {
+                        store.record_model_attempt(attempt).await?;
+                    }
+                    return Err(RunError::UnsupportedFinish);
+                }
+            }
+            if let Some(attempt) = defer_attempt.take() {
+                store.record_model_attempt(attempt).await?;
             }
         }
     }
@@ -440,6 +513,7 @@ impl Run<'_> {
             Message,
             FinishReason,
             std::borrow::Cow<'a, [ToolDefinition]>,
+            ModelAttempt,
         ),
         RunError,
     > {
@@ -493,7 +567,9 @@ impl Run<'_> {
                 .model_turn(provider, request, attempt, store, deadline)
                 .await
             {
-                Ok((message, reason)) => return Ok((message, reason, prepared.tools)),
+                Ok((message, reason, recorded)) => {
+                    return Ok((message, reason, prepared.tools, recorded));
+                }
                 Err(RunError::Model(ModelError::ContextOverflow)) if rejected.is_none() => {
                     rejected = Some(Rejected {
                         input: prepared.input,
@@ -520,7 +596,7 @@ impl Run<'_> {
         mut attempt: ModelAttempt,
         store: &mut dyn SessionStore,
         deadline: Option<Instant>,
-    ) -> Result<(Message, FinishReason), RunError> {
+    ) -> Result<(Message, FinishReason, ModelAttempt), RunError> {
         self.fence.check_until(deadline)?;
         let preview = store.begin_preview().await?;
         if let Some(id) = preview {
@@ -608,8 +684,13 @@ impl Run<'_> {
         attempt.outcome = Some(attempt_outcome(completed.as_ref().err()));
         (self.emit)(RunEvent::ModelEnded(&outcome));
         self.model_outcome = Some(outcome);
-        store.record_model_attempt(attempt).await?;
-        completed
+        match completed {
+            Ok((message, reason)) => Ok((message, reason, attempt)),
+            Err(error) => {
+                store.record_model_attempt(attempt).await?;
+                Err(error)
+            }
+        }
     }
 }
 pub(super) fn attempt_outcome(error: Option<&RunError>) -> ModelAttemptOutcome {
@@ -620,7 +701,9 @@ pub(super) fn attempt_outcome(error: Option<&RunError>) -> ModelAttemptOutcome {
         Some(RunError::Model(ModelError::Http { .. })) => HttpError,
         Some(RunError::Model(ModelError::Provider { .. })) => ProviderError,
         Some(RunError::Model(ModelError::Transport)) => TransportError,
-        Some(RunError::Model(ModelError::Protocol(_))) => ProtocolError,
+        Some(RunError::Model(ModelError::Protocol(_) | ModelError::InvalidToolCall(_))) => {
+            ProtocolError
+        }
         Some(RunError::Model(ModelError::Request(_))) => InvalidRequest,
         Some(RunError::Cancelled | RunError::Model(ModelError::Cancelled)) => Cancelled,
         Some(RunError::Limit(WALL_TIME)) => Deadline,

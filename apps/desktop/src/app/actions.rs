@@ -18,7 +18,7 @@ impl Desktop {
                                 ));
                         ReplyError {
                             message: if delete_disconnected {
-                                "The service closed the connection before confirming deletion. If you started the service separately, restart it with the updated optimal.exe.".into()
+                                "The service closed the connection before confirming deletion. Reopen Optimal and check the session list.".into()
                             } else {
                                 error.to_string()
                             },

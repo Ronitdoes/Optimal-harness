@@ -12,7 +12,7 @@ SETTINGS = {"adaptive": {}, "four": {"OPTIMAL_SEARCH_WORKERS": "4", "OPTIMAL_SEA
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--binary", type=Path, default=ROOT / "target/release/optimal.exe")
+    p.add_argument("--binary", type=Path, default=ROOT / "target/release/optimal-desktop.exe")
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--large", type=int, default=2000)
     p.add_argument("--out", type=Path, required=True)

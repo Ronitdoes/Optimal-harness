@@ -21,14 +21,14 @@ try {
     $metadata = & cargo metadata @cargoOptions --format-version 1 --no-deps
     if ($LASTEXITCODE -ne 0) { throw 'Cargo could not read the release version.' }
     $metadata = $metadata | ConvertFrom-Json
-    $version = ($metadata.packages | Where-Object name -eq 'optimal-cli').version
+    $version = ($metadata.packages | Where-Object name -eq 'optimal-desktop').version
     if ($version -notmatch '^(\d+\.\d+\.\d+)(?:[-+][0-9A-Za-z.+-]+)?$') {
         throw 'The release requires a valid Cargo package version.'
     }
     $numericVersion = $Matches[1]
 
     $executables = @{}
-    & cargo build @cargoOptions --release -p optimal-cli -p optimal-desktop --features optimal-cli/service --bins --message-format=json-render-diagnostics |
+    & cargo build @cargoOptions --release -p optimal-desktop --bins --message-format=json-render-diagnostics |
         ForEach-Object {
             $message = $_ | ConvertFrom-Json
             if ($message.reason -eq 'compiler-artifact' -and $message.executable) {
@@ -40,13 +40,12 @@ try {
         }
     if ($LASTEXITCODE -ne 0) { throw 'The Windows release build failed.' }
 
-    $cli = $executables['optimal']
     $desktop = $executables['optimal-desktop']
-    foreach ($target in @('optimal', 'optimal-desktop')) {
+    foreach ($target in @('optimal-desktop')) {
         $binary = $executables[$target]
-        $expectedSubsystem = if ($target -eq 'optimal-desktop') { 2 } else { 3 }
+        $expectedSubsystem = 2
         if (!$binary -or !(Test-Path -LiteralPath $binary -PathType Leaf)) {
-            throw 'Cargo did not produce both release binaries.'
+            throw 'Cargo did not produce the desktop release binary.'
         }
         $stream = [IO.File]::OpenRead($binary)
         $reader = [IO.BinaryReader]::new($stream)
@@ -69,14 +68,13 @@ try {
         }
     }
 
-    $cliHash = (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant()
     $desktopHash = (Get-FileHash -LiteralPath $desktop -Algorithm SHA256).Hash.ToLowerInvariant()
-    $payloadId = $cliHash.Substring(0, 12) + $desktopHash.Substring(0, 12)
+    $payloadId = $desktopHash.Substring(0, 24)
     $dist = (New-Item -ItemType Directory -Force -Path (Join-Path $repo 'target/dist')).FullName
     $script = Join-Path $PSScriptRoot 'optimal.iss'
     & $compiler "/O$dist" "/DOptVersion=$version" "/DOptNumericVersion=$numericVersion" `
-        "/DOptPayloadId=$payloadId" "/DOptCliPath=$cli" "/DOptDesktopPath=$desktop" `
-        "/DOptCliHash=$cliHash" "/DOptDesktopHash=$desktopHash" $script
+        "/DOptPayloadId=$payloadId" "/DOptDesktopPath=$desktop" `
+        "/DOptDesktopHash=$desktopHash" $script
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup could not build the installer.' }
 
     $name = "optimal-$version-windows-x64-setup.exe"

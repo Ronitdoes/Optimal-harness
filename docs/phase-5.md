@@ -14,32 +14,25 @@ Follow the [Windows build setup](phase-0.md#reproduce-on-windows-x64). Install t
 
 The script writes `optimal-<version>-windows-x64-setup.exe` and its SHA-256 sidecar under `target\dist`. Compare the sidecar with `Get-FileHash -Algorithm SHA256` before running Setup. These local qualification artifacts are unsigned.
 
-Run Setup as the Windows user who will use the app. The Start menu entry **Optimal** launches the installed desktop, which starts the sibling service when needed. The default install is `%LOCALAPPDATA%\Programs\Optimal`. Setup verifies both binaries before updating the shortcut. Earlier release files stay available until uninstall. Uninstall removes installed releases and the shortcut and preserves `%LOCALAPPDATA%\Optimal` and the OpenRouter entry in Windows Credential Manager.
+Run Setup as the Windows user who will use the app. The Start menu entry **Optimal** launches the installed desktop, which runs the service internally. The default install is `%LOCALAPPDATA%\Programs\Optimal`. Setup verifies the desktop executable before updating the shortcut. Earlier release files stay available until uninstall. Uninstall removes installed releases and the shortcut and preserves `%LOCALAPPDATA%\Optimal` and the OpenRouter entry in Windows Credential Manager.
 
 ## Upgrade and recover
 
-Finish or cancel active runs, close the installed Optimal windows, and run `optimal.exe service-stop` from the directory of the installed desktop. The service refuses shutdown while a run is active, including during an approval. Add `--instance <name>` for a separate instance. If a development instance uses the default service address and database, stop it before launching the installed desktop. To stop a foreground service that predates `service-stop`, use Ctrl+C. A managed older service can be closed from Task Manager after its runs have finished.
-
-Before upgrading, save a SQLite snapshot to a new file outside the application directory. Use the CLI from the new build to make a backup when upgrading from a version without the backup command.
-
-```powershell
-$state = Join-Path $env:LOCALAPPDATA 'Optimal'
-.\optimal.exe session (Join-Path $state 'sessions.sqlite') backup 'D:\Backups\optimal-before-upgrade.sqlite'
-```
+Use **Models and providers → Automation → Back up conversations** before upgrading. Save the snapshot in a safe location. Finish or cancel runs, stop background commands, disable the API and schedules, then close Optimal. When upgrading from an older two-process build, stop the old service after its work finishes.
 
 The destination directory must already exist. The backup includes committed data in SQLite's write-ahead log. It contains your local conversation and workspace history, so keep it where you keep other private backups.
 
-Run the newer Setup over the existing install. First startup can take longer when SQLite builds the history index. If startup takes longer than eight seconds, the desktop shows that the service is still starting. Use **Refresh** when the log shows `ready`.
+Run the newer Setup over the existing install. First startup can take longer when SQLite builds the history index.
 
-To inspect a snapshot, copy it to a fresh scratch directory as `sessions.sqlite`. Launch `optimal-desktop.exe --instance restore-check --data-dir <scratch-directory>`. The isolated instance can migrate the inspection copy when it opens. To restore a verified backup, close all desktop windows and stop the service for the destination instance. Move its current `sessions.sqlite`, `sessions.sqlite-wal`, `sessions.sqlite-shm`, and `sessions.sqlite.runner.lock`, where present, to a separate recovery directory. Copy the verified snapshot into the state directory as `sessions.sqlite` and start the desktop. Keep the original snapshot and the preserved database files until you verify the restored history.
+To inspect a snapshot, copy it to a fresh scratch directory as `sessions.sqlite`. Launch `optimal-desktop.exe --instance restore-check --data-dir <scratch-directory>`. The isolated instance can migrate the inspection copy when it opens. To restore a verified backup, exit Optimal, including its tray icon. Move its current `sessions.sqlite`, `sessions.sqlite-wal`, `sessions.sqlite-shm`, and `sessions.sqlite.runner.lock`, where present, to a separate recovery directory. Copy the verified snapshot into the state directory as `sessions.sqlite` and start the desktop. Keep the original snapshot and the preserved database files until you verify the restored history.
 
 After a crash, check Activity and replay before repeating a write or shell command. A pending approval can be restored. An `outcome_unknown` entry means the workspace needs inspection because the tool may already have run. If an edit reports `recovery_required`, preserve both the target and its recovery record. [Session recovery](phase-3.md#recover-resume-and-replay) · [Manual edit recovery](phase-2.md#manual-recovery)
 
 ## Diagnostics and limits
 
-For a managed service, `%LOCALAPPDATA%\Optimal\service.log` and `service.log.1` each hold up to 256 KiB. A custom `--data-dir` keeps the logs there. Entries include startup stages, version numbers, and failure categories. They omit prompts, command arguments, output, workspace paths, and credentials. The first managed startup replaces legacy raw stderr logs. For a missing `optimal.exe`, repair the install. If the service exits before it can write a log, check access to the state directory and available disk space.
+Startup diagnostics are stored in `%LOCALAPPDATA%\Optimal\service.log` or the selected test directory. The desktop owns the runtime until exit.
 
-The managed service starts with the desktop's Windows environment and leaves the caller's output pipe free to close when the desktop exits. The service allows four active runs, including runs awaiting approval. A fifth submission can be retried when a run finishes. Commands use a 32-process Windows Job Object with descendant cleanup. Host commands have a four-minute deadline. The runner captures up to 1 MiB of output and returns up to 48 KiB in the initial response. Desktop IPC frames are capped at 8 MiB. [Workspace limits](phase-2.md) · [Desktop history](phase-4.md#replay-and-recovery)
+The service allows four active runs, including runs awaiting approval. A fifth submission can be retried when a run finishes. Commands use a 32-process Windows Job Object with descendant cleanup. Host commands have a four-minute deadline. The runner captures up to 1 MiB of output and returns up to 48 KiB in the initial response. Desktop IPC frames are capped at 8 MiB. [Workspace limits](phase-2.md) · [Desktop history](phase-4.md#replay-and-recovery)
 
 | Desktop permission | Behavior |
 | --- | --- |
@@ -69,21 +62,14 @@ function Invoke-DesktopCheck([string] $Arguments, [string] $Name) {
     if ($process.ExitCode -ne 0) { throw "Desktop check $Name failed with exit code $($process.ExitCode)." }
 }
 
-.\optimal.exe --help
 Invoke-DesktopCheck '--version' 'version'
-try {
-    Invoke-DesktopCheck "--instance $instance --data-dir `"$scratch`" --service-smoke" 'service-smoke'
-} finally {
-    .\optimal.exe service-stop --instance $instance
-}
+Invoke-DesktopCheck "--instance $instance --data-dir `"$scratch`" --service-smoke" 'service-smoke'
 ```
 
-`WaitForExit` waits for the desktop process. The managed service stays available after the smoke window closes and is shut down separately.
-
-| Installer check | Passing result |
-| --- | --- |
-| Clean install | Setup completes without a UAC prompt. The Start menu opens the installed desktop without a terminal and it connects to its sibling service. |
-| Upgrade | Setup blocks while a desktop or service is running. After shutdown, Setup updates the shortcut to the new verified pair. Existing history opens from the same state directory. |
+| Check | Expected result |
+|---|---|
+| Clean install | Setup completes without a UAC prompt. The Start menu opens the installed desktop without a terminal and the runtime starts in the same process. |
+| Upgrade | Setup blocks while a desktop or service is running. After shutdown, Setup updates the shortcut to the verified desktop executable. Existing history opens from the same state directory. |
 | Failed upgrade | An injected payload verification failure leaves the previous Start menu target intact and launchable. |
 | Uninstall and reinstall | Uninstall removes the release files and shortcut. Reinstall opens the preserved database and can still use the saved credential. |
 

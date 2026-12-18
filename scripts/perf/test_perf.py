@@ -10,6 +10,52 @@ from workloads import CASES, FINAL, PROMPT, SEARCH_PAIRS, Peer, verify, fixture,
 
 
 class BenchmarkChecks(unittest.TestCase):
+    def test_desktop_wait_and_poll_verify_the_same_edit(self):
+        from desktop_api import exercise
+        from types import SimpleNamespace
+        from time import perf_counter
+        from unittest.mock import Mock
+
+        call = {"id": "c", "name": "edit_file", "arguments": {"revision": "original"}}
+        peer = SimpleNamespace(error=None, cancel_at=None, round=2, steps=[1], expected={"c": call})
+        for polling in (True, False):
+            for decision in ("allow", "deny"):
+                with self.subTest(polling=polling, decision=decision):
+                    key = {}
+                    resolved = False
+
+                    def respond(type, **fields):
+                        nonlocal resolved
+                        if type == "configure":
+                            key.update(session=fields["session"], branch="main")
+                        elif type == "start":
+                            self.assertEqual(fields["key"], key)
+                        elif type in ("wait_run", "pending"):
+                            entries = [] if resolved else [dict(key, id=7, call=call)]
+                            return entries if polling else dict(active=not resolved, pending=entries)
+                        elif type == "resolve":
+                            self.assertFalse(resolved)
+                            self.assertEqual(fields, dict(id=7, decision="allow"))
+                            resolved = True
+                            return dict(id=7, recorded=decision)
+                        elif type == "list":
+                            return {"entries": [dict(key=key, active=not resolved)]}
+                        elif type == "replay":
+                            return [dict(kind="message", payload=FINAL)]
+                        else:
+                            self.fail(type)
+
+                    api = SimpleNamespace(wait_run=True, call=Mock(side_effect=respond))
+                    args = (api, peer, Path.cwd(), "fix", PROMPT, FINAL, perf_counter() + 3)
+                    if decision == "deny":
+                        with self.assertRaisesRegex(ValueError, "decision mismatch"):
+                            exercise(*args, polling=polling)
+                    else:
+                        self.assertEqual(exercise(*args, polling=polling)[2], {"c"})
+                    calls = [item.kwargs["type"] for item in api.call.call_args_list]
+                    self.assertEqual("wait_run" in calls, not polling)
+                    self.assertEqual("pending" in calls, polling)
+
     def test_checkpoint_renderer_recomputes_and_checks_verification(self):
         from overall_report import render
         config = dict(mode="cold", cases=["fix"], builds={"baseline":"A","candidate":"B"},

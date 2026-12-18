@@ -78,9 +78,24 @@ const SCHEMA_VERSION: i64 = 11;
 const READ_WORKERS: usize = 4;
 const STATEMENT_CACHE_CAPACITY: usize = 128;
 
+fn next_preview_id() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: OnceLock<AtomicI64> = OnceLock::new();
+    let counter = COUNTER.get_or_init(|| {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        // Stay positive, disjoint from SQLite AUTOINCREMENT rowids, and within JS safe ints.
+        let seed = (1_i64 << 50) + ((ms & 0x0003_FFFF_FFFF) << 10);
+        AtomicI64::new(seed)
+    });
+    counter.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct Database {
-    read_pool: Arc<tokio::sync::OnceCell<ReadPool>>,
+    read_pool: Arc<ReadPool>,
     approval_updates: tokio::sync::watch::Sender<()>,
     worker: Arc<Worker>,
     path: PathBuf,
@@ -103,11 +118,15 @@ impl Drop for Worker {
     }
 }
 
+type ReadJob = Box<dyn FnOnce(Result<&mut Connection>) + Send>;
+
+#[derive(Default)]
 struct ReadQueueState {
-    pending: VecDeque<Job>,
+    pending: VecDeque<ReadJob>,
     closed: bool,
 }
 
+#[derive(Default)]
 struct ReadQueue {
     state: Mutex<ReadQueueState>,
     wake: Condvar,
@@ -116,7 +135,63 @@ struct ReadQueue {
 struct ReadPool {
     queue: Arc<ReadQueue>,
     permits: Arc<Semaphore>,
-    threads: Vec<thread::JoinHandle<()>>,
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+const MAX_READ_JOBS: usize = 32;
+
+impl Default for ReadPool {
+    fn default() -> Self {
+        Self {
+            queue: Arc::default(),
+            permits: Arc::new(Semaphore::new(MAX_READ_JOBS)),
+            threads: Mutex::default(),
+        }
+    }
+}
+
+impl ReadPool {
+    // Scale to concurrent demand. Serial reads reuse a connection and its
+    // prepared statements instead of warming four independent caches.
+    fn ensure_capacity(&self, path: &Path) -> Result<()> {
+        let mut threads = self.threads.lock().expect("SQLite reader list");
+        let demand = MAX_READ_JOBS - self.permits.available_permits();
+        if threads.len() >= demand.min(READ_WORKERS) {
+            return Ok(());
+        }
+        let queue = self.queue.clone();
+        let path = path.to_owned();
+        let handle = thread::Builder::new()
+            .name(format!("optimal-sqlite-reader-{}", threads.len()))
+            .spawn(move || {
+                let mut connection = None;
+                loop {
+                    let job = {
+                        let mut state = queue.state.lock().expect("SQLite read queue poisoned");
+                        while state.pending.is_empty() && !state.closed {
+                            state = queue.wake.wait(state).expect("SQLite read queue poisoned");
+                        }
+                        let Some(job) = state.pending.pop_front() else {
+                            break;
+                        };
+                        job
+                    };
+                    if connection.is_none() {
+                        match connect_read_only(&path) {
+                            Ok(db) => connection = Some(db),
+                            Err(err) => {
+                                job(Err(err));
+                                continue;
+                            }
+                        }
+                    }
+                    job(Ok(connection.as_mut().expect("open reader")));
+                }
+            })
+            .map_err(|_| error("could not start the SQLite read worker"))?;
+        threads.push(handle);
+        Ok(())
+    }
 }
 
 impl Drop for ReadPool {
@@ -125,7 +200,12 @@ impl Drop for ReadPool {
             state.closed = true;
         }
         self.queue.wake.notify_all();
-        for thread in self.threads.drain(..) {
+        for thread in self
+            .threads
+            .get_mut()
+            .expect("SQLite reader list")
+            .drain(..)
+        {
             let _ = thread.join();
         }
     }
@@ -199,7 +279,9 @@ impl Database {
                             while let Some(job) = worker.blocking_recv() {
                                 job(&mut db);
                             }
-                            let _ = db.execute_batch("PRAGMA optimize;");
+                            if db.total_changes() > 100 {
+                                let _ = db.execute_batch("PRAGMA optimize=0x10002;");
+                            }
                         }
                     }
                     Err(reason) => {
@@ -259,7 +341,9 @@ impl Database {
                             while let Some(job) = worker.blocking_recv() {
                                 job(&mut db);
                             }
-                            let _ = db.execute_batch("PRAGMA optimize;");
+                            if db.total_changes() > 100 {
+                                let _ = db.execute_batch("PRAGMA optimize=0x10002;");
+                            }
                         }
                     }
                     Err(reason) => {
@@ -284,65 +368,6 @@ impl Database {
         })
     }
 
-    async fn start_readers(&self) -> Result<ReadPool> {
-        let queue = Arc::new(ReadQueue {
-            state: Mutex::new(ReadQueueState {
-                pending: VecDeque::new(),
-                closed: false,
-            }),
-            wake: Condvar::new(),
-        });
-        let mut read_pool = ReadPool {
-            queue: queue.clone(),
-            permits: Arc::new(Semaphore::new(32)),
-            threads: Vec::with_capacity(READ_WORKERS),
-        };
-        let mut read_ready_rx = Vec::with_capacity(READ_WORKERS);
-        for index in 0..READ_WORKERS {
-            let read_path = self.path.clone();
-            let worker_queue = Arc::clone(&queue);
-            let (read_ready, read_response) = oneshot::channel();
-            read_ready_rx.push(read_response);
-            let handle = thread::Builder::new()
-                .name(format!("optimal-sqlite-reader-{index}"))
-                .spawn(move || match connect_read_only(&read_path) {
-                    Ok(mut db) => {
-                        if read_ready.send(Ok(())).is_ok() {
-                            loop {
-                                let job = {
-                                    let mut state = worker_queue
-                                        .state
-                                        .lock()
-                                        .expect("SQLite read queue poisoned");
-                                    while state.pending.is_empty() && !state.closed {
-                                        state = worker_queue
-                                            .wake
-                                            .wait(state)
-                                            .expect("SQLite read queue poisoned");
-                                    }
-                                    match state.pending.pop_front() {
-                                        Some(job) => job,
-                                        None => break,
-                                    }
-                                };
-                                job(&mut db);
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        let _ = read_ready.send(Err(reason));
-                    }
-                })
-                .map_err(|_| error("could not start the SQLite read worker"))?;
-            read_pool.threads.push(handle);
-        }
-        for rx in read_ready_rx {
-            rx.await
-                .map_err(|_| error("SQLite read worker stopped"))??;
-        }
-        Ok(read_pool)
-    }
-
     async fn work<T: Send + 'static>(
         &self,
         run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
@@ -356,15 +381,14 @@ impl Database {
         run: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let _timer = optimal_core::perf::SQLITE_NS.timer();
-        let pool = self
-            .read_pool
-            .get_or_try_init(|| self.start_readers())
-            .await?;
-        let _permit = pool
+        let pool = &self.read_pool;
+        let permit = pool
             .permits
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| error("SQLite read worker stopped"))?;
+        pool.ensure_capacity(&self.path)?;
         let (reply, response) = oneshot::channel();
         {
             let mut state = pool
@@ -376,7 +400,9 @@ impl Database {
                 return Err(error("SQLite read worker stopped"));
             }
             state.pending.push_back(Box::new(move |db| {
-                let _ = reply.send(run(db));
+                let result = db.and_then(run);
+                drop(permit);
+                let _ = reply.send(result);
             }));
         }
         pool.queue.wake.notify_one();
@@ -692,6 +718,16 @@ impl Database {
     }
 
     #[cfg(feature = "service")]
+    pub(crate) async fn record_run_baselines_batch(
+        &self,
+        run_id: i64,
+        entries: RunBaselines,
+    ) -> Result<()> {
+        self.work(move |db| journal::record_run_baselines_batch(db, run_id, &entries))
+            .await
+    }
+
+    #[cfg(feature = "service")]
     pub(crate) async fn load_run_baselines(&self, run_id: i64) -> Result<RunBaselines> {
         self.read_work(move |db| journal::load_run_baselines(db, run_id))
             .await
@@ -943,9 +979,9 @@ impl SessionStore for SqliteSessionStore {
             if !self.previews {
                 return Ok(None);
             }
-            let run = self.run()?;
-            self.work(move |db| journal::preview(db, run).map(Some))
-                .await
+            // Reserve a unique JS-safe positive ID without a SQLite write tx
+            // before knowing whether the model turn will stream text or tools.
+            Ok(Some(next_preview_id()))
         })
     }
 
@@ -996,6 +1032,31 @@ impl SessionStore for SqliteSessionStore {
             let run = self.run()?;
             self.work(move |db| journal::propose(db, run, assistant, calls))
                 .await
+        })
+    }
+
+    fn propose_and_prepare(
+        &mut self,
+        assistant: Message,
+        calls: Vec<BoundCall>,
+        attempt: Option<ModelAttempt>,
+        auto_decisions: Option<Vec<Decision>>,
+        claim_and_start: bool,
+    ) -> BoxFuture<'_, StoreResult<PreparedBatch>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| {
+                journal::propose_and_prepare(
+                    db,
+                    run,
+                    assistant,
+                    calls,
+                    attempt,
+                    auto_decisions,
+                    claim_and_start,
+                )
+            })
+            .await
         })
     }
 
@@ -1061,6 +1122,21 @@ impl SessionStore for SqliteSessionStore {
         store_future(async move {
             let run = self.run()?;
             let stored = self.work(move |db| journal::close(db, run)).await?;
+            self.projection.history.extend(stored);
+            Ok(())
+        })
+    }
+
+    fn record_and_close_batch(
+        &mut self,
+        entries: Vec<ToolRecordEntry>,
+        _messages: Vec<Message>,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            let stored = self
+                .work(move |db| journal::record_and_close_batch(db, run, entries))
+                .await?;
             self.projection.history.extend(stored);
             Ok(())
         })
@@ -1134,10 +1210,14 @@ impl SessionStore for SqliteSessionStore {
         })
     }
 
-    fn claim_tool_correction(&mut self, kind: CorrectionKind) -> BoxFuture<'_, StoreResult<bool>> {
+    fn record_tool_correction(
+        &mut self,
+        kind: CorrectionKind,
+        position: usize,
+    ) -> BoxFuture<'_, StoreResult<()>> {
         store_future(async move {
             let run = self.run()?;
-            self.work(move |db| journal::claim_tool_correction(db, run, kind))
+            self.work(move |db| journal::record_tool_correction(db, run, kind, position))
                 .await
         })
     }
@@ -1307,13 +1387,15 @@ fn connect_with_freshness(path: &Path, create: bool) -> Result<(Connection, bool
     if mode != "wal" {
         return Err(error("SQLite could not enable WAL"));
     }
+    // Allow short bursts of journal writes to coalesce before a passive
+    // checkpoint (8 MiB at 4 KiB/page). The last close still checkpoints.
     db.execute_batch(
         "PRAGMA foreign_keys=ON;
          PRAGMA synchronous=NORMAL;
          PRAGMA temp_store=MEMORY;
          PRAGMA cache_size=-65536;
          PRAGMA mmap_size=268435456;
-         PRAGMA wal_autocheckpoint=1000;",
+         PRAGMA wal_autocheckpoint=2048;",
     )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
@@ -1447,6 +1529,42 @@ impl From<serde_json::Error> for StorageError {
 mod schema_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn readers_grow_only_on_overlapping_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("sessions.sqlite"))
+            .await
+            .unwrap();
+        let readers = || db.read_pool.threads.lock().unwrap().len();
+        assert_eq!(readers(), 0);
+        for _ in 0..3 {
+            db.read_work(|db| {
+                assert!(db.is_readonly(rusqlite::DatabaseName::Main)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(readers(), 1);
+        let other = db.clone();
+        let (ready, started) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocked = tokio::spawn(async move {
+            other
+                .read_work(move |_| {
+                    ready.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        db.read_work(|_| Ok(())).await.unwrap();
+        assert_eq!(readers(), 2);
+        release.send(()).unwrap();
+        blocked.await.unwrap().unwrap();
+    }
+
     #[test]
     fn consolidated_schema_v11_matches_sequential_migrations() {
         let dir = tempfile::tempdir().unwrap();
@@ -1471,7 +1589,7 @@ mod schema_tests {
             let mut stmt = conn
                 .prepare(
                     "SELECT type, name, COALESCE(sql, '') FROM sqlite_schema
-                     WHERE name NOT LIKE 'sqlite_autoindex%' AND name != 'sqlite_sequence'
+                     WHERE name NOT LIKE 'sqlite_autoindex%' AND name NOT IN ('sqlite_sequence', 'sqlite_stat1', 'sqlite_stat4')
                      ORDER BY type, name",
                 )
                 .unwrap();

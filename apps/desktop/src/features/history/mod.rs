@@ -42,6 +42,7 @@ pub(crate) struct WindowState {
     direction: i8,
     correction: Option<(usize, Pixels)>,
     internal_calls: HashSet<String>,
+    smoke_wheel_step: Option<u8>,
     smoke_anchor: Option<Anchor>,
     smoke_verified: bool,
     smoke_opened_at: Option<Instant>,

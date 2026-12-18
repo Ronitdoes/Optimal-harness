@@ -1,12 +1,15 @@
 use super::*;
 
 impl Run<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_batch(
         &mut self,
         tools: &dyn ToolRegistry,
         policy: &dyn ToolPolicy,
         store: &mut dyn SessionStore,
         proposal: ToolBatch,
+        pre_decisions: Option<Vec<Option<ToolOutcome>>>,
+        pre_claimed: bool,
         suspend: &CancellationToken,
     ) -> Result<(), RunError> {
         let mut waiting_since = None;
@@ -45,59 +48,92 @@ impl Run<'_> {
             self.fence.deadline = deadline.checked_add(started.elapsed());
         }
         let mut failure = None;
-        let decisions = match self.authorize(policy, store, &proposal.calls).await {
-            Ok(decisions) => decisions,
-            Err(error @ RunError::Limit(WALL_TIME)) => {
+        let decisions = if let Some(prepared) = pre_decisions {
+            self.transition(RunState::AwaitingApproval)?;
+            if let Err(error @ RunError::Limit(WALL_TIME)) = self.fence.check() {
                 failure = Some(error);
-                vec![None; proposal.calls.len()]
             }
-            Err(error) => return Err(error),
+            prepared
+        } else {
+            match self.authorize(policy, store, &proposal.calls).await {
+                Ok(decisions) => decisions,
+                Err(error @ RunError::Limit(WALL_TIME)) => {
+                    failure = Some(error);
+                    vec![None; proposal.calls.len()]
+                }
+                Err(error) => return Err(error),
+            }
         };
         self.transition(RunState::ExecutingTools)?;
         let mut batch = vec![proposal.assistant];
         let mut only_rereads = !proposal.calls.is_empty();
+        let mut batch_closed = false;
         let mut calls = proposal.calls.iter().zip(decisions).enumerate().peekable();
         while let Some((position, (entry, existing))) = calls.next() {
             let mut group = vec![(position, entry, existing)];
+            // Authorization has finished for the whole batch. Keep reads separate
+            // from mutations, and require an explicit disjoint resource key for
+            // every manually approved call that overlaps another call.
+            let first = &entry.bound.call;
             let parallel = failure.is_none()
                 && group[0].2.is_none()
-                && !entry.bound.manual
-                && tools.supports_parallel(&entry.bound.call)
-                && !is_harness_tool(entry.bound.call.name());
+                && tools.supports_parallel(first)
+                && !is_harness_tool(first.name());
             if parallel {
                 let mut used_keys = std::collections::HashSet::new();
-                if let Some(key) = tools.exclusive_path_key(&entry.bound.call) {
+                if let Some(key) = tools.exclusive_path_key(first) {
                     used_keys.insert(key);
                 }
-                while group.len() < 16
-                    && calls.peek().is_some_and(|(_, (entry, existing))| {
-                        existing.is_none()
-                            && !entry.bound.manual
-                            && !is_harness_tool(entry.bound.call.name())
-                            && tools.supports_parallel(&entry.bound.call)
-                            && tools
-                                .exclusive_path_key(&entry.bound.call)
-                                .is_none_or(|key| !used_keys.contains(&key))
-                    })
+                let keyed = !used_keys.is_empty();
+                while (!entry.bound.manual || keyed)
+                    && group.len() < 16
+                    && let Some((_, (next, existing))) = calls.peek()
                 {
-                    let (position, (entry, existing)) = calls.next().expect("peeked call");
-                    if let Some(key) = tools.exclusive_path_key(&entry.bound.call) {
-                        used_keys.insert(key);
+                    let call = &next.bound.call;
+                    if existing.is_some()
+                        || next.bound.manual != entry.bound.manual
+                        || is_harness_tool(call.name())
+                        || !tools.supports_parallel(call)
+                        || (keyed && call.name() != first.name())
+                    {
+                        break;
                     }
+                    match tools.exclusive_path_key(call) {
+                        Some(key) if keyed => {
+                            if !used_keys.insert(key) {
+                                break;
+                            }
+                        }
+                        None if !keyed => {}
+                        _ => break,
+                    }
+                    let (position, (entry, existing)) = calls.next().expect("peeked call");
                     group.push((position, entry, existing));
                 }
             }
 
+            let mut pre_claimed_skips = Vec::new();
             if failure.is_none() {
                 failure = self.fence.check().err();
             }
             if failure.is_some() {
                 for (_, entry, existing) in &mut group {
                     if existing.is_none() {
-                        *existing = prepare_dispatch(store, entry, true).await?;
+                        if pre_claimed {
+                            pre_claimed_skips.push(crate::session::ToolRecordEntry {
+                                approval_id: entry.approval_id,
+                                bound: entry.bound.clone(),
+                                outcome: ToolOutcome::Skipped,
+                                context_omitted: false,
+                                dispatch: None,
+                            });
+                            *existing = Some(ToolOutcome::Skipped);
+                        } else {
+                            *existing = prepare_dispatch(store, entry, true).await?;
+                        }
                     }
                 }
-            } else {
+            } else if !pre_claimed {
                 let claims: Vec<_> = group
                     .iter()
                     .filter(|(_, _, existing)| existing.is_none())
@@ -241,7 +277,90 @@ impl Run<'_> {
                     }
                 }
             };
-            let outcomes = if group.len() == 1 {
+            let batch_edit_calls: Option<Vec<ValidatedCall>> = (group.len() >= 2
+                && failure.is_none()
+                && group.iter().all(|(_, entry, existing)| {
+                    existing.is_none() && entry.bound.call.name() == "edit_file"
+                }))
+            .then(|| {
+                group
+                    .iter()
+                    .map(|(_, entry, _)| entry.bound.call.clone())
+                    .collect()
+            });
+            let outcomes = if let Some(edit_calls) = batch_edit_calls.as_deref() {
+                let cancellation = self.fence.cancellation.child_token();
+                if let Some(batch_future) = tools.execute_batch_edits(edit_calls, &cancellation) {
+                    let started = Instant::now();
+                    tokio::pin!(batch_future);
+                    let (results, mut batch_stopped) = match self
+                        .fence
+                        .wait(&mut batch_future)
+                        .await
+                    {
+                        Ok(results) => (results, None),
+                        Err(error) => {
+                            cancellation.cancel();
+                            let results = if tools.awaits_cancellation() {
+                                batch_future.await
+                            } else {
+                                vec![ToolOutcome::Interrupted { result: None }; edit_calls.len()]
+                            };
+                            (results, Some(error))
+                        }
+                    };
+                    let duration = Some(elapsed_ms(started));
+                    for (_, entry, _) in &group {
+                        (self.emit)(RunEvent::ToolFinished {
+                            call_id: entry.bound.call.id(),
+                        });
+                    }
+                    results
+                        .into_iter()
+                        .map(|outcome| Some((outcome, duration, batch_stopped.take())))
+                        .collect()
+                } else {
+                    use futures_util::{StreamExt, stream::FuturesUnordered};
+                    let mut pending = FuturesUnordered::new();
+                    for index in 0..group.len() {
+                        let call = run_call(index);
+                        pending.push(async move { (index, call.await) });
+                    }
+                    let mut results: Vec<Option<_>> = (0..group.len()).map(|_| None).collect();
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some((call_id, stdout, stderr)) = out_rx.recv() => {
+                                (self.emit)(RunEvent::ToolOutput {
+                                    call_id: &call_id,
+                                    stdout: &stdout,
+                                    stderr: &stderr,
+                                });
+                            }
+                            next = pending.next() => {
+                                let Some((index, value)) = next else {
+                                    break;
+                                };
+                                if value.is_some() {
+                                    (self.emit)(RunEvent::ToolFinished {
+                                        call_id: group[index].1.bound.call.id(),
+                                    });
+                                }
+                                results[index] = Some(value);
+                            }
+                        }
+                    }
+                    drop(out_tx);
+                    while let Ok((call_id, stdout, stderr)) = out_rx.try_recv() {
+                        (self.emit)(RunEvent::ToolOutput {
+                            call_id: &call_id,
+                            stdout: &stdout,
+                            stderr: &stderr,
+                        });
+                    }
+                    results.into_iter().map(Option::unwrap).collect()
+                }
+            } else if group.len() == 1 {
                 let exec = run_call(0);
                 tokio::pin!(exec);
                 let value = loop {
@@ -312,7 +431,9 @@ impl Run<'_> {
                 }
                 results.into_iter().map(Option::unwrap).collect()
             };
-            let mut pending_records = Vec::with_capacity(group.len());
+            let mut pending_records = pre_claimed_skips;
+            pending_records.reserve(group.len());
+            let is_last_group = calls.peek().is_none();
             for ((position, entry, existing), dispatched) in group.into_iter().zip(outcomes) {
                 let outcome = if let Some((outcome, duration, stopped)) = dispatched {
                     failure = failure.or(stopped);
@@ -337,35 +458,82 @@ impl Run<'_> {
                 only_rereads &= self.reads.is_reread(call, &outcome);
                 batch.push(tool_message(call.id(), &outcome));
             }
+            if is_last_group {
+                self.transition(RunState::RecordingResults)?;
+                batch_closed = true;
+                let recorded_from = store.history().len();
+                store
+                    .record_and_close_batch(pending_records, std::mem::take(&mut batch))
+                    .await?;
+                self.reads.repeated_batches = if only_rereads {
+                    self.reads.repeated_batches + 1
+                } else {
+                    0
+                };
+                for (index, message) in store.history().iter().enumerate().skip(recorded_from) {
+                    if let [Content::ToolResult { call_id, result }] = message.content.as_slice() {
+                        let bound = proposal
+                            .calls
+                            .iter()
+                            .find(|entry| entry.bound.call.id() == call_id)
+                            .map(|entry| &entry.bound.call);
+                        let name = bound.map_or("tool", ValidatedCall::name);
+                        if let Some(call) = bound {
+                            self.evidence.observe(
+                                index,
+                                call_id,
+                                name,
+                                call.arguments(),
+                                result,
+                                false,
+                            );
+                        }
+                        (self.emit)(RunEvent::ToolResult {
+                            call_id,
+                            name,
+                            result,
+                        });
+                    }
+                }
+                break;
+            }
             if !pending_records.is_empty() {
                 store.record_batch(pending_records).await?;
             }
         }
-        self.transition(RunState::RecordingResults)?;
-        let recorded_from = store.history().len();
-        store.close_batch(batch).await?;
-        self.reads.repeated_batches = if only_rereads {
-            self.reads.repeated_batches + 1
-        } else {
-            0
-        };
-        for (index, message) in store.history().iter().enumerate().skip(recorded_from) {
-            if let [Content::ToolResult { call_id, result }] = message.content.as_slice() {
-                let bound = proposal
-                    .calls
-                    .iter()
-                    .find(|entry| entry.bound.call.id() == call_id)
-                    .map(|entry| &entry.bound.call);
-                let name = bound.map_or("tool", ValidatedCall::name);
-                if let Some(call) = bound {
-                    self.evidence
-                        .observe(index, call_id, name, call.arguments(), result, false);
+        if !batch_closed {
+            self.transition(RunState::RecordingResults)?;
+            let recorded_from = store.history().len();
+            store.close_batch(batch).await?;
+            self.reads.repeated_batches = if only_rereads {
+                self.reads.repeated_batches + 1
+            } else {
+                0
+            };
+            for (index, message) in store.history().iter().enumerate().skip(recorded_from) {
+                if let [Content::ToolResult { call_id, result }] = message.content.as_slice() {
+                    let bound = proposal
+                        .calls
+                        .iter()
+                        .find(|entry| entry.bound.call.id() == call_id)
+                        .map(|entry| &entry.bound.call);
+                    let name = bound.map_or("tool", ValidatedCall::name);
+                    if let Some(call) = bound {
+                        self.evidence.observe(
+                            index,
+                            call_id,
+                            name,
+                            call.arguments(),
+                            result,
+                            false,
+                        );
+                    }
+                    (self.emit)(RunEvent::ToolResult {
+                        call_id,
+                        name,
+                        result,
+                    });
                 }
-                (self.emit)(RunEvent::ToolResult {
-                    call_id,
-                    name,
-                    result,
-                });
             }
         }
         failure.map_or_else(|| self.fence.check(), Err)

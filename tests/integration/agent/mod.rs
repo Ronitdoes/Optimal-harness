@@ -6,8 +6,8 @@ use optimal_core::{
     },
     session::{MemorySessionStore, SessionStore, StoreResult},
     tools::{
-        Decision, Field, FieldType, ToolDefinition, ToolError, ToolOutcome, ToolPolicy,
-        ToolRegistry, ValidatedCall,
+        Decision, Field, FieldType, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry,
+        ValidatedCall,
     },
 };
 use serde_json::json;

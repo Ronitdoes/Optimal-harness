@@ -44,7 +44,6 @@ use tokio_util::sync::CancellationToken;
 
 const WALL_TIME: &str = "wall time";
 const FINAL_ANSWER_GRACE: Duration = Duration::from_secs(45);
-const MAX_PARSE_CORRECTIONS: usize = 2;
 const MAX_PREMATURE_STOP_REMINDERS: usize = 2;
 const MAX_TOTAL_PREMATURE_STOP_REMINDERS: usize = 6;
 const MAX_EMPTY_STOP_RETRIES: usize = 2;

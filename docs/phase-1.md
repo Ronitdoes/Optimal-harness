@@ -1,5 +1,7 @@
 # Phase 1 · Headless agent harness
 
+> Historical command examples refer to the retired CLI. See [desktop automation](automation.md) for the current interface.
+
 [All phases](phases.md) · [Architecture](architecture.md)
 
 ## Offline demo
@@ -41,7 +43,9 @@ If a caller explicitly sets a run deadline and it expires during context prepara
 
 Streaming providers accept up to 32 MiB of response body per request, including frame metadata and comments. Exceeding that limit fails the response before the agent can dispatch any proposed tools.
 
-A clean tool-call response with invalid arguments uses split per-run correction budgets: one schema correction (unknown tool, unknown field, wrong type, invalid value, missing field, invalid arguments, or Plan-mode shell restriction) and up to two JSON-parse corrections (malformed, truncated, non-object, or duplicate-key arguments). Both allowances are durable across suspension and reopening for SQLite-backed runs. On rejection, the model receives the tool error (with line/column or sanitized duplicate-key detail for parse errors, never raw argument values) together with the same schema and earlier completed results. Every call in the new batch must validate before approval or execution. Repeated failures past either allowance return the typed validation error with zero dispatches from the rejected batch and appear in the run notice.
+For each invalid tool call the agent returns a numbered validation error to the model on the next turn. Schema and JSON errors have no shared retry allowance. All calls in a batch must validate before approval or execution. The model can correct and resubmit the batch or change approach within the usual run limits. Rejected arguments are excluded from history and correction events store only the call position and error category.
+
+Malformed tool headers, duplicate call IDs, arguments arriving before a call starts and inconsistent tool finish signals discard the proposed batch before approval. The next model request describes the problem and asks for a fresh proposal. A repeated request for an operation whose outcome is uncertain remains blocked and the model can inspect its effects or report the uncertainty. These corrections do not consume the reminders for premature final answers. Cancellation, deadlines, broken transport, and durable approval or storage inconsistencies retain their separate handling.
 
 When a run has open (`pending` or `in_progress`) tasks and `manage_tasks` is offered, a text-only `Stop` turn without queued steering is not immediately accepted as the final answer. Instead, up to two times per `Agent::run` invocation, the engine appends the intermediate text to history, sends a one-turn continuation reminder listing the open task counts and sanitized examples, and lets the model continue with tool calls or close its tasks. During length recovery or when `manage_tasks` is unavailable, text-only `Stop` completes normally.
 
@@ -56,7 +60,8 @@ cargo test -p optimal-providers --locked --no-default-features
 |---|---|
 | Clean `tool_calls` and clean HTTP body termination | The valid call reaches authorization and dispatches once. Its result and reasoning continuation are sent in the next model request. |
 | Complete arguments followed by provider error, premature EOF, cancellation or a response over 32 MiB | Zero authorization requests and zero dispatches. |
-| Filtered, truncated, unknown or inconsistent finish | Zero dispatches. The runtime reports the terminal reason or protocol error. |
+| Filtered or unknown finish | Zero dispatches. The runtime reports the terminal reason. |
+| Truncated or inconsistent tool finish | Zero dispatches from the rejected response. The model receives feedback and can send a smaller or corrected batch. |
 | Clean `stop` | Text is committed and the run completes. |
 | Invalid, duplicate or denied calls | Zero dispatches. |
 | Authorization, access and quota | The loopback fixtures inspect bearer authentication, capability gating, HTTP error classification and rate-limit retry handling. |

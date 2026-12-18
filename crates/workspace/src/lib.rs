@@ -254,6 +254,14 @@ struct WorkspaceInner {
 
 pub trait BaselineRecorder: Send + Sync {
     fn record(&self, path: String, baseline: Option<Vec<u8>>) -> BoxFuture<'_, ()>;
+
+    fn record_batch(&self, entries: Vec<(String, Option<Vec<u8>>)>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            for (path, baseline) in entries {
+                self.record(path, baseline).await;
+            }
+        })
+    }
 }
 
 pub struct FinalizedRunEdits {

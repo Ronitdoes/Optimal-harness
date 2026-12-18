@@ -1,42 +1,86 @@
 use super::*;
 
+pub(super) enum Binding {
+    Ready(Vec<BoundCall>),
+    Rejected(Vec<(usize, RunError)>),
+}
+
 impl Agent<'_> {
     pub(super) fn bind_calls(
         &self,
         history: &[Message],
         assistant: &Message,
         tools: &[ToolDefinition],
-    ) -> Result<Vec<BoundCall>, RunError> {
-        let calls: Vec<_> = assistant
+    ) -> Binding {
+        let mut ids = BTreeSet::new();
+        let mut validated = Vec::new();
+        let mut errors = Vec::new();
+        for (index, call) in assistant
             .content
             .iter()
             .filter_map(|block| match block {
                 Content::ToolCall(call) => Some(call),
                 _ => None,
             })
-            .collect();
-        let validated = Run::validate_calls(&calls, tools, self.policy)?;
-        for call in &validated {
-            if call
-                .dotenv_targets()
-                .any(|name| !dotenv_requested(history, name))
-            {
-                return Err(RunError::Tool {
-                    tool: diagnostic_name(call.name()),
-                    source: ToolError::DotenvNotRequested,
-                });
+            .enumerate()
+        {
+            let checked = if ids.insert(&call.id) {
+                self.validate_call(history, call, tools)
+            } else {
+                Err(ToolError::InvalidArguments(
+                    "duplicate tool call id. Give each call a unique ID.".into(),
+                ))
+            };
+            match checked {
+                Ok(call) => validated.push(call),
+                Err(source) => errors.push((
+                    index + 1,
+                    RunError::Tool {
+                        tool: diagnostic_name(&call.name),
+                        source,
+                    },
+                )),
             }
         }
-        Ok(validated
-            .into_iter()
-            .map(|call| BoundCall {
-                manual: call.targets_dotenv()
-                    || (!is_harness_tool(call.name()) && self.policy.requires_approval(&call)),
-                call,
-            })
-            .collect())
+        if !errors.is_empty() {
+            return Binding::Rejected(errors);
+        }
+        Binding::Ready(
+            validated
+                .into_iter()
+                .map(|call| BoundCall {
+                    manual: call.targets_dotenv()
+                        || (!is_harness_tool(call.name()) && self.policy.requires_approval(&call)),
+                    call,
+                })
+                .collect(),
+        )
+    }
+
+    fn validate_call(
+        &self,
+        history: &[Message],
+        call: &ToolCall,
+        tools: &[ToolDefinition],
+    ) -> Result<ValidatedCall, ToolError> {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == call.name)
+            .ok_or_else(|| self.policy.unoffered_tool(&call.name))?;
+        let valid = tool.validate(call)?;
+        if valid.name() == ASK_USER {
+            QuestionForm::from_call(&valid).map_err(ToolError::InvalidArguments)?;
+        }
+        if valid
+            .dotenv_targets()
+            .any(|name| !dotenv_requested(history, name))
+        {
+            return Err(ToolError::DotenvNotRequested);
+        }
+        Ok(valid)
     }
 }
+
 pub(super) fn is_harness_tool(name: &str) -> bool {
     matches!(
         name,
@@ -48,41 +92,6 @@ pub(super) fn is_harness_tool(name: &str) -> bool {
             | SUBMIT_PLAN_TOOL
             | ASK_USER
     )
-}
-
-impl Run<'_> {
-    pub(super) fn validate_calls(
-        calls: &[&ToolCall],
-        tools: &[ToolDefinition],
-        policy: &dyn ToolPolicy,
-    ) -> Result<Vec<ValidatedCall>, RunError> {
-        let mut ids = BTreeSet::new();
-        let mut validated = Vec::with_capacity(calls.len());
-        for call in calls {
-            if !ids.insert(&call.id) {
-                return Err(ModelError::Protocol("duplicate tool call id").into());
-            }
-            let tool = tools
-                .iter()
-                .find(|tool| tool.name == call.name)
-                .ok_or_else(|| RunError::Tool {
-                    tool: diagnostic_name(&call.name),
-                    source: policy.unoffered_tool(&call.name),
-                })?;
-            let valid = tool.validate(call).map_err(|source| RunError::Tool {
-                tool: diagnostic_name(&tool.name),
-                source,
-            })?;
-            if valid.name() == ASK_USER {
-                QuestionForm::from_call(&valid).map_err(|message| RunError::Tool {
-                    tool: ASK_USER.into(),
-                    source: ToolError::InvalidArguments(message),
-                })?;
-            }
-            validated.push(valid);
-        }
-        Ok(validated)
-    }
 }
 
 // Only user text can establish intent. A tool result or a prior turn cannot grant access.

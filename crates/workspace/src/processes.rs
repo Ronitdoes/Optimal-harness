@@ -153,6 +153,15 @@ impl ProcessRegistry {
         Self::default()
     }
 
+    pub fn has_running(&self) -> bool {
+        self.0
+            .sessions
+            .lock()
+            .expect("process registry")
+            .values()
+            .any(|s| s.is_running())
+    }
+
     pub fn shutdown_all(&self) {
         let sessions: Vec<_> = self
             .0
@@ -194,7 +203,8 @@ impl ProcessRegistry {
         let summary = invocation.summary();
         let shell_name = match &invocation {
             ShellInvocation::Cmd { .. } => "cmd",
-            ShellInvocation::PowerShell { .. } => "powershell",
+            ShellInvocation::PowerShell { pwsh: true, .. } => "pwsh",
+            ShellInvocation::PowerShell { pwsh: false, .. } => "powershell",
             ShellInvocation::Argv { .. } => "argv",
         };
         let unicode = !pty && matches!(invocation, ShellInvocation::Cmd { unicode: true, .. });

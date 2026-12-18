@@ -162,7 +162,7 @@ impl Stream {
             body["contentBlockIndex"]
                 .as_u64()
                 .and_then(|n| n.try_into().ok())
-                .ok_or(ModelError::Protocol("invalid Bedrock content block index"))
+                .ok_or(ModelError::InvalidToolCall("invalid Bedrock tool index"))
         };
         match kind {
             "messageStart" if !self.started => {
@@ -178,10 +178,10 @@ impl Stream {
                 if let Some(tool) = body["start"]["toolUse"].as_object() {
                     let id = tool["toolUseId"]
                         .as_str()
-                        .ok_or(ModelError::Protocol("missing Bedrock tool ID"))?;
+                        .ok_or(ModelError::InvalidToolCall("missing Bedrock tool ID"))?;
                     let name = tool["name"]
                         .as_str()
-                        .ok_or(ModelError::Protocol("missing Bedrock tool name"))?;
+                        .ok_or(ModelError::InvalidToolCall("missing Bedrock tool name"))?;
                     self.tools = true;
                     emit(ModelEvent::ToolCallStarted {
                         index: index()?,
@@ -198,7 +198,10 @@ impl Stream {
                 if let Some(text) = delta["reasoningContent"]["text"].as_str() {
                     emit(ModelEvent::ReasoningDelta(text.into()))?;
                 }
-                if let Some(args) = delta["toolUse"]["input"].as_str() {
+                if let Some(tool) = delta.get("toolUse") {
+                    let args = tool["input"].as_str().ok_or(ModelError::InvalidToolCall(
+                        "invalid Bedrock tool arguments",
+                    ))?;
                     emit(ModelEvent::ToolArgumentsDelta {
                         index: index()?,
                         delta: args.into(),
@@ -212,7 +215,10 @@ impl Stream {
                     "tool_use" => FinishReason::ToolCalls,
                     "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
                     "guardrail_intervened" | "content_filtered" => FinishReason::ContentFilter,
-                    "malformed_model_output" | "malformed_tool_use" => {
+                    "malformed_tool_use" => {
+                        return Err(ModelError::InvalidToolCall("malformed Bedrock tool call"));
+                    }
+                    "malformed_model_output" => {
                         return Err(ModelError::Protocol("invalid Bedrock model output"));
                     }
                     reason => FinishReason::Unknown(reason.into()),

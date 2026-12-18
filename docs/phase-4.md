@@ -6,33 +6,20 @@ For the per-user Windows installer, upgrades, and troubleshooting, see [Phase 5]
 
 ## Start the desktop
 
-Build the Windows GPUI client and headless service with the [Phase 0 Windows build setup](phase-0.md).
+Build the Windows GPUI app with the [Windows build setup](phase-0.md).
 
 ~~~powershell
-cargo build --locked -p optimal-cli -p optimal-desktop --features optimal-cli/service --bins
+cargo build --locked -p optimal-desktop
 .\target\debug\optimal-desktop.exe
 ~~~
 
-The desktop connects to an existing default service or starts the sibling `optimal.exe` in the background. The default database is `%LOCALAPPDATA%\Optimal\sessions.sqlite`. Startup status appears in the desktop with the location of `service.log`. Click **Refresh** to reconnect after a slow startup or to retry after fixing a failure.
-
-Ordinary shell commands use the running service’s Windows environment. When `PATH` changes, close the desktop windows, run `optimal.exe service-stop`, and start the desktop from a terminal with the updated environment. [Installed Windows runtimes](phase-2.md#installed-windows-runtimes)
-
-To run a service in its own terminal with a separate database, give both commands the same instance name.
-
-~~~powershell
-.\target\debug\optimal.exe serve .\target\manual.sqlite --instance manual
-.\target\debug\optimal-desktop.exe --instance manual
-~~~
-
-Run the desktop command in a second terminal. An explicit instance uses that running service. Add `--data-dir <directory>` to the desktop command if you want it to manage an isolated service and database there.
+The desktop opens `%LOCALAPPDATA%\Optimal\sessions.sqlite` and hosts the service in the same process. Use `--data-dir` for a separate profile. Open the [automation dashboard](automation.md) to manage scripts and schedules.
 
 Choose **New** to set a workspace directory, session name and model. Use **Models and providers** to select a provider and save its key to Windows Credential Manager. Enable the workspace write or shell grant when the session needs it. Approve individual operations in the Activity pane. Click **Inspect output** on a tool result to view captured output, exit status and diffs. [Provider setup](phase-1.md#connect-a-model-provider)
 
 Tool results with captured file changes put collapsed diff cards in the conversation. Open a file to see old and new line numbers and highlighted changes. **Copy file patch** copies that file’s captured patch. Proposed edits and staged and unstaged Git changes have separate labels. **Show more files** loads the next group of cards. The Activity pane uses the same diff viewer and also shows Git status and command output.
 
 The composer shows **Reasoning** when the selected model advertises reasoning controls. **Auto** follows the model default. Choose an advertised effort, or choose **Off** when the model allows it. Models with a fixed setting show that setting beside the model picker. The chat remembers the selection, and changing models resets it to **Auto**. Continuing a suspended run uses the saved setting for that run. [OpenRouter reasoning guide](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
-
-Open another window with **New window**. Both windows can select the same session and see the durable approval decision. Use **Fork branch** in settings to create another conversation branch from the selected history. The service stores workspace and session settings in the SQLite database.
 
 | Shortcut | Action |
 |---|---|
@@ -45,8 +32,6 @@ Open another window with **New window**. Both windows can select the same sessio
 | Ctrl+K | Open or close settings |
 | Ctrl+N | Set up a new session |
 
-The service uses a versioned per-user Windows named pipe. The protocol also has a Unix-domain socket transport for headless Unix clients. The GPUI desktop and the workspace tool backend are Windows builds. The service tracks active runs by branch. Window connections can close and reconnect while a run continues.
-
 ## Replay and recovery
 
 The desktop opens a conversation with up to 30 recent messages and the current run state. Set `OPTIMAL_HISTORY_PAGE_SIZE` to an integer from 10 to 100 to change the batch size. Scrolling up within 300 px of the top fetches older messages and preserves the visible anchor. The desktop virtualizes variable-height rows, including expanded tool activity, and keeps a bounded message window. Scrolling down reloads evicted newer pages. **Scroll to bottom** opens the latest messages directly when needed.
@@ -55,7 +40,7 @@ The service uses the journal sequence as the history cursor and an index that fo
 
 Archived patch results keep the first 32 file headers in the history page. Expanding a card or choosing **Show more files** retrieves the captured patch for that event on demand.
 
-Deploy the desktop and service binaries together and restart a separately running service. On first open the service builds the desktop history index alongside the existing journal in a version 3 SQLite migration. Very large histories can extend that first startup. A page can contain fewer messages when it reaches the transport budget. Individual records exceeding the desktop IPC limit receive a display notice and stay in the journal.
+On first open the service builds the desktop history index alongside the existing journal in a version 3 SQLite migration. Very large histories can extend that first startup. A page can contain fewer messages when it reaches the transport budget. Individual records exceeding the desktop IPC limit receive a display notice and stay in the journal.
 
 ## Offline verification
 
@@ -65,21 +50,7 @@ Run tests with the desktop feature enabled.
 cargo test -p optimal-runtime --locked --features desktop --all-targets
 ~~~
 
-For the native smoke checks, start a fresh offline service with a scratch SQLite path and create a separate empty scratch workspace. Run the desktop commands from the other terminal using the same instance name.
-
-~~~powershell
-.\target\debug\optimal.exe serve .\target\phase4-smoke.sqlite --demo --instance phase4
-~~~
-
-~~~powershell
-.\target\debug\optimal-desktop.exe --instance phase4 --service-smoke
-.\target\debug\optimal-desktop.exe --instance phase4 --prepare-approval-smoke '<scratch-workspace>'
-.\target\debug\optimal-desktop.exe --instance phase4 --approval-smoke
-~~~
-
-The first check renders streamed previews and reads the committed answer. The second closes the desktop while its write approval is pending. The third opens two new GPUI windows, races the decisions and checks that both render the same result. The offline approval fixture may create `optimal-demo.txt` inside the supplied scratch workspace when approval wins.
-
-For the long-history smoke, set `OPTIMAL_PHASE4_NATIVE_HISTORY` to the path of a fresh scratch database and run `cargo test -p optimal-runtime --locked --features desktop native_history_fixture`. Start the offline service on that database and use `--stress-smoke` on the desktop. The fixture seeds 2,200 messages with Markdown, reasoning, and large tool receipts. It also includes a proposed edit, an applied edit, and archived Git changes for checking the diff viewer. Set `OPTIMAL_PHASE4_HISTORY_MESSAGES` to change the fixture size. The smoke scrolls up to load an older page, checks anchor drift and viewport rendering, then streams a response while requesting another page.
+Run the desktop with `--data-dir <empty-directory> --service-smoke`. For the long history check, set `OPTIMAL_PHASE4_NATIVE_HISTORY` to a new `sessions.sqlite` in a scratch directory, run `cargo test -p optimal-runtime --locked --features desktop native_history_fixture`, then run the desktop with `--data-dir <scratch-directory> --stress-smoke`. Never point smoke tests at a real user profile.
 
 Run the history benchmark with `cargo test -p optimal-runtime --locked --features desktop --lib benchmark_desktop_history_open -- --ignored --nocapture`. It compares the legacy recursive replay and the indexed snapshot on the same databases and reports opening time, query time, and encoded payload sizes.
 

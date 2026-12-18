@@ -122,6 +122,7 @@ fn closing_the_runner_job_terminates_processes_without_normal_cleanup() {
 pub(crate) enum ShellKind {
     Cmd,
     PowerShell,
+    Pwsh,
     Argv,
 }
 
@@ -131,6 +132,7 @@ pub(super) enum ShellInvocation<'a> {
         unicode: bool,
     },
     PowerShell {
+        pwsh: bool,
         script: &'a str,
     },
     Argv {
@@ -144,9 +146,10 @@ pub(super) type ResolvedInvocation = (PathBuf, Vec<OsString>, Option<(String, te
 impl<'a> ShellInvocation<'a> {
     pub(super) fn summary(&self) -> String {
         match self {
-            Self::Cmd { command, .. } | Self::PowerShell { script: command } => {
-                (*command).to_owned()
-            }
+            Self::Cmd { command, .. }
+            | Self::PowerShell {
+                script: command, ..
+            } => (*command).to_owned(),
             Self::Argv { program, args } => {
                 if args.is_empty() {
                     (*program).to_owned()
@@ -174,8 +177,19 @@ impl<'a> ShellInvocation<'a> {
                 let _ = extra;
                 Ok((cmd, Vec::new(), staged))
             }
-            Self::PowerShell { script } => Ok((
-                powershell_executable(path_env)?,
+            Self::PowerShell { script, pwsh } => Ok((
+                if *pwsh {
+                    // Never search the working directory for a shell.
+                    path_env
+                        .into_iter()
+                        .flat_map(env::split_paths)
+                        .filter(|dir| dir.is_absolute() && dir != work)
+                        .map(|dir| dir.join("pwsh.exe"))
+                        .find(|exe| exe.is_file())
+                        .ok_or(Error::ProgramUnavailable)?
+                } else {
+                    powershell_executable(path_env)?
+                },
                 powershell_args(script),
                 None,
             )),
@@ -317,6 +331,99 @@ pub(super) fn host_argv_with_env(
         environment: &environment,
     }
     .run_until(program, Arguments::Argv(args), deadline, limit, None)
+}
+
+/// Runs an audited search subprocess (`rg.exe` or `git.exe grep --no-index`),
+/// aborting cleanly and returning `Ok(None)` if stderr receives output, the
+/// candidate count exceeds `max_candidates`, stdout exceeds `limit`, or the
+/// process exits with a status other than 0 or 1.
+pub(super) fn host_argv_search(
+    work: &Path,
+    program: &Path,
+    args: &[OsString],
+    extra: &[(&str, &str)],
+    deadline: SubprocessDeadline<'_>,
+    limit: usize,
+    max_candidates: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut vars = curated_host_vars(env::vars_os(), None);
+    for &(key, value) in extra {
+        set_var_case_insensitive(&mut vars, key, OsString::from(value));
+    }
+    let environment = sorted_environment_block(vars);
+    let mut cmd_line = command_line(program, Arguments::Argv(args))?;
+    let job = Job::new()?;
+    let (stdout, stdout_write) = pipe(false)?;
+    let (stderr, stderr_write) = pipe(false)?;
+    let (stdin_read, stdin) = pipe(true)?;
+    drop(stdin);
+    deadline.check(Error::SetupTimeout("starting search"))?;
+    let process = Process {
+        work,
+        environment: &environment,
+    }
+    .launch(
+        &job,
+        program,
+        &mut cmd_line,
+        [&stdin_read, &stdout_write, &stderr_write],
+    )?;
+    drop((stdin_read, stdout_write, stderr_write));
+    let mut out = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut nul_count = 0usize;
+    let mut exit_code: Option<u32> = None;
+    let outcome: Result<Option<Vec<u8>>> = loop {
+        if let Err(err) = deadline.check(Error::Timeout) {
+            break match err {
+                Error::Cancelled => Err(Error::Cancelled),
+                _ => Ok(None),
+            };
+        }
+        let mut read_any = false;
+        let err_read = drain(&stderr, &mut err_buf, 1)?;
+        if err_read > 0 {
+            break Ok(None);
+        }
+        let remaining = limit.saturating_sub(out.len());
+        if remaining == 0 {
+            let mut overflow = Vec::new();
+            if drain(&stdout, &mut overflow, 1)? > 0 {
+                break Ok(None);
+            }
+        } else {
+            let prev = out.len();
+            let got = drain(&stdout, &mut out, remaining)?;
+            if got > 0 {
+                read_any = true;
+                nul_count += memchr::memchr_iter(0, &out[prev..]).count();
+                if nul_count > max_candidates {
+                    break Ok(None);
+                }
+            }
+        }
+        let wait = if read_any { 0 } else { 5 };
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), wait) } {
+            WAIT_OBJECT_0 if !read_any && exit_code.is_some() => {
+                break if matches!(exit_code, Some(0 | 1)) && err_buf.is_empty() {
+                    Ok(Some(out))
+                } else {
+                    Ok(None)
+                };
+            }
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                check(unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) })?;
+                exit_code = Some(code);
+            }
+            WAIT_TIMEOUT => (),
+            _ => {
+                break Err(io::Error::last_os_error().into());
+            }
+        }
+    };
+    job.finish()?;
+    outcome
 }
 
 pub(super) fn host_invocation(

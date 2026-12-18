@@ -1,5 +1,25 @@
 use super::{archive::*, rows::*, *};
 
+impl WindowState {
+    pub(super) fn prepare_page_scroll(&mut self, list: &ListState, cursor: HistoryCursor) {
+        match cursor {
+            HistoryCursor::After { .. } => {
+                // GPUI resumes following at the end of the loaded page. Appending
+                // history there must keep the reader on the same visible row.
+                list.pause_following_tail();
+            }
+            HistoryCursor::Before { .. } => {
+                // The user may have scrolled since the automatic request started.
+                self.auto_fill &= self.direction == 0 && list.is_following_tail();
+                if !self.auto_fill {
+                    list.pause_following_tail();
+                }
+            }
+            HistoryCursor::Latest | HistoryCursor::Around { .. } => {}
+        }
+    }
+}
+
 impl Desktop {
     pub(super) fn request_history(&mut self, cursor: HistoryCursor) -> bool {
         let Some(key) = self.selected.clone() else {
@@ -265,6 +285,7 @@ impl Desktop {
     }
 
     fn merge_page(&mut self, mut page: HistoryPage, cursor: HistoryCursor) {
+        self.history.prepare_page_scroll(&self.list, cursor);
         self.confirm_page_prompts(&page);
         let runs = std::mem::take(&mut page.runs);
         self.transcript.runs.extend(runs);
@@ -343,11 +364,6 @@ impl Desktop {
         replace: Option<HistoryCursor>,
     ) {
         let auto_fill = older && std::mem::take(&mut self.history.auto_fill);
-        if older && !auto_fill {
-            // A collapsed page can fit the viewport and make the list re-engage
-            // tail follow while an explicit older-page request is in flight.
-            self.list.pause_following_tail();
-        }
         let viewport = self.viewport();
         if older
             && !self.history.smoke_verified

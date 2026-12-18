@@ -25,6 +25,9 @@ impl Desktop {
             chat_search: input(cx, "Search"),
             model_search: input(cx, "Search models"),
             provider_search: input(cx, "Search providers"),
+            workflow_name: input(cx, "Workflow name"),
+            workflow_prompt: input(cx, "Prompt for this conversation"),
+            workflow_minutes: input(cx, "Repeat every N minutes (blank for manual)"),
             operation: input(cx, "Operation JSON"),
             composer_models: input(cx, "Search models"),
             composer_projects: input(cx, "Search projects"),
@@ -232,6 +235,8 @@ impl Desktop {
             copilot_signing_in: false,
             copilot_code: None,
             provider_picker_open: false,
+            automation_open: false,
+            automation_result: String::new(),
             operation_open: false,
             operation_running: false,
             operation_result: None,
@@ -311,6 +316,9 @@ async fn open_window(
     let (window, entity) = app
         .update(|app| {
             gpui_kit::open_window(options, app, move |window, cx| {
+                if smoke.is_none() {
+                    crate::services::tray::install(window, connection.clone(), runtime.clone());
+                }
                 let desktop =
                     cx.new(|cx| Desktop::new(connection, runtime, updates, smoke, window, cx));
                 desktop.update(cx, |desktop, cx| desktop.focus_prompt(window, cx));
@@ -406,14 +414,12 @@ pub fn run() -> Result<()> {
             _ => bail!("unknown desktop option"),
         }
     }
-    let managed = state.is_some() || (instance.is_none() && smoke.is_none());
-    let connection = Connection::new(
+    let runtime = crate::desktop_runtime()?;
+    let connection = runtime.block_on(Connection::new(
         instance.unwrap_or_else(|| service::DEFAULT_INSTANCE.into()),
-        managed,
         state,
         smoke.is_some(),
-    )?;
-    let runtime = tokio::runtime::Runtime::new()?;
+    ))?;
     let handle = runtime.handle().clone();
     let verified = Rc::new(Cell::new(false));
     let opened = Rc::new(Cell::new(false));

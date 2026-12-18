@@ -102,8 +102,12 @@ impl Ledger {
                     }
                     Content::ToolResult { call_id, result } if message.role == Role::Tool => {
                         if let Some(call) = batch.remove(call_id.as_str()) {
-                            let args = serde_json::from_str::<Map<String, Value>>(&call.arguments)
-                                .unwrap_or_default();
+                            let args = crate::tools::parse_arguments(
+                                call,
+                                Some(crate::tools::SHELL_MODES),
+                            )
+                            .or_else(|_| serde_json::from_str(&call.arguments))
+                            .unwrap_or_default();
                             self.observe(index, call_id, &call.name, &args, result, true);
                         }
                     }

@@ -2,6 +2,7 @@ use super::*;
 impl Desktop {
     pub(crate) fn handle(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
+            Update::Automation(result) => self.automation_result = result,
             Update::CopilotCode(url, code) => {
                 self.copilot_code = Some((url, code));
                 cx.notify();
@@ -83,7 +84,7 @@ impl Desktop {
                         eprintln!("History feed: {message}");
                     }
                     self.feed_notice = Some(if message == "invalid IPC packet" {
-                        "Restart the Optimal service with the updated optimal.exe to open conversation history.".into()
+                        "Restart Optimal to open conversation history.".into()
                     } else {
                         message
                     });
@@ -125,7 +126,7 @@ impl Desktop {
                                 self.smoke_started = true;
                                 let prepare = matches!(smoke.mode, SmokeMode::Prepare { .. });
                                 if matches!(smoke.mode, SmokeMode::Conversation { long: true }) {
-                                    self.start_history_smoke(window, cx);
+                                    self.start_history_smoke(cx);
                                 } else {
                                     let text = if prepare {
                                         "Write the demo file"

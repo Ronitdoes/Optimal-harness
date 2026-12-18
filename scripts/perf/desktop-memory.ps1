@@ -37,7 +37,7 @@ function Measure-WindowMemory([string]$App, [int]$Pair) {
             $counters = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -in $ids })
             $names = @($all | Where-Object { $_.ProcessId -in $ids } | Select-Object -ExpandProperty Name)
             if ($counters.Count -ne $ids.Count -or $proc.HasExited) { throw "Incomplete $App process sample" }
-            if ($App -eq 'Optimal' -and 'optimal.exe' -notin $names) { throw 'Companion service missing' }
+            if ($App -eq 'Optimal' -and @($names | Where-Object { $_ -in 'optimal.exe','optimal-desktop.exe' }).Count -ne 1) { throw 'Expected one Optimal process'  }
             $row = [pscustomobject]@{
                 App=$App; Pair=$Pair; Second=$second; Processes=$ids.Count
                 PrivateMiB=[Math]::Round(($counters | Measure-Object WorkingSetPrivate -Sum).Sum/1MB,2)

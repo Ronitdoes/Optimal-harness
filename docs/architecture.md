@@ -1,6 +1,6 @@
 # OPTIMAL architecture
 
-OPTIMAL is a local-first coding agent. A Rust engine runs behind a Windows GPUI desktop and a command-line harness. Use the [development phases](phases.md) for the roadmap, build commands, and verification.
+OPTIMAL is a local-first coding agent. A Rust engine runs inside the Windows GPUI desktop. Use the [development phases](phases.md) for the roadmap, build commands, and verification.
 
 ## Components and data flow
 
@@ -10,18 +10,17 @@ OPTIMAL is a local-first coding agent. A Rust engine runs behind a Windows GPUI 
 | [optimal-providers](../crates/providers/src/) | Provider catalog, credentials, request routing, streaming and operations. |
 | [optimal-workspace](../crates/workspace/src/) | Windows filesystem grants, execution, inspection, changes and recovery. |
 | [optimal-runtime](../crates/runtime/src/) | SQLite persistence, IPC protocol, service lifecycle and coordination. |
-| [optimal-cli](../apps/cli/src/) | Commands, probes, headless harness and service entry point. |
 | [optimal-desktop](../apps/desktop/src/) | Windows GPUI application, features, layout and rendering. |
 
-Core is independent of the other packages. Providers and workspace depend only on core. Runtime coordinates these libraries and owns the shared database and protocol types. Both apps can use the libraries directly. Keep application dependencies out of libraries. Use the [integration tests](../tests/integration/) for scenarios crossing these boundaries.
+Core is independent of the other packages. Providers and workspace depend only on core. Runtime coordinates these libraries and owns the shared database and protocol types. The desktop uses the libraries directly. Keep application dependencies out of libraries. Use the [integration tests](../tests/integration/) for scenarios crossing these boundaries.
 
-The desktop uses a per-user Windows named pipe and can launch the sibling service binary. The CLI can also run the engine with an in-memory session or its own SQLite session. The protocol has a Unix socket transport for headless use. The desktop and workspace backend are Windows features. [Build and run the desktop](phase-4.md#start-the-desktop)
+The desktop runs one service in its Tokio runtime. Requests and subscriptions use private in-memory streams. The optional [automation API](automation.md) uses a separate authenticated Windows named pipe. The desktop owns the database and service lifetime.
 
 ## Agent and provider
 
 The engine assembles a request from the task, steering, session history, model capabilities, and tool schemas. Provider transports select the route and translate streamed responses into model events. The engine checks the finish reason and validates the complete tool-call batch before authorization. Windows builds can use Credential Manager or environment credentials. [Provider setup](phase-1.md#connect-a-model-provider)
 
-Independent read-only tools can run together. Mutating operations acquire a workspace lease keyed to the resolved NTFS directory identity. The lease survives process cleanup until run termination. The engine limits tool calls, model turns, output, elapsed time, and context size, and defers a text-only final answer up to a bounded number of reminders while the current run still has open tasks. Compaction reduces model context while preserving durable history and the current task’s original instructions. [Headless harness](phase-1.md)
+Independent read-only tools can run together. Mutating operations acquire a workspace lease keyed to the resolved NTFS directory identity. The lease survives process cleanup until run termination. The engine limits tool calls, model turns, output, elapsed time, and context size, and defers a text-only final answer up to a bounded number of reminders while the current run still has open tasks. Compaction reduces model context while preserving durable history and the current task’s original instructions. [Desktop automation](automation.md)
 
 ### Plan mode
 
@@ -40,7 +39,7 @@ The session journal retains originals and earlier checkpoints on each branch. A 
 | Surface | Access model |
 |---|---|
 | File tools | Workspace-relative, parent-relative and absolute paths on fixed local NTFS drives use pinned directory handles. Direct access to .env and .env.* (except .env.example) requires an explicit request naming the file and fresh approval per call, including in Full Control. Broad scans omit these protected files. Live programs can still load files independently. Writes and batches retain the session’s approval policy, revision checks, per-target leases, recovery records and undo tracking. |
-| Ordinary `execute_command` | Runs `cmd.exe` (default), `powershell.exe` (UTF-8 `-EncodedCommand`), or direct `argv` in the live workspace with a curated OS/toolchain environment allowlist plus secret-pattern stripping (`AWS_*`, `GH_*`, `GITHUB_*`, SSH agent vars, `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PAT`, `*_PASSWORD`, `*_PASSPHRASE`). Reports `elapsed_ms` and configurable `timeout_seconds`. |
+| Ordinary `execute_command` | Runs `cmd.exe` (default), `powershell.exe` (UTF-8 `-EncodedCommand`), `pwsh.exe` (if installed on PATH), or direct `argv` in the live workspace with a curated OS/toolchain environment allowlist plus secret-pattern stripping (`AWS_*`, `GH_*`, `GITHUB_*`, SSH agent vars, `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PAT`, `*_PASSWORD`, `*_PASSPHRASE`). Reports `elapsed_ms` and configurable `timeout_seconds`. |
 | Proposals and planning | Proposals return unapplied diffs. Plan mode exposes file and Git inspection without shell or file mutations. |
 | Background processes & HTTP | `bg_process` manages session-scoped Job/ConPTY background processes (`start`/`list`/`logs`/`write`/`stop`/`port_owner`) across tool calls and turns; `wait_for` waits on TCP ports, HTTP health endpoints, or sleep with early exit if a watched session dies; `http_request` sends HTTP/HTTPS requests without shell quoting. |
 | Search and Git | `search` uses the in-process Rust walker (default cap 100 matches, skips build directories and lockfiles unless `include_excluded` / `include_lockfiles` is set). Git tools use live read-only inspection with optional Git locks disabled, keeping staged, unstaged, and untracked changes separate. |

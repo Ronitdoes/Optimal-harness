@@ -16,6 +16,14 @@ impl Desktop {
             .as_ref()
             .is_some_and(|smoke| matches!(smoke.mode, SmokeMode::Conversation { long: true }));
         let entering_prompt = motion.prompt.filter(|_| !cx.reduce_motion());
+        // GPUI excludes list padding from scrollbar distances. Measure the
+        // gutters with the rows so wheel input can reach the actual end.
+        let count = self.list.item_count();
+        let bottom = if self.visible_run_state().is_some() {
+            px(44.)
+        } else {
+            px(12.)
+        };
         let list_element = list(self.list.clone(), move |index, _, app| {
             let desktop = entity.read(app);
             if measure_smoke {
@@ -239,6 +247,8 @@ impl Desktop {
                 .w_full()
                 .flex()
                 .justify_center()
+                .when(index == 0 && desktop.at_history_start(), |row| row.pt_4())
+                .when(index + 1 == count, |row| row.pb(bottom))
                 .child(
                     div()
                         .w_full()
@@ -250,13 +260,7 @@ impl Desktop {
         })
         .flex_1()
         .min_h_0()
-        .w_full()
-        .pt_4()
-        .pb(if self.visible_run_state().is_some() {
-            px(44.)
-        } else {
-            px(12.)
-        });
+        .w_full();
         self.transcript_wheel.transcript(
             list_element,
             self.list.clone(),

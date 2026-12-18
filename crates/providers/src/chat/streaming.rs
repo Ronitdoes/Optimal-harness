@@ -61,6 +61,9 @@ impl NativeStream {
                 .and_then(|n| n.try_into().ok())
                 .ok_or(ModelError::Protocol("invalid content block index"))
         };
+        let tool_index = |value: &Value| {
+            index(value).map_err(|_| ModelError::InvalidToolCall("invalid tool index"))
+        };
         match (format, kind) {
             (Format::Responses, "response.created") => {
                 self.start(&event["response"]["id"], emit)?
@@ -81,19 +84,21 @@ impl NativeStream {
             {
                 let item = &event["item"];
                 self.tool(
-                    index(&event["output_index"])?,
+                    tool_index(&event["output_index"])?,
                     &item["call_id"],
                     &item["name"],
                     emit,
                 )?;
             }
             (Format::Responses, "response.function_call_arguments.delta") => {
-                let index = index(&event["output_index"])?;
-                text_event(
-                    &event["delta"],
-                    |delta| ModelEvent::ToolArgumentsDelta { index, delta },
-                    emit,
-                )?;
+                let index = tool_index(&event["output_index"])?;
+                let delta = event["delta"]
+                    .as_str()
+                    .ok_or(ModelError::InvalidToolCall("invalid tool argument delta"))?;
+                emit(ModelEvent::ToolArgumentsDelta {
+                    index,
+                    delta: delta.into(),
+                })?;
             }
             (Format::Responses, "response.completed" | "response.incomplete") => {
                 self.reason = Some(if kind == "response.incomplete" {
@@ -117,7 +122,7 @@ impl NativeStream {
             (Format::Messages, "content_block_start") => {
                 let block = &event["content_block"];
                 if block["type"] == "tool_use" {
-                    let index = index(&event["index"])?;
+                    let index = tool_index(&event["index"])?;
                     self.tool(index, &block["id"], &block["name"], emit)?;
                     if block["input"]
                         .as_object()
@@ -170,12 +175,14 @@ impl NativeStream {
                         }
                     }
                     Some("input_json_delta") => {
-                        let index = index(&event["index"])?;
-                        text_event(
-                            &delta["partial_json"],
-                            |delta| ModelEvent::ToolArgumentsDelta { index, delta },
-                            emit,
-                        )?;
+                        let index = tool_index(&event["index"])?;
+                        let delta = delta["partial_json"]
+                            .as_str()
+                            .ok_or(ModelError::InvalidToolCall("invalid tool argument delta"))?;
+                        emit(ModelEvent::ToolArgumentsDelta {
+                            index,
+                            delta: delta.into(),
+                        })?;
                     }
                     _ => (),
                 }
@@ -231,11 +238,11 @@ impl NativeStream {
         let id = id
             .as_str()
             .filter(|id| !id.is_empty())
-            .ok_or(ModelError::Protocol("missing tool call ID"))?;
+            .ok_or(ModelError::InvalidToolCall("missing tool call ID"))?;
         let name = name
             .as_str()
             .filter(|name| !name.is_empty())
-            .ok_or(ModelError::Protocol("missing tool name"))?;
+            .ok_or(ModelError::InvalidToolCall("missing tool name"))?;
         self.tools = true;
         emit(ModelEvent::ToolCallStarted {
             index,

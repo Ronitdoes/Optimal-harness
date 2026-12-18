@@ -1,0 +1,72 @@
+# Desktop automation
+
+Open **Models and providers → Automation**. The runtime shares the desktop process. The normal profile lives in `%LOCALAPPDATA%\Optimal`. A profile can be open in only one process at a time.
+
+## Workflows and the tray
+
+Open a saved conversation. Enter a workflow name, a prompt and an optional repeat interval in whole minutes. Leave the interval empty for manual runs. Saving the same name replaces the workflow. Choose **Run now** to submit it immediately. Remove the workflow to stop future runs. Work already in progress continues.
+
+Schedules run while Optimal is open or in the tray. After a restart, a missed interval runs once. Schedules do not start Windows or log you in. A run uses the current conversation's workspace settings, including Full Control if enabled. A busy session can decline a scheduled start. Reopen the panel to see the last start status.
+
+Closing the window keeps Optimal in the tray for active tasks, pending approvals, background commands, enabled schedules or the local API. Click the tray icon to reopen Optimal. Right-click to stop all background commands or disable the API. With no work left, the app exits. Tool commands can start child processes.
+
+## Moving from the CLI
+
+The old command line no longer exists. Scripts must use the new client. Open **Automation** for backups, recovery, diagnostics, the demo and advanced JSON requests. Backups are new SQLite snapshots in the profile directory. They contain private conversation data and exclude project files.
+
+| Former task | Desktop action |
+| --- | --- |
+| Start or stop the service | Launch or close Optimal. Disable the API and remove schedules first if you want to exit. |
+| Provider login, import, model selection | Open Models and providers. Use the key field or Copilot sign-in. |
+| Chat and workspace chat | Open a conversation, select a model and set workspace permissions. |
+| Provider operations | Use Model operations or a `run_provider_operation` request. |
+| Pending approvals, approve or deny | Review in the conversation or use `pending` and `resolve`. |
+| Fork, replay, clear credentials | Use the advanced requests below. |
+| Event, file, HTTP and SQLite checks | Run diagnostics. |
+
+Examples for the advanced request field, one request at a time. Substitute your session and branch names. Clearing a credential removes it from Windows Credential Manager.
+
+```json
+{"type":"list"}
+{"type":"fork","key":{"session":"example","branch":"main"},"branch":"experiment"}
+{"type":"replay","session":"example","after":0}
+{"type":"pending"}
+{"type":"clear_credential","provider":"openrouter"}
+```
+
+## Local scripts
+
+The API starts disabled. **Enable API and copy key** creates a random key for this launch and shows the local pipe name. Clear clipboard history after storing the key securely. Disabling the API revokes that key. Re-enabling it issues a new key.
+
+**All holders of the current key can read conversations and approve pending operations, including their own.** A shared key identifies a credential, not a specific script. Requests to resolve approvals are logged in `automation-decisions.jsonl` in the profile directory. The session journal stores the recorded decision. Disabling access does not cancel work already accepted.
+
+Example from the repository root using Python and the bundled [client](../scripts/perf/desktop_api.py).
+
+```python
+from getpass import getpass
+from scripts.perf.desktop_api import DesktopAPI
+
+api = DesktopAPI(input("Pipe name: "), getpass("API key: "))
+sessions = api.call(type="list")["entries"]
+for entry in sessions:
+    print(entry["key"])
+# Choose an existing session after checking its workspace and permissions.
+key = {"session": "example", "branch": "main"}
+api.call(type="start", key=key, input={"mode": "prompt", "text": "Summarize the project"})
+while True:
+    status = api.call(type="wait_run", key=key, timeout_ms=5000)
+    if not status["active"] or status["pending"] or status["state"] == "waiting_for_user":
+        print(status)
+        break
+```
+
+After `start`, use `wait_run` to wait for this branch to finish or need input. It returns `active`, `state` and the branch's pending approvals. A timeout returns the latest snapshot and leaves the run active if it is still working. The default and maximum wait are five seconds. Use zero for an immediate snapshot. Only branches started in the current process have live status. Use `replay` for saved history.
+
+Use `stop` with the same key to cancel. Use `run_workflow` with a saved `name` or list `workflows`. Read session events with `replay` and an `after` sequence. Review the exact operation before submitting `resolve` with an integer `id` and a `decision` of `allow` or `deny`. Scripts cannot change the workspace configuration, delete sessions, shut down the service, or manage credentials through these requests.
+
+Each request opens one current-user Windows named pipe connection. Read a 32-byte challenge. Send a four-byte big-endian JSON byte length, HMAC-SHA256 over the challenge followed by the JSON bytes using the hex-decoded key, then the JSON bytes. Requests are limited to 1 MiB. Read the JSON response containing `result` or `error` until disconnect. An unauthenticated connection closes without a response.
+
+## Developer verification
+
+Build the isolated benchmark host with `cargo build --locked -p optimal-desktop --features bench`. The regular installer excludes that feature. Benchmark hosts use a temporary database and issue a short-lived key to the test client. Historical CLI performance numbers are not directly comparable with desktop API timings.
+

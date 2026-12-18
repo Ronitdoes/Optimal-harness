@@ -38,7 +38,10 @@ pub async fn stop(endpoint: &Endpoint) -> Result<()> {
     .await?
 }
 
-pub async fn exchange(connection: &mut Client, request: Request) -> Result<Frame> {
+pub async fn exchange(
+    connection: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    request: Request,
+) -> Result<Frame> {
     wire::write(connection, request).await?;
     let answer = time::timeout(Duration::from_secs(150), wire::read(connection)).await??;
     match wire::version(answer)? {

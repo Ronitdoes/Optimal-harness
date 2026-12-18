@@ -13,7 +13,7 @@ fn immediate(db: &mut Connection) -> Result<Transaction<'_>> {
 }
 
 #[derive(Clone, Copy)]
-struct Run {
+pub(super) struct Run {
     id: i64,
     branch: i64,
 }
@@ -57,15 +57,90 @@ fn event_raw(db: &Connection, run: Run, kind: &str, payload_json: &str) -> Resul
     let id = db
         .prepare_cached(
             "INSERT INTO events(session_id,run_id,parent_id,sequence,kind,payload)
-             SELECT session_id,?1,head,?2,?3,?4 FROM branches WHERE id=?5 RETURNING id",
+             SELECT session_id,?1,head,?2,?3,?4 FROM branches WHERE id=?5",
         )?
-        .query_row(
-            params![run.id, sequence, kind, payload_json, run.branch],
-            |row| row.get(0),
-        )?;
+        .insert(params![run.id, sequence, kind, payload_json, run.branch])?;
     db.prepare_cached("UPDATE branches SET head=?1 WHERE id=?2")?
         .execute(params![id, run.branch])?;
     Ok(id)
+}
+
+pub(super) struct EventBatch {
+    run: Run,
+    session_id: i64,
+    head: Option<i64>,
+    next_sequence: i64,
+    dirty: bool,
+}
+
+impl EventBatch {
+    pub(super) fn open(db: &Connection, run: Run) -> Result<Self> {
+        let (session_id, head, next_sequence): (i64, Option<i64>, i64) = db
+            .prepare_cached(
+                "SELECT b.session_id, b.head, s.next_sequence
+                 FROM branches b JOIN sessions s ON s.id=b.session_id
+                 WHERE b.id=?1",
+            )?
+            .query_row([run.branch], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        Ok(Self {
+            run,
+            session_id,
+            head,
+            next_sequence,
+            dirty: false,
+        })
+    }
+
+    pub(super) fn next_sequence(&self) -> i64 {
+        self.next_sequence
+    }
+
+    pub(super) fn push(
+        &mut self,
+        db: &Connection,
+        kind: &str,
+        payload: &impl Serialize,
+    ) -> Result<i64> {
+        self.push_raw(db, kind, &serde_json::to_string(payload)?)
+    }
+
+    pub(super) fn push_raw(
+        &mut self,
+        db: &Connection,
+        kind: &str,
+        payload_json: &str,
+    ) -> Result<i64> {
+        let seq = self.next_sequence;
+        let id = db
+            .prepare_cached(
+                "INSERT INTO events(session_id,run_id,parent_id,sequence,kind,payload)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+            )?
+            .insert(params![
+                self.session_id,
+                self.run.id,
+                self.head,
+                seq,
+                kind,
+                payload_json
+            ])?;
+        self.head = Some(id);
+        self.next_sequence = seq + 1;
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub(super) fn finish(self, db: &Connection) -> Result<()> {
+        if self.dirty {
+            db.prepare_cached("UPDATE sessions SET next_sequence=?1 WHERE id=?2")?
+                .execute(params![self.next_sequence, self.session_id])?;
+            db.prepare_cached("UPDATE branches SET head=?1 WHERE id=?2")?
+                .execute(params![self.head, self.run.branch])?;
+        }
+        Ok(())
+    }
 }
 
 mod runs;

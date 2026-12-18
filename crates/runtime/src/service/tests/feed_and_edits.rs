@@ -6,7 +6,42 @@ use std::{
 
 #[cfg(all(windows, feature = "workspace"))]
 #[tokio::test]
-async fn desktop_replaces_rejected_preview_and_reports_the_terminal_validation_error() {
+async fn desktop_executes_shell_alias_once_and_continues_to_final_answer() {
+    let scratch = crate::test_scratch();
+    let workspace = scratch.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let server = Harness::start(&scratch.path().join("alias.sqlite"), &instance(&scratch)).await;
+    server
+        .configure(SessionConfig {
+            workspace: workspace.display().to_string(),
+            allow_write: true,
+            allow_shell: true,
+            full_control: true,
+            ..config()
+        })
+        .await;
+    let mut transcript = Transcript::default();
+    let mut pipe = subscribe(&server.endpoint, key(), 0).await.unwrap();
+    until(&mut pipe, &mut transcript, Transcript::synced).await;
+    server.prompt("Exercise shell alias persistence").await;
+    until(&mut pipe, &mut transcript, committed).await;
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("alias-test.txt"))
+            .unwrap()
+            .trim(),
+        "once"
+    );
+    assert!(
+        matches!(transcript.items.last().unwrap().message.content.as_slice(),
+        [Content::Text { text }] if text == backend::DEMO_ANSWER)
+    );
+    drop(pipe);
+    server.shutdown().await;
+}
+
+#[cfg(all(windows, feature = "workspace"))]
+#[tokio::test]
+async fn desktop_replaces_rejected_previews_and_completes_after_two_validation_errors() {
     let scratch = crate::test_scratch();
     let workspace = scratch.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -40,24 +75,18 @@ async fn desktop_replaces_rejected_preview_and_reports_the_terminal_validation_e
     })
     .await;
     assert!(transcript.preview.as_ref().unwrap().id > rejected_id);
-    until(&mut pipe, &mut transcript, |view| {
-        !view.activity.active && view.activity.status.is_some()
-    })
-    .await;
-    assert_eq!(transcript.activity.state, Some(RunState::Failed));
-    assert_eq!(
-        transcript.activity.status.as_deref(),
-        Some("Tool `write_file` rejected: unknown field `retry_field`")
-    );
+    until(&mut pipe, &mut transcript, committed).await;
     assert!(transcript.preview.is_none() && transcript.pending.is_empty());
-    assert_eq!(assistant_count(&transcript), 0);
+    assert_eq!(assistant_count(&transcript), 1);
     assert!(!workspace.join("fixture.txt").exists());
     let reopened = server
         .database
         .attach(&key().session, &key().branch)
         .await
         .unwrap();
-    assert_eq!(reopened.history().len(), 1);
+    assert_eq!(reopened.history().len(), 2);
+    assert!(matches!(reopened.history()[1].content.as_slice(),
+        [Content::Text { text }] if text == "Recovered after two rejected writes."));
     assert_eq!(reopened.history()[0].role, Role::User);
     drop(pipe);
     server.shutdown().await;

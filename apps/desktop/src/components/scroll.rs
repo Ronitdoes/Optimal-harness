@@ -1,9 +1,9 @@
 use crate::app::motion::reduced_motion;
 use gpui_kit::{
     AnyElement, App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId, EntityId,
-    FollowMode, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, ScrollHandle, Stateful, WeakEntity, Window, point, prelude::*, px,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, ListState,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
+    ScrollEvent, ScrollHandle, Stateful, WeakEntity, Window, point, prelude::*, px,
 };
 use std::{
     cell::RefCell,
@@ -144,7 +144,13 @@ impl Element for IsolateScrollElement {
 }
 
 const WHEEL_DURATION: Duration = Duration::from_millis(145);
-const BOTTOM_DURATION: Duration = Duration::from_millis(220);
+
+/// Unmeasured rows above the viewport make is_scrolled_to_end inconclusive.
+/// Only the distance remaining below the viewport matters for this control.
+pub(crate) fn show_jump_button(list: &ListState) -> bool {
+    !list.is_following_tail()
+        && list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y > px(1.)
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Wheel(Rc<RefCell<WheelState>>);
@@ -176,10 +182,28 @@ struct Animation {
     started: Instant,
     duration: Duration,
     progress: f32,
-    bottom: bool,
 }
 
 impl Animation {
+    fn transcript_step(
+        &mut self,
+        now: Instant,
+        height: Pixels,
+        immediate: bool,
+    ) -> (Point<Pixels>, bool) {
+        let (mut delta, done) = self.step(now, immediate || self.duration.is_zero());
+        // Keep consecutive frames overlapping, even when a slow layout lets
+        // several wheel ticks accumulate. Stay inside the measured overdraw.
+        let limit = (height * 0.25).clamp(px(1.), px(96.));
+        let step = delta.y.clamp(-limit, limit);
+        if step != delta.y {
+            self.remaining.y += delta.y - step;
+            delta.y = step;
+            return (delta, false);
+        }
+        (delta, done)
+    }
+
     fn step(&mut self, now: Instant, immediate: bool) -> (Point<Pixels>, bool) {
         let t = if immediate {
             1.
@@ -212,7 +236,7 @@ enum Target {
 
 impl Target {
     fn wheel_delta(&self, delta: ScrollDelta, line_height: Pixels) -> Option<Point<Pixels>> {
-        if delta.precise() {
+        if delta.precise() && matches!(self, Self::Pane { .. }) {
             return None;
         }
         let delta = match self {
@@ -258,7 +282,10 @@ impl Target {
             Self::Transcript(list) => {
                 // At the tail the logical anchor can point past the last row.
                 // Scroll from the visible viewport's clamped offset instead.
-                list.set_offset_from_scrollbar(-next);
+                // Scrollbar seeks interpret the estimated end as a request
+                // to jump to the last row. Preserve relative movement instead.
+                let current = -list.scroll_px_offset_for_scrollbar().y;
+                list.scroll_by(next.y - current);
             }
         }
     }
@@ -281,6 +308,11 @@ impl Target {
             }
         ) || self.position().1.y > px(0.)
     }
+}
+
+/// Exercise the wheel path against the laid-out, virtualized history fixture.
+pub(crate) fn smoke_scroll_step(list: &ListState, distance: Pixels) {
+    Target::Transcript(list.clone()).advance(point(px(0.), distance));
 }
 
 impl Wheel {
@@ -333,37 +365,11 @@ impl Wheel {
         }
     }
 
-    pub(crate) fn to_bottom(&self, list: ListState, view: EntityId, window: &Window, cx: &mut App) {
-        let target = Target::Transcript(list.clone());
-        let (offset, end) = target.position();
-        if list.is_following_tail() || end.y - offset.y <= px(1.) {
-            self.cancel();
-            list.set_follow_mode(FollowMode::Tail);
-            cx.notify(view);
-            return;
-        }
-        if cx.reduce_motion() || reduced_motion() {
-            self.cancel();
-            list.set_follow_mode(FollowMode::Tail);
-            cx.notify(view);
-            return;
-        }
-        self.0.borrow_mut().animation = Some(Animation {
-            remaining: end - offset,
-            started: Instant::now(),
-            duration: BOTTOM_DURATION,
-            progress: 0.,
-            bottom: true,
-        });
-        self.schedule(target, view, window);
-    }
-
     fn queue(&self, input: Point<Pixels>, now: Instant) {
         let mut state = self.0.borrow_mut();
         let pending = state
             .animation
             .take()
-            .filter(|motion| !motion.bottom)
             .map_or(Point::default(), |motion| motion.remaining);
         let accumulate = |old: Pixels, new: Pixels| {
             if (old < px(0.) && new > px(0.)) || (old > px(0.) && new < px(0.)) {
@@ -380,7 +386,6 @@ impl Wheel {
             started: now,
             duration: WHEEL_DURATION,
             progress: 0.,
-            bottom: false,
         });
     }
 
@@ -390,7 +395,7 @@ impl Wheel {
         }
         let wheel = self.clone();
         window.on_next_frame(move |window, cx| {
-            let (delta, done, bottom) = {
+            let (delta, done) = {
                 let mut state = wheel.0.borrow_mut();
                 state.scheduled = false;
                 if let Some(middle) = &state.middle {
@@ -404,26 +409,38 @@ impl Wheel {
                         return;
                     }
                     state.direction = if delta < px(0.) { -1 } else { 1 };
-                    (point(px(0.), delta), false, false)
+                    (point(px(0.), delta), false)
                 } else {
                     let Some(animation) = &mut state.animation else {
                         return;
                     };
-                    let (delta, done) =
-                        animation.step(Instant::now(), cx.reduce_motion() || reduced_motion());
-                    let bottom = animation.bottom;
+                    let now = Instant::now();
+                    let immediate = cx.reduce_motion() || reduced_motion();
+                    let (delta, done) = match &target {
+                        Target::Transcript(list) => animation.transcript_step(
+                            now,
+                            list.viewport_bounds().size.height,
+                            immediate,
+                        ),
+                        _ => animation.step(now, immediate),
+                    };
                     if done {
                         state.animation = None;
                     }
-                    (delta, done, bottom)
+                    (delta, done)
                 }
             };
             target.advance(delta);
-            if done
-                && bottom
-                && let Target::Transcript(list) = &target
+            // Discard residual momentum at a boundary. It must not carry
+            // into newly appended messages or a freshly loaded page.
+            if let Target::Transcript(_) = &target
+                && delta.y != px(0.)
+                && target.vertical_edge(if delta.y < px(0.) { -1 } else { 1 })
+                && wheel.0.borrow().middle.is_none()
             {
-                list.set_follow_mode(FollowMode::Tail);
+                wheel.cancel();
+                cx.notify(view);
+                return;
             }
             cx.notify(view);
             if !done {
@@ -494,9 +511,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_transcript_frames_preserve_distance_without_skipping_a_viewport() {
+        for distance in [-960., 960.] {
+            let wheel = Wheel::default();
+            let now = Instant::now();
+            wheel.queue(point(px(0.), px(distance)), now);
+            let mut state = wheel.0.borrow_mut();
+            let animation = state.animation.as_mut().unwrap();
+            let mut total = px(0.);
+            for frame in 1..=10 {
+                let (step, done) =
+                    animation.transcript_step(now + WHEEL_DURATION * frame, px(400.), false);
+                assert!(step.y.abs() <= px(96.));
+                total += step.y;
+                assert_eq!(done, frame == 10);
+            }
+            assert_eq!(total, px(distance));
+        }
+    }
+
+    #[test]
+    fn precision_and_reduced_motion_bursts_stay_inside_measured_rows() {
+        let target = Target::Transcript(ListState::new(0, gpui_kit::ListAlignment::Top, px(360.)));
+        for precise in [true, false] {
+            let wheel = Wheel::default();
+            let now = Instant::now();
+            for _ in 0..4 {
+                let event = if precise {
+                    ScrollDelta::Pixels(point(px(0.), px(-240.)))
+                } else {
+                    ScrollDelta::Lines(point(0., -12.))
+                };
+                wheel.queue(target.wheel_delta(event, px(22.)).unwrap(), now);
+            }
+            let mut state = wheel.0.borrow_mut();
+            let animation = state.animation.as_mut().unwrap();
+            if precise {
+                animation.duration = Duration::ZERO;
+            }
+            for frame in 1..=10 {
+                let (delta, done) = animation.transcript_step(now, px(800.), !precise);
+                assert_eq!(delta.y, px(96.));
+                assert_eq!(done, frame == 10);
+            }
+        }
+    }
+
+    #[test]
     fn wheel_at_a_transcript_boundary_still_signals_history_paging() {
         let list = ListState::new(0, gpui_kit::ListAlignment::Top, px(0.));
-        list.set_follow_mode(FollowMode::Tail);
+        list.set_follow_mode(gpui_kit::FollowMode::Tail);
         let target = Target::Transcript(list.clone());
         let wheel = Wheel::default();
 
@@ -657,6 +721,8 @@ impl Element for ScrollElement {
     ) -> ScrollPrepaint {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         NESTED_SCROLL_STACK.with(|stack| stack.borrow_mut().push(Vec::new()));
+        let jump_visible =
+            matches!(&self.target, Target::Transcript(list) if show_jump_button(list));
         self.child.prepaint(window, cx);
         let nested_hitboxes = NESTED_SCROLL_STACK
             .with(|stack| stack.borrow_mut().pop())
@@ -672,7 +738,11 @@ impl Element for ScrollElement {
             window.defer(cx, move |window, app| {
                 let _ = desktop.update(app, |this, cx| {
                     if this.generation == generation {
-                        if this.probe_history(direction, moving) {
+                        // Layout may re-engage follow mode on the last frame
+                        // of a gesture, after the overlay has already rendered.
+                        if this.probe_history(direction, moving)
+                            || show_jump_button(&this.list) != jump_visible
+                        {
                             cx.notify();
                         }
                         this.advance_history_smoke(window, cx);
@@ -730,6 +800,8 @@ impl Element for ScrollElement {
             if wheel.0.borrow_mut().middle.take().is_some() {
                 cx.notify(view);
             }
+            let leaving_tail =
+                matches!(&target, Target::Transcript(list) if list.is_following_tail());
             if let Target::Transcript(list) = &target {
                 let direction = wheel.transcript_intent(list, event.delta.pixel_delta(px(20.)).y);
                 if direction != 0 {
@@ -756,7 +828,7 @@ impl Element for ScrollElement {
                 wheel.cancel();
                 return;
             };
-            if cx.reduce_motion() || reduced_motion() {
+            if matches!(target, Target::Pane { .. }) && (cx.reduce_motion() || reduced_motion()) {
                 wheel.cancel();
                 return;
             }
@@ -764,7 +836,7 @@ impl Element for ScrollElement {
             if delta == Point::default() {
                 return;
             }
-            if matches!(&target, Target::Transcript(_)) && delta.y < px(0.) {
+            if leaving_tail && delta.y < px(0.) {
                 // Move off the tail before another layout can re-engage tail follow.
                 let step = point(px(0.), delta.y.max(px(-12.)));
                 target.advance(step);
@@ -775,6 +847,13 @@ impl Element for ScrollElement {
                 return;
             }
             wheel.queue(delta, Instant::now());
+            // Trackpad events already carry momentum. Coalesce them per layout
+            // without easing, keeping the same measured-row limit as the wheel.
+            if event.delta.precise()
+                && let Some(animation) = &mut wheel.0.borrow_mut().animation
+            {
+                animation.duration = Duration::ZERO;
+            }
             wheel.schedule(target.clone(), view, window);
             cx.notify(view);
         });

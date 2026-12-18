@@ -18,9 +18,9 @@ jobs:
       - name: Check local tool round trips
         if: github.event_name == 'pull_request'
         run: |
-          cargo build --locked -p optimal-cli --no-default-features --features workspace,openrouter,persistence
+          cargo build --locked -p optimal-desktop --features bench
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B scripts/perf/run.py --binary target/debug/optimal.exe --agents optimal --cases parallel history search --large 128 --warmups 1 --runs 3 --timeout 60
+          python -B scripts/perf/run.py --binary target/debug/optimal-desktop.exe --agents optimal --cases parallel history search --large 128 --warmups 1 --runs 3 --timeout 60
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'pull_request' && always()
         with:

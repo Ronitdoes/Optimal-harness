@@ -2,7 +2,7 @@
 
 [All phases](phases.md) · [Architecture](architecture.md)
 
-The workspace has one package with a GPUI-independent protocol library, a CLI, and an optional Windows GPUI binary. Both clients send the same typed, versioned command to a Tokio worker. Each demonstration emits a start event, five progress events and a completion event over a bounded channel with sequences 1 through 7.
+The Windows desktop runs the GPUI-independent protocol library on a Tokio worker. Each demonstration emits a start event, five progress events and a completion event over a bounded channel with sequences 1 through 7.
 
 ## Reproduce on Windows x64
 
@@ -34,18 +34,13 @@ if ((gcc.exe -print-file-name=libktmw32.a) -eq 'libktmw32.a') {
     }
     $env:LIBRARY_PATH = $imports.FullName
 }
-cargo build --locked -p optimal-cli -p optimal-desktop --features optimal-cli/service
-
-cargo run -p optimal-cli --locked -- events
-cargo run -p optimal-cli --locked -- http
-cargo run -p optimal-cli --locked -- sqlite
-cargo run -p optimal-cli --locked -- files
+cargo build --locked -p optimal-desktop
 cargo run -p optimal-desktop --locked -- --smoke
 ```
 
 Run the desktop command without `--smoke` to keep the window open. Click **Check responsiveness** while progress is streaming. Smoke mode verifies that the window renders multiple times while receiving events, checks the final sequence and exits automatically. Use a Windows session with a display and a working Direct3D driver. For the installed release build, see [Phase 5](phase-5.md#build-and-install).
 
-The SQLite and filesystem probes accept a scratch parent as an optional argument. They create temporary files below that directory, which defaults to the current working directory. Choose a parent on the filesystem under evaluation. Use the debug build for the desktop check.
+Use **Models and providers → Automation → Run diagnostics**. The checks use temporary directories and a loopback HTTP server.
 
 ## What each probe checks
 

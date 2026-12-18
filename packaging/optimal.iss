@@ -33,13 +33,11 @@ Compression=lzma2
 SolidCompression=yes
 
 [Messages]
-SetupAppRunningError=Close the installed Optimal windows and run optimal.exe service-stop from the installed release directory. Click OK to check again, or Cancel to exit.
-UninstallAppRunningError=Close the installed Optimal windows and run optimal.exe service-stop from the installed release directory. Click OK to check again, or Cancel to exit.
+SetupAppRunningError=Finish active work, disable schedules and the local API, then close Optimal. Stop any previous version still running. Click OK to check again, or Cancel to exit.
+UninstallAppRunningError=Finish active work, disable schedules and the local API, then close Optimal. Stop any previous version still running. Click OK to check again, or Cancel to exit.
 
 [Files]
-Source: "{#OptCliPath}"; Flags: dontcopy
 Source: "{#OptDesktopPath}"; Flags: dontcopy
-Source: "{tmp}\optimal.exe"; DestDir: "{#ReleaseDir}"; ExternalSize: {#FileSize(OptCliPath)}; Flags: external ignoreversion
 Source: "{tmp}\optimal-desktop.exe"; DestDir: "{#ReleaseDir}"; ExternalSize: {#FileSize(OptDesktopPath)}; Flags: external ignoreversion
 Source: "..\apps\desktop\assets\fonts\OFL-IBM-Plex.txt"; DestDir: "{app}\licenses"; DestName: "OFL-IBM-Plex.txt"; Flags: ignoreversion
 
@@ -48,7 +46,7 @@ Name: "{autoprograms}\Optimal"; Filename: "{#ReleaseDir}\optimal-desktop.exe"; W
 
 [Code]
 const
-  AppIsRunning = 'Close the installed Optimal windows and run optimal.exe service-stop from the installed release directory.';
+  AppIsRunning = 'Finish active work, disable schedules and the local API, then close Optimal. Stop any previous version still running.';
   VerificationFailed = 'The new Optimal binaries failed verification. Run Setup again with a verified installer.';
 
 var
@@ -58,8 +56,7 @@ function PayloadMatches(const Directory: String): Boolean;
 begin
   Result := False;
   try
-    Result := (CompareText(GetSHA256OfFile(Directory + '\optimal.exe'), '{#OptCliHash}') = 0) and
-              (CompareText(GetSHA256OfFile(Directory + '\optimal-desktop.exe'), '{#OptDesktopHash}') = 0);
+    Result := (CompareText(GetSHA256OfFile(Directory + '\optimal-desktop.exe'), '{#OptDesktopHash}') = 0);
   except
     Log(GetExceptionMessage);
   end;
@@ -73,7 +70,6 @@ begin
     Exit;
   end;
   try
-    ExtractTemporaryFile('optimal.exe');
     ExtractTemporaryFile('optimal-desktop.exe');
     if not PayloadMatches(ExpandConstant('{tmp}')) then
       Result := VerificationFailed;

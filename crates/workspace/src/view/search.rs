@@ -1,13 +1,14 @@
 use super::{
-    DirIgnorePresence, Error, MAX_COPY_FILE, Relative, Result, SearchVisitor, Walk, WorkspaceInner,
-    charge_copy, check_cancel, paths, runner, walk_search,
+    DirIgnorePresence, Error, MAX_COPY_FILE, Relative, Result, SearchVisitor, SubprocessDeadline,
+    VIEW_TIMEOUT, Walk, WorkspaceInner, build_directory, charge_copy, check_cancel, paths, runner,
+    walk_search,
 };
 use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     io,
     path::Path,
@@ -23,10 +24,21 @@ pub(crate) const DEFAULT_MAX_MATCHES: usize = 100;
 pub(crate) const MAX_SEARCH_MATCHES: usize = 1000;
 const MAX_SEARCH_ENTRIES: usize = 65_536;
 const MAX_SEARCH_BYTES: u64 = 256 * 1024 * 1024;
+// Early batches stay small to truncate immediately; steady-state batches use
+// 32 files to cut channel and allocation overhead on large directory trees.
 const BATCH_SIZE: usize = 32;
 const DEFAULT_IN_FLIGHT_FILES: usize = 2048;
 const MAX_IN_FLIGHT_FILES: usize = 4096;
+const MAX_IN_FLIGHT_BATCHES: usize = 128;
+const DEFAULT_RG_MIN_FILES: usize = 64;
+const EXTERNAL_STDOUT_LIMIT: usize = 256 * 1024;
 const SMALL_FILE: u64 = 64 * 1024;
+const GIT_SEARCH_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_GLOBAL", "NUL"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
 fn setting(name: &str, max: usize) -> Option<usize> {
     std::env::var(name)
         .ok()?
@@ -63,18 +75,58 @@ fn is_lockfile(path: &Relative) -> bool {
     )
 }
 
-#[derive(Clone)]
-struct CompiledPatterns {
-    line: Regex,
-    prefilter: Option<Regex>,
+enum Pattern {
+    Literal(memchr::memmem::Finder<'static>),
+    Regex {
+        line: Regex,
+        prefilter: Option<Regex>,
+    },
 }
 
-fn compile_patterns(pattern: &str, case_sensitive: bool) -> Result<CompiledPatterns> {
-    static PATTERNS: optimal_core::cache::Cache<(String, bool), CompiledPatterns> =
+impl Pattern {
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Literal(needle) => needle.find(text.as_bytes()).is_some(),
+            Self::Regex { line, .. } => line.is_match(text),
+        }
+    }
+
+    fn candidate<'a>(&self, bytes: &'a [u8]) -> Option<&'a str> {
+        if let Self::Literal(needle) = self {
+            needle.find(bytes)?;
+        }
+        if memchr::memchr(0, bytes).is_some() {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        if let Self::Regex {
+            prefilter: Some(pre),
+            ..
+        } = self
+            && !pre.is_match(text)
+        {
+            return None;
+        }
+        Some(text)
+    }
+}
+
+fn compile_patterns(pattern: &str, case_sensitive: bool) -> Result<Arc<Pattern>> {
+    if case_sensitive
+        && !pattern.is_empty()
+        && !pattern.contains([
+            '\\', '.', '^', '$', '|', '?', '*', '+', '(', ')', '[', ']', '{', '}',
+        ])
+    {
+        return Ok(Arc::new(Pattern::Literal(
+            memchr::memmem::Finder::new(pattern.as_bytes()).into_owned(),
+        )));
+    }
+    static PATTERNS: optimal_core::cache::Cache<(String, bool), Pattern> =
         optimal_core::cache::Cache::new(50);
     let key = (pattern.to_owned(), case_sensitive);
     if let Some(cached) = PATTERNS.get(&key) {
-        return Ok((*cached).clone());
+        return Ok(cached);
     }
     let line = RegexBuilder::new(pattern)
         .case_insensitive(!case_sensitive)
@@ -91,9 +143,7 @@ fn compile_patterns(pattern: &str, case_sensitive: bool) -> Result<CompiledPatte
                     .ok()
             })
             .flatten();
-    let compiled = CompiledPatterns { line, prefilter };
-    let cached = PATTERNS.insert(key, compiled, 16 * 1024 * 1024);
-    Ok((*cached).clone())
+    Ok(PATTERNS.insert(key, Pattern::Regex { line, prefilter }, 16 * 1024 * 1024))
 }
 
 pub(super) fn internal(
@@ -104,22 +154,32 @@ pub(super) fn internal(
     options: SearchOptions,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    let literal = (options.case_sensitive
-        && !pattern.is_empty()
-        && !pattern.contains([
-            '\\', '.', '^', '$', '|', '?', '*', '+', '(', ')', '[', ']', '{', '}',
-        ]))
-    .then(|| Arc::new(memchr::memmem::Finder::new(pattern.as_bytes()).into_owned()));
     let compiled = compile_patterns(pattern, options.case_sensitive)?;
+    let force_inprocess =
+        std::env::var_os("OPTIMAL_FORCE_INPROCESS_SEARCH").is_some_and(|v| v == "1");
+    let min_files =
+        setting("OPTIMAL_RG_MIN_FILES", MAX_SEARCH_ENTRIES).unwrap_or(DEFAULT_RG_MIN_FILES);
+    if !filenames
+        && !path.external()
+        && !options.include_excluded
+        && !force_inprocess
+        && (workspace.programs.ripgrep.is_some()
+            || (workspace.programs.git.is_some() && matches!(*compiled, Pattern::Literal(_))))
+        && let Some(result) = try_external_search(
+            workspace, path, pattern, &compiled, options, cancel, min_files,
+        )?
+    {
+        return Ok(result);
+    }
     let max_depth =
         setting("OPTIMAL_SEARCH_DEPTH", MAX_IN_FLIGHT_FILES).unwrap_or(DEFAULT_IN_FLIGHT_FILES);
     let batch_size = max_depth.min(BATCH_SIZE);
-    let max_in_flight_batches = max_depth.div_ceil(batch_size).max(1);
+    // Cap pending hit buffers as well as the number of files. A single
+    // batch may hold up to max_matches + 1 lines while waiting its turn.
+    let max_in_flight_batches = (max_depth / batch_size).clamp(1, MAX_IN_FLIGHT_BATCHES);
     let mut search = Search::new(
         workspace.root.clone(),
-        compiled.line,
-        compiled.prefilter.map(Arc::new),
-        literal,
+        compiled,
         options.max_matches,
         batch_size,
         max_in_flight_batches,
@@ -172,7 +232,7 @@ pub(super) fn internal(
                     &mut visitor,
                 );
                 match walk_result {
-                    Ok(_) => visitor.search.finish(),
+                    Ok(_) => visitor.search.flush(),
                     Err(err) => Err(err),
                 }
             }
@@ -191,9 +251,32 @@ pub(super) fn internal(
         }
         Err(error) => Err(error),
     };
+    finish_search_json(
+        result,
+        std::mem::take(&mut search.matches),
+        search.hit_match_limit,
+        search.skipped_large_file,
+        skipped_reparse_entries,
+        excluded_skipped,
+        lockfiles_skipped,
+        options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_search_json(
+    result: Result<()>,
+    matches: Vec<String>,
+    hit_match_limit: bool,
+    skipped_large_file: bool,
+    skipped_reparse_entries: usize,
+    excluded_skipped: usize,
+    lockfiles_skipped: usize,
+    options: SearchOptions,
+) -> Result<Value> {
     let (reason, limit_path) = match result {
-        Ok(()) if search.hit_match_limit => (Some("match_limit"), None),
-        Ok(()) if search.skipped_large_file => (Some("file_size_limit"), None),
+        Ok(()) if hit_match_limit => (Some("match_limit"), None),
+        Ok(()) if skipped_large_file => (Some("file_size_limit"), None),
         Ok(()) if skipped_reparse_entries > 0 => (Some("reparse_points"), None),
         Ok(()) => (None, None),
         Err(Error::TreeLimit { path, .. }) => (Some("entry_limit"), Some(path)),
@@ -201,11 +284,11 @@ pub(super) fn internal(
         Err(Error::OutputLimit { .. }) => (Some("output_limit"), None),
         Err(error) => return Err(error),
     };
-    let mut result = json!({ "matches": search.matches, "truncated": reason.is_some() });
+    let mut result = json!({ "matches": matches, "truncated": reason.is_some() });
     if let Some(reason) = reason {
         result["truncation_reason"] = json!(reason);
     }
-    if search.hit_match_limit {
+    if hit_match_limit {
         result["max_matches"] = json!(options.max_matches);
     }
     if let Some(path) = limit_path {
@@ -225,10 +308,10 @@ pub(super) fn internal(
     if skipped_lockfiles {
         result["lockfiles_skipped"] = json!(lockfiles_skipped);
     }
-    if search.skipped_large_file {
+    if skipped_large_file {
         result["skipped_large_file"] = json!(true);
     }
-    if search.matches.is_empty() {
+    if matches.is_empty() {
         let note = match (skipped_excluded, skipped_lockfiles) {
             (true, true) => Some(
                 "Excluded or gitignored paths and lockfiles were skipped. Set include_excluded: true or include_lockfiles: true to search them.",
@@ -246,6 +329,453 @@ pub(super) fn internal(
         }
     }
     Ok(result)
+}
+
+struct PrescanState<'a> {
+    rules: IgnoreRules<'a>,
+    options: SearchOptions,
+    entries: usize,
+    files: usize,
+    skipped_reparse_entries: usize,
+    excluded_skipped: usize,
+    lockfiles_skipped: usize,
+    skipped_large_file: bool,
+    has_dot_ignore: bool,
+    has_dotenv_example: bool,
+    nested_git_dirs: Vec<String>,
+    entry_limit_hit: bool,
+}
+
+impl SearchVisitor for PrescanState<'_> {
+    fn enter_directory(
+        &mut self,
+        path: &Relative,
+        directory: &Arc<paths::Directory>,
+        presence: DirIgnorePresence,
+    ) -> Result<()> {
+        if presence.ignore {
+            self.has_dot_ignore = true;
+        }
+        self.rules.enter_directory(path, directory, presence)
+    }
+
+    fn leave_directory(&mut self) {
+        self.rules.leave_directory();
+    }
+
+    fn omitted_reparse(&mut self, _child: &Relative) -> Result<Walk> {
+        self.skipped_reparse_entries += 1;
+        self.entries += 1;
+        if self.entries > MAX_SEARCH_ENTRIES {
+            self.entry_limit_hit = true;
+            return Ok(Walk::Stop);
+        }
+        Ok(Walk::Skip)
+    }
+
+    fn directory(&mut self, child: &Relative, omitted: bool) -> Result<Walk> {
+        if omitted {
+            self.excluded_skipped += 1;
+            if child
+                .parts()
+                .next_back()
+                .is_some_and(|name| !build_directory(name))
+            {
+                self.nested_git_dirs.push(child.text().to_owned());
+            }
+            return Ok(Walk::Skip);
+        }
+        if self.rules.is_child_ignored(child, true) {
+            self.excluded_skipped += 1;
+            return Ok(Walk::Skip);
+        }
+        self.entries += 1;
+        if self.entries > MAX_SEARCH_ENTRIES {
+            self.entry_limit_hit = true;
+            return Ok(Walk::Stop);
+        }
+        Ok(Walk::Descend)
+    }
+
+    fn file(
+        &mut self,
+        child: Relative,
+        _name: OsString,
+        size: u64,
+        _directory: &Arc<paths::Directory>,
+    ) -> Result<Walk> {
+        if self.rules.is_child_ignored(&child, false) {
+            self.excluded_skipped += 1;
+            return Ok(Walk::Skip);
+        }
+        self.entries += 1;
+        if self.entries > MAX_SEARCH_ENTRIES {
+            self.entry_limit_hit = true;
+            return Ok(Walk::Stop);
+        }
+        if !self.options.include_lockfiles && is_lockfile(&child) {
+            self.lockfiles_skipped += 1;
+            return Ok(Walk::Skip);
+        }
+        if size > MAX_COPY_FILE {
+            self.skipped_large_file = true;
+            return Ok(Walk::Descend);
+        }
+        if child
+            .parts()
+            .next_back()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".env.example"))
+        {
+            self.has_dotenv_example = true;
+        }
+        self.files += 1;
+        Ok(Walk::Descend)
+    }
+}
+
+fn rg_regex_compatible(pattern: &str) -> bool {
+    !pattern.contains('\0')
+        && !pattern.contains("(?")
+        && !pattern.contains("\\A")
+        && !pattern.contains("\\Z")
+        && !pattern.contains("\\z")
+        && !pattern.contains("\\r")
+        && !pattern.contains("\\n")
+}
+
+fn append_dotenv_negative_pathspecs(args: &mut Vec<OsString>) {
+    let exclude = ":(exclude,icase,glob)**/.env";
+    args.push(OsString::from(exclude));
+    let public = "example";
+    for (i, letter) in public.char_indices() {
+        args.push(OsString::from(format!("{exclude}.{}", "?".repeat(i))));
+        args.push(OsString::from(format!(
+            "{exclude}.{}[!{letter}]*",
+            &public[..i]
+        )));
+    }
+    args.push(OsString::from(format!("{exclude}.{public}?*")));
+}
+
+#[cfg(test)]
+pub(crate) fn external_search_for_test(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    pattern: &str,
+    options: SearchOptions,
+) -> Result<Option<Value>> {
+    let compiled = compile_patterns(pattern, options.case_sensitive)?;
+    try_external_search(
+        workspace,
+        path,
+        pattern,
+        &compiled,
+        options,
+        &CancellationToken::new(),
+        1,
+    )
+}
+
+fn try_external_search(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    pattern: &str,
+    compiled: &Arc<Pattern>,
+    options: SearchOptions,
+    cancel: &CancellationToken,
+    min_files: usize,
+) -> Result<Option<Value>> {
+    let is_literal = matches!(**compiled, Pattern::Literal(_));
+    let use_rg =
+        workspace.programs.ripgrep.is_some() && (is_literal || rg_regex_compatible(pattern));
+    let use_git = !use_rg && workspace.programs.git.is_some() && is_literal;
+    if !use_rg && !use_git {
+        return Ok(None);
+    }
+    let guard = match workspace.root.directory(path) {
+        Ok(guard) => guard,
+        Err(Error::NotADirectory) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let work = guard.command_path();
+    let mut rules = IgnoreRules::new(workspace);
+    if path.text() != "." {
+        let mut prefix = String::new();
+        for part in path.parts() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let anc = Relative::parse(&prefix)?;
+            if rules.ignored(&anc, true)? {
+                return finish_search_json(Ok(()), Vec::new(), false, false, 0, 1, 0, options)
+                    .map(Some);
+            }
+        }
+    }
+    rules.seed_ancestors(path)?;
+    let mut prescan = PrescanState {
+        rules,
+        options,
+        entries: 0,
+        files: 0,
+        skipped_reparse_entries: 0,
+        excluded_skipped: 0,
+        lockfiles_skipped: 0,
+        skipped_large_file: false,
+        has_dot_ignore: false,
+        has_dotenv_example: false,
+        nested_git_dirs: Vec::new(),
+        entry_limit_hit: false,
+    };
+    walk_search(
+        workspace,
+        path,
+        guard,
+        false,
+        &|| check_cancel(cancel),
+        &mut prescan,
+    )?;
+    if prescan.entry_limit_hit || prescan.files < min_files {
+        return Ok(None);
+    }
+    if use_rg && prescan.has_dotenv_example {
+        return Ok(None);
+    }
+    if !use_rg && prescan.has_dot_ignore {
+        return Ok(None);
+    }
+    let workers = setting("OPTIMAL_SEARCH_WORKERS", 32).unwrap_or(16);
+    let base_prefix = if path.text() == "." { "" } else { path.text() };
+    let mut extra_storage: Vec<(&str, String)> = Vec::new();
+    let (program, args): (&Path, Vec<OsString>) = if use_rg {
+        let rg = workspace.programs.ripgrep.as_deref().expect("checked rg");
+        let mut args: Vec<OsString> = [
+            "--no-config",
+            "--no-follow",
+            "--hidden",
+            "--no-ignore-parent",
+            "--no-heading",
+            "--crlf",
+            "--files-with-matches",
+            "--null",
+            "--max-filesize",
+            "32M",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        args.push(OsString::from("--threads"));
+        args.push(OsString::from(workers.to_string()));
+        args.push(OsString::from(if options.case_sensitive {
+            "--case-sensitive"
+        } else {
+            "--ignore-case"
+        }));
+        if is_literal {
+            args.push(OsString::from("--fixed-strings"));
+        }
+        // Negative-only globs keep `.env*` secrets closed without overriding `.gitignore`.
+        args.push(OsString::from("--iglob=!.env"));
+        args.push(OsString::from("--iglob=!.env.*"));
+        for dir in [
+            "target",
+            "node_modules",
+            ".next",
+            ".venv",
+            "__pycache__",
+            ".git",
+        ] {
+            args.push(OsString::from(format!("--iglob=!{dir}")));
+        }
+        if !options.include_lockfiles {
+            for lock in [
+                "Cargo.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "bun.lockb",
+            ] {
+                args.push(OsString::from(format!("--glob=!{lock}")));
+            }
+        }
+        for nested in &prescan.nested_git_dirs {
+            let sub = if base_prefix.is_empty() {
+                nested.as_str()
+            } else if let Some(rest) = nested.strip_prefix(base_prefix) {
+                rest.strip_prefix('/').unwrap_or(rest)
+            } else {
+                continue;
+            };
+            if !sub.is_empty() && !sub.contains(['*', '?', '[', '{', '!']) {
+                args.push(OsString::from(format!("--glob=!{sub}")));
+                args.push(OsString::from(format!("--glob=!{sub}/**")));
+            }
+        }
+        args.push(OsString::from("-e"));
+        args.push(OsString::from(pattern));
+        args.push(OsString::from("--"));
+        args.push(OsString::from("."));
+        (rg, args)
+    } else {
+        for &(k, v) in GIT_SEARCH_ENV {
+            extra_storage.push((k, v.to_owned()));
+        }
+        if let Some(parent) = work.parent()
+            && let Some(parent_str) = parent.to_str()
+        {
+            // Keep git grep from inheriting .gitignore files above the workspace root.
+            extra_storage.push(("GIT_CEILING_DIRECTORIES", parent_str.to_owned()));
+        }
+        let git = workspace.programs.git.as_deref().expect("checked git");
+        let mut args: Vec<OsString> = [
+            "grep",
+            "--no-index",
+            "--no-color",
+            "--files-with-matches",
+            "-z",
+            "-I",
+            "--exclude-standard",
+            "--fixed-strings",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        args.push(OsString::from(format!("--threads={workers}")));
+        if !options.case_sensitive {
+            args.push(OsString::from("-i"));
+        }
+        args.push(OsString::from("-e"));
+        args.push(OsString::from(pattern));
+        args.push(OsString::from("--"));
+        args.push(OsString::from("."));
+        append_dotenv_negative_pathspecs(&mut args);
+        for dir in [
+            "target",
+            "node_modules",
+            ".next",
+            ".venv",
+            "__pycache__",
+            ".git",
+        ] {
+            args.push(OsString::from(format!(":(exclude,icase,glob)**/{dir}")));
+            args.push(OsString::from(format!(":(exclude,icase,glob)**/{dir}/**")));
+        }
+        if !options.include_lockfiles {
+            for lock in [
+                "Cargo.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "bun.lockb",
+            ] {
+                args.push(OsString::from(format!(":(exclude,glob)**/{lock}")));
+            }
+        }
+        for nested in &prescan.nested_git_dirs {
+            let sub = if base_prefix.is_empty() {
+                nested.as_str()
+            } else if let Some(rest) = nested.strip_prefix(base_prefix) {
+                rest.strip_prefix('/').unwrap_or(rest)
+            } else {
+                continue;
+            };
+            if !sub.is_empty() {
+                args.push(OsString::from(format!(":(exclude,literal){sub}")));
+            }
+        }
+        (git, args)
+    };
+    let extra_refs: Vec<(&str, &str)> = extra_storage
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let deadline = SubprocessDeadline::new(cancel, VIEW_TIMEOUT);
+    let Some(stdout) = runner::host_argv_search(
+        &work,
+        program,
+        &args,
+        &extra_refs,
+        deadline,
+        EXTERNAL_STDOUT_LIMIT,
+        options.max_matches,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut candidates = Vec::new();
+    for raw in stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(raw) else {
+            return Ok(None);
+        };
+        let norm = text.replace('\\', "/");
+        let norm = norm.strip_prefix("./").unwrap_or(&norm);
+        if norm.is_empty() {
+            continue;
+        }
+        let joined = if base_prefix.is_empty() {
+            norm.to_owned()
+        } else {
+            format!("{base_prefix}/{norm}")
+        };
+        let Ok(rel) = Relative::parse(&joined) else {
+            return Ok(None);
+        };
+        if !workspace.allows(&rel) {
+            continue;
+        }
+        if !options.include_lockfiles && is_lockfile(&rel) {
+            continue;
+        }
+        if rel.parts().any(build_directory) {
+            continue;
+        }
+        if prescan.nested_git_dirs.iter().any(|dir| {
+            rel.text() == dir
+                || rel
+                    .text()
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        }) {
+            continue;
+        }
+        if prescan.rules.ignored(&rel, false)? {
+            continue;
+        }
+        candidates.push(rel);
+    }
+    candidates.sort_by(|a, b| a.text().cmp(b.text()));
+    let mut search = Search::new(
+        workspace.root.clone(),
+        compiled.clone(),
+        options.max_matches,
+        BATCH_SIZE,
+        1,
+        cancel,
+    );
+    search.skipped_large_file = prescan.skipped_large_file;
+    for rel in candidates {
+        check_cancel(cancel)?;
+        let (_parent, file, size) = workspace.root.file_with_size(&rel)?;
+        search.file(&rel, (file, size))?;
+        if search.hit_match_limit {
+            break;
+        }
+    }
+    finish_search_json(
+        Ok(()),
+        std::mem::take(&mut search.matches),
+        search.hit_match_limit,
+        search.skipped_large_file,
+        prescan.skipped_reparse_entries,
+        prescan.excluded_skipped,
+        prescan.lockfiles_skipped,
+        options,
+    )
+    .map(Some)
 }
 
 struct SearchWalkState<'a, 'b> {
@@ -390,14 +920,11 @@ struct BatchOutcome {
     error: Option<(usize, Error)>,
 }
 
-#[expect(clippy::too_many_arguments)]
 fn scan_batch(
     batch_id: usize,
     root: &paths::Root,
     items: Vec<WorkerItem>,
-    literal: Option<&memchr::memmem::Finder<'_>>,
-    pattern: &Regex,
-    prefilter: Option<&Regex>,
+    pattern: &Pattern,
     max_matches: usize,
     stop: &AtomicBool,
     cancel: &CancellationToken,
@@ -460,35 +987,16 @@ fn scan_batch(
                     break;
                 }
             }
-            if memchr::memchr(0, bytes).is_some() {
-                continue;
-            }
-            if let Some(needle) = literal
-                && needle.find(bytes).is_none()
-            {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(bytes) else {
+            let Some(text) = pattern.candidate(bytes) else {
                 continue;
             };
-            if literal.is_none()
-                && let Some(pre) = prefilter
-                && !pre.is_match(text)
-            {
-                continue;
-            }
             let mut verified = false;
-            let mut file_hits = 0usize;
             for (line_idx, line) in text.lines().enumerate() {
                 if cancel.is_cancelled() {
                     outcome.error = Some((index, Error::Cancelled));
                     return;
                 }
-                let matched = match literal {
-                    Some(needle) => needle.find(line.as_bytes()).is_some(),
-                    None => pattern.is_match(line),
-                };
-                if matched {
+                if pattern.is_match(line) {
                     if !verified {
                         if let Err(err) = item.directory.verify_child_name(&file, &item.name) {
                             outcome.error = Some((index, err));
@@ -506,9 +1014,9 @@ fn scan_batch(
                         line_no: line_idx + 1,
                         line: line.to_owned(),
                     });
-                    file_hits += 1;
-                    if file_hits > max_matches {
-                        break;
+                    // One extra hit proves truncation even if this batch is first.
+                    if outcome.hits.len() > max_matches {
+                        return;
                     }
                 }
             }
@@ -523,16 +1031,15 @@ struct Search<'a> {
     staged_items: Vec<WorkerItem>,
     next_batch_id: usize,
     next_commit_id: usize,
-    in_flight: BTreeMap<usize, Vec<Relative>>,
-    completed: BTreeMap<usize, BatchOutcome>,
+    in_flight: VecDeque<Vec<Relative>>,
+    completed: VecDeque<Option<BatchOutcome>>,
+    outstanding_workers: usize,
     tx: Option<mpsc::Sender<BatchOutcome>>,
     rx: mpsc::Receiver<BatchOutcome>,
     stop: Arc<AtomicBool>,
     batch_size: usize,
     max_in_flight_batches: usize,
-    literal: Option<Arc<memchr::memmem::Finder<'static>>>,
-    pattern: Regex,
-    prefilter: Option<Arc<Regex>>,
+    pattern: Arc<Pattern>,
     max_matches: usize,
     cancel: &'a CancellationToken,
     matches: Vec<String>,
@@ -548,22 +1055,19 @@ impl Drop for Search<'_> {
         self.stop.store(true, Ordering::Relaxed);
         // Drop our sender clone first so recv() unblocks if a worker panicked.
         self.tx.take();
-        while !self.in_flight.is_empty() {
-            let Ok(outcome) = self.rx.recv() else {
+        while self.outstanding_workers > 0 {
+            if self.rx.recv().is_err() {
                 break;
-            };
-            self.in_flight.remove(&outcome.batch_id);
+            }
+            self.outstanding_workers -= 1;
         }
     }
 }
 
 impl<'a> Search<'a> {
-    #[expect(clippy::too_many_arguments)]
     fn new(
         root: Arc<paths::Root>,
-        pattern: Regex,
-        prefilter: Option<Arc<Regex>>,
-        literal: Option<Arc<memchr::memmem::Finder<'static>>>,
+        pattern: Arc<Pattern>,
         max_matches: usize,
         batch_size: usize,
         max_in_flight_batches: usize,
@@ -576,16 +1080,15 @@ impl<'a> Search<'a> {
             staged_items: Vec::with_capacity(batch_size),
             next_batch_id: 0,
             next_commit_id: 0,
-            in_flight: BTreeMap::new(),
-            completed: BTreeMap::new(),
+            in_flight: VecDeque::with_capacity(max_in_flight_batches),
+            completed: VecDeque::with_capacity(max_in_flight_batches),
+            outstanding_workers: 0,
             tx: Some(tx),
             rx,
             stop: Arc::new(AtomicBool::new(false)),
             batch_size,
             max_in_flight_batches,
-            literal,
             pattern,
-            prefilter,
             max_matches,
             cancel,
             matches: Vec::new(),
@@ -605,7 +1108,7 @@ impl<'a> Search<'a> {
     ) -> Result<()> {
         let pool = READERS.get_or_init(|| {
             rayon::ThreadPoolBuilder::new()
-                .num_threads(setting("OPTIMAL_SEARCH_WORKERS", 16).unwrap_or(16))
+                .num_threads(setting("OPTIMAL_SEARCH_WORKERS", 32).unwrap_or(16))
                 .build()
                 .ok()
         });
@@ -628,8 +1131,10 @@ impl<'a> Search<'a> {
             name,
             size,
         });
-        let cap = if self.next_batch_id == 0 {
-            self.max_matches.clamp(8, self.batch_size)
+        let cap = if self.next_batch_id < 16 {
+            1
+        } else if self.next_batch_id < 32 {
+            8.min(self.batch_size)
         } else {
             self.batch_size
         };
@@ -653,11 +1158,11 @@ impl<'a> Search<'a> {
         self.next_batch_id += 1;
         let rels = std::mem::replace(&mut self.staged_rels, Vec::with_capacity(self.batch_size));
         let items = std::mem::replace(&mut self.staged_items, Vec::with_capacity(self.batch_size));
-        self.in_flight.insert(batch_id, rels);
+        self.in_flight.push_back(rels);
+        self.completed.push_back(None);
+        self.outstanding_workers += 1;
         let root = self.root.clone();
-        let literal = self.literal.clone();
         let pattern = self.pattern.clone();
-        let prefilter = self.prefilter.clone();
         let max_matches = self.max_matches;
         let stop = self.stop.clone();
         let cancel = self.cancel.clone();
@@ -667,9 +1172,7 @@ impl<'a> Search<'a> {
                 batch_id,
                 &root,
                 items,
-                literal.as_deref(),
                 &pattern,
-                prefilter.as_deref(),
                 max_matches,
                 &stop,
                 &cancel,
@@ -679,9 +1182,18 @@ impl<'a> Search<'a> {
         Ok(())
     }
 
+    fn store_completed(&mut self, outcome: BatchOutcome) {
+        if let Some(index) = outcome.batch_id.checked_sub(self.next_commit_id)
+            && index < self.completed.len()
+        {
+            self.completed[index] = Some(outcome);
+        }
+    }
+
     fn drain_ready(&mut self) -> Result<()> {
         while let Ok(outcome) = self.rx.try_recv() {
-            self.completed.insert(outcome.batch_id, outcome);
+            self.outstanding_workers -= 1;
+            self.store_completed(outcome);
         }
         self.commit_completed()
     }
@@ -691,16 +1203,19 @@ impl<'a> Search<'a> {
             .rx
             .recv()
             .map_err(|_| io::Error::other("search worker stopped"))?;
-        self.completed.insert(outcome.batch_id, outcome);
+        self.outstanding_workers -= 1;
+        self.store_completed(outcome);
         self.commit_completed()
     }
 
     fn commit_completed(&mut self) -> Result<()> {
-        while let Some(mut outcome) = self.completed.remove(&self.next_commit_id) {
-            let rels = self
-                .in_flight
-                .remove(&self.next_commit_id)
-                .expect("in-flight search batch");
+        while matches!(self.completed.front(), Some(Some(_))) {
+            let mut outcome = self
+                .completed
+                .pop_front()
+                .flatten()
+                .expect("checked completed outcome");
+            let rels = self.in_flight.pop_front().expect("in-flight search batch");
             self.next_commit_id += 1;
             if self.hit_match_limit {
                 continue;
@@ -754,16 +1269,6 @@ impl<'a> Search<'a> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
-        if !self.staged_items.is_empty()
-            && !self.hit_match_limit
-            && let Some(pool) = READERS.get().and_then(Option::as_ref)
-        {
-            self.dispatch_staged(pool)?;
-        }
-        self.flush()
-    }
-
     fn flush(&mut self) -> Result<()> {
         if !self.staged_items.is_empty()
             && !self.hit_match_limit
@@ -788,24 +1293,12 @@ impl<'a> Search<'a> {
     }
 
     fn scan(&mut self, path: &Relative, bytes: &[u8]) -> Result<()> {
-        if memchr::memchr(0, bytes).is_some() {
-            return Ok(());
-        }
-        let Ok(text) = std::str::from_utf8(bytes) else {
+        let Some(text) = self.pattern.candidate(bytes) else {
             return Ok(());
         };
-        if self.literal.is_none()
-            && let Some(pre) = self.prefilter.as_deref()
-            && !pre.is_match(text)
-        {
-            return Ok(());
-        }
         for (index, line) in text.lines().enumerate() {
             check_cancel(self.cancel)?;
-            if self.literal.as_ref().map_or_else(
-                || self.pattern.is_match(line),
-                |needle| needle.find(line.as_bytes()).is_some(),
-            ) {
+            if self.pattern.is_match(line) {
                 let line = if line.len() > 600 {
                     "[matching line exceeds the output width]"
                 } else {

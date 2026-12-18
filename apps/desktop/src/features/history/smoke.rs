@@ -24,6 +24,10 @@ impl Desktop {
         self.history.newest > self.transcript.items.last().map(|item| item.sequence)
     }
 
+    pub(crate) fn at_history_start(&self) -> bool {
+        !self.history.older
+    }
+
     pub(crate) fn loading_older(&self) -> bool {
         matches!(self.history.loading, Some(HistoryCursor::Before { .. }))
     }
@@ -42,33 +46,57 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn start_history_smoke(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let desktop = cx.weak_entity();
-        let generation = self.generation;
-        window.on_next_frame(move |_, app| {
-            let _ = desktop.update(app, |this, cx| {
-                if generation != this.generation {
-                    return;
-                }
-                if let Some(opened) = this.history.smoke_opened_at.take() {
-                    eprintln!(
-                        "History smoke: initial {} messages in {:.2?}",
-                        this.transcript.items.len(),
-                        opened.elapsed()
-                    );
-                }
-                this.history.smoke_scrolled_at = Some(Instant::now());
-                this.flush_transcript_list();
-                this.list.scroll_to(ListOffset {
-                    item_ix: 0,
-                    offset_in_item: px(10.),
-                });
-                cx.notify();
-            });
-        });
+    pub(crate) fn start_history_smoke(&mut self, cx: &mut Context<Self>) {
+        self.history.smoke_wheel_step = Some(0);
+        cx.notify();
     }
 
     pub(crate) fn advance_history_smoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::components::scroll::{show_jump_button, smoke_scroll_step};
+        // Run each movement after layout so the next probe sees the same
+        // measured rows and follow state as a real wheel gesture.
+        if let Some(step) = self.history.smoke_wheel_step.take() {
+            let remaining = self.list.max_offset_for_scrollbar().y
+                + self.list.scroll_px_offset_for_scrollbar().y;
+            eprintln!(
+                "History smoke: wheel step {step}, remaining {remaining:?}, following {}",
+                self.list.is_following_tail()
+            );
+            match step {
+                0 => {
+                    if let Some(opened) = self.history.smoke_opened_at.take() {
+                        eprintln!(
+                            "History smoke: initial {} messages in {:.2?}",
+                            self.transcript.items.len(),
+                            opened.elapsed()
+                        );
+                    }
+                    smoke_scroll_step(&self.list, px(-60.));
+                    self.history.smoke_wheel_step = Some(1);
+                }
+                1 if show_jump_button(&self.list) && (remaining - px(60.)).abs() <= px(1.) => {
+                    smoke_scroll_step(&self.list, px(60.));
+                    self.history.smoke_wheel_step = Some(2);
+                }
+                2 if self.list.is_following_tail()
+                    && !show_jump_button(&self.list)
+                    && remaining.abs() <= px(1.) =>
+                {
+                    self.history.smoke_scrolled_at = Some(Instant::now());
+                    self.list.scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(10.),
+                    });
+                }
+                _ => {
+                    eprintln!("History smoke: wheel failed to leave and return to the end");
+                    cx.quit();
+                    return;
+                }
+            }
+            cx.notify();
+            return;
+        }
         let Some(before) = self.history.smoke_anchor.take() else {
             return;
         };
@@ -161,16 +189,9 @@ impl Desktop {
         }
         let offset = -self.list.scroll_px_offset_for_scrollbar().y;
         let end = self.list.max_offset_for_scrollbar().y;
-        if self.history.direction > 0
-            && !self.history_has_newer()
-            && !self.list.is_following_tail()
-            && end - offset <= px(40.)
-        {
-            self.transcript_wheel.cancel();
-            self.list.set_follow_mode(gpui_kit::FollowMode::Tail);
-            self.history.direction = 0;
-            return true;
-        }
+        // GPUI resumes tail following when layout reaches the bottom.
+        // The scrollbar estimate alone cannot establish that the last row
+        // is visible, especially while a history page is being measured.
         if self.history.loading.is_some()
             || self
                 .history

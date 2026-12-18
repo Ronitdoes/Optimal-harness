@@ -1,6 +1,12 @@
 use super::*;
 
 pub(in crate::storage::sqlite) fn recover(db: &mut Connection) -> Result<()> {
+    let has_active: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM runs WHERE status='active')")?
+        .query_row([], |row| row.get(0))?;
+    if !has_active {
+        return Ok(());
+    }
     let tx = immediate(db)?;
     recover_branch(&tx, None)?;
     tx.commit()?;

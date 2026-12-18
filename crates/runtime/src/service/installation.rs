@@ -45,7 +45,7 @@ pub fn protect_running_app() -> io::Result<Option<OwnedHandle>> {
 }
 
 fn in_release_directory(executable: &Path) -> bool {
-    // Setup puts each paired build under {app}\releases\<release>.
+    // Setup puts each desktop build under {app}\releases\<release>.
     executable
         .parent()
         .and_then(Path::parent)
@@ -60,13 +60,13 @@ mod tests {
     #[test]
     fn the_setup_marker_is_scoped_to_installed_releases() {
         assert!(in_release_directory(Path::new(
-            r"C:\Install\Optimal\releases\0.1.0-pair\optimal.exe"
+            r"C:\Install\Optimal\releases\0.1.0-pair\optimal-desktop.exe"
         )));
         assert!(!in_release_directory(Path::new(
-            r"D:\source\target\debug\optimal.exe"
+            r"D:\source\target\debug\optimal-desktop.exe"
         )));
         assert!(!in_release_directory(Path::new(
-            r"D:\source\target\release\optimal.exe"
+            r"D:\source\target\release\optimal-desktop.exe"
         )));
     }
 }

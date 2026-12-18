@@ -50,11 +50,11 @@ impl Agent<'_> {
                 task_start: run.task_start,
                 reasoning: run.reasoning,
             };
-            let (mut message, reason) = match run
+            let (mut message, reason, pending_attempt) = match run
                 .request_turn(self.provider, store, &prompt, budget, deadline)
                 .await
             {
-                Ok((message, reason, _)) => (message, reason),
+                Ok((message, reason, _, attempt)) => (message, reason, attempt),
                 Err(RunError::Limit("context tokens")) => break,
                 Err(RunError::Model(
                     ModelError::Http {
@@ -73,6 +73,7 @@ impl Agent<'_> {
                 Err(RunError::Limit(WALL_TIME) | RunError::Model(_)) => break,
                 Err(error) => return Err(error),
             };
+            store.record_model_attempt(pending_attempt).await?;
             if run.fence.cancellation.is_cancelled() {
                 return Err(RunError::Cancelled);
             }

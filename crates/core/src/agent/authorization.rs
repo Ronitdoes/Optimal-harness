@@ -51,6 +51,7 @@ impl Run<'_> {
 
         let mut decisions: Vec<Option<Option<ToolOutcome>>> = vec![None; calls.len()];
         let mut pending_decides: Vec<(usize, i64, BoundCall, Decision)> = Vec::new();
+        let mut pending_manual: Vec<(usize, i64, &BoundCall)> = Vec::new();
 
         for (slot, entry) in calls.iter().enumerate() {
             self.fence.check()?;
@@ -89,13 +90,7 @@ impl Run<'_> {
                     decisions[slot] = Some(state_to_decision(state)?);
                 }
                 (CallState::Pending, Decision::Allow, true) => {
-                    flush_decides(store, &mut pending_decides, &mut decisions).await?;
-                    (self.emit)(RunEvent::ApprovalRequested { id, call });
-                    let state = self
-                        .fence
-                        .wait(wait_for_decision(store, id, bound))
-                        .await??;
-                    decisions[slot] = Some(state_to_decision(state)?);
+                    pending_manual.push((slot, id, bound));
                 }
                 (CallState::Pending, decision, _) => {
                     pending_decides.push((slot, id, bound.clone(), decision));
@@ -106,11 +101,89 @@ impl Run<'_> {
             }
         }
         flush_decides(store, &mut pending_decides, &mut decisions).await?;
+        if !pending_manual.is_empty() {
+            // Emit every manual approval request up front so clients can observe
+            // and resolve disjoint parallel edits without serial round-trips.
+            for &(_, id, bound) in &pending_manual {
+                (self.emit)(RunEvent::ApprovalRequested {
+                    id,
+                    call: &bound.call,
+                });
+            }
+            if pending_manual.len() == 1 {
+                let (slot, id, bound) = pending_manual[0];
+                let state = self
+                    .fence
+                    .wait(wait_for_decision(store, id, bound))
+                    .await??;
+                decisions[slot] = Some(state_to_decision(state)?);
+            } else {
+                let states = self
+                    .fence
+                    .wait(wait_for_decisions(store, &pending_manual))
+                    .await??;
+                for ((slot, _, _), state) in pending_manual.into_iter().zip(states) {
+                    decisions[slot] = Some(state_to_decision(state)?);
+                }
+            }
+        }
         Ok(decisions
             .into_iter()
             .map(|entry| entry.expect("populated approval decision"))
             .collect())
     }
+}
+
+async fn wait_for_decisions(
+    store: &mut dyn SessionStore,
+    pending: &[(usize, i64, &BoundCall)],
+) -> Result<Vec<CallState>, SessionError> {
+    let mut resolved: Vec<Option<CallState>> = vec![None; pending.len()];
+    let mut waiting = Vec::new();
+    for (idx, &(_, id, bound)) in pending.iter().enumerate() {
+        if let Some(state) = store.resolve_decision_direct(id, bound).await? {
+            resolved[idx] = Some(state);
+        } else {
+            waiting.push(idx);
+        }
+    }
+    if waiting.is_empty() {
+        return Ok(resolved.into_iter().map(Option::unwrap).collect());
+    }
+    let mut updates = store.approval_updates();
+    for &idx in &waiting {
+        let (_, id, _) = pending[idx];
+        store.request_decision(id).await?;
+    }
+    let mut delay = Duration::from_millis(8);
+    while !waiting.is_empty() {
+        let inputs: Vec<_> = waiting
+            .iter()
+            .map(|&idx| (pending[idx].1, pending[idx].2.clone()))
+            .collect();
+        let states = store.inspect_calls(inputs).await?;
+        let mut still_waiting = Vec::new();
+        for (idx, state) in waiting.into_iter().zip(states) {
+            if state != CallState::Pending {
+                resolved[idx] = Some(state);
+            } else {
+                still_waiting.push(idx);
+            }
+        }
+        waiting = still_waiting;
+        if waiting.is_empty() {
+            break;
+        }
+        if let Some(rx) = updates.as_mut() {
+            if matches!(tokio::time::timeout(delay, rx.changed()).await, Ok(Err(_))) {
+                updates = None;
+            }
+        } else {
+            tokio::time::sleep(delay).await;
+        }
+        delay = (delay * 2).min(Duration::from_millis(100));
+    }
+    Ok(resolved.into_iter().map(Option::unwrap).collect())
 }
 
 pub(super) async fn wait_for_decision(

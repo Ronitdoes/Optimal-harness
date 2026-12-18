@@ -8,15 +8,12 @@ use super::{
     runner::{self, ShellInvocation},
 };
 pub(super) use git::git;
+#[cfg(test)]
+pub(crate) use search::external_search_for_test;
 pub(super) use search::{DEFAULT_MAX_MATCHES, IgnoreRules, MAX_SEARCH_MATCHES, SearchOptions};
 use serde_json::{Value, json};
 use std::{
-    ffi::OsString,
-    fs, io,
-    os::windows::fs::MetadataExt,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    ffi::OsString, fs, io, os::windows::fs::MetadataExt, path::PathBuf, sync::Arc, time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -98,17 +95,20 @@ fn build_directory(name: &str) -> bool {
         .any(|directory| name.eq_ignore_ascii_case(directory))
 }
 
-pub(super) fn omitted_directory(path: &Relative, absolute: &Path) -> Result<bool> {
+fn omitted_directory_in_buf(path: &Relative, probe: &mut PathBuf, name: &OsString) -> Result<bool> {
     if path.parts().next_back().is_some_and(build_directory) {
         return Ok(true);
     }
-    // Skip nested repositories during broad searches. They can be
-    // opened as their own workspace or searched by specifying their path.
-    match fs::symlink_metadata(absolute.join(".git")) {
+    probe.push(name);
+    probe.push(".git");
+    let status = match fs::symlink_metadata(&*probe) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
-    }
+    };
+    probe.pop();
+    probe.pop();
+    status
 }
 
 #[derive(Clone, Copy, Default)]
@@ -197,6 +197,7 @@ pub(super) fn walk_search(
     }
     visitor.enter_directory(path, &directory, presence)?;
     let mut status = Walk::Descend;
+    let mut probe = PathBuf::new();
     for entry in entries {
         check()?;
         if entry.is_reparse {
@@ -207,8 +208,14 @@ pub(super) fn walk_search(
             continue;
         }
         if entry.is_dir {
-            let omitted = !include_excluded
-                && omitted_directory(&entry.child, &directory.path.join(&entry.name))?;
+            let omitted = if include_excluded {
+                false
+            } else {
+                if probe.as_os_str().is_empty() {
+                    probe.push(&directory.path);
+                }
+                omitted_directory_in_buf(&entry.child, &mut probe, &entry.name)?
+            };
             match visitor.directory(&entry.child, omitted)? {
                 Walk::Stop => {
                     status = Walk::Stop;

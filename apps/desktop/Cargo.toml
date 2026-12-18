@@ -5,8 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+bench = []
+
 [dependencies]
 zeroize.workspace = true
+raw-window-handle = "0.6"
+getrandom = "0.3"
+ring = "0.17"
+reqwest.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
 serde.workspace = true
 url.workspace = true
 base64.workspace = true
@@ -24,10 +33,9 @@ markdown.workspace = true
 optimal-providers = { workspace = true, features = ["desktop", "keychain"] }
 optimal-workspace = { workspace = true, features = ["desktop"] }
 syntect.workspace = true
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(windows)'.dev-dependencies]

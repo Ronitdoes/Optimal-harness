@@ -5,6 +5,7 @@ use super::{
 use optimal_core::presentation::diff::{
     RunFileStatus, consolidated_unified_diff, format_git_patch_section,
 };
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -12,12 +13,13 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::UNIX_EPOCH,
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+const GIT_READERS: usize = 16;
 const GIT_CAPTURE_LIMIT: usize = 256 * 1024;
 const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
@@ -47,13 +49,35 @@ pub(super) fn try_git(
     }
 
     let git_rel = |name: &str| Relative::parse(&format!(".git/{name}"));
-    let Some(config) = read_repo_config(workspace, &root_dir)? else {
+    // These independent reads all use the same pinned root. Check the
+    // results in the original order, including unsupported-repo fallbacks.
+    static READERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let readers = READERS.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(GIT_READERS)
+            .build()
+            .ok()
+    });
+    let read_config = || read_repo_config(workspace, &root_dir);
+    let attributes = || has_non_empty_gitattributes(workspace, &root_dir, path);
+    let read_head = || read_git_small_file(workspace, &git_rel("HEAD")?, 4096);
+    let index = || read_index(workspace);
+    let ((config, attrs), (head, index)) = match readers {
+        Some(pool) => pool.install(|| {
+            rayon::join(
+                || rayon::join(read_config, attributes),
+                || rayon::join(read_head, index),
+            )
+        }),
+        None => ((read_config(), attributes()), (read_head(), index())),
+    };
+    let Some(config) = config? else {
         return Ok(None);
     };
-    if has_non_empty_gitattributes(workspace, &root_dir, path)? {
+    if attrs? {
         return Ok(None);
     }
-    let Some(head_bytes) = read_git_small_file(workspace, &git_rel("HEAD")?, 4096)? else {
+    let Some(head_bytes) = head? else {
         return Ok(None);
     };
     let Ok(head_str) = std::str::from_utf8(&head_bytes) else {
@@ -65,7 +89,7 @@ pub(super) fn try_git(
         HeadResolution::Unsupported => return Ok(None),
     };
 
-    let (index_entries, index_mtime_unix_sec) = match read_index(workspace, &root_dir)? {
+    let (index_entries, index_mtime_unix_sec) = match index? {
         Some(parsed) => parsed,
         None => return Ok(None),
     };
@@ -106,13 +130,19 @@ pub(super) fn try_git(
             Arc::new(workspace.root.directory(path)?)
         };
         let extra_excludes = read_git_small_file(workspace, &git_rel("info/exclude")?, 64 * 1024)?;
+        let compiled_exclude = extra_excludes
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|text| !text.is_empty())
+            .map(CompiledExclude::compile);
         if !collect_untracked(
             workspace,
             path,
             start_dir,
             &index_entries,
-            extra_excludes.as_deref(),
+            compiled_exclude.as_ref(),
             &mut ignore_rules,
+            &mut dir_cache,
             &mut untracked,
             cancel,
         )? {
@@ -126,12 +156,17 @@ pub(super) fn try_git(
         } else if let Ok((_p, f, _)) = workspace.root.file_with_size(target_file) {
             drop(f);
             let extra = read_git_small_file(workspace, &git_rel("info/exclude")?, 64 * 1024)?;
+            let compiled_exclude = extra
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .filter(|text| !text.is_empty())
+                .map(CompiledExclude::compile);
             let ignored = is_git_ignored(
                 workspace,
                 target_file,
                 false,
                 &mut ignore_rules,
-                extra.as_deref(),
+                compiled_exclude.as_ref(),
             )?;
             if !ignored {
                 untracked.push(target_file.text().to_owned());
@@ -145,7 +180,8 @@ pub(super) fn try_git(
     let mut unstaged_candidates: BTreeMap<String, ([u8; 20], Option<Vec<u8>>)> = BTreeMap::new();
 
     for (rel_str, &(head_mode, head_blob_oid)) in &head_files {
-        if !matches_target(rel_str) {
+        // The index pass validates both versions of tracked paths below.
+        if !matches_target(rel_str) || index_entries.contains_key(rel_str) {
             continue;
         }
         if !is_simple_ascii_path(rel_str) {
@@ -160,14 +196,13 @@ pub(super) fn try_git(
         if !matches!(head_mode, 0o100644 | 0o100755) {
             return Ok(None);
         }
-        if !index_entries.contains_key(rel_str) {
-            porcelain_entries.insert(rel_str.clone(), format!("D  {rel_str}\n"));
-            if diff {
-                staged_candidates.insert(rel_str.clone(), (Some(head_blob_oid), None));
-            }
+        porcelain_entries.insert(rel_str.clone(), format!("D  {rel_str}\n"));
+        if diff {
+            staged_candidates.insert(rel_str.clone(), (Some(head_blob_oid), None));
         }
     }
 
+    let mut tracked = Vec::new();
     for (rel_str, entry) in &index_entries {
         if !matches_target(rel_str) {
             continue;
@@ -190,7 +225,7 @@ pub(super) fn try_git(
                 'A'
             }
             Some(&(head_mode, head_oid)) => {
-                if head_mode != entry.mode {
+                if !matches!(head_mode, 0o100644 | 0o100755) || head_mode != entry.mode {
                     return Ok(None);
                 }
                 if head_oid != entry.oid {
@@ -205,36 +240,58 @@ pub(super) fn try_git(
             }
         };
 
-        let y = if entry.assume_valid {
-            ' '
-        } else {
-            match inspect_worktree_entry(
-                workspace,
-                &rel,
-                entry,
-                config.autocrlf,
-                index_mtime_unix_sec,
-            )? {
-                WorktreeState::Clean => ' ',
-                WorktreeState::Deleted => {
-                    if diff {
-                        unstaged_candidates.insert(rel_str.clone(), (entry.oid, None));
-                    }
-                    'D'
-                }
-                WorktreeState::Modified(normalized_bytes) => {
-                    if diff {
-                        unstaged_candidates
-                            .insert(rel_str.clone(), (entry.oid, Some(normalized_bytes)));
-                    }
-                    'M'
-                }
-                WorktreeState::Unsupported => return Ok(None),
-            }
-        };
+        tracked.push((rel_str, entry, rel, x));
+    }
 
-        if x != ' ' || y != ' ' {
-            porcelain_entries.insert(rel_str.clone(), format!("{x}{y} {rel_str}\n"));
+    // Inspect tracked entries in a single parallel pass without chunk barriers.
+    // Each worker lane retains at most one pinned ancestor directory chain.
+    let inspect = |parent: &mut Option<(String, paths::Directory)>,
+                   (_, entry, rel, _): &(&String, &IndexEntry, Relative, char)| {
+        check_cancel(cancel)?;
+        if entry.assume_valid {
+            return Ok(WorktreeState::Clean);
+        }
+        inspect_worktree_entry(
+            workspace,
+            rel,
+            parent,
+            entry,
+            config.autocrlf,
+            index_mtime_unix_sec,
+        )
+    };
+    let states: Vec<_> = match readers {
+        Some(pool) if tracked.len() > 1 => {
+            pool.install(|| tracked.par_iter().map_init(|| None, inspect).collect())
+        }
+        _ => {
+            let mut parent = None;
+            tracked
+                .iter()
+                .map(|item| inspect(&mut parent, item))
+                .collect()
+        }
+    };
+    for ((rel_str, entry, _, x), state) in tracked.iter().zip(states) {
+        let y = match state? {
+            WorktreeState::Clean => ' ',
+            WorktreeState::Deleted => {
+                if diff {
+                    unstaged_candidates.insert((*rel_str).clone(), (entry.oid, None));
+                }
+                'D'
+            }
+            WorktreeState::Modified(normalized_bytes) => {
+                if diff {
+                    unstaged_candidates
+                        .insert((*rel_str).clone(), (entry.oid, Some(normalized_bytes)));
+                }
+                'M'
+            }
+            WorktreeState::Unsupported => return Ok(None),
+        };
+        if *x != ' ' || y != ' ' {
+            porcelain_entries.insert((*rel_str).clone(), format!("{x}{y} {rel_str}\n"));
         }
     }
 
@@ -619,28 +676,26 @@ struct IndexEntry {
     assume_valid: bool,
 }
 
-fn read_index(
-    workspace: &WorkspaceInner,
-    root_dir: &paths::Directory,
-) -> Result<Option<(BTreeMap<String, IndexEntry>, u32)>> {
+fn read_index(workspace: &WorkspaceInner) -> Result<Option<(BTreeMap<String, IndexEntry>, u32)>> {
     let index_rel = Relative::parse(".git/index")?;
-    let bytes = match workspace.root.file_with_size(&index_rel) {
+    let (bytes, index_mtime_sec) = match workspace.root.file_with_size(&index_rel) {
         Ok((_p, f, size)) => {
             if size as usize > MAX_INDEX_BYTES {
                 return Ok(None);
             }
-            paths::read(&f, MAX_INDEX_BYTES)?
+            let modified = f
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as u32);
+            (paths::read(&f, MAX_INDEX_BYTES)?, modified)
         }
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some((BTreeMap::new(), 0)));
         }
         Err(_) => return Ok(None),
     };
-    let index_mtime_sec = fs::metadata(root_dir.path.join(".git/index"))
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as u32);
     if bytes.len() < 12 + 20 || &bytes[0..4] != b"DIRC" {
         return Ok(None);
     }
@@ -747,11 +802,26 @@ enum WorktreeState {
 fn inspect_worktree_entry(
     workspace: &WorkspaceInner,
     rel: &Relative,
+    last_parent: &mut Option<(String, paths::Directory)>,
     entry: &IndexEntry,
     autocrlf: AutoCrlf,
     index_mtime_sec: u32,
 ) -> Result<WorktreeState> {
-    let (_parent, file, size) = match workspace.root.file_with_size(rel) {
+    // Adjacent index entries often share the same parent. Retain only that
+    // validated ancestor chain and open each leaf with full name verification.
+    let (parent, name) = rel.text().rsplit_once('/').unwrap_or(("", rel.text()));
+    let opened = (|| -> Result<_> {
+        if last_parent.as_ref().is_none_or(|(key, _)| key != parent) {
+            let (pin, _) = workspace.root.target(rel)?;
+            *last_parent = Some((parent.to_owned(), pin));
+        }
+        let (_, pin) = last_parent.as_ref().expect("pinned parent");
+        paths::open_file_with_access(
+            &pin.path.join(name),
+            windows_sys::Win32::Foundation::GENERIC_READ,
+        )
+    })();
+    let (file, info) = match opened {
         Ok(opened) => opened,
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(WorktreeState::Deleted);
@@ -759,10 +829,10 @@ fn inspect_worktree_entry(
         Err(Error::IsADirectory | Error::Denied) => return Ok(WorktreeState::Unsupported),
         Err(e) => return Err(e),
     };
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
     if size > MAX_COPY_FILE {
         return Ok(WorktreeState::Unsupported);
     }
-    let info = paths::info(&file)?;
     let win_100ns = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
         | u64::from(info.ftLastWriteTime.dwLowDateTime);
     if let Some(unix_100ns) = win_100ns.checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS) {
@@ -782,17 +852,23 @@ fn inspect_worktree_entry(
     if !exact {
         bytes = paths::read(&file, MAX_COPY_FILE as usize)?;
     }
-    let raw_differs = !matches!(autocrlf, AutoCrlf::False) && git_blob_oid(&bytes) != entry.oid;
+    let raw_oid = git_blob_oid(&bytes);
+    let raw_differs = raw_oid != entry.oid;
+    let raw_len = bytes.len();
     let normalized = normalize_worktree_bytes(bytes, autocrlf);
-    if git_blob_oid(&normalized) == entry.oid {
-        if raw_differs {
-            Ok(WorktreeState::Unsupported)
+    // Normalization only removes CR bytes. Rehash only if it changed the data.
+    if normalized.len() == raw_len {
+        return Ok(if raw_differs {
+            WorktreeState::Modified(normalized)
         } else {
-            Ok(WorktreeState::Clean)
-        }
-    } else {
-        Ok(WorktreeState::Modified(normalized))
+            WorktreeState::Clean
+        });
     }
+    Ok(if git_blob_oid(&normalized) == entry.oid {
+        WorktreeState::Unsupported
+    } else {
+        WorktreeState::Modified(normalized)
+    })
 }
 
 fn normalize_worktree_bytes(bytes: Vec<u8>, autocrlf: AutoCrlf) -> Vec<u8> {
@@ -822,8 +898,9 @@ fn collect_untracked(
     path: &Relative,
     directory: Arc<paths::Directory>,
     index_entries: &BTreeMap<String, IndexEntry>,
-    extra_exclude: Option<&[u8]>,
+    extra_exclude: Option<&CompiledExclude>,
     rules: &mut IgnoreRules<'_>,
+    dir_cache: &mut HashMap<PathBuf, bool>,
     out: &mut Vec<String>,
     cancel: &CancellationToken,
 ) -> Result<bool> {
@@ -857,18 +934,18 @@ fn collect_untracked(
         }
         entries.push(Entry { child, is_dir });
     }
-    let _ = (presence, extra_exclude);
+    let _ = presence;
     for entry in entries {
         if entry.child.text() == ".git" {
             continue;
         }
         if entry.is_dir {
-            if directory
+            let child_path = directory
                 .path
-                .join(entry.child.parts().next_back().unwrap_or(""))
-                .join(".git")
-                .exists()
-            {
+                .join(entry.child.parts().next_back().unwrap_or(""));
+            let has_nested_git = child_path.join(".git").exists();
+            dir_cache.insert(child_path, !has_nested_git);
+            if has_nested_git {
                 continue;
             }
             if is_git_ignored(workspace, &entry.child, true, rules, extra_exclude)? {
@@ -888,6 +965,7 @@ fn collect_untracked(
                 index_entries,
                 extra_exclude,
                 rules,
+                dir_cache,
                 out,
                 cancel,
             )? {
@@ -904,56 +982,86 @@ fn collect_untracked(
     Ok(true)
 }
 
+enum ExcludeMatcher {
+    Glob(globset::GlobMatcher),
+    Simple(String),
+}
+
+struct ExcludeRule {
+    matcher: ExcludeMatcher,
+    anchored: bool,
+    dir_only: bool,
+    negate: bool,
+}
+
+struct CompiledExclude(Vec<ExcludeRule>);
+
+impl CompiledExclude {
+    fn compile(text: &str) -> Self {
+        let mut rules = Vec::new();
+        for raw in text.lines() {
+            let line = raw.trim_end();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let negate = line.starts_with('!');
+            let pat = line.strip_prefix('!').unwrap_or(line);
+            let dir_only = pat.ends_with('/');
+            let pat = pat.strip_suffix('/').unwrap_or(pat);
+            let anchored = pat.contains('/');
+            let pat = pat.strip_prefix('/').unwrap_or(pat);
+            let matcher = match globset::GlobBuilder::new(pat)
+                .literal_separator(true)
+                .backslash_escape(true)
+                .build()
+            {
+                Ok(glob) => ExcludeMatcher::Glob(glob.compile_matcher()),
+                Err(_) => ExcludeMatcher::Simple(pat.to_owned()),
+            };
+            rules.push(ExcludeRule {
+                matcher,
+                anchored,
+                dir_only,
+                negate,
+            });
+        }
+        Self(rules)
+    }
+
+    fn matches(&self, rel_path: &str, is_dir: bool) -> bool {
+        let mut ignored = false;
+        let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        for rule in &self.0 {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let target = if rule.anchored { rel_path } else { basename };
+            let hit = match &rule.matcher {
+                ExcludeMatcher::Glob(matcher) => matcher.is_match(target),
+                ExcludeMatcher::Simple(pat) => glob_match_simple(pat, target),
+            };
+            if hit {
+                ignored = !rule.negate;
+            }
+        }
+        ignored
+    }
+}
+
 fn is_git_ignored(
     _workspace: &WorkspaceInner,
     path: &Relative,
     is_dir: bool,
     rules: &mut IgnoreRules<'_>,
-    extra_exclude: Option<&[u8]>,
+    extra_exclude: Option<&CompiledExclude>,
 ) -> Result<bool> {
     if rules.ignored(path, is_dir)? {
         return Ok(true);
     }
-    if let Some(exclude) = extra_exclude
-        && !exclude.is_empty()
-        && let Ok(text) = std::str::from_utf8(exclude)
-    {
-        return Ok(matches_exclude_lines(text, path.text(), is_dir));
+    if let Some(exclude) = extra_exclude {
+        return Ok(exclude.matches(path.text(), is_dir));
     }
     Ok(false)
-}
-
-fn matches_exclude_lines(text: &str, rel_path: &str, is_dir: bool) -> bool {
-    let mut ignored = false;
-    let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    for raw in text.lines() {
-        let line = raw.trim_end();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let negate = line.starts_with('!');
-        let pat = line.strip_prefix('!').unwrap_or(line);
-        let dir_only = pat.ends_with('/');
-        let pat = pat.strip_suffix('/').unwrap_or(pat);
-        if dir_only && !is_dir {
-            continue;
-        }
-        let anchored = pat.contains('/');
-        let pat = pat.strip_prefix('/').unwrap_or(pat);
-        let target = if anchored { rel_path } else { basename };
-        if let Ok(matcher) = globset::GlobBuilder::new(pat)
-            .literal_separator(true)
-            .backslash_escape(true)
-            .build()
-        {
-            if matcher.compile_matcher().is_match(target) {
-                ignored = !negate;
-            }
-        } else if glob_match_simple(pat, target) {
-            ignored = !negate;
-        }
-    }
-    ignored
 }
 
 fn glob_match_simple(pattern: &str, text: &str) -> bool {

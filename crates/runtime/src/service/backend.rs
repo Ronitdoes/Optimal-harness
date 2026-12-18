@@ -53,7 +53,17 @@ pub(super) async fn validate(
             .into_string()
             .map_err(|_| anyhow::anyhow!("the workspace directory must have a Unicode path"))?;
     }
-    tools(config, database).await?;
+    ensure!(
+        !config.full_control || (config.allow_write && config.allow_shell),
+        "full control requires writes and shell access"
+    );
+    if config.workspace.is_empty() {
+        ensure!(
+            !config.allow_write && !config.allow_shell,
+            "select a workspace before changing its grants"
+        );
+    }
+    let _ = database;
     Ok(())
 }
 
@@ -77,6 +87,7 @@ fn build_grant(
         allow_write: config.allow_write,
         allow_shell: config.allow_shell,
         full_control: config.full_control,
+        batched_backup_flush: false,
         ..Default::default()
     };
     Ok(grant)
@@ -386,6 +397,10 @@ impl ToolPolicy for HarnessTools {
 }
 
 impl ToolRegistry for HarnessTools {
+    fn exclusive_path_key(&self, call: &ValidatedCall) -> Option<String> {
+        self.existing.exclusive_path_key(call)
+    }
+
     fn definitions(&self) -> &[ToolDefinition] {
         &self.definitions
     }
@@ -406,6 +421,21 @@ impl ToolRegistry for HarnessTools {
             return Box::pin(async { ToolOutcome::Denied });
         }
         self.existing.execute(call, cancellation)
+    }
+
+    fn execute_batch_edits<'a>(
+        &'a self,
+        calls: &'a [ValidatedCall],
+        cancellation: &'a CancellationToken,
+    ) -> Option<BoxFuture<'a, Vec<ToolOutcome>>> {
+        if self.planning
+            && calls
+                .iter()
+                .any(|call| !optimal_core::planning::plan_tool_allowed(call.name()))
+        {
+            return None;
+        }
+        self.existing.execute_batch_edits(calls, cancellation)
     }
 
     fn finish_run(&self) -> BoxFuture<'_, ()> {
@@ -502,6 +532,24 @@ impl ToolRegistry for MediaTools {
 
     fn supports_parallel(&self, call: &ValidatedCall) -> bool {
         !self.enabled.contains_key(call.name()) && self.existing.supports_parallel(call)
+    }
+
+    fn exclusive_path_key(&self, call: &ValidatedCall) -> Option<String> {
+        self.existing.exclusive_path_key(call)
+    }
+
+    fn execute_batch_edits<'a>(
+        &'a self,
+        calls: &'a [ValidatedCall],
+        cancellation: &'a CancellationToken,
+    ) -> Option<BoxFuture<'a, Vec<ToolOutcome>>> {
+        if calls
+            .iter()
+            .any(|call| self.enabled.contains_key(call.name()))
+        {
+            return None;
+        }
+        self.existing.execute_batch_edits(calls, cancellation)
     }
 
     fn execute<'a>(
@@ -625,6 +673,28 @@ impl ModelProvider for Demo {
                 return Ok(FinishReason::ToolCalls);
             }
             #[cfg(all(test, windows, feature = "workspace"))]
+            if request
+                .tools
+                .iter()
+                .any(|tool| tool.name == "execute_command")
+                && request.messages.last().is_some_and(|message| {
+                    message.role == Role::User
+                        && matches!(message.content.as_slice(),
+                        [Content::Text { text }] if text == "Exercise shell alias persistence")
+                })
+            {
+                emit(ModelEvent::ToolCallStarted {
+                    index: 0,
+                    id: "alias-test".into(),
+                    name: "execute_command".into(),
+                })?;
+                emit(ModelEvent::ToolArgumentsDelta {
+                    index: 0,
+                    delta: r#"{"shell":" CMD.exe ","command":"echo once>>alias-test.txt"}"#.into(),
+                })?;
+                return Ok(FinishReason::ToolCalls);
+            }
+            #[cfg(all(test, windows, feature = "workspace"))]
             if request.tools.iter().any(|tool| tool.name == "write_file")
                 && request.messages.last().is_some_and(|message| {
                     message.role == Role::User
@@ -632,12 +702,20 @@ impl ModelProvider for Demo {
                         [Content::Text { text }] if text == "Exercise tool validation recovery")
                 })
             {
-                let correcting = request.messages.iter().any(|message| {
-                    message.role == Role::System && message.content.iter().any(|part| {
-                        matches!(part, Content::Text { text } if text.contains("unknown field `initial_field`"))
+                let received_error = |field: &str| {
+                    request.messages.iter().any(|message| {
+                        message.role == Role::System && message.content.iter().any(|part| {
+                        matches!(part, Content::Text { text } if text.contains(field))
                     })
-                });
-                let (draft, arguments) = if correcting {
+                    })
+                };
+                if received_error("unknown field `retry_field`") {
+                    emit(ModelEvent::TextDelta(
+                        "Recovered after two rejected writes.".into(),
+                    ))?;
+                    return Ok(FinishReason::Stop);
+                }
+                let (draft, arguments) = if received_error("unknown field `initial_field`") {
                     (
                         "Correction draft",
                         r#"{"path":"fixture.txt","content":"fixture","retry_field":false}"#,

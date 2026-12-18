@@ -1,13 +1,5 @@
 use super::*;
 
-pub(in crate::storage::sqlite) fn preview(db: &mut Connection, id: i64) -> Result<i64> {
-    let tx = immediate(db)?;
-    let run = active(&tx, id)?;
-    let preview = event_raw(&tx, run, "preview_started", "{}")?;
-    tx.commit()?;
-    Ok(preview)
-}
-
 pub(in crate::storage::sqlite) fn model_attempt(
     db: &mut Connection,
     id: i64,
@@ -20,46 +12,21 @@ pub(in crate::storage::sqlite) fn model_attempt(
     Ok(())
 }
 
-pub(in crate::storage::sqlite) fn claim_tool_correction(
+pub(in crate::storage::sqlite) fn record_tool_correction(
     db: &mut Connection,
     id: i64,
     kind: CorrectionKind,
-) -> Result<bool> {
+    position: usize,
+) -> Result<()> {
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
-    let claimed = match kind {
-        CorrectionKind::Schema => {
-            let used = tx
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_by_run_kind_seq
-                      WHERE run_id = ?1 AND kind = 'tool_correction')",
-                )?
-                .query_row([run.id], |row| row.get::<_, bool>(0))?;
-            if !used {
-                event_raw(&tx, run, "tool_correction", "{}")?;
-            }
-            !used
-        }
-        CorrectionKind::Parse => {
-            let used_count = tx
-                .prepare_cached(
-                    "SELECT COUNT(*) FROM (
-                         SELECT 1 FROM events INDEXED BY events_by_run_kind_seq
-                         WHERE run_id = ?1 AND kind = 'tool_parse_correction'
-                         LIMIT 2
-                     )",
-                )?
-                .query_row([run.id], |row| row.get::<_, i64>(0))?;
-            if used_count < 2 {
-                event_raw(&tx, run, "tool_parse_correction", r#"{"kind":"parse"}"#)?;
-                true
-            } else {
-                false
-            }
-        }
+    let name = match kind {
+        CorrectionKind::Schema => "tool_correction",
+        CorrectionKind::Parse => "tool_parse_correction",
     };
+    event(&tx, run, name, &serde_json::json!({"position": position}))?;
     tx.commit()?;
-    Ok(claimed)
+    Ok(())
 }
 
 pub(in crate::storage::sqlite) fn tool_dispatch(
@@ -87,8 +54,18 @@ pub(in crate::storage::sqlite) fn record_premature_stop_gate(
 }
 
 pub(super) fn messages(db: &Connection, run: Run, messages: &[Message]) -> Result<()> {
+    let mut events = EventBatch::open(db, run)?;
+    messages_in_batch(db, &mut events, messages)?;
+    events.finish(db)
+}
+
+pub(super) fn messages_in_batch(
+    db: &Connection,
+    events: &mut EventBatch,
+    messages: &[Message],
+) -> Result<()> {
     for message in messages {
-        let id = event(db, run, "message", message)?;
+        let id = events.push(db, "message", message)?;
         if let Some(usage) = &message.metadata.usage {
             db.prepare_cached("INSERT INTO usage VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
                 .execute(params![
@@ -232,7 +209,11 @@ pub(in crate::storage::sqlite) fn replay(
             run_id: row.get(2)?,
             branch: row.get(3)?,
             kind: row.get(4)?,
-            payload: serde_json::from_str(&row.get::<_, String>(5)?)?,
+            payload: serde_json::from_str(
+                row.get_ref(5)?
+                    .as_str()
+                    .map_err(|_| error("invalid event payload"))?,
+            )?,
         });
     }
     Ok(events)
@@ -292,12 +273,8 @@ pub(in crate::storage::sqlite) fn begin(
         }
     }
     let id = tx
-        .prepare_cached(
-            "INSERT INTO runs(branch_id,spec,status) VALUES (?1,?2,'active') RETURNING id",
-        )?
-        .query_row(params![branch, serde_json::to_string(&spec)?], |row| {
-            row.get(0)
-        })?;
+        .prepare_cached("INSERT INTO runs(branch_id,spec,status) VALUES (?1,?2,'active')")?
+        .insert(params![branch, serde_json::to_string(&spec)?])?;
     if let Some(plan_id) = plan_id {
         tx.prepare_cached("INSERT OR REPLACE INTO run_plans(run_id, plan_id) VALUES (?1, ?2)")?
             .execute(params![id, plan_id])?;

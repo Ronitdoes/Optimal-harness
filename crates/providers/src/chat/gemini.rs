@@ -193,7 +193,7 @@ impl Stream {
                 let name = call
                     .get("name")
                     .and_then(Value::as_str)
-                    .ok_or(ModelError::Protocol("missing Gemini tool name"))?;
+                    .ok_or(ModelError::InvalidToolCall("missing Gemini tool name"))?;
                 let id = call
                     .get("id")
                     .and_then(Value::as_str)
@@ -236,7 +236,7 @@ impl Stream {
                     FinishReason::ContentFilter
                 }
                 "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => {
-                    return Err(ModelError::Protocol("invalid Gemini tool call"));
+                    return Err(ModelError::InvalidToolCall("invalid Gemini tool call"));
                 }
                 other => FinishReason::Unknown(other.into()),
             });

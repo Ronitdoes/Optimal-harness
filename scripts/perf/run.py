@@ -1,4 +1,4 @@
-"""Local competitive benchmarks. See docs/performance.md."""
+"""Local competitive benchmarks. See docs/benchmarks-desktop-2026-12-19.md."""
 import argparse
 from contextlib import contextmanager, nullcontext
 import ctypes
@@ -17,6 +17,7 @@ from pathlib import Path
 
 from workloads import CASES, FINAL, PROMPT, Peer, fixture, verify
 from report import report
+from desktop_api import benchmark, exercise
 
 ROOT = Path(__file__).resolve().parents[2]
 PERF = ROOT / "target/perf"
@@ -56,7 +57,7 @@ def suite_lock():
 
 def freeze(source):
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    path = PERF / "artifacts" / digest / "optimal.exe"
+    path = PERF / "artifacts" / digest / "optimal-desktop.exe"
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         with source.open("rb") as src, path.open("xb") as dst:
@@ -102,8 +103,7 @@ def configure(agent, env, home, db, url, case):
         dump(config, {"providers": {"bench": {"env": ["BENCH_KEY"], "settings": {"baseURL": url},
              "models": {"fixture": {"toolCall": True, "limit": {"context": 128000, "output": 8192}}}}}})
         env["OPTIMAL_PROVIDERS_FILE"] = str(config)
-        return ["workspace-chat", "--provider", "bench",
-                *(["--db", str(db), "--allow-write"] if changes else []), ".", "fixture", PROMPT]
+        return []
     if agent == "opencode":
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
             "enabled_providers": ["bench"], "autoupdate": False, "snapshot": False,
@@ -171,7 +171,7 @@ if not kernel.GenerateConsoleCtrlEvent(0, 0): raise ctypes.WinError()
 
 
 def trial(agent, case, binary, home, temp, large, timeout, stream_tail_ms=0, *, prepared_root=None,
-          approval_stdin=False, profile=False, service=None, tuning=None):
+          polling=False, profile=False, service=None, tuning=None):
     env = environment(home)
     root = prepared_root
     if root is None:
@@ -187,14 +187,6 @@ def trial(agent, case, binary, home, temp, large, timeout, stream_tail_ms=0, *, 
         if service:
             peer.reset(agent, case, stream_tail_ms)
         args = configure(agent, env, home, db, f"http://127.0.0.1:{peer.server_port}/v1", case)
-        live = approval_stdin and case in ("fix", "refactor")
-        if service:
-            if "--db" in args:
-                i = args.index("--db")
-                del args[i:i+2]
-            args[1:1] = ["--reuse-service", "--service-instance", service.name]
-        if live:
-            args.insert(1, "--approval-stdin")
         server = threading.Thread(target=peer.serve_forever, args=(0.02,), daemon=True)
         server.start()
         output, first, approved = [], [], set()
@@ -204,68 +196,58 @@ def trial(agent, case, binary, home, temp, large, timeout, stream_tail_ms=0, *, 
                 if FINAL.encode() in line:
                     first.append(time.perf_counter())
                 output.append(line.decode("utf8", "replace"))
-                if agent == "optimal" and b'"approval_id":' in line:
-                    try:
-                        item = json.loads(line)
-                        call = item["operation"]
-                        key = call["id"]
-                        if (call != peer.expected.get(key) or call["name"] != "edit_file"
-                                or key in approved or case not in ("fix", "refactor")):
-                            raise ValueError("unexpected approval")
-                        approved.add(key)
-                        if live:
-                            decision = dict(approval_id=item["approval_id"], decision="allow")
-                            proc.stdin.write((json.dumps(decision) + "\n").encode())
-                            proc.stdin.flush()
-                        else:
-                            subprocess.run(cmd + ["session", str(db), "approve", str(item["approval_id"])],
-                                           cwd=root, env=env, check=True, capture_output=True, timeout=10)
-                    except Exception as exc:
-                        peer.error = f"approval: {exc}"
-
         flags = subprocess.CREATE_NEW_CONSOLE if case == "cancel" else 0
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         job = TrialJob()
         start = time.perf_counter()
         try:
-            with subprocess.Popen(cmd + args, env=env, cwd=root, stdin=subprocess.PIPE if live else subprocess.DEVNULL,
+            if agent == "optimal":
+                with (nullcontext(service.api) if service else benchmark(binary, env, root)) as api:
+                    when, cancelled, approved = exercise(api, peer, root, case, PROMPT, FINAL,
+                                                         start + timeout, polling=polling)
+                    if when:
+                        first.append(when)
+                    if profile:
+                        output.append("OPTIMAL_PROFILE " + json.dumps(api.call(type="profile")))
+                    peak = peak_rss(api.process)
+                end = time.perf_counter()
+            else:
+                with subprocess.Popen(cmd + args, env=env, cwd=root, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags,
                                   startupinfo=startup) as proc:
-                reader = threading.Thread(target=consume, args=(proc.stdout,), daemon=True)
-                cancelled = None
-                try:
-                    job.attach(proc)
-                    reader.start()
-                    while proc.poll() is None:
-                        if peer.error or time.perf_counter() - start > timeout:
-                            raise ValueError(peer.error or "timeout")
-                        if peer.cancel_at and not cancelled:
-                            cancelled = time.perf_counter()
-                            interrupt(proc)
-                        try:
-                            proc.wait(timeout=0.01)
-                        except subprocess.TimeoutExpired:
-                            pass
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait()
-                    end = time.perf_counter()
-                    job.close()
-                    if reader.ident is not None:
-                        reader.join(timeout=2)
-                if peer.error:
-                    raise ValueError(peer.error)
-                if case == "cancel":
-                    if not cancelled or first or proc.returncode in (3221225786, -1073741510) or any(
-                            "shutdown did not finish" in line for line in output):
-                        raise ValueError("no confirmed cooperative cancellation")
-                elif proc.returncode or not first or peer.round != len(peer.steps) + 1:
-                    raise ValueError(f"exit {proc.returncode} after {peer.round} turns")
-                if agent == "optimal" and len(approved) != {"fix": 1, "refactor": 10}.get(case, 0):
-                    raise ValueError(f"incorrect approval count {len(approved)}")
-                peak = peak_rss(proc)
+                    reader = threading.Thread(target=consume, args=(proc.stdout,), daemon=True)
+                    cancelled = None
+                    try:
+                        job.attach(proc)
+                        reader.start()
+                        while proc.poll() is None:
+                            if peer.error or time.perf_counter() - start > timeout:
+                                raise ValueError(peer.error or "timeout")
+                            if peer.cancel_at and not cancelled:
+                                cancelled = time.perf_counter()
+                                interrupt(proc)
+                            try:
+                                proc.wait(timeout=0.01)
+                            except subprocess.TimeoutExpired:
+                                pass
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                        end = time.perf_counter()
+                        job.close()
+                        if reader.ident is not None:
+                            reader.join(timeout=2)
+                    if peer.error:
+                        raise ValueError(peer.error)
+                    if case == "cancel":
+                        if not cancelled or first or proc.returncode in (3221225786, -1073741510) or any(
+                                "shutdown did not finish" in line for line in output):
+                            raise ValueError("no confirmed cooperative cancellation")
+                    elif proc.returncode or not first or peer.round != len(peer.steps) + 1:
+                        raise ValueError(f"exit {proc.returncode} after {peer.round} turns")
+                    peak = peak_rss(proc)
         except Exception as exc:
             raise RuntimeError(f"{exc} {''.join(output)[-850:]}") from exc
         finally:
@@ -307,7 +289,7 @@ def metadata(agents, binary, tmp):
                          "binary_sha256": hashlib.sha256(Path(cmd[-1]).read_bytes()).hexdigest()}
     return {"builds": builds, "cpu": platform.processor(), "cores": os.cpu_count(),
             "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "release_binary": binary.resolve() == (ROOT / "target/release/optimal.exe").resolve(),
+            "release_binary": binary.resolve() == (ROOT / "target/release/optimal-desktop.exe").resolve(),
             "os": platform.platform(), "host": platform.node(), "python": platform.python_version(),
             "dirty": bool(git(ROOT, "status", "--porcelain")),
             "git": git(ROOT, "--version"),
@@ -324,7 +306,7 @@ def main():
     p.add_argument("--large", type=int, default=50000)
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument("--stream-tail-ms", type=int, default=0)
-    p.add_argument("--binary", type=Path, default=ROOT / "target/release/optimal.exe")
+    p.add_argument("--binary", type=Path, default=ROOT / "target/release/optimal-desktop.exe")
     p.add_argument("--out", type=Path, default=PERF / "latest")
     p.add_argument("--baseline", type=Path)
     args = p.parse_args()

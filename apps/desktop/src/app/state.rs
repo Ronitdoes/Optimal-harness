@@ -88,6 +88,7 @@ pub(crate) struct Race {
 }
 
 pub(crate) enum Update {
+    Automation(String),
     Reply(Reply, Box<std::result::Result<Frame, ReplyError>>),
     Feed(u64, Box<Frame>),
     Disconnected(u64, String),
@@ -111,6 +112,9 @@ pub(crate) struct Fields {
     pub(crate) chat_search: Entity<InputState>,
     pub(crate) model_search: Entity<InputState>,
     pub(crate) provider_search: Entity<InputState>,
+    pub(crate) workflow_name: Entity<InputState>,
+    pub(crate) workflow_prompt: Entity<InputState>,
+    pub(crate) workflow_minutes: Entity<InputState>,
     pub(crate) operation: Entity<InputState>,
     pub(crate) composer_models: Entity<InputState>,
     pub(crate) composer_projects: Entity<InputState>,
@@ -221,6 +225,8 @@ pub(crate) struct Desktop {
     pub(crate) copilot_signing_in: bool,
     pub(crate) copilot_code: Option<(String, String)>,
     pub(crate) provider_picker_open: bool,
+    pub(crate) automation_open: bool,
+    pub(crate) automation_result: String,
     pub(crate) operation_open: bool,
     pub(crate) operation_running: bool,
     pub(crate) operation_result: Option<String>,

@@ -9,6 +9,8 @@ mod features;
 #[cfg(windows)]
 mod layout;
 #[cfg(windows)]
+mod probes;
+#[cfg(windows)]
 mod rendering;
 #[cfg(windows)]
 mod services;
@@ -193,6 +195,17 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
+fn desktop_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    // SQLite, file reads and blocking tasks have their own workers. Keep
+    // async scheduling proportional to the service's four concurrent runs.
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+}
+
+#[cfg(windows)]
 fn run_desktop() -> anyhow::Result<()> {
     if std::env::args_os().len() == 2
         && std::env::args_os()
@@ -203,6 +216,10 @@ fn run_desktop() -> anyhow::Result<()> {
         return Ok(());
     }
     let _running = optimal_runtime::service::installation::protect_running_app()?;
+    #[cfg(feature = "bench")]
+    if std::env::args().nth(1).as_deref() == Some("--automation-smoke") {
+        return desktop_runtime()?.block_on(services::automation::benchmark());
+    }
     if std::env::args().any(|arg| arg == "--smoke") {
         windows::run()
     } else {

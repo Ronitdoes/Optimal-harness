@@ -31,8 +31,11 @@ async fn validates_every_call_before_authorizing_any() {
         ("second", "{}", "required field `text` is missing", 2),
         ("second", "{", "line 1 column 1", 3),
     ] {
-        let provider =
-            Provider::new((0..attempts).map(|_| Turn::calls(&[("first", ARGS), (id, args)])));
+        let provider = Provider::new(
+            (0..attempts)
+                .map(|_| Turn::calls(&[("first", ARGS), (id, args)]))
+                .chain([Turn::stop("Unable to verify.")]),
+        );
         let tools = Tools::new(Decision::Allow);
         let mut store = MemorySessionStore::default();
         let (_, mut queue) = RunQueue::new();
@@ -45,29 +48,29 @@ async fn validates_every_call_before_authorizing_any() {
                 |_| {},
             )
             .await;
-        assert_eq!(report.state, RunState::Failed);
-        assert_eq!(
-            report.model_outcome,
-            Some(ModelOutcome::Finished(FinishReason::ToolCalls))
-        );
         assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
         assert!(tools.dispatches.lock().unwrap().is_empty());
-        assert_eq!(store.history().len(), 1);
-        assert_eq!(provider.requests.lock().unwrap().len(), attempts);
-        let error = report.result.unwrap_err().to_string();
-        assert!(error.contains(expected), "{error}");
-        if attempts >= 2 {
-            assert!(error.starts_with("Tool `echo` rejected:"), "{error}");
+        let requests = provider.requests.lock().unwrap();
+        report.result.unwrap();
+        assert_eq!(requests.len(), attempts + 1);
+        for request in &requests[1..] {
+            let feedback = serde_json::to_string(request).unwrap();
+            assert!(
+                feedback.contains("Call 2: Tool `echo` rejected:"),
+                "{feedback}"
+            );
+            assert!(feedback.contains(expected), "{feedback}");
+            assert!(!feedback.contains("bad\\nfield"));
         }
-        assert!(!error.contains("bad\nfield"));
     }
 }
 
 #[tokio::test]
-async fn repeated_unknown_tool_returns_validation_error_without_dispatching() {
+async fn repeated_unknown_tool_returns_feedback_without_dispatching() {
     let provider = Provider::new([
         Turn::calls_named("execute_command", &[("first", "{}")]),
         Turn::calls_named("execute_command", &[("again", "{}")]),
+        Turn::stop("Unavailable."),
     ]);
     let tools = Tools::new(Decision::Allow);
     let mut store = MemorySessionStore::default();
@@ -82,14 +85,15 @@ async fn repeated_unknown_tool_returns_validation_error_without_dispatching() {
         )
         .await;
 
-    assert_eq!(report.state, RunState::Failed);
-    assert!(matches!(
-        report.result,
-        Err(RunError::Tool { tool, source: optimal_core::tools::ToolError::UnknownTool })
-            if tool == "execute_command"
-    ));
-    assert_eq!(store.history().len(), 1);
-    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1]);
+    report.result.unwrap();
+    for request in &provider.requests.lock().unwrap()[1..] {
+        assert!(
+            serde_json::to_string(request)
+                .unwrap()
+                .contains("Tool `execute_command` rejected")
+        );
+    }
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1, 1]);
     assert!(tools.dispatches.lock().unwrap().is_empty());
     assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
 }
@@ -217,7 +221,7 @@ async fn denied_call_is_recorded_without_dispatch() {
 }
 
 #[tokio::test]
-async fn malformed_json_arguments_are_corrected_after_schema_budget_is_spent() {
+async fn malformed_json_arguments_are_corrected_after_schema_errors() {
     let sentinel = "PRIVATE_PARSE_SENTINEL";
     let malformed = format!("{{\"path\":\"{sentinel}\"");
     let provider = Provider::new([
@@ -268,7 +272,7 @@ async fn malformed_json_arguments_are_corrected_after_schema_budget_is_spent() {
 }
 
 #[tokio::test]
-async fn parse_and_schema_correction_budgets_are_order_independent() {
+async fn parse_then_schema_errors_can_both_be_corrected() {
     let sentinel = "ORDER_SENTINEL";
     let provider = Provider::new([
         Turn::calls_named(
@@ -312,13 +316,18 @@ async fn parse_and_schema_correction_budgets_are_order_independent() {
 }
 
 #[tokio::test]
-async fn repeated_malformed_json_arguments_fail_without_dispatching() {
+async fn repeated_malformed_json_arguments_can_be_corrected() {
     let sentinel = "EXHAUST_SENTINEL";
     let malformed = format!("{{\"path\":\"{sentinel}\"");
     let provider = Provider::new([
         Turn::calls_named("read_file", &[("bad-1", &malformed)]),
         Turn::calls_named("read_file", &[("bad-2", &malformed)]),
         Turn::calls_named("read_file", &[("bad-3", &malformed)]),
+        Turn::calls_named(
+            "read_file",
+            &[("fixed", r#"{"path":"README.md","start_line":1}"#)],
+        ),
+        Turn::stop("Done."),
     ]);
     let tools = Tools::read_fixture();
     let mut store = MemorySessionStore::default();
@@ -333,23 +342,162 @@ async fn repeated_malformed_json_arguments_fail_without_dispatching() {
         )
         .await;
 
-    assert_eq!(report.state, RunState::Failed);
-    assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
-    assert!(tools.dispatches.lock().unwrap().is_empty());
-    assert_eq!(provider.requests.lock().unwrap().len(), 3);
-    assert_eq!(store.history().len(), 1);
-    let err = report.result.unwrap_err();
+    report.result.unwrap();
+    assert_eq!(*tools.dispatches.lock().unwrap(), ["fixed"]);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
     assert!(
-        matches!(
-            &err,
-            RunError::Tool {
-                tool,
-                source: ToolError::InvalidJson { detail }
-            } if tool == "read_file" && detail.starts_with("line 1 column ")
-        ),
-        "{err:?}"
+        serde_json::to_string(&requests[3])
+            .unwrap()
+            .contains("3 consecutive batches")
     );
-    let text = err.to_string();
-    assert!(text.contains("line 1 column "), "{text}");
-    assert!(!text.contains(sentinel), "{text}");
+    for request in &requests[1..4] {
+        let feedback = serde_json::to_string(request).unwrap();
+        assert!(feedback.contains("line 1 column "));
+        assert!(!feedback.contains(sentinel));
+    }
+}
+
+#[tokio::test]
+async fn each_call_gets_feedback_even_after_an_earlier_successful_correction() {
+    let provider = Provider::new([
+        Turn::calls(&[("a", "{}"), ("b", "{")]),
+        Turn::calls(&[("fixed-a", ARGS), ("fixed-b", ARGS)]),
+        Turn::calls(&[("c", r#"{"text":42}"#)]),
+        Turn::calls(&[("fixed-c", ARGS)]),
+        Turn::stop("Done."),
+    ]);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Echo".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    report.result.unwrap();
+    let requests = provider.requests.lock().unwrap();
+    let first = serde_json::to_string(&requests[1]).unwrap();
+    assert!(first.contains("Call 1: Tool `echo` rejected: required field"));
+    assert!(first.contains("Call 2: Tool `echo` rejected: tool arguments"));
+    let later = serde_json::to_string(&requests[3]).unwrap();
+    assert!(later.contains("field `text` must be a JSON string"));
+    assert!(!later.contains("required field"));
+    assert!(!later.contains("consecutive batches"));
+    assert_eq!(
+        *tools.dispatches.lock().unwrap(),
+        ["fixed-a", "fixed-b", "fixed-c"]
+    );
+}
+
+#[tokio::test]
+async fn malformed_tool_events_and_empty_batches_can_be_corrected() {
+    let mut early_args = Turn::calls(&[("x", ARGS)]);
+    early_args.events.remove(0);
+    let mut duplicate = Turn::calls(&[("a", ARGS)]);
+    duplicate.events.push(duplicate.events[0].clone());
+    for (broken, expected) in [
+        (early_args, "arguments before tool start"),
+        (duplicate, "duplicate tool start"),
+        (Turn::calls(&[("", ARGS)]), "invalid or duplicate"),
+        (Turn::calls(&[]), "contained none"),
+    ] {
+        let provider =
+            Provider::new([broken, Turn::calls(&[("fixed", ARGS)]), Turn::stop("Done.")]);
+        let tools = Tools::new(Decision::Allow);
+        let mut store = MemorySessionStore::default();
+        agent(&provider, &tools)
+            .run(
+                &mut store,
+                &mut RunQueue::new().1,
+                Some("Echo".into()),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .result
+            .unwrap();
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            serde_json::to_string(&requests[1])
+                .unwrap()
+                .contains(expected)
+        );
+        assert_eq!(*tools.dispatches.lock().unwrap(), ["fixed"]);
+        assert_eq!(tools.approvals.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn resumed_shell_alias_replays_are_withheld_without_ending_the_conversation() {
+    let mut store = MemorySessionStore::default();
+    let mut issued = Message::text(Role::Assistant, "");
+    issued.content = vec![Content::ToolCall(optimal_core::model::ToolCall {
+        id: "original".into(),
+        name: "execute_command".into(),
+        arguments: json!({"shell":" CMD.EXE ", "command":"echo original"}).to_string(),
+    })];
+    let mut outcome = Message::text(Role::Tool, "");
+    outcome.content = vec![Content::ToolResult {
+        call_id: "original".into(),
+        result: json!({"status":"outcome_unknown"}),
+    }];
+    store
+        .append(vec![Message::text(Role::User, "Continue"), issued, outcome])
+        .await
+        .unwrap();
+    let mut tools = Tools::new(Decision::Allow);
+    tools.def[0].name = "execute_command".into();
+    tools.def[0].fields = [
+        (
+            "shell".into(),
+            Field {
+                kind: FieldType::Enum(optimal_core::tools::SHELL_MODES),
+                required: true,
+            },
+        ),
+        (
+            "command".into(),
+            Field {
+                kind: FieldType::String,
+                required: true,
+            },
+        ),
+    ]
+    .into();
+    let provider = Provider::new(
+        (0..3)
+            .map(|_| {
+                Turn::calls_named(
+                    "execute_command",
+                    &[("repeat", r#"{"shell":"cmd","command":"echo original"}"#)],
+                )
+            })
+            .chain([Turn::stop("The earlier outcome is uncertain.")]),
+    );
+    agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            None,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .result
+        .unwrap();
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[1..] {
+        assert!(
+            serde_json::to_string(request)
+                .unwrap()
+                .contains("duplicate batch was withheld")
+        );
+    }
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
 }

@@ -46,6 +46,14 @@ impl Response {
             return Ok(());
         }
         if !self.started {
+            if matches!(
+                event,
+                ModelEvent::ToolCallStarted { .. } | ModelEvent::ToolArgumentsDelta { .. }
+            ) {
+                return Err(ModelError::InvalidToolCall(
+                    "tool event before message start",
+                ));
+            }
             return Err(ModelError::Protocol("event before message start"));
         }
         match event {
@@ -61,7 +69,9 @@ impl Response {
             ModelEvent::ToolCallStarted { index, id, name } => {
                 if id.trim().is_empty() || name.trim().is_empty() || self.calls.contains_key(&index)
                 {
-                    return Err(ModelError::Protocol("invalid or duplicate tool start"));
+                    return Err(ModelError::InvalidToolCall(
+                        "invalid or duplicate tool start",
+                    ));
                 }
                 let is_plan = name == crate::planning::SUBMIT_PLAN_TOOL;
                 self.calls.insert(
@@ -82,7 +92,7 @@ impl Response {
                 let call = self
                     .calls
                     .get_mut(&index)
-                    .ok_or(ModelError::Protocol("arguments before tool start"))?;
+                    .ok_or(ModelError::InvalidToolCall("arguments before tool start"))?;
                 call.arguments.push_str(&delta);
                 if self.plan_call_index == Some(index)
                     && let Some(title) =
@@ -117,6 +127,26 @@ impl Response {
             return Err(ModelError::Protocol(
                 "response completed before message start",
             ));
+        }
+        // A finish signal cannot authorize an incomplete or inconsistent batch.
+        // Discard the draft and ask for a fresh response with the tools still available.
+        match reason {
+            FinishReason::ToolCalls if self.calls.is_empty() => {
+                return Err(ModelError::InvalidToolCall(
+                    "response indicated tool calls but contained none",
+                ));
+            }
+            FinishReason::Stop if !self.calls.is_empty() => {
+                return Err(ModelError::InvalidToolCall(
+                    "text finish contained tool calls. Use a tool-call finish or answer with text alone",
+                ));
+            }
+            FinishReason::Length if !self.calls.is_empty() => {
+                return Err(ModelError::InvalidToolCall(
+                    "output limit cut off the tool batch. Split the work into smaller calls",
+                ));
+            }
+            _ => {}
         }
         let mut content = Vec::new();
         if !self.text.is_empty() {

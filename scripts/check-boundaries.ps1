@@ -7,7 +7,6 @@ $allowed = @{
     'optimal-providers' = @('optimal-core')
     'optimal-workspace' = @('optimal-core')
     'optimal-runtime' = @('optimal-core', 'optimal-providers', 'optimal-workspace')
-    'optimal-cli' = $libraries
     'optimal-desktop' = $libraries
     'optimal-integration' = $libraries
 }
@@ -19,7 +18,7 @@ foreach ($package in $workspace.packages) {
         }
     }
 }
-foreach ($package in @('optimal-core', 'optimal-cli')) {
+foreach ($package in @('optimal-core', 'optimal-runtime')) {
     $tree = & cargo tree --locked -p $package --all-features --target x86_64-pc-windows-gnu --prefix none
     if ($LASTEXITCODE) { throw "Failed to inspect $package" }
     if ($tree -match '^gpui') { throw "Unexpected GPUI dependency in $package" }

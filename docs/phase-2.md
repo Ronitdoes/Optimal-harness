@@ -1,5 +1,7 @@
 # Phase 2 · Workspace tools
 
+> Historical command examples refer to the retired CLI. See [desktop automation](automation.md) for the current interface.
+
 [All phases](phases.md) · [Architecture](architecture.md)
 
 Workspace tools run on Windows with a local NTFS workspace and scratch volume. The headless harness also supports the Phase 1 arithmetic demo.
@@ -32,7 +34,7 @@ Both `search` modes take a regular expression (case-sensitive by default; use `(
 - `delete_file` requires the revision from `read_file` for one UTF-8 file and follows the workspace write approval rules. Set `preview: true` to inspect the path, revision, byte count and SHA-256. An applied deletion returns these fields, the exact UTF-8 `content`, and `pending_handles`. A compatible reader can keep the name pending until it closes. Read-only targets are rejected.
 - To restore the latest file deletion in the same run, call `write_file` with the same path and `restore_deleted: true` once the name is absent. Restoration preserves the original bytes and uses the atomic create-if-absent path. Read the restored file again to get its new revision. The run retains one file deletion for restoration.
 - `delete_directory` takes the `path` of one empty directory and follows the workspace write approval rules. NTFS checks that the directory is empty when the tool sets delete disposition on the held handle. The workspace root, drive roots and reparse points are denied. The result can report `pending_handles` if Windows is waiting for another handle to close.
-- Ordinary `execute_command` runs under your Windows account in the live workspace. Its writes persist, and it supports `shell` (`"cmd"`, `"powershell"`, or `"argv"`), configurable `timeout_seconds` (default 240, max 600), and `elapsed_ms` reporting. `bg_process` manages session-scoped background processes/ConPTYs (`start`/`list`/`logs`/`write`/`stop`/`port_owner`) across tool calls and turns; `wait_for` provides `port`/`http`/`sleep` readiness probes; `http_request` sends HTTP/HTTPS requests directly without shell quoting.
+- Ordinary `execute_command` runs under your Windows account in the live workspace. Its writes persist, and it supports `shell` (`"cmd"`, `"powershell"`, `"pwsh"`, or `"argv"`), configurable `timeout_seconds` (default 240, max 600), and `elapsed_ms` reporting. `bg_process` manages session-scoped background processes/ConPTYs (`start`/`list`/`logs`/`write`/`stop`/`port_owner`) across tool calls and turns; `wait_for` provides `port`/`http`/`sleep` readiness probes; `http_request` sends HTTP/HTTPS requests directly without shell quoting.
 - Git inspects the live repository. The Git for Windows fallback disables optional locks, external diffs and text conversion. Status and diff leave the index unchanged.
 - Use `git_diff` with `path` for a directory or `file` for one exact local file. Status, staged diff, and unstaged diff each have a 256 KiB capture limit. The result identifies any section that reached its limit and includes only complete file patches. Use `list_files` to inspect empty directories (and pass `include_revisions: true` for file SHA-256 revisions) and `delete_directory` to remove them.
 - The working directory for commands and background processes defaults to `.`. The same local paths work for `http_request.body_file`.
@@ -49,7 +51,7 @@ Failed tool outcomes include a message and, when applicable, a machine-readable 
 
 Host commands default to a four-minute deadline (configurable `1..=600` s via `timeout_seconds`). The runner terminates descendants on timeout or cancellation.
 
-`execute_command` supports `shell: "cmd"` (default), `"powershell"` (UTF-8 `-EncodedCommand` with UTF-8 `Out-File` defaults), and `"argv"` (direct `program` + `args` without shell quoting). In `cmd` mode, use `%i` in an inline `FOR` loop and `%%i` inside a batch file, group the loop before `&`, and note that `&` runs subsequent commands even after an earlier failure (use `&&` to stop on failure).
+`execute_command` supports `shell: "cmd"` (default), `"powershell"` (UTF-8 `-EncodedCommand` with UTF-8 `Out-File` defaults), `"pwsh"` (PowerShell Core on PATH), and `"argv"` (direct `program` + `args` without shell quoting). Shell names accept mixed case and surrounding spaces. Both command tools accept `cmd.exe`, `powershell.exe` and `pwsh.exe` as aliases. For other interpreters use `argv` with `program` and `args`, omitting `command`. In `cmd` mode, use `%i` in an inline `FOR` loop and `%%i` inside a batch file, group the loop before `&`, and note that `&` runs subsequent commands even after an earlier failure (use `&&` to stop on failure).
 
 By default, capture decodes UTF-8, auto-detects UTF-16LE (BOM or NUL-interleaved), and falls back to the Windows OEM code page. Set `unicode_output: true` for `cmd /U` built-ins.
 

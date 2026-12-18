@@ -445,12 +445,8 @@ impl Desktop {
                 }
             })
             .when(!empty, |pane| {
-                let end_state = self.list.is_scrolled_to_end();
                 let scrolled_up = self.history_has_newer()
-                    || (!self.list.is_following_tail()
-                        && !matches!(end_state, Some(true))
-                        && (end_state == Some(false)
-                            || self.list.max_offset_for_scrollbar().y > px(1.)));
+                    || crate::components::scroll::show_jump_button(&self.list);
                 pane.child(
                     div()
                         .relative()
@@ -517,17 +513,8 @@ impl Desktop {
                                                 .rounded(px(19.))
                                                 .border_1()
                                                 .border_color(rgba(LINE))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if this.history_has_newer() {
-                                                        this.scroll_to_bottom(cx);
-                                                    } else {
-                                                        this.transcript_wheel.to_bottom(
-                                                            this.list.clone(),
-                                                            cx.entity_id(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.scroll_to_bottom(cx);
                                                 })),
                                             ),
                                     ),

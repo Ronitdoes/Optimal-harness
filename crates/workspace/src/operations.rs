@@ -17,7 +17,8 @@ impl<'a> ShellInput<'a> {
                 command: self.command.unwrap_or_default(),
                 unicode: self.unicode_output,
             },
-            ShellKind::PowerShell => ShellInvocation::PowerShell {
+            ShellKind::PowerShell | ShellKind::Pwsh => ShellInvocation::PowerShell {
+                pwsh: matches!(self.kind, ShellKind::Pwsh),
                 script: self.command.unwrap_or_default(),
             },
             ShellKind::Argv => ShellInvocation::Argv {
@@ -119,12 +120,13 @@ fn parse_shell_input<'a>(
     let kind = match string("shell").unwrap_or(inferred) {
         "cmd" => ShellKind::Cmd,
         "powershell" => ShellKind::PowerShell,
+        "pwsh" => ShellKind::Pwsh,
         "argv" => ShellKind::Argv,
         _ => return Err(Error::Invalid),
     };
     let unicode_output = allow_unicode && flag("unicode_output");
     match kind {
-        ShellKind::Cmd | ShellKind::PowerShell => {
+        ShellKind::Cmd | ShellKind::PowerShell | ShellKind::Pwsh => {
             let command = string("command").ok_or(Error::Invalid)?;
             if command.is_empty() || command.contains('\0') {
                 return Err(Error::Invalid);
