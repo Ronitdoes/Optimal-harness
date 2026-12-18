@@ -49,32 +49,6 @@ foreach ($case in 'search-filename', 'search-content') {
 
 By default each process gets newly generated files. With `--reuse-tree`, the runner creates a single temporary project and pre-reads it with an unmeasured content search before alternating builds. This measures repeated use of an existing project. The first round is the first query in that process. Remove `--reuse-tree` to include the cost of first access to newly generated files. Neither mode clears Windows filesystem caches. Keep the two executable paths unchanged throughout the run.
 
-### Search diagnostics on 15 December 2026
-
-Four alternating pairs of Windows release builds ran each query twice. For 2,000 files each process received a fresh project. For 50,000 files both modes used the same pre-read project. A separate benchmark was running concurrently and host load varied substantially. Each p95 below is the largest of four samples. Treat these as local diagnostics.
-
-| Generated files | Query | Round | Before median (ms) | After median (ms) | Before p95 (ms) | After p95 (ms) |
-|---:|---|---|---:|---:|---:|---:|
-| 2,000 | Filename | First | 24,543.86 | 49.03 | 36,252.70 | 100.14 |
-| 2,000 | Filename | Repeat | 778.58 | 38.14 | 1,741.08 | 77.14 |
-| 2,000 | Content | First | 1,732.08 | 1,426.55 | 2,721.69 | 2,295.88 |
-| 2,000 | Content | Repeat | 259.60 | 195.42 | 571.22 | 534.15 |
-| 50,000 | Filename | First | 5,860.65 | 285.45 | 5,902.82 | 293.77 |
-| 50,000 | Filename | Repeat | 5,856.87 | 288.38 | 6,895.08 | 297.90 |
-| 50,000 | Content | First | 4,575.39 | 5,070.22 | 16,058.98 | 12,756.04 |
-| 50,000 | Content | Repeat | 4,899.99 | 10,338.78 | 16,951.88 | 13,324.67 |
-
-The large content run slowed during testing. A separate six-pair recheck on a pre-read tree gave the following results. The slowdown did not repeat. The variation between runs limits the conclusions about content performance.
-
-| 50,000-file content recheck | Before median (ms) | After median (ms) | Before p95 (ms) | After p95 (ms) |
-|---|---:|---:|---:|---:|
-| First | 11,486.35 | 10,296.58 | 11,989.42 | 11,181.67 |
-| Repeat | 11,349.37 | 10,274.94 | 11,926.22 | 10,626.85 |
-
-An additional fresh 50,000-file filename trial timed out on the original executable at 1,200 seconds after the first response. The changed build took 1,602 ms and 1,103 ms for the two rounds. The incomplete pair is excluded from the tables.
-
-Six additional pairs compared the adaptive reader pool with a fixed four-worker pool on fresh 2,000-file content searches. Adaptive reads won on first access (1,436 vs 3,297 ms median) and lost on repeats (182 vs 126 ms). The adaptive configuration had the lower median process time for both queries combined (1,700 vs 3,508 ms).
-
 ### Harness cross-checks
 
 All eight original harness cases passed verification in four alternating pairs using the 2,000-file search fixture. Under concurrent load, two 20-pair follow-ups for parallel reads and bug fixes showed timing changes that varied with the run and executable name. The following comparisons used separate copies named `optimal.exe` after the other benchmark finished. They include three warm-ups and 30 measured pairs, with elapsed time measured from launch through exit.
@@ -108,19 +82,3 @@ On 15 December 2026 the Windows x64 development machine ran three warm-ups and 3
 | Ten-file refactor | 1,521.97 ms | 997.76 ms | 1,937.47 ms | 1,560.00 ms | 34.4% |
 
 The Git tool round fell from 556.58 to 402.77 ms and the edit round from 1,250.69 to 753.38 ms. These are within-machine measurements of two groups of changes. They cannot establish a lead over the other CLIs or isolate each individual change.
-
-### Remaining losses in a single diagnostic pass
-
-The same day, a separate run used the final release build and all three pinned references on Windows 11 build 26300 with 24 logical processors. Reproduce the workload with the command below. Each CLI ran once per task. These numbers identify where to investigate and have no statistical confidence attached.
-
-```powershell
-python -B scripts/perf/run.py --cases search explore refactor parallel history fix git cancel --warmups 0 --runs 1 --out target/perf/diagnostic
-```
-
-| Task by time lost | Optimal | Fastest completed reference | Gap |
-|---|---:|---:|---:|
-| 50,000-file search | 83,510 ms | Pi 13,791 ms | +69,719 ms |
-| Exploration | 1,096 ms | Pi 953 ms | +143 ms |
-| Ten-file refactor | 890 ms | Pi 862 ms | +27 ms |
-
-OMP's grep timed out at 30 seconds, excluding large search from the shared ranking. Optimal's rare, common and absent search rounds took 66,306 ms, 44 ms and 10,553 ms. The first full traversal dominates. Exploration also exceeded the per-task limit. Optimal was fastest in parallel reading, bug fix, Git review and history. The geometric means across the six completed shared tasks were 356 ms for Optimal, 1,019 ms for Pi, 2,887 ms for OMP and 7,027 ms for OpenCode. The full competitive target remains unverified.
