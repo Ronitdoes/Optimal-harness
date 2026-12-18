@@ -4,11 +4,11 @@ Optimal is a local-first coding agent for Windows with a native GPUI desktop app
 
 ## Install on Windows
 
-1. Download **optimal-0.1.4-windows-x64-setup.exe** and its `.sha256` sidecar from [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases/latest).
+1. Download **optimal-0.1.6-windows-x64-setup.exe** and its `.sha256` sidecar from [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases/latest).
 2. Verify the download in PowerShell:
 
    ```powershell
-   Get-FileHash .\optimal-0.1.4-windows-x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\optimal-0.1.6-windows-x64-setup.exe -Algorithm SHA256
    ```
 
 3. Run Setup and launch **Optimal** from the Start menu. Enter **/connect** in the prompt to connect a provider, then use **/models** to choose a model.
