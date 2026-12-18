@@ -527,16 +527,18 @@ impl<'a> Operation<'a> {
     }
 
     pub(super) fn mutates(&self) -> bool {
+        self.needs_mutation_lease() || matches!(self, Self::Preview(..) | Self::HttpRequest(..))
+    }
+
+    pub(super) fn needs_mutation_lease(&self) -> bool {
         match self {
             Self::Create(..)
             | Self::Restore(..)
-            | Self::Preview(..)
             | Self::Edit(..)
             | Self::Delete(..)
             | Self::DeleteDirectory(..)
             | Self::Batch(..)
-            | Self::Shell(..)
-            | Self::HttpRequest(..) => true,
+            | Self::Shell(..) => true,
             Self::BgProcess(op) => matches!(
                 op,
                 BgOp::Start { .. } | BgOp::Write { .. } | BgOp::Stop { .. }
@@ -775,7 +777,13 @@ impl<'a> Operation<'a> {
                 if invocation.summary().len() > SHELL_LIMIT {
                     return Err(Error::ShellCommandLimit { limit: SHELL_LIMIT });
                 }
-                let captured = view::shell(workspace, &path, invocation, options, on_output, cancel)?;
+                #[cfg(test)]
+                runner::QUERY_ONLY_CLEANUP.set(mutation.lock().unwrap().query_only_cleanup);
+                let captured =
+                    view::shell(workspace, &path, invocation, options, on_output, cancel);
+                #[cfg(test)]
+                runner::QUERY_ONLY_CLEANUP.set(false);
+                let captured = captured?;
                 Ok((
                     StepOutcome::Done(record_command(mutation, captured)?, false),
                     None,

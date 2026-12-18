@@ -93,8 +93,10 @@ enum Error {
     Busy,
     #[error("The command runner could not start on Windows.")]
     Runner(#[source] io::Error),
-    #[error("The command runner could not confirm process cleanup.")]
-    Cleanup,
+    #[error(
+        "Process cleanup could not be confirmed. End this run and check for surviving child processes. The workspace stays locked until Windows confirms they have exited."
+    )]
+    Cleanup(Option<runner::Job>),
     #[error("Workspace I/O failed: {0}")]
     Io(#[from] io::Error),
     #[error(
@@ -209,7 +211,8 @@ impl Error {
             Self::SetupTimeout(_) => (Some(CommandTimeout), self.to_string()),
             Self::Git => (Some(GitFailed), self.to_string()),
             Self::ProgramUnavailable => (Some(ProgramUnavailable), self.to_string()),
-            Self::ScopeUnavailable { .. } | Self::Runner(_) | Self::Cleanup => {
+            Self::Cleanup(_) => (Some(CleanupUnconfirmed), self.to_string()),
+            Self::ScopeUnavailable { .. } | Self::Runner(_) => {
                 (Some(ScopeUnavailable), self.to_string())
             }
             Self::TreeLimit { .. }
@@ -417,6 +420,11 @@ struct Mutation {
     // Observations only. Never authorize a write from this cache.
     read_revisions: BTreeMap<String, String>,
     lease: Option<OwnedHandle>,
+    poisoned: bool,
+    pending_jobs: Vec<runner::Job>,
+    finish_requested: bool,
+    #[cfg(test)]
+    query_only_cleanup: bool,
     targets: BTreeMap<String, OwnedHandle>,
     last_deleted: Option<files::DeletedFile>,
     command_output: output::History,
@@ -472,6 +480,9 @@ impl Mutation {
     }
 
     fn acquire(&mut self, root: &Root) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Cleanup(None));
+        }
         if self.lease.is_some() {
             return Ok(());
         }
@@ -515,12 +526,55 @@ impl Mutation {
         Ok(())
     }
 
-    fn poison(&mut self) {
-        std::mem::forget(std::mem::take(&mut self.targets));
-        if let Some(lease) = self.lease.take() {
-            // Continue denying writes if Windows could not confirm that the job is empty.
-            std::mem::forget(lease);
+    fn poison(mutation: &Arc<Mutex<Self>>, job: runner::Job) {
+        let mut state = mutation.lock().expect("workspace mutation state");
+        state.poisoned = true;
+        state.pending_jobs.push(job);
+        if state.pending_jobs.len() > 1 {
+            return;
         }
+        // Retain the locks even if the caller drops the run or cancels finish_run.
+        drop(state);
+        let owner = Arc::clone(mutation);
+        if std::thread::Builder::new()
+            .name("workspace-cleanup".into())
+            .spawn(move || Self::await_exit(&owner))
+            .is_err()
+        {
+            // This is already a blocking worker. Fail closed under resource pressure.
+            Self::await_exit(mutation);
+        }
+    }
+
+    fn await_exit(mutation: &Mutex<Self>) {
+        let mut delay = Duration::from_millis(50);
+        loop {
+            std::thread::sleep(delay);
+            let mut state = mutation.lock().expect("workspace mutation state");
+            for job in &state.pending_jobs {
+                let _ = job.terminate();
+            }
+            if state.check_cleanup() {
+                break;
+            }
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    }
+
+    fn check_cleanup(&mut self) -> bool {
+        // An accounting error is not proof of exit.
+        self.pending_jobs
+            .retain(|job| !matches!(job.is_empty(), Ok(true)));
+        if !self.pending_jobs.is_empty() {
+            return false;
+        }
+        if self.finish_requested {
+            self.targets.clear();
+            self.lease = None;
+            self.poisoned = false;
+            self.finish_requested = false;
+        }
+        true
     }
 }
 

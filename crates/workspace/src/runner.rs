@@ -568,7 +568,7 @@ impl Process<'_> {
         let check = || deadline.check(Error::SetupTimeout("starting the command"));
         check()?;
         let mut command_line = command_line(program, arguments)?;
-        let mut job = Job::new()?;
+        let job = Job::new()?;
         let (stdout, stdout_write) = pipe(false)?;
         let (stderr, stderr_write) = pipe(false)?;
         let (stdin_read, stdin) = pipe(true)?;
@@ -582,6 +582,12 @@ impl Process<'_> {
         )?;
         drop((stdin_read, stdout_write, stderr_write));
         let result = capture(&process, &stdout, &stderr, deadline, limit, on_output);
+        #[cfg(test)]
+        let job = if QUERY_ONLY_CLEANUP.get() {
+            job.query_only()
+        } else {
+            job
+        };
         job.finish()?;
         let mut captured = result?;
         captured.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1022,6 +1028,12 @@ pub(super) fn pipe(inherit_read: bool) -> io::Result<(OwnedHandle, OwnedHandle)>
     Ok((read, write))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static QUERY_ONLY_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Debug)]
 pub(super) struct Job {
     pub(super) handle: OwnedHandle,
 }
@@ -1074,31 +1086,60 @@ impl Job {
             .collect()
     }
 
-    pub(super) fn finish(&mut self) -> Result<()> {
-        let handle = self.handle.as_raw_handle();
-        if unsafe { TerminateJobObject(handle, 1) } == 0 {
-            return Err(Error::Cleanup);
+    #[cfg(test)]
+    fn query_only(self) -> Self {
+        use windows_sys::Win32::{
+            Foundation::DuplicateHandle,
+            System::{SystemServices::JOB_OBJECT_QUERY, Threading::GetCurrentProcess},
+        };
+        let mut handle = null_mut();
+        unsafe {
+            let process = GetCurrentProcess();
+            check(DuplicateHandle(
+                process,
+                self.handle.as_raw_handle(),
+                process,
+                &mut handle,
+                JOB_OBJECT_QUERY,
+                0,
+                0,
+            ))
+            .unwrap();
+        }
+        Self {
+            handle: owned(handle).unwrap(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> io::Result<bool> {
+        let mut state = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        check(unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut state).cast(),
+                size_of_val(&state) as u32,
+                null_mut(),
+            )
+        })?;
+        Ok(state.ActiveProcesses == 0)
+    }
+
+    pub(super) fn terminate(&self) -> io::Result<()> {
+        check(unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) })
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        if self.terminate().is_err() {
+            return Err(Error::Cleanup(Some(self)));
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let mut state = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            if unsafe {
-                QueryInformationJobObject(
-                    handle,
-                    JobObjectBasicAccountingInformation,
-                    (&raw mut state).cast(),
-                    size_of_val(&state) as u32,
-                    null_mut(),
-                )
-            } == 0
-                || Instant::now() >= deadline
-            {
-                return Err(Error::Cleanup);
+            match self.is_empty() {
+                Ok(true) => return Ok(()),
+                Ok(false) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => return Err(Error::Cleanup(Some(self))),
             }
-            if state.ActiveProcesses == 0 {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(10));
         }
     }
 }

@@ -455,6 +455,7 @@ pub enum ToolFailureCode {
     PermissionAuditTooLarge,
     PermissionAuditTimedOut,
     Busy,
+    CleanupUnconfirmed,
     CommandTimeout,
     HttpFailed,
     GitFailed,

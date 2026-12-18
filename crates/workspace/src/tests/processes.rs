@@ -97,16 +97,21 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
     let session_id = started["session_id"].as_str().unwrap().to_owned();
     assert_eq!(started["status"], "running");
 
-    // Wait for port file to appear, then wait_for HTTP /health
+    // Wait for the fixture to publish its port, then wait_for HTTP /health
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !port_file.is_file() && Instant::now() < deadline {
+    let port: u16 = loop {
+        if let Some(port) = fs::read_to_string(&port_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break port;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the background fixture did not publish its port"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let port: u16 = fs::read_to_string(&port_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    };
 
     let ready = result(
         tool(

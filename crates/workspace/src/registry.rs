@@ -81,11 +81,28 @@ impl ToolRegistry for WorkspaceRun {
                 .acquire_many(EXCLUSIVE_UNITS)
                 .await
                 .expect("workspace semaphore is never closed");
-            let mut state = self.mutation.lock().expect("workspace mutation state");
-            state.lease = None;
-            state.targets.clear();
-            state.last_deleted = None;
-            state.command_output = output::History::default();
+            {
+                let mut state = self.mutation.lock().expect("workspace mutation state");
+                state.last_deleted = None;
+                state.command_output = output::History::default();
+                state.finish_requested = true;
+                if state.check_cleanup() {
+                    return;
+                }
+            }
+            // Bound the caller's wait, never the lifetime of the locks.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !self
+                    .mutation
+                    .lock()
+                    .expect("workspace mutation state")
+                    .finish_requested
+                {
+                    break;
+                }
+            }
         })
     }
 }
@@ -140,7 +157,7 @@ impl WorkspaceRun {
                     let operation = Operation::parse(&sync_workspace, &call)?;
                     check_cancel(&sync_cancel)?;
                     let mut capture_edit_baseline = false;
-                    if operation.mutates() {
+                    if operation.needs_mutation_lease() {
                         let mut pre_shell_manifest = None;
                         let needs_pre_shell = operation.is_host_shell()
                             && !mutation.lock().expect("workspace mutation state").shell_ran;
@@ -225,10 +242,15 @@ impl WorkspaceRun {
                     }
                     Ok(outcome)
                 })();
-                if matches!(outcome, Err(Error::Cleanup)) {
-                    mutation.lock().expect("workspace mutation state").poison();
-                }
-                (outcome, own_baselines)
+                let outcome = match outcome {
+                    Err(Error::Cleanup(Some(job))) => {
+                        Mutation::poison(&mutation, job);
+                        Err(Error::Cleanup(None))
+                    }
+                    other => other,
+                };
+                // Dropping the async caller must not release the permit during cleanup.
+                (outcome, own_baselines, worker)
             });
 
             if let (Some(sink), Some(rx)) = (on_output, output_rx.as_mut()) {
@@ -238,9 +260,9 @@ impl WorkspaceRun {
             }
             let blocking = blocking.await;
 
-            let (result, pending) = match blocking {
-                Ok((outcome, pending)) => (Ok(outcome), pending),
-                Err(join_err) => (Err(join_err), Vec::new()),
+            let (result, pending, worker) = match blocking {
+                Ok((outcome, pending, worker)) => (Ok(outcome), pending, Some(worker)),
+                Err(join_err) => (Err(join_err), Vec::new(), None),
             };
             if let Some(recorder) = &self.recorder {
                 for (path, baseline) in pending {

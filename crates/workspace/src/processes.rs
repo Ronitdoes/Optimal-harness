@@ -532,8 +532,8 @@ impl ProcessSession {
         state.stdin_writer = None;
         state._hpcon = None;
         state._staged_script = None;
-        if let Some(mut job) = state.job.take() {
-            let _ = job.finish();
+        if let Some(job) = state.job.take() {
+            job.finish()?;
         }
         if state.exit_code.is_none()
             && let Some(process) = state.process.as_ref()
