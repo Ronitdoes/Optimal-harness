@@ -18,24 +18,25 @@ impl Desktop {
             });
         let handle = entity.clone();
         let chevron = if expanded { DOWN } else { RIGHT };
-        let toggle = if is_live_thinking {
-            Button::new(("thinking", id as usize))
-                .ghost()
-                .accessibility_label("Thinking")
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(self.thinking_shimmer.clone())
-                        .child(icon(chevron, 14.).text_color(rgb(MUTED))),
-                )
+        let label = if is_live_thinking {
+            self.thinking_shimmer.clone().into_any_element()
         } else {
-            action_icon(
-                button(("thinking", id as usize), "Thinking").ghost(),
-                chevron,
-            )
+            div()
+                .typography(TypographyRole::ThinkingLabel)
+                .child("Thinking")
+                .into_any_element()
         };
+        let toggle = Button::new(("thinking", id as usize))
+            .ghost()
+            .accessibility_label("Thinking")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(label)
+                    .child(icon(chevron, 14.).text_color(rgb(MUTED))),
+            );
         Some(
             div()
                 .w_full()
@@ -96,7 +97,7 @@ impl Desktop {
                 .items_center()
                 .gap(px(6.))
                 .py_1()
-                .text_size(px(13.5))
+                .typography(TypographyRole::ToolLabel)
                 .text_color(rgb(MUTED))
                 .hover(|style| style.text_color(rgb(TEXT)))
                 .aria_expanded(expanded)
@@ -152,7 +153,9 @@ impl Desktop {
         let handle = entity.clone();
         div().w_full().flex().flex_col().items_start().py_1().child(
             action_icon(
-                button(("activity-group", id as usize), label).ghost(),
+                button(("activity-group", id as usize), label)
+                    .ghost()
+                    .typography(TypographyRole::ToolLabel),
                 RIGHT,
             )
             .aria_expanded(false)

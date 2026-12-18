@@ -1,6 +1,4 @@
-use crate::app::theme::{
-    ACCENT, DIM, FOCUS, INPUT, LINE, TEXT, TEXT_SELECTION, UI_FONT_SIZE, typography,
-};
+use crate::app::theme::{ACCENT, DIM, FOCUS, INPUT, LINE, TEXT, TEXT_SELECTION, TypographyRole};
 use gpui_kit::{
     Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, IndentAdjustment, IntoElement, KeyDownEvent,
@@ -228,9 +226,9 @@ impl Input {
     }
 
     fn paint_lines(&self, bounds: Bounds<Pixels>, window: &mut Window) -> (Vec<Line>, usize) {
-        let line_height = px(typography::INPUT_LINE_HEIGHT);
+        let line_height = px(TypographyRole::ControlText.spec().line_height);
         let style = window.text_style();
-        let font_size = px(UI_FONT_SIZE);
+        let font_size = px(TypographyRole::ControlText.spec().size);
         let mut ranges = Vec::new();
         let mut wrapper = self
             .multiline

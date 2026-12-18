@@ -86,9 +86,8 @@ impl Render for Desktop {
             .flex_col()
             .overflow_hidden()
             .text_color(rgb(TEXT))
-            .font_family(UI_FONT)
-            .with_font_fallbacks(typography::ui_fallbacks())
-            .text_size(px(typography::UI_SIZE))
+            .with_typography_family(FontFamily::Ui)
+            .text_size(px(UI_FONT_SIZE))
             .line_height(px(typography::UI_LINE_HEIGHT))
             .on_key_down(cx.listener(Self::shortcuts))
             .on_drag_move(cx.listener(Self::resize_pane))
@@ -429,17 +428,13 @@ impl Desktop {
                                 0.12,
                             ))
                             .child(reveal(
-                                div()
-                                    .pb_1()
-                                    .font_family(HEADING_FONT)
-                                    .text_size(px(typography::DISPLAY_SIZE))
-                                    .line_height(px(typography::DISPLAY_LINE_HEIGHT))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if self.selected.is_some() {
+                                div().pb_1().typography(TypographyRole::DisplayTitle).child(
+                                    if self.selected.is_some() {
                                         "Start a conversation"
                                     } else {
                                         "What are you working on?"
-                                    }),
+                                    },
+                                ),
                                 motion.empty_heading,
                                 0.,
                                 9.,

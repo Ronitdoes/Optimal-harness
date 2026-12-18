@@ -720,7 +720,6 @@ impl Desktop {
                         .px_2()
                         .rounded_md()
                         .bg(rgba(PANEL))
-                        .text_size(px(typography::BODY_SM_SIZE))
                         .child(icon(FILE, 13.))
                         .child(
                             div()
@@ -729,20 +728,16 @@ impl Desktop {
                                 .child(attachment.name.clone()),
                         )
                         .child(
-                            icon_button(
-                                ("remove-attachment", index),
-                                CLOSE,
-                                "Remove attachment",
-                            )
-                            .accessibility_label(format!("Remove {}", attachment.name))
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if index < this.attachments.len() {
-                                    this.attachments.remove(index);
-                                }
-                                this.focus_prompt(window, cx);
-                                cx.notify();
-                            })),
+                            icon_button(("remove-attachment", index), CLOSE, "Remove attachment")
+                                .accessibility_label(format!("Remove {}", attachment.name))
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if index < this.attachments.len() {
+                                        this.attachments.remove(index);
+                                    }
+                                    this.focus_prompt(window, cx);
+                                    cx.notify();
+                                })),
                         )
                         .into_any_element(),
                 )

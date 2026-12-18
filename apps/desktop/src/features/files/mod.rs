@@ -5,8 +5,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Context, Div, Entity, HighlightStyle, ListHorizontalSizingBehavior, SharedString, TextRun,
-    UniformListScrollHandle, Window, WindowTextSystem, base::SelectableText, div, prelude::*,
-    px, rgb, rgba, uniform_list,
+    UniformListScrollHandle, Window, WindowTextSystem, base::SelectableText, div, prelude::*, px,
+    rgb, rgba, uniform_list,
 };
 use optimal_runtime::protocol::desktop::{DirectoryEntry, EntryKind, Frame, Request, SourceLine};
 use std::{
@@ -250,7 +250,7 @@ impl Files {
                             // Measure with the same font and highlight runs used to paint
                             // the preview, including Unicode fallback fonts.
                             let text_system = WindowTextSystem::new(fonts);
-                            let font = typography::mono_font(gpui_kit::FontWeight::NORMAL);
+                            let font = typography::role_font(TypographyRole::CodeBlock);
                             let widest_line = lines
                                 .iter()
                                 .map(|line| {
@@ -280,7 +280,7 @@ impl Files {
                                     text_system
                                         .layout_line(
                                             line.text.clone(),
-                                            px(UI_FONT_SIZE),
+                                            px(TypographyRole::CodeBlock.spec().size),
                                             runs,
                                             None,
                                         )
@@ -717,16 +717,15 @@ impl Desktop {
                     div()
                         .flex_1()
                         .py_2()
-                        .font_family(MONO_FONT)
-                        .with_font_fallbacks(typography::mono_fallbacks())
+                        .with_typography_family(FontFamily::Mono)
                         .child(
-                        muted(if source.truncated {
-                            "This line exceeds the preview limit."
-                        } else {
-                            "No lines to display."
-                        })
-                        .p_3(),
-                    ),
+                            muted(if source.truncated {
+                                "This line exceeds the preview limit."
+                            } else {
+                                "No lines to display."
+                            })
+                            .p_3(),
+                        ),
                 )
             })
             .when(!lines.is_empty(), |editor| {
@@ -743,10 +742,7 @@ impl Desktop {
                 .min_h_0()
                 .flex_1()
                 .py_2()
-                .font_family(MONO_FONT)
-                .with_font_fallbacks(typography::mono_fallbacks())
-                .text_size(px(UI_FONT_SIZE))
-                .line_height(px(typography::CODE_LINE_HEIGHT));
+                .typography(TypographyRole::CodeBlock);
                 editor.child(
                     tab.wheel
                         .pane(list, tab.scroll.0.borrow().base_handle.clone(), true),

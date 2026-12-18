@@ -8,9 +8,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{App, Div, ElementId, FontWeight, SharedString, div, prelude::*, px, rgb, rgba};
 
-pub use typography::{
-    FontFallbackExt, HEADING_FONT, MONO_FONT, UI_FONT, UI_SIZE as UI_FONT_SIZE,
-};
+pub use typography::{FontFamily, MONO_FONT, TypographyExt, TypographyRole, UI_FONT, UI_FONT_SIZE};
 
 pub const SHELL: u32 = 0x00000000;
 pub const WORKSPACE: u32 = 0x161617;
@@ -83,13 +81,23 @@ pub const PLAN_ICON: &str = "icons/list-todo.svg";
 pub const BRAND_SVG: &[u8] = include_bytes!("../../assets/theta.svg");
 
 pub fn init(app: &mut App) {
-    typography::register_fonts(app);
+    let trace = std::env::var_os("OPTIMAL_BENCH_TRACE").is_some();
+    let started = std::time::Instant::now();
+    if let Err(error) = typography::register_fonts(app) {
+        eprintln!("Failed to register bundled typography fonts: {error:#}");
+    }
+    if trace {
+        eprintln!(
+            "OPTIMAL_BENCH font_register_ms={:.3}",
+            started.elapsed().as_secs_f64() * 1_000.0
+        );
+    }
     Theme::change(ThemeMode::Dark, None, app);
     Theme::update(app, |theme| {
         theme.font_family = UI_FONT.into();
         theme.font_size = px(UI_FONT_SIZE);
         theme.mono_font_family = MONO_FONT.into();
-        theme.mono_font_size = px(typography::CODE_SIZE);
+        theme.mono_font_size = px(TypographyRole::CodeBlock.spec().size);
         theme.radius = px(7.);
         theme.radius_lg = px(12.);
         theme.shadow = false;

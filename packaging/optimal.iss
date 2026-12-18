@@ -41,6 +41,7 @@ Source: "{#OptCliPath}"; Flags: dontcopy
 Source: "{#OptDesktopPath}"; Flags: dontcopy
 Source: "{tmp}\optimal.exe"; DestDir: "{#ReleaseDir}"; ExternalSize: {#FileSize(OptCliPath)}; Flags: external ignoreversion
 Source: "{tmp}\optimal-desktop.exe"; DestDir: "{#ReleaseDir}"; ExternalSize: {#FileSize(OptDesktopPath)}; Flags: external ignoreversion
+Source: "..\apps\desktop\assets\fonts\OFL-IBM-Plex.txt"; DestDir: "{app}\licenses"; DestName: "OFL-IBM-Plex.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Optimal"; Filename: "{#ReleaseDir}\optimal-desktop.exe"; WorkingDir: "{#ReleaseDir}"; Check: VerifyPayload

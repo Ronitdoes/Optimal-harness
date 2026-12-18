@@ -82,8 +82,8 @@ impl Render for StatusLoader {
 
 pub(crate) struct ShimmerCache {
     text: SharedString,
-    font: Font,
     font_size: Pixels,
+    split: Option<usize>,
     shaped: ShapedLine,
 }
 
@@ -91,7 +91,8 @@ pub(crate) struct ShimmerCache {
 pub(crate) struct ShimmerText {
     text: SharedString,
     active: bool,
-    font_weight: FontWeight,
+    fonts: Vec<Font>,
+    split: Option<usize>,
     font_size: Pixels,
     line_height: Pixels,
     base_color: u32,
@@ -104,17 +105,37 @@ pub(crate) struct ShimmerText {
 
 impl ShimmerText {
     pub(crate) fn new(
-        font_weight: FontWeight,
+        font: Font,
         font_size: Pixels,
         line_height: Pixels,
         base_color: u32,
         peak_color: u32,
         paused_color: u32,
     ) -> Self {
+        Self::with_fonts(
+            vec![font],
+            font_size,
+            line_height,
+            base_color,
+            peak_color,
+            paused_color,
+        )
+    }
+
+    pub(crate) fn with_fonts(
+        fonts: Vec<Font>,
+        font_size: Pixels,
+        line_height: Pixels,
+        base_color: u32,
+        peak_color: u32,
+        paused_color: u32,
+    ) -> Self {
+        debug_assert!(!fonts.is_empty());
         Self {
             text: SharedString::default(),
             active: false,
-            font_weight,
+            fonts,
+            split: None,
             font_size,
             line_height,
             base_color,
@@ -127,11 +148,21 @@ impl ShimmerText {
     }
 
     pub(crate) fn sync(&mut self, text: &str, active: bool) {
+        self.sync_split(text, active, None);
+    }
+
+    /// Shimmers a two-run line, such as a UI action label followed by a monospace command.
+    pub(crate) fn sync_two_runs(&mut self, text: &str, active: bool, split: usize) {
+        self.sync_split(text, active, Some(split.min(text.len())));
+    }
+
+    fn sync_split(&mut self, text: &str, active: bool, split: Option<usize>) {
         if active && !self.active {
             self.started = Instant::now();
         }
-        if self.text.as_ref() != text {
+        if self.text.as_ref() != text || self.split != split {
             self.text = text.to_owned().into();
+            self.split = split;
             self.cached = None;
         }
         self.active = active;
@@ -141,28 +172,49 @@ impl ShimmerText {
         if self.text.is_empty() {
             return None;
         }
-        let mut font = window.text_style().font();
-        font.weight = self.font_weight;
         let stale = self.cached.as_ref().is_none_or(|cache| {
-            cache.text != self.text || cache.font != font || cache.font_size != self.font_size
+            cache.text != self.text
+                || cache.font_size != self.font_size
+                || cache.split != self.split
         });
         if stale {
-            let run = TextRun {
-                len: self.text.len(),
-                font: font.clone(),
-                color: rgb(self.base_color).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+            let color = rgb(self.base_color).into();
+            let runs = match (self.split, self.fonts.as_slice()) {
+                (Some(split), [first, second, ..]) if split < self.text.len() => vec![
+                    TextRun {
+                        len: split,
+                        font: first.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    },
+                    TextRun {
+                        len: self.text.len() - split,
+                        font: second.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    },
+                ],
+                _ => vec![TextRun {
+                    len: self.text.len(),
+                    font: self.fonts[0].clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
             };
             let shaped =
                 window
                     .text_system()
-                    .shape_line(self.text.clone(), self.font_size, &[run], None);
+                    .shape_line(self.text.clone(), self.font_size, &runs, None);
             self.cached = Some(ShimmerCache {
                 text: self.text.clone(),
-                font,
                 font_size: self.font_size,
+                split: self.split,
                 shaped,
             });
         }
@@ -350,11 +402,21 @@ impl Desktop {
                 .entry(tool.id.clone())
                 .or_insert_with(|| {
                     cx.new(|_| {
-                        ShimmerText::new(FontWeight::MEDIUM, px(13.), px(18.), MUTED, TEXT, MUTED)
+                        ShimmerText::with_fonts(
+                            vec![
+                                typography::ui_font(FontWeight::NORMAL),
+                                typography::role_font(TypographyRole::ToolCommand),
+                            ],
+                            px(TypographyRole::ToolLabel.spec().size),
+                            px(TypographyRole::ToolLabel.spec().line_height),
+                            MUTED,
+                            TEXT,
+                            MUTED,
+                        )
                     })
                 });
             entity.update(cx, |shimmer, _| {
-                shimmer.sync(&summary, active);
+                shimmer.sync_two_runs(&summary, active, "Running ".len());
             });
         }
     }

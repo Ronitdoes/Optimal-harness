@@ -349,144 +349,168 @@ pub(crate) fn transcript_row(
     let prompt_preview = user_text.as_deref().and_then(collapsed_prompt_preview);
     let is_long_prompt = prompt_preview.is_some();
 
-    let body = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .min_w_0()
-        .when(
-            row.message.role == Role::User && row.message.metadata.plan,
-            |body| {
+    let body =
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .when(
+                row.message.role == Role::User && row.message.metadata.plan,
+                |body| {
+                    body.child(
+                        div().flex().items_center().pb(px(2.)).child(
+                            plan_pill(PLAN_ICON, 11., 11.5, "Plan")
+                                .h(px(22.))
+                                .px(px(7.)),
+                        ),
+                    )
+                },
+            )
+            .when_some(thinking, |body, thinking| body.child(thinking))
+            .when(row.message.is_incomplete(), |body| {
                 body.child(
-                    div().flex().items_center().pb(px(2.)).child(
-                        plan_pill(PLAN_ICON, 11., 11.5, "Plan")
-                            .h(px(22.))
-                            .px(px(7.)),
-                    ),
-                )
-            },
-        )
-        .when_some(thinking, |body, thinking| body.child(thinking))
-        .when(row.message.is_incomplete(), |body| {
-            body.child(muted("Incomplete response").text_color(rgb(GOLD)))
-        })
-        .when_some(user_text.as_ref(), |body, full_text| {
-            let shown = if !prompt_expanded {
-                prompt_preview.as_deref().unwrap_or(full_text)
-            } else {
-                full_text
-            };
-            body.when(!shown.is_empty(), |body| {
-                body.child(Markdown::new(
-                    shown,
-                    format!("u-{}-{prompt_expanded}", row.id),
-                    measurement.clone(),
-                ))
-            })
-            .when(is_long_prompt, |body| {
-                body.child(
-                    div().pt_1().flex().justify_end().child(
-                        button(
-                            ("toggle-prompt", index),
-                            if prompt_expanded {
-                                "Show less"
-                            } else {
-                                "Show more"
-                            },
-                        )
-                        .ghost()
-                        .small()
-                        .text_color(rgb(MUTED))
-                        .aria_expanded(prompt_expanded)
-                        .on_click(toggle_prompt),
-                    ),
+                    div()
+                        .typography(TypographyRole::SecondaryLabel)
+                        .text_color(rgb(GOLD))
+                        .child("Incomplete response"),
                 )
             })
-        })
-        .when(row.message.role == Role::User, |body| {
-            let mut chips: Vec<gpui_kit::AnyElement> = Vec::new();
-            for (attach_ix, name) in row.message.metadata.attachments.iter().enumerate() {
-                if let Some(Content::Image { url }) = row.message.content.get(1 + attach_ix)
-                    && let Some(decoded) = attachments::cached_data_url_image(url)
-                {
-                    chips.push(compact_user_image_chip(
-                        ("user-image", index * 16 + attach_ix),
-                        name.clone(),
-                        url.clone(),
-                        decoded,
-                    ));
+            .when_some(user_text.as_ref(), |body, full_text| {
+                let shown = if !prompt_expanded {
+                    prompt_preview.as_deref().unwrap_or(full_text)
                 } else {
-                    chips.push(compact_user_file_chip(name.clone()));
-                }
-            }
-            if chips.is_empty() && row.message.metadata.attachments.is_empty() {
-                for (part_ix, part) in row.message.content.iter().enumerate() {
-                    if let Content::Image { url } = part
+                    full_text
+                };
+                body.when(!shown.is_empty(), |body| {
+                    body.child(
+                        Markdown::new(
+                            shown,
+                            format!("u-{}-{prompt_expanded}", row.id),
+                            measurement.clone(),
+                        )
+                        .role(MarkdownRole::User),
+                    )
+                })
+                .when(is_long_prompt, |body| {
+                    body.child(
+                        div().pt_1().flex().justify_end().child(
+                            button(
+                                ("toggle-prompt", index),
+                                if prompt_expanded {
+                                    "Show less"
+                                } else {
+                                    "Show more"
+                                },
+                            )
+                            .ghost()
+                            .small()
+                            .text_color(rgb(MUTED))
+                            .aria_expanded(prompt_expanded)
+                            .on_click(toggle_prompt),
+                        ),
+                    )
+                })
+            })
+            .when(row.message.role == Role::User, |body| {
+                let mut chips: Vec<gpui_kit::AnyElement> = Vec::new();
+                for (attach_ix, name) in row.message.metadata.attachments.iter().enumerate() {
+                    if let Some(Content::Image { url }) = row.message.content.get(1 + attach_ix)
                         && let Some(decoded) = attachments::cached_data_url_image(url)
                     {
                         chips.push(compact_user_image_chip(
-                            ("user-content-image", index * 16 + part_ix),
-                            "Image".into(),
+                            ("user-image", index * 16 + attach_ix),
+                            name.clone(),
                             url.clone(),
                             decoded,
                         ));
+                    } else {
+                        chips.push(compact_user_file_chip(name.clone()));
                     }
                 }
-            }
-            body.when(!chips.is_empty(), |body| {
-                body.child(div().flex().flex_wrap().gap_2().children(chips))
-            })
-        })
-        .when(row.message.role != Role::User, |body| {
-            body.children(
-                row.message
-                    .content
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(part_ix, part)| match part {
-                        Content::Text { text } if !text.is_empty() => Some(
-                            Markdown::new(
-                                text,
-                                format!("msg-{}-{part_ix}", row.id),
-                                measurement.clone(),
-                            )
-                            .into_any_element(),
-                        ),
-                        Content::ToolResult { result, .. } => {
-                            let status = result["status"].as_str().unwrap_or("Tool result");
-                            let path = result
-                                .pointer("/result/path")
-                                .and_then(|path| path.as_str());
-                            let exit_code = result
-                                .pointer("/result/exit_code")
-                                .and_then(serde_json::Value::as_i64)
-                                .filter(|code| *code != 0);
-                            let working_dir = result
-                                .pointer("/result/working_directory")
-                                .and_then(|dir| dir.as_str())
-                                .filter(|dir| !dir.is_empty() && *dir != ".");
-                            Some(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(status_pill(status))
-                                    .when_some(path, |row, path| row.child(muted(path.to_owned())))
-                                    .when_some(exit_code, |row, code| {
-                                        row.child(muted(format!("exit {code}")))
-                                    })
-                                    .when(path.is_none(), |row| {
-                                        row.when_some(working_dir, |row, dir| {
-                                            row.child(muted(format!("in {dir}")))
-                                        })
-                                    })
-                                    .into_any_element(),
-                            )
+                if chips.is_empty() && row.message.metadata.attachments.is_empty() {
+                    for (part_ix, part) in row.message.content.iter().enumerate() {
+                        if let Content::Image { url } = part
+                            && let Some(decoded) = attachments::cached_data_url_image(url)
+                        {
+                            chips.push(compact_user_image_chip(
+                                ("user-content-image", index * 16 + part_ix),
+                                "Image".into(),
+                                url.clone(),
+                                decoded,
+                            ));
                         }
-                        _ => None,
-                    }),
-            )
-        });
+                    }
+                }
+                body.when(!chips.is_empty(), |body| {
+                    body.child(div().flex().flex_wrap().gap_2().children(chips))
+                })
+            })
+            .when(row.message.role != Role::User, |body| {
+                body.children(row.message.content.iter().enumerate().filter_map(
+                    |(part_ix, part)| {
+                        match part {
+                            Content::Text { text } if !text.is_empty() => Some(
+                                Markdown::new(
+                                    text,
+                                    format!("msg-{}-{part_ix}", row.id),
+                                    measurement.clone(),
+                                )
+                                .into_any_element(),
+                            ),
+                            Content::ToolResult { result, .. } => {
+                                let status = result["status"].as_str().unwrap_or("Tool result");
+                                let path = result
+                                    .pointer("/result/path")
+                                    .and_then(|path| path.as_str());
+                                let exit_code = result
+                                    .pointer("/result/exit_code")
+                                    .and_then(serde_json::Value::as_i64)
+                                    .filter(|code| *code != 0);
+                                let working_dir = result
+                                    .pointer("/result/working_directory")
+                                    .and_then(|dir| dir.as_str())
+                                    .filter(|dir| !dir.is_empty() && *dir != ".");
+                                Some(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(status_pill(status))
+                                        .when_some(path, |row, path| {
+                                            row.child(
+                                                div()
+                                                    .typography(TypographyRole::ToolCommand)
+                                                    .text_color(rgb(MUTED))
+                                                    .child(path.to_owned()),
+                                            )
+                                        })
+                                        .when_some(exit_code, |row, code| {
+                                            row.child(
+                                                div()
+                                                    .typography(TypographyRole::ToolCommand)
+                                                    .text_color(rgb(MUTED))
+                                                    .child(format!("exit {code}")),
+                                            )
+                                        })
+                                        .when(path.is_none(), |row| {
+                                            row.when_some(working_dir, |row, dir| {
+                                                row.child(
+                                                    div()
+                                                        .typography(TypographyRole::ToolCommand)
+                                                        .text_color(rgb(MUTED))
+                                                        .child(format!("in {dir}")),
+                                                )
+                                            })
+                                        })
+                                        .into_any_element(),
+                                )
+                            }
+                            _ => None,
+                        }
+                    },
+                ))
+            });
     match row.message.role {
         Role::User => {
             let copy_text = user_text.unwrap_or_default();

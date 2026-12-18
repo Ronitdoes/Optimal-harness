@@ -188,7 +188,7 @@ impl Desktop {
             status_loader: cx.new(|_| view::StatusLoader::default()),
             status_shimmer: cx.new(|_| {
                 view::ShimmerText::new(
-                    FontWeight::MEDIUM,
+                    theme::typography::ui_font(FontWeight::MEDIUM),
                     px(13.5),
                     px(18.),
                     theme::MUTED,
@@ -198,7 +198,7 @@ impl Desktop {
             }),
             drafting_shimmer: cx.new(|_| {
                 view::ShimmerText::new(
-                    FontWeight::NORMAL,
+                    theme::typography::ui_font(FontWeight::NORMAL),
                     px(13.5),
                     px(19.),
                     theme::MUTED,
@@ -208,9 +208,9 @@ impl Desktop {
             }),
             thinking_shimmer: cx.new(|_| {
                 view::ShimmerText::new(
-                    FontWeight::MEDIUM,
-                    px(theme::UI_FONT_SIZE),
-                    px(20.),
+                    theme::typography::role_font(theme::TypographyRole::ThinkingLabel),
+                    px(theme::TypographyRole::ThinkingLabel.spec().size),
+                    px(theme::TypographyRole::ThinkingLabel.spec().line_height),
                     theme::MUTED,
                     theme::TEXT,
                     theme::MUTED,
@@ -282,6 +282,8 @@ async fn open_window(
     connection: Connection,
     runtime: Handle,
     smoke: Option<Smoke>,
+    started: std::time::Instant,
+    trace: bool,
 ) -> Result<(gpui_kit::AnyWindowHandle, Entity<Desktop>)> {
     let mut bounds = app.update(|app| Bounds::centered(None, size(px(1210.), px(790.)), app));
     if smoke
@@ -312,6 +314,14 @@ async fn open_window(
                 let desktop =
                     cx.new(|cx| Desktop::new(connection, runtime, updates, smoke, window, cx));
                 desktop.update(cx, |desktop, cx| desktop.focus_prompt(window, cx));
+                if trace {
+                    window.on_next_frame(move |_, _| {
+                        eprintln!(
+                            "OPTIMAL_BENCH first_frame_ms={:.3}",
+                            started.elapsed().as_secs_f64() * 1_000.0
+                        );
+                    });
+                }
                 desktop
             })
         })
@@ -366,6 +376,8 @@ async fn open_window(
 }
 
 pub fn run() -> Result<()> {
+    let started = std::time::Instant::now();
+    let trace = std::env::var_os("OPTIMAL_BENCH_TRACE").is_some();
     let mut args = std::env::args().skip(1);
     let mut smoke = None;
     let mut instance = None;
@@ -448,7 +460,16 @@ pub fn run() -> Result<()> {
                         mode,
                         done: result.clone(),
                     });
-                    match open_window(cx, connection.clone(), handle.clone(), check).await {
+                    match open_window(
+                        cx,
+                        connection.clone(),
+                        handle.clone(),
+                        check,
+                        started,
+                        trace,
+                    )
+                    .await
+                    {
                         Ok(window) => windows.push(window),
                         Err(error) => {
                             eprintln!("Opening the desktop failed: {error:#}");

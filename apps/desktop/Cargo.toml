@@ -29,3 +29,6 @@ windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+gpui_platform_windows = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }

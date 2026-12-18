@@ -61,7 +61,7 @@ impl Desktop {
                             .items_center()
                             .gap(px(7.))
                             .child(brand_mark(16.).text_color(rgb(TEXT)))
-                            .child(title("Optimal")),
+                            .child(div().typography(TypographyRole::AppTitle).child("Optimal")),
                     )
                     .child(
                         icon_button("toggle-sessions", NAV, "Sessions · Ctrl+B")
@@ -222,74 +222,83 @@ impl Desktop {
             let hover_key = key.clone();
             let switch_key = key.clone();
             let close_key = key.clone();
-            strip =
-                strip.child(
-                    div()
-                        .id(SharedString::from(format!("{id}:pill")))
-                        .w(px(tab_width))
-                        .h(px(34.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .rounded_full()
-                        .when(selected, |pill| {
-                            pill.bg(rgba(NAV_SELECTED))
-                                .border_1()
-                                .border_color(rgba(TAB_OUTLINE))
-                        })
-                        .when(!selected && hovered, |pill| pill.bg(rgba(NAV_HOVER)))
-                        .when(show_close, |pill| pill.pr(px(4.)))
-                        .on_hover(cx.listener(move |this, &is_hovered, _, cx| {
-                            if is_hovered {
-                                if this.hovered_tab.as_ref() != Some(&hover_key) {
-                                    this.hovered_tab = Some(hover_key.clone());
-                                    cx.notify();
-                                }
-                            } else if this.hovered_tab.as_ref() == Some(&hover_key) {
-                                this.hovered_tab = None;
+            strip = strip.child(
+                div()
+                    .id(SharedString::from(format!("{id}:pill")))
+                    .w(px(tab_width))
+                    .h(px(34.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .when(selected, |pill| {
+                        pill.bg(rgba(NAV_SELECTED))
+                            .border_1()
+                            .border_color(rgba(TAB_OUTLINE))
+                    })
+                    .when(!selected && hovered, |pill| pill.bg(rgba(NAV_HOVER)))
+                    .when(show_close, |pill| pill.pr(px(4.)))
+                    .on_hover(cx.listener(move |this, &is_hovered, _, cx| {
+                        if is_hovered {
+                            if this.hovered_tab.as_ref() != Some(&hover_key) {
+                                this.hovered_tab = Some(hover_key.clone());
                                 cx.notify();
                             }
-                        }))
-                        .child(
-                            Tab::new(SharedString::from(id.clone()))
-                                .accessibility_label(name.clone())
-                                .set_position(index + 1, tabs.len())
-                                .selected(selected)
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .rounded_full()
-                                .px(px(11.))
-                                .when(show_close, |tab| tab.pl(px(10.)).pr(px(4.)))
-                                .border_1()
-                                .border_color(rgba(0))
-                                .text_color(rgb(if selected { TEXT } else { MUTED }))
-                                .focus_visible(|style| style.border_color(rgba(FOCUS)))
-                                .child(div().w_full().min_w_0().flex().items_center().child(
-                                    div().min_w_0().truncate().line_height(px(20.)).child(name),
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.switch_session(switch_key.clone(), window, cx)
-                                })),
-                        )
-                        .when(show_close, |pill| {
-                            pill.child(
-                                icon_button(
-                                    SharedString::from(format!("{id}:close")),
-                                    CLOSE,
-                                    "Close tab",
-                                )
-                                .size(px(25.))
-                                .rounded_full()
-                                .text_color(rgb(MUTED))
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.close_session_tab(close_key.clone(), window, cx)
-                                    },
-                                )),
+                        } else if this.hovered_tab.as_ref() == Some(&hover_key) {
+                            this.hovered_tab = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        Tab::new(SharedString::from(id.clone()))
+                            .accessibility_label(name.clone())
+                            .set_position(index + 1, tabs.len())
+                            .selected(selected)
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .rounded_full()
+                            .px(px(11.))
+                            .when(show_close, |tab| tab.pl(px(10.)).pr(px(4.)))
+                            .border_1()
+                            .border_color(rgba(0))
+                            .text_color(rgb(if selected { TEXT } else { MUTED }))
+                            .focus_visible(|style| style.border_color(rgba(FOCUS)))
+                            .child(
+                                div().w_full().min_w_0().flex().items_center().child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .typography(if selected {
+                                            TypographyRole::ActiveSession
+                                        } else {
+                                            TypographyRole::SessionTitle
+                                        })
+                                        .child(name),
+                                ),
                             )
-                        }),
-                );
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.switch_session(switch_key.clone(), window, cx)
+                            })),
+                    )
+                    .when(show_close, |pill| {
+                        pill.child(
+                            icon_button(
+                                SharedString::from(format!("{id}:close")),
+                                CLOSE,
+                                "Close tab",
+                            )
+                            .size(px(25.))
+                            .rounded_full()
+                            .text_color(rgb(MUTED))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.close_session_tab(close_key.clone(), window, cx)
+                                },
+                            )),
+                        )
+                    }),
+            );
         }
         let view = cx.weak_entity();
         Some(

@@ -64,8 +64,7 @@ impl Desktop {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
+                            .typography(TypographyRole::ToolLabel)
                             .text_color(rgb(MUTED))
                             .child("Ran"),
                     )
@@ -73,10 +72,7 @@ impl Desktop {
                         div()
                             .min_w_0()
                             .truncate()
-                            .font_family(MONO_FONT)
-                            .with_font_fallbacks(typography::mono_fallbacks())
-                            .text_size(px(typography::BODY_SM_SIZE))
-                            .line_height(px(typography::COMPACT_LINE_HEIGHT))
+                            .typography(TypographyRole::ToolCommand)
                             .text_color(rgb(if expanded { TEXT } else { MUTED }))
                             .child(summary_cmd),
                     )
@@ -188,8 +184,7 @@ impl Desktop {
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
+                                .typography(TypographyRole::ToolLabel)
                                 .text_color(rgb(if failed { DANGER } else { MUTED }))
                                 .child(if failed { "Failed read" } else { "Analyzed" }),
                         )
@@ -197,11 +192,7 @@ impl Desktop {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(MONO_FONT)
-                                .with_font_fallbacks(typography::mono_fallbacks())
-                                .text_size(px(typography::BODY_SM_SIZE))
-                                .line_height(px(typography::COMPACT_LINE_HEIGHT))
-                                .font_weight(FontWeight::MEDIUM)
+                                .typography(TypographyRole::ToolFileName)
                                 .text_color(rgb(TEXT))
                                 .child(basename.to_owned()),
                         )
@@ -209,8 +200,7 @@ impl Desktop {
                             line.child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(13.))
-                                    .line_height(px(18.))
+                                    .typography(TypographyRole::ToolCommand)
                                     .text_color(rgb(DIM))
                                     .child(range),
                             )
@@ -260,8 +250,7 @@ impl Desktop {
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
+                                .typography(TypographyRole::ToolLabel)
                                 .text_color(rgb(if failed { DANGER } else { MUTED }))
                                 .child(verb),
                         )
@@ -269,17 +258,18 @@ impl Desktop {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(MONO_FONT)
-                                .with_font_fallbacks(typography::mono_fallbacks())
-                                .text_size(px(typography::BODY_SM_SIZE))
-                                .line_height(px(typography::COMPACT_LINE_HEIGHT))
-                                .font_weight(FontWeight::MEDIUM)
+                                .typography(TypographyRole::ToolFileName)
                                 .text_color(rgb(TEXT))
                                 .child(basename.to_owned()),
                         )
                         .when(failed, |row| {
                             row.when_some(status, |row, status| {
-                                row.child(muted(status.replace('_', " ")).text_size(px(12.)))
+                                row.child(
+                                    div()
+                                        .typography(TypographyRole::SecondaryLabel)
+                                        .text_color(rgb(MUTED))
+                                        .child(status.replace('_', " ")),
+                                )
                             })
                         }),
                 )
@@ -312,8 +302,7 @@ impl Desktop {
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
+                                .typography(TypographyRole::ToolLabel)
                                 .text_color(rgb(if failed { DANGER } else { MUTED }))
                                 .child(verb),
                         )
@@ -322,8 +311,11 @@ impl Desktop {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.))
-                                .line_height(px(18.))
+                                .typography(if matches!(verb, "Listed" | "Checked") {
+                                    TypographyRole::ToolFileName
+                                } else {
+                                    TypographyRole::ToolCommand
+                                })
                                 .text_color(rgb(TEXT))
                                 .child(primary),
                         )
@@ -332,7 +324,7 @@ impl Desktop {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .typography(TypographyRole::ToolCommand)
                                     .text_color(rgb(DIM))
                                     .child(ctx),
                             )
@@ -547,7 +539,12 @@ pub(crate) fn tool_call_row(call: &ToolCall) -> Div {
         .py_1()
         .text_color(rgb(DIM))
         .child(icon(TERMINAL, 12.))
-        .child(muted(call.name.replace('_', " ")))
+        .child(
+            div()
+                .typography(TypographyRole::ToolLabel)
+                .text_color(rgb(MUTED))
+                .child(call.name.replace('_', " ")),
+        )
         .when_some(summary, |line, summary| {
             let pill = div()
                 .id(SharedString::from(format!("tool-call-{call_id}")))
@@ -557,6 +554,11 @@ pub(crate) fn tool_call_row(call: &ToolCall) -> Div {
                 .py(px(1.))
                 .rounded(px(4.))
                 .bg(rgba(CARD))
+                .typography(if summary.is_command {
+                    TypographyRole::ToolCommand
+                } else {
+                    TypographyRole::ToolFileName
+                })
                 .text_color(rgb(if summary.is_command {
                     INLINE_CODE
                 } else {
@@ -693,7 +695,8 @@ mod tool_call_summary_tests {
             "...\\OPTIMAL\\src\\bin"
         );
 
-        let argv_args = r#"{"shell":"argv","program":"dotnet","args":["build","My Overlay.csproj"]}"#;
+        let argv_args =
+            r#"{"shell":"argv","program":"dotnet","args":["build","My Overlay.csproj"]}"#;
         assert_eq!(
             raw_command_text(argv_args).as_deref(),
             Some(r#"dotnet build "My Overlay.csproj""#)

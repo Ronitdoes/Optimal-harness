@@ -85,9 +85,8 @@ impl RenderOnce for SideBySideBody {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .font_family(MONO_FONT)
-            .with_font_fallbacks(typography::mono_fallbacks())
-            .text_size(px(typography::DIFF_SIZE))
+            .with_typography_family(FontFamily::Mono)
+            .text_size(px(12.))
             .line_height(px(ROW_HEIGHT))
             .on_hover(move |is_hovered, _, app| {
                 state_entity.update(app, |state, cx| {

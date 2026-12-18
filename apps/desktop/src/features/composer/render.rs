@@ -112,6 +112,7 @@ impl Desktop {
                 MODEL,
             )
             .small()
+            .typography(TypographyRole::ModelSelector)
             .dropdown_caret(true)
             .max_w(px(if compact { 104. } else { 225. }))
             .tooltip(self.model.clone()),
@@ -223,7 +224,7 @@ impl Desktop {
                                 Textarea::new(&self.fields.prompt)
                                     .appearance(false)
                                     .aria_label("Message")
-                                    .text_size(px(UI_FONT_SIZE))
+                                    .typography(TypographyRole::ComposerText)
                                     .flex_1()
                                     .min_w(px(160.))
                                     .on_paste({

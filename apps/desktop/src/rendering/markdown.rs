@@ -22,10 +22,27 @@ type CodeHighlighter = dyn Fn(&CodeBlock) -> Vec<(Range<usize>, HighlightStyle)>
 static CODE_HIGHLIGHTER: LazyLock<Arc<CodeHighlighter>> =
     LazyLock::new(|| Arc::new(|code| code_view::highlights(code.lang().as_deref(), &code.code())));
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MarkdownRole {
+    #[default]
+    Assistant,
+    User,
+}
+
+impl MarkdownRole {
+    fn prose_role(self) -> TypographyRole {
+        match self {
+            Self::Assistant => TypographyRole::ConversationBody,
+            Self::User => TypographyRole::UserMessage,
+        }
+    }
+}
+
 pub(crate) struct Markdown {
     source: SharedString,
     scope: SharedString,
     row: RowMeasurement,
+    role: MarkdownRole,
 }
 
 impl Markdown {
@@ -34,7 +51,13 @@ impl Markdown {
             source: source.to_owned().into(),
             scope: scope.into(),
             row,
+            role: MarkdownRole::Assistant,
         }
+    }
+
+    pub(crate) fn role(mut self, role: MarkdownRole) -> Self {
+        self.role = role;
+        self
     }
 }
 
@@ -48,60 +71,117 @@ impl IntoElement for Markdown {
 
 #[derive(Default)]
 struct Display {
-    document: Option<Document>,
+    initialized: bool,
     source: SharedString,
+    document: Option<Document>,
+    segments: Vec<PreparedSegment>,
+    synced_visible: Option<usize>,
     expanded: bool,
+}
+
+impl Display {
+    fn desired_visible(&self) -> usize {
+        let Some(document) = &self.document else {
+            return 0;
+        };
+        let total = document.visible_count();
+        if self.expanded {
+            total
+        } else {
+            total.min(BLOCK_LIMIT)
+        }
+    }
+
+    fn needs_sync(&self, source: &SharedString) -> bool {
+        !self.initialized
+            || self.source != *source
+            || self.synced_visible != Some(self.desired_visible())
+    }
+
+    /// Updates the cached top-level document on an append-only stream. Completed
+    /// blocks and their prepared segment sources are kept when unchanged.
+    fn sync(&mut self, source: &SharedString, scope: &str) {
+        let source_changed = !self.initialized || self.source != *source;
+        if source_changed {
+            let old_source = self.source.clone();
+            // The Markdown parser assigns trailing CR offsets differently to a
+            // standalone tail than to a full CRLF document, so CRLF sources take
+            // the exact full-parse path.
+            let append = self.initialized
+                && !old_source.is_empty()
+                && source.len() > old_source.len()
+                && source.starts_with(old_source.as_str())
+                && !source.contains('\r');
+            let mut reset_segments = !self.initialized;
+            let mut definitions_changed = false;
+            let mut next_document = None;
+            if append
+                && let Some(mut document) = self.document.take()
+                && let Some(changed) = document.update_append(source)
+            {
+                definitions_changed = changed;
+                next_document = Some(document);
+            }
+            if next_document.is_none() {
+                next_document = Document::parse(source);
+                reset_segments = true;
+            }
+            self.document = next_document;
+            self.source = source.clone();
+            self.initialized = true;
+            if reset_segments || definitions_changed {
+                self.segments.clear();
+            }
+            self.synced_visible = None;
+        }
+        let visible = self.desired_visible();
+        if self.synced_visible == Some(visible) && !source_changed {
+            return;
+        }
+        if let Some(document) = &self.document {
+            sync_segments(
+                document,
+                self.source.as_str(),
+                visible,
+                scope,
+                &mut self.segments,
+            );
+        } else {
+            self.segments.clear();
+        }
+        self.synced_visible = Some(visible);
+    }
 }
 
 impl RenderOnce for Markdown {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.scope.clone(), app, |_, _| Display::default());
-        if state.read(app).source != self.source {
+        if state.read(app).needs_sync(&self.source) {
             state.update(app, |display, _| {
-                display.document = Document::parse(&self.source);
-                display.source = self.source.clone();
+                display.sync(&self.source, self.scope.as_ref());
             });
         }
         let display = state.read(app);
         let mut out = div().min_w_0().flex().flex_col().gap_2();
         let Some(document) = &display.document else {
             return out
-                .text_size(px(typography::PROSE_SIZE))
-                .line_height(px(typography::PROSE_LINE_HEIGHT))
+                .typography(self.role.prose_role())
                 .text_color(rgb(TEXT))
                 .child(SelectableText::new(
                     SharedString::from(format!("{}-plain", self.scope)),
                     self.source,
                 ));
         };
-        let total = document.visible_blocks().count();
-        let visible = if display.expanded {
-            total
-        } else {
-            total.min(BLOCK_LIMIT)
-        };
-        let definitions = &document.definitions;
+        let total = document.visible_count();
+        let visible = display.desired_visible();
         let style = markdown_style();
-        for segment in document.segments(&self.source, visible) {
+        for segment in &display.segments {
             out = out.child(match segment {
-                Segment::Prose { offset, text } => {
-                    prose(&self.scope, offset, text, definitions, &style)
-                }
-                Segment::Table {
-                    offset,
-                    text,
-                    table,
-                } => render_table(table, &self.scope, text, offset, definitions, &style),
-                Segment::Code {
-                    offset,
-                    language,
-                    text,
-                } => code_view::fenced(
-                    SharedString::from(format!("{}-{offset}-code", self.scope)),
-                    language,
-                    text,
-                    &self.row,
-                ),
+                PreparedSegment::Prose { id, text, .. } => prose(id, text, self.role, style),
+                PreparedSegment::Table { prepared, .. } => render_table(prepared, style),
+                PreparedSegment::Code {
+                    id, language, text, ..
+                } => code_view::fenced(id.clone(), language.clone(), text.clone(), &self.row),
             });
         }
         if total > BLOCK_LIMIT {
@@ -112,6 +192,7 @@ impl RenderOnce for Markdown {
             } else {
                 format!("Show {} more blocks", total - visible)
             };
+            let state = state.clone();
             out = out.child(
                 button(format!("{}-blocks", self.scope), label)
                     .ghost()
@@ -130,124 +211,103 @@ impl RenderOnce for Markdown {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Document {
     blocks: Vec<Block>,
     definitions: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Block {
     range: Range<usize>,
     kind: BlockKind,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum BlockKind {
     Prose,
-    Definition,
-    Table(Table),
-    Code {
-        language: Option<String>,
+    Definition {
         text: String,
     },
-}
-
-enum Segment<'a> {
-    Prose {
-        offset: usize,
-        text: &'a str,
-    },
-    Table {
-        offset: usize,
-        text: &'a str,
-        table: &'a Table,
-    },
+    Table(Arc<Table>),
     Code {
-        offset: usize,
-        language: Option<&'a str>,
-        text: &'a str,
+        language: Option<SharedString>,
+        text: SharedString,
     },
 }
 
 impl Document {
     fn parse(source: &str) -> Option<Self> {
-        Self::from_root(source, to_mdast(source, &ParseOptions::gfm()).ok()?)
+        let root = to_mdast(source, &ParseOptions::gfm()).ok()?;
+        Self::from_root(source, root, 0)
     }
 
-    fn from_root(source: &str, root: Node) -> Option<Self> {
+    fn from_root(source: &str, root: Node, base: usize) -> Option<Self> {
         let Node::Root(root) = root else { return None };
         let mut document = Self::default();
         for node in &root.children {
-            let Some(range) = source_range(node) else {
+            let Some(raw_range) = source_range(node) else {
                 continue;
             };
             let kind = match node {
-                Node::Table(table) => BlockKind::Table(Table::parse(source, table)),
+                Node::Table(table) => BlockKind::Table(Arc::new(Table::parse(source, table))),
                 Node::Code(code) => BlockKind::Code {
-                    language: code.lang.clone(),
-                    text: code.value.clone(),
+                    language: code
+                        .lang
+                        .as_ref()
+                        .map(|lang| SharedString::from(lang.clone())),
+                    text: SharedString::from(code.value.clone()),
                 },
-                Node::Definition(_) => {
-                    document.definitions.push_str(source.get(range.clone())?);
-                    document.definitions.push('\n');
-                    BlockKind::Definition
-                }
+                Node::Definition(_) => BlockKind::Definition {
+                    text: source.get(raw_range.clone())?.to_owned(),
+                },
                 _ => BlockKind::Prose,
             };
-            document.blocks.push(Block { range, kind });
+            document.blocks.push(Block {
+                range: base + raw_range.start..base + raw_range.end,
+                kind,
+            });
         }
+        document.rebuild_definitions();
         Some(document)
+    }
+
+    /// Reparses only the last top-level block together with appended source.
+    /// Returns whether the collected reference definitions changed.
+    fn update_append(&mut self, source: &SharedString) -> Option<bool> {
+        let tail_start = self.blocks.last().map_or(0, |block| block.range.start);
+        let tail = source.get(tail_start..)?;
+        let root = to_mdast(tail, &ParseOptions::gfm()).ok()?;
+        let parsed = Self::from_root(tail, root, tail_start)?;
+        let keep = self.blocks.len().saturating_sub(1);
+        let old_definitions = std::mem::take(&mut self.definitions);
+        self.blocks.truncate(keep);
+        self.blocks.extend(parsed.blocks);
+        self.rebuild_definitions();
+        Some(self.definitions != old_definitions)
+    }
+
+    fn rebuild_definitions(&mut self) {
+        self.definitions.clear();
+        for block in &self.blocks {
+            if let BlockKind::Definition { text } = &block.kind {
+                self.definitions.push_str(text);
+                self.definitions.push('\n');
+            }
+        }
+    }
+
+    fn visible_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|block| !matches!(block.kind, BlockKind::Definition { .. }))
+            .count()
     }
 
     fn visible_blocks(&self) -> impl Iterator<Item = &Block> {
         self.blocks
             .iter()
-            .filter(|block| !matches!(block.kind, BlockKind::Definition))
-    }
-
-    fn segments<'a>(&'a self, source: &'a str, visible: usize) -> Vec<Segment<'a>> {
-        let end = self
-            .visible_blocks()
-            .nth(visible)
-            .map_or(source.len(), |block| block.range.start);
-        let mut segments = Vec::new();
-        let mut start = 0;
-        let push_prose = |segments: &mut Vec<_>, start, stop| {
-            if let Some(text) = source
-                .get(start..stop)
-                .filter(|text| !text.trim().is_empty())
-            {
-                segments.push(Segment::Prose {
-                    offset: start,
-                    text,
-                });
-            }
-        };
-        for block in self
-            .blocks
-            .iter()
-            .take_while(|block| block.range.start < end)
-        {
-            if matches!(block.kind, BlockKind::Prose) {
-                continue;
-            }
-            push_prose(&mut segments, start, block.range.start);
-            match &block.kind {
-                BlockKind::Table(table) => segments.push(Segment::Table {
-                    offset: block.range.start,
-                    text: &source[block.range.clone()],
-                    table,
-                }),
-                BlockKind::Code { language, text } => segments.push(Segment::Code {
-                    offset: block.range.start,
-                    language: language.as_deref(),
-                    text,
-                }),
-                BlockKind::Definition | BlockKind::Prose => {}
-            }
-            start = block.range.end;
-        }
-        push_prose(&mut segments, start, end);
-        segments
+            .filter(|block| !matches!(block.kind, BlockKind::Definition { .. }))
     }
 }
 
@@ -255,6 +315,231 @@ fn source_range(node: &Node) -> Option<Range<usize>> {
     node.position().map(|pos| pos.start.offset..pos.end.offset)
 }
 
+enum SegmentSpec<'a> {
+    Prose {
+        offset: usize,
+        end: usize,
+    },
+    Table {
+        offset: usize,
+        end: usize,
+        table: &'a Arc<Table>,
+        raw: &'a str,
+    },
+    Code {
+        offset: usize,
+        end: usize,
+        language: Option<&'a str>,
+        text: &'a SharedString,
+    },
+}
+
+#[derive(Debug)]
+enum PreparedSegment {
+    Prose {
+        offset: usize,
+        end: usize,
+        id: SharedString,
+        text: SharedString,
+    },
+    Table {
+        offset: usize,
+        end: usize,
+        prepared: Arc<PreparedTable>,
+    },
+    Code {
+        offset: usize,
+        end: usize,
+        id: SharedString,
+        language: Option<SharedString>,
+        text: SharedString,
+    },
+}
+
+#[derive(Debug)]
+struct PreparedTable {
+    table: Arc<Table>,
+    raw_source: SharedString,
+    rows: Vec<Vec<PreparedCell>>,
+    table_id: SharedString,
+    copy_id: SharedString,
+}
+
+#[derive(Debug)]
+struct PreparedCell {
+    id: SharedString,
+    source: SharedString,
+}
+
+fn same_shared(a: &SharedString, b: &SharedString) -> bool {
+    a.as_ptr() == b.as_ptr() && a.len() == b.len()
+}
+
+impl PreparedSegment {
+    fn matches(&self, spec: &SegmentSpec<'_>) -> bool {
+        match (self, spec) {
+            (
+                Self::Prose { offset, end, .. },
+                SegmentSpec::Prose {
+                    offset: next_offset,
+                    end: next_end,
+                },
+            ) => offset == next_offset && end == next_end,
+            (
+                Self::Table {
+                    offset,
+                    end,
+                    prepared,
+                },
+                SegmentSpec::Table {
+                    offset: next_offset,
+                    end: next_end,
+                    table,
+                    ..
+                },
+            ) => offset == next_offset && end == next_end && Arc::ptr_eq(&prepared.table, table),
+            (
+                Self::Code {
+                    offset,
+                    end,
+                    language,
+                    text,
+                    ..
+                },
+                SegmentSpec::Code {
+                    offset: next_offset,
+                    end: next_end,
+                    language: next_language,
+                    text: next_text,
+                },
+            ) => {
+                offset == next_offset
+                    && end == next_end
+                    && language.as_deref() == *next_language
+                    && same_shared(text, next_text)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn segment_specs<'a>(
+    document: &'a Document,
+    source: &'a str,
+    visible: usize,
+) -> Vec<SegmentSpec<'a>> {
+    let end = document
+        .visible_blocks()
+        .nth(visible)
+        .map_or(source.len(), |block| block.range.start);
+    let mut specs = Vec::new();
+    let mut start = 0;
+    let push_prose = |specs: &mut Vec<SegmentSpec<'a>>, start: usize, stop: usize| {
+        if let Some(text) = source
+            .get(start..stop)
+            .filter(|text| !text.trim().is_empty())
+        {
+            let _ = text;
+            specs.push(SegmentSpec::Prose {
+                offset: start,
+                end: stop,
+            });
+        }
+    };
+    for block in document
+        .blocks
+        .iter()
+        .take_while(|block| block.range.start < end)
+    {
+        if matches!(block.kind, BlockKind::Prose) {
+            continue;
+        }
+        push_prose(&mut specs, start, block.range.start);
+        match &block.kind {
+            BlockKind::Table(table) => specs.push(SegmentSpec::Table {
+                offset: block.range.start,
+                end: block.range.end,
+                table,
+                raw: source.get(block.range.clone()).unwrap_or_default(),
+            }),
+            BlockKind::Code { language, text } => specs.push(SegmentSpec::Code {
+                offset: block.range.start,
+                end: block.range.end,
+                language: language.as_deref(),
+                text,
+            }),
+            BlockKind::Definition { .. } | BlockKind::Prose => {}
+        }
+        start = block.range.end;
+    }
+    push_prose(&mut specs, start, end);
+    specs
+}
+
+fn sync_segments(
+    document: &Document,
+    source: &str,
+    visible: usize,
+    scope: &str,
+    segments: &mut Vec<PreparedSegment>,
+) {
+    let specs = segment_specs(document, source, visible);
+    let definitions = document.definitions.as_str();
+    let reusable = segments
+        .iter()
+        .zip(specs.iter())
+        .take_while(|(segment, spec)| segment.matches(spec))
+        .count();
+    segments.truncate(reusable);
+    for spec in &specs[reusable..] {
+        segments.push(match spec {
+            SegmentSpec::Prose { offset, end } => PreparedSegment::Prose {
+                offset: *offset,
+                end: *end,
+                id: SharedString::from(format!("{scope}-{offset}-prose")),
+                text: compose_markdown(definitions, &source[*offset..*end]),
+            },
+            SegmentSpec::Table {
+                offset,
+                end,
+                table,
+                raw,
+            } => PreparedSegment::Table {
+                offset: *offset,
+                end: *end,
+                prepared: Arc::new(PreparedTable::new(
+                    (*table).clone(),
+                    raw,
+                    scope,
+                    *offset,
+                    definitions,
+                )),
+            },
+            SegmentSpec::Code {
+                offset,
+                end,
+                language,
+                text,
+            } => PreparedSegment::Code {
+                offset: *offset,
+                end: *end,
+                id: SharedString::from(format!("{scope}-{offset}-code")),
+                language: language.map(|lang| SharedString::from(lang.to_owned())),
+                text: (*text).clone(),
+            },
+        });
+    }
+}
+
+fn compose_markdown(definitions: &str, body: &str) -> SharedString {
+    if definitions.is_empty() {
+        SharedString::from(body.to_owned())
+    } else {
+        SharedString::from(format!("{definitions}\n{body}"))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Table {
     rows: Vec<Vec<String>>,
     right: Vec<bool>,
@@ -312,6 +597,37 @@ impl Table {
     }
 }
 
+impl PreparedTable {
+    fn new(table: Arc<Table>, raw: &str, scope: &str, offset: usize, definitions: &str) -> Self {
+        let rows = table
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row, cells)| {
+                table
+                    .right
+                    .iter()
+                    .enumerate()
+                    .map(|(col, _)| {
+                        let body = cells.get(col).map_or("", String::as_str);
+                        PreparedCell {
+                            id: SharedString::from(format!("{scope}-{offset}-{row}-{col}")),
+                            source: compose_markdown(definitions, body),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            table,
+            raw_source: SharedString::from(raw.to_owned()),
+            rows,
+            table_id: SharedString::from(format!("{scope}-{offset}-table")),
+            copy_id: SharedString::from(format!("{scope}-{offset}-copy-table")),
+        }
+    }
+}
+
 fn numeric_cell(text: &str) -> bool {
     let text = text.trim();
     let value = text.trim_start_matches(['+', '-']);
@@ -356,25 +672,18 @@ fn numeric_cell(text: &str) -> bool {
         .is_ok_and(f64::is_finite)
 }
 
-fn render_table(
-    table: &Table,
-    scope: &str,
-    source: &str,
-    offset: usize,
-    definitions: &str,
-    style: &TextViewStyle,
-) -> Div {
+fn render_table(prepared: &PreparedTable, style: &TextViewStyle) -> Div {
     let grid = rgba(0x383838ff);
-    let columns = table.right.iter().enumerate().map(|(col, &right)| {
+    let table = &prepared.table;
+    let columns = table.right.iter().enumerate().map(move |(col, &right)| {
         div()
             .flex()
             .flex_col()
             .flex_none()
             .when(col > 0, |column| column.border_l_1().border_color(grid))
-            .children(table.rows.iter().enumerate().map(move |(row, cells)| {
-                let content = cells.get(col).map_or("", String::as_str);
+            .children(table.rows.iter().enumerate().map(move |(row, _)| {
                 let header = row == 0;
-                let id = SharedString::from(format!("{scope}-{offset}-{row}-{col}"));
+                let cell = &prepared.rows[row][col];
                 let cell_style = style
                     .clone()
                     .with_foreground(rgb(if header { MUTED } else { TEXT }).into());
@@ -394,7 +703,7 @@ fn render_table(
                         cell.bg(rgba((CARD & 0xffffff00) | 0x80))
                     })
                     .child(
-                        markdown_text(id, content, definitions, cell_style)
+                        markdown_text(cell.id.clone(), cell.source.clone(), cell_style)
                             .text_size(px(if header { 12. } else { 14. }))
                             .line_height(px(20.))
                             .font_weight(if header {
@@ -414,7 +723,7 @@ fn render_table(
         .gap_1()
         .child(
             div()
-                .id(SharedString::from(format!("{scope}-{offset}-table")))
+                .id(prepared.table_id.clone())
                 .w_full()
                 .flex()
                 .overflow_x_scroll()
@@ -430,41 +739,25 @@ fn render_table(
                 ),
         )
         .when(table.overflow, |view| {
-            let source = source.to_owned();
+            let source = prepared.raw_source.clone();
             view.child(
-                button(format!("{scope}-{offset}-copy-table"), "Copy full table")
+                button(prepared.copy_id.clone(), "Copy full table")
                     .small()
                     .on_click(move |_, _, app| {
-                        app.write_to_clipboard(ClipboardItem::new_string(source.clone()))
+                        app.write_to_clipboard(ClipboardItem::new_string(source.to_string()))
                     }),
             )
         })
 }
 
-fn prose(scope: &str, offset: usize, text: &str, definitions: &str, style: &TextViewStyle) -> Div {
-    div().min_w_0().child(
-        markdown_text(
-            SharedString::from(format!("{scope}-{offset}-prose")),
-            text,
-            definitions,
-            style.clone(),
-        )
-        .text_size(px(typography::PROSE_SIZE))
-        .line_height(px(typography::PROSE_LINE_HEIGHT)),
-    )
+fn prose(id: &SharedString, text: &SharedString, role: MarkdownRole, style: &TextViewStyle) -> Div {
+    div()
+        .min_w_0()
+        .typography(role.prose_role())
+        .child(markdown_text(id.clone(), text.clone(), style.clone()))
 }
 
-fn markdown_text(
-    id: SharedString,
-    text: &str,
-    definitions: &str,
-    style: TextViewStyle,
-) -> TextView {
-    let source = if definitions.is_empty() {
-        text.to_owned()
-    } else {
-        format!("{definitions}\n{text}")
-    };
+fn markdown_text(id: SharedString, source: SharedString, style: TextViewStyle) -> TextView {
     TextView::markdown(id, source)
         .markdown_raw_html(false)
         .style(style)
@@ -485,17 +778,15 @@ fn refinement(mut element: Div) -> StyleRefinement {
 }
 
 fn heading_style(level: u8) -> StyleRefinement {
-    let (size, weight, color, space) = match level {
-        1 => (typography::H1_SIZE, FontWeight::BOLD, TEXT, 8.),
-        2 => (typography::H2_SIZE, FontWeight::SEMIBOLD, TEXT, 12.),
-        3 => (typography::H3_SIZE, FontWeight::SEMIBOLD, GOLD, 10.),
-        _ => (typography::H4_SIZE, FontWeight::SEMIBOLD, MUTED, 8.),
+    let (role, color, space) = match level {
+        1 => (TypographyRole::ConversationHeading(1), TEXT, 8.),
+        2 => (TypographyRole::ConversationHeading(2), TEXT, 12.),
+        3 => (TypographyRole::ConversationHeading(3), GOLD, 10.),
+        _ => (TypographyRole::ConversationHeading(4), MUTED, 8.),
     };
     refinement(
         div()
-            .when(level <= 2, |heading| heading.font_family(HEADING_FONT))
-            .text_size(px(size))
-            .font_weight(weight)
+            .typography(role)
             .text_color(rgb(color))
             .pt(px(space))
             .when(level == 2, |heading| {
@@ -504,7 +795,7 @@ fn heading_style(level: u8) -> StyleRefinement {
     )
 }
 
-fn markdown_style() -> TextViewStyle {
+fn build_markdown_style() -> TextViewStyle {
     TextViewStyle::default()
         .with_dark(true)
         .with_foreground(rgb(TEXT).into())
@@ -520,8 +811,7 @@ fn markdown_style() -> TextViewStyle {
         })
         .with_inline_code_style(refinement(
             div()
-                .font_family(MONO_FONT)
-                .with_font_fallbacks(typography::mono_fallbacks())
+                .typography(TypographyRole::InlineCode)
                 .rounded(px(3.))
                 .bg(rgba(0x00000066))
                 .px(px(3.)),
@@ -536,26 +826,42 @@ fn markdown_style() -> TextViewStyle {
         .with_list_style(refinement(div().text_color(rgb(MUTED))))
 }
 
+static MARKDOWN_STYLE: LazyLock<TextViewStyle> = LazyLock::new(build_markdown_style);
+
+fn markdown_style() -> &'static TextViewStyle {
+    &MARKDOWN_STYLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn display_for(source: &str) -> Display {
+        display_with_scope(source, "test")
+    }
+
+    fn display_with_scope(source: &str, scope: &str) -> Display {
+        let mut display = Display::default();
+        let source = SharedString::from(source.to_owned());
+        display.sync(&source, scope);
+        display
+    }
+
     #[test]
     fn fenced_commands_keep_language_and_indentation() {
         let source = "Run this\n\n~~~cmd\n  echo a\n  echo b\n~~~\n\nDone";
-        let document = Document::parse(source).unwrap();
-        let segments = document.segments(source, 3);
+        let display = display_for(source);
         assert!(matches!(
-            &segments[..],
+            &display.segments[..],
             [
-                Segment::Prose { .. },
-                Segment::Code {
-                    language: Some("cmd"),
-                    text: "  echo a\n  echo b",
+                PreparedSegment::Prose { .. },
+                PreparedSegment::Code {
+                    language: Some(language),
+                    text,
                     ..
                 },
-                Segment::Prose { .. }
-            ]
+                PreparedSegment::Prose { .. }
+            ] if language.as_ref() == "cmd" && text.as_ref() == "  echo a\n  echo b"
         ));
     }
 
@@ -593,8 +899,9 @@ mod tests {
             .collect::<String>();
         let document = Document::parse(&source).unwrap();
         assert_eq!(document.visible_blocks().count(), 300);
-        let [Segment::Prose { text: preview, .. }] = document.segments(&source, BLOCK_LIMIT)[..]
-        else {
+        let mut display = display_for(&source);
+        assert_eq!(display.segments.len(), 1);
+        let PreparedSegment::Prose { text: preview, .. } = &display.segments[0] else {
             panic!("expected prose preview")
         };
         assert_eq!(
@@ -604,16 +911,18 @@ mod tests {
                 .count(),
             256
         );
-        let [Segment::Prose { text: full, .. }] = document.segments(&source, 300)[..] else {
+        display.expanded = true;
+        let source = SharedString::from(source.clone());
+        display.sync(&source, "test");
+        let PreparedSegment::Prose { text: full, .. } = &display.segments[0] else {
             panic!("expected expanded prose")
         };
-        assert_eq!(full, source);
+        assert_eq!(full.as_ref(), source.as_ref());
         for level in 1..=6 {
             let style = heading_style(level);
-            assert_eq!(
-                style.text.font_size,
-                heading_style(level.min(4)).text.font_size
-            );
+            let spec = TypographyRole::ConversationHeading(level).spec();
+            assert_eq!(style.text.font_size, Some(px(spec.size).into()));
+            assert_eq!(style.text.line_height, Some(px(spec.line_height).into()));
         }
     }
 
@@ -623,18 +932,126 @@ mod tests {
         let document = Document::parse(source).unwrap();
         assert_eq!(document.visible_blocks().count(), 3);
         assert!(document.definitions.contains("[end]: https://example.net"));
-        let segments = document.segments(source, 3);
+        let display = display_for(source);
         let [
-            Segment::Prose { text: first, .. },
-            Segment::Prose { text: second, .. },
-            Segment::Table { table, .. },
-        ] = &segments[..]
+            PreparedSegment::Prose { text: first, .. },
+            PreparedSegment::Prose { text: second, .. },
+            PreparedSegment::Table { prepared, .. },
+        ] = &display.segments[..]
         else {
             panic!("expected two prose ranges and a table")
         };
-        assert_eq!(first.trim(), "[first][docs]");
-        assert_eq!(second.trim(), "## **Second** section with `code`");
-        assert_eq!(table.rows[1][0], "[third][docs]");
+        assert!(first.trim_end().ends_with("[first][docs]"));
+        assert!(
+            second
+                .trim_end()
+                .ends_with("## **Second** section with `code`")
+        );
+        assert_eq!(prepared.table.rows[1][0], "[third][docs]");
+    }
+
+    #[test]
+    fn append_reuses_unchanged_segments_and_matches_a_fresh_parse() {
+        let chunks = [
+            "Intro paragraph with **bold** and `code`.\n\n[docs]: https://example.org\n\n",
+            "## Heading\n\n- one\n",
+            "- two\n\n",
+            "~~~rust\nfn main() {\n",
+            "    println!(\"hi\");\n}\n~~~\n\n",
+            "| Name | Count |\n|---|---:|\n| a | 1 |\n\n",
+            "Closing [link][docs].\n\n",
+            "Final paragraph.\n",
+        ];
+        let mut display = Display::default();
+        let mut current = String::new();
+        let scope = SharedString::from("test");
+        let mut first_prose_ptr = None;
+        for chunk in chunks {
+            current.push_str(chunk);
+            let source = SharedString::from(current.clone());
+            display.sync(&source, scope.as_ref());
+            if first_prose_ptr.is_none()
+                && let Some(PreparedSegment::Prose { text, .. }) = display.segments.first()
+            {
+                first_prose_ptr = Some(text.as_ptr());
+            }
+        }
+        let fresh = display_for(&current);
+        assert_eq!(display.document, fresh.document);
+        let signatures = |display: &Display| {
+            display
+                .segments
+                .iter()
+                .map(|segment| match segment {
+                    PreparedSegment::Prose { id, text, .. } => {
+                        format!("P:{id}:{}", text.as_ref())
+                    }
+                    PreparedSegment::Table { prepared, .. } => {
+                        format!("T:{}:{}", prepared.table.rows.len(), prepared.raw_source)
+                    }
+                    PreparedSegment::Code {
+                        id, language, text, ..
+                    } => format!("C:{id}:{language:?}:{}", text.as_ref()),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(signatures(&display), signatures(&fresh));
+        if let Some(PreparedSegment::Prose { text, .. }) = display.segments.first() {
+            assert_eq!(first_prose_ptr, Some(text.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn incremental_append_matches_full_parse_at_every_character() {
+        let documents = [
+            "# Title\n\nParagraph with **bold**, *italic* and `code`.\n\n- one\n- two\n\n> quote\n\n| A | B |\n|---|---:|\n| x | 1 |\n",
+            "Intro\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n\nAfter [link][docs].\n\n[docs]: https://example.org\n\nTail.\n",
+            "Unicode 中文 café\r\n\r\n3. third\r\n   continuation\r\n\r\n~~~cmd\r\n  echo hi\r\n~~~\r\n",
+        ];
+        for document in documents {
+            let mut display = Display::default();
+            let scope = SharedString::from("stream");
+            let mut current = String::new();
+            for ch in document.chars() {
+                current.push(ch);
+                let source = SharedString::from(current.clone());
+                display.sync(&source, scope.as_ref());
+                let expected = Document::parse(&current);
+                assert_eq!(display.document, expected, "prefix: {current:?}");
+                let fresh = display_for(&current);
+                let signature = |display: &Display| {
+                    display
+                        .segments
+                        .iter()
+                        .map(|segment| match segment {
+                            PreparedSegment::Prose {
+                                offset, end, text, ..
+                            } => {
+                                format!("P:{offset}:{end}:{}", text.as_ref())
+                            }
+                            PreparedSegment::Table {
+                                offset,
+                                end,
+                                prepared,
+                                ..
+                            } => {
+                                format!("T:{offset}:{end}:{}", prepared.raw_source)
+                            }
+                            PreparedSegment::Code {
+                                offset, end, text, ..
+                            } => {
+                                format!("C:{offset}:{end}:{}", text.as_ref())
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    signature(&display),
+                    signature(&fresh),
+                    "prefix: {current:?}"
+                );
+            }
+        }
     }
 
     #[test]

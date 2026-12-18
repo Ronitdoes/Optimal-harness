@@ -280,8 +280,7 @@ impl Desktop {
                                                         .bg(rgba(CARD))
                                                         .border_1()
                                                         .border_color(rgba(LINE))
-                                                        .text_size(px(11.5))
-                                                        .line_height(px(14.))
+                                                        .typography(TypographyRole::SecondaryLabel)
                                                         .text_color(rgb(DIM))
                                                         .child("Ctrl+F"),
                                                 ),
@@ -407,8 +406,7 @@ impl Desktop {
                     .px_2()
                     .border_t_1()
                     .border_color(rgba(LINE))
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .typography(TypographyRole::SecondaryLabel)
                     .text_color(rgb(DIM))
                     .child("Projects"),
             )
@@ -457,7 +455,7 @@ impl Desktop {
                         .when(searching && groups.is_empty(), |list| {
                             list.child(
                                 muted("No chats match this search.")
-                                    .text_size(px(14.))
+                                    .typography(TypographyRole::SecondaryLabel)
                                     .px_2()
                                     .py_1(),
                             )
@@ -523,7 +521,7 @@ impl Desktop {
                         .h(px(36.))
                         .px_2()
                         .rounded(px(8.))
-                        .text_size(px(15.5))
+                        .text_size(px(14.))
                         .flex_1()
                         .flex_shrink_1()
                         .w_auto()
@@ -547,7 +545,13 @@ impl Desktop {
                                     icon(if open { FOLDER_OPEN } else { FOLDER }, 16.)
                                         .text_color(rgb(MUTED)),
                                 )
-                                .child(title(name).text_size(px(15.5)).min_w_0().truncate()),
+                                .child(
+                                    div()
+                                        .typography(TypographyRole::SidebarTitle)
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(name),
+                                ),
                         )
                         .on_click(cx.listener({
                             let workspace = workspace.to_owned();
@@ -594,7 +598,7 @@ impl Desktop {
                                 .when(count == 0, |list| {
                                     list.child(
                                         muted("No chats")
-                                            .text_size(px(14.))
+                                            .typography(TypographyRole::SecondaryLabel)
                                             .h(px(CHAT_ROW_HEIGHT))
                                             .flex()
                                             .items_center()
@@ -617,11 +621,11 @@ impl Desktop {
                                             label,
                                         )
                                         .h(px(SHOW_MORE_HEIGHT))
-                                        .text_size(px(14.))
+                                        .text_size(px(12.))
                                         .aria_expanded(show_all)
-                                        .child(
-                                            div().w_full().child(muted(label).text_size(px(14.))),
-                                        )
+                                        .child(div().w_full().child(
+                                            muted(label).typography(TypographyRole::SecondaryLabel),
+                                        ))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 if !this.projects.show_all.remove(&workspace) {
@@ -668,8 +672,11 @@ impl Desktop {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(14.5))
-                .when(active, |row| row.font_weight(FontWeight::MEDIUM))
+                .typography(if active {
+                    TypographyRole::ActiveSession
+                } else {
+                    TypographyRole::SessionTitle
+                })
                 .text_color(rgb(if active { TEXT } else { MUTED }))
                 .when(running, |row| {
                     row.child(

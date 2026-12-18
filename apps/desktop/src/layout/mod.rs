@@ -5,7 +5,7 @@ mod shortcuts;
 pub(crate) use crate::app::{
     ConversationRow, Desktop, Reply, RightPane, SmokeMode, attachments, code_view, diff_view,
     history::RowMeasurement,
-    markdown::Markdown,
+    markdown::{Markdown, MarkdownRole},
     motion::{
         COMPACT_WIDTH, Dock, Entrances, Layout, MAX_RIGHT_WIDTH, MAX_SESSIONS_WIDTH,
         MAX_TERMINAL_HEIGHT, MIN_CONVERSATION_WIDTH, MIN_PREVIEW_WIDTH, MIN_RIGHT_WIDTH,

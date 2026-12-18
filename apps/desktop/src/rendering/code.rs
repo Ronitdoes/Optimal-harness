@@ -6,8 +6,8 @@ use crate::app::{
 use gpui_kit::base::{Scrollbar, ScrollbarMode, SelectableText};
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    App, ClipboardItem, Div, FontWeight, HighlightStyle, IntoElement, RenderOnce, ScrollHandle,
-    SharedString, ViewElement, Window, div, prelude::*, px, rgb, rgba,
+    App, ClipboardItem, Div, ElementId, FontWeight, HighlightStyle, IntoElement, RenderOnce,
+    ScrollHandle, SharedString, ViewElement, Window, div, prelude::*, px, rgb, rgba,
 };
 use std::ops::Range;
 
@@ -58,13 +58,19 @@ fn presentation(language: Option<&str>, text: &str) -> (String, &'static str, Op
     )
 }
 
-fn copy(id: SharedString, text: &str) -> impl IntoElement {
-    let exact = text.to_owned();
+fn child_id(id: &SharedString, suffix: &'static str) -> ElementId {
+    (ElementId::from(id.clone()), suffix).into()
+}
+
+fn copy(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
+    let exact = text.into();
     icon_button(id, COPY, "Copy code")
         .small()
         .rounded_full()
         .text_color(rgb(TEXT))
-        .on_click(move |_, _, app| app.write_to_clipboard(ClipboardItem::new_string(exact.clone())))
+        .on_click(move |_, _, app| {
+            app.write_to_clipboard(ClipboardItem::new_string(exact.to_string()))
+        })
 }
 
 fn is_shell_presentation(language: Option<&str>) -> bool {
@@ -463,22 +469,25 @@ pub(crate) fn actions(language: Option<&str>, text: &str) -> Div {
         .text_color(rgb(MUTED))
         .child(icon(glyph, 13.))
         .child(div().text_size(px(12.)).child(label))
-        .child(copy("copy-nested-code".into(), text))
+        .child(copy(
+            "copy-nested-code",
+            SharedString::from(text.to_owned()),
+        ))
 }
 
 pub(crate) fn fenced(
     id: SharedString,
-    language: Option<&str>,
-    text: &str,
+    language: Option<SharedString>,
+    text: SharedString,
     row: &crate::app::history::RowMeasurement,
 ) -> Div {
-    let (label, glyph, _) = presentation(language, text);
+    let (label, glyph, _) = presentation(language.as_deref(), text.as_ref());
     div().w_full().min_w_0().child(CodePanel {
         id,
         label: label.into(),
         glyph,
-        language: language.map(str::to_owned),
-        text: text.to_owned().into(),
+        language,
+        text,
         row: Some(row.clone()),
     })
 }
@@ -488,16 +497,17 @@ pub(crate) fn output(id: SharedString, label: &str, text: &str) -> Div {
     let language = if label == "Arguments" && (trimmed.starts_with('{') || trimmed.starts_with('['))
         || (trimmed.starts_with('{') && text.trim_end().ends_with('}'))
     {
-        Some("json".to_owned())
+        SharedString::from("json")
     } else if label == "Git status" {
-        Some("__git_status".to_owned())
+        SharedString::from("__git_status")
     } else if label == "Standard error" {
-        Some("__output_err".to_owned())
+        SharedString::from("__output_err")
     } else if trimmed.starts_with("execute_command") {
-        Some("command".to_owned())
+        SharedString::from("command")
     } else {
-        Some("__output_out".to_owned())
+        SharedString::from("__output_out")
     };
+    let language = Some(language);
     div().w_full().min_w_0().child(CodePanel {
         id,
         label: label.to_owned().into(),
@@ -512,7 +522,7 @@ struct CodePanel {
     id: SharedString,
     label: SharedString,
     glyph: &'static str,
-    language: Option<String>,
+    language: Option<SharedString>,
     text: SharedString,
     row: Option<crate::app::history::RowMeasurement>,
 }
@@ -520,7 +530,7 @@ struct CodePanel {
 #[derive(Default)]
 struct CodeDisplay {
     source: SharedString,
-    language: Option<String>,
+    language: Option<SharedString>,
     text: SharedString,
     spans: Vec<(Range<usize>, HighlightStyle)>,
 }
@@ -544,13 +554,14 @@ impl RenderOnce for CodePanel {
             row,
         } = self;
         let _ = row;
-        let state = window.use_keyed_state(
-            SharedString::from(format!("{id}-display-state")),
-            app,
-            |_, _| CodeDisplay::default(),
-        );
+        let state = window.use_keyed_state(child_id(&id, "display-state"), app, |_, _| {
+            CodeDisplay::default()
+        });
         let cached = state.read(app);
-        if cached.source != text || cached.language != language {
+        let unchanged = cached.source.as_ptr() == text.as_ptr()
+            && cached.source.len() == text.len()
+            && cached.language == language;
+        if !unchanged {
             state.update(app, |cached, _| {
                 let display = text.replace("\r\n", "\n").replace('\t', "    ");
                 cached.spans = highlights(language.as_deref(), &display);
@@ -562,19 +573,15 @@ impl RenderOnce for CodePanel {
         let cached = state.read(app);
         let display = cached.text.clone();
         let spans = cached.spans.clone();
-        let content_id = SharedString::from(format!("{id}-body"));
         let body = div()
             .px_4()
             .pt(px(2.))
             .pb_4()
-            .font_family(MONO_FONT)
-            .with_font_fallbacks(typography::mono_fallbacks())
-            .text_size(px(typography::CODE_SIZE))
-            .line_height(px(typography::CODE_LINE_HEIGHT))
+            .typography(TypographyRole::CodeBlock)
             .text_color(rgb(TEXT))
             .flex_none()
             .whitespace_nowrap()
-            .child(SelectableText::new(content_id, display).highlights(spans));
+            .child(SelectableText::new(child_id(&id, "body"), display).highlights(spans));
 
         div()
             .w_full()
@@ -614,12 +621,12 @@ impl RenderOnce for CodePanel {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(copy(SharedString::from(format!("{id}-copy")), &text)),
+                            .child(copy(child_id(&id, "copy"), text.clone())),
                     ),
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("{id}-scroll")))
+                    .id(child_id(&id, "scroll"))
                     .w_full()
                     .min_w_0()
                     .flex()
@@ -686,11 +693,9 @@ impl RenderOnce for CommandCard {
             stderr,
             note,
         } = self;
-        let state = window.use_keyed_state(
-            SharedString::from(format!("{id}-cmd-state")),
-            app,
-            |_, _| CommandDisplay::default(),
-        );
+        let state = window.use_keyed_state(child_id(&id, "cmd-state"), app, |_, _| {
+            CommandDisplay::default()
+        });
         let needs_prompt = state.read(app).prompt_key != (cwd_label.clone(), command.clone());
         let needs_out = state.read(app).out_key != (stdout.clone(), stderr.clone());
         if needs_prompt || needs_out {
@@ -784,24 +789,18 @@ impl RenderOnce for CommandCard {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_family(MONO_FONT)
-                            .with_font_fallbacks(typography::mono_fallbacks())
-                            .text_size(px(typography::CODE_SM_SIZE))
-                            .line_height(px(typography::CODE_SM_LINE_HEIGHT))
+                            .typography(TypographyRole::ToolCommand)
                             .text_color(rgb(TEXT))
                             .child(
-                                SelectableText::new(
-                                    SharedString::from(format!("{id}-cmd")),
-                                    prompt_text,
-                                )
-                                .highlights(prompt_spans),
+                                SelectableText::new(child_id(&id, "cmd"), prompt_text)
+                                    .highlights(prompt_spans),
                             ),
                     )
-                    .child(copy(SharedString::from(format!("{id}-copy")), &command)),
+                    .child(copy(child_id(&id, "copy"), command.clone())),
             )
             .when(has_body, |card| {
                 let scrollable = div()
-                    .id(SharedString::from(format!("{id}-out-scroll")))
+                    .id(child_id(&id, "out-scroll"))
                     .w_full()
                     .min_w_0()
                     .max_h(px(220.))
@@ -819,32 +818,31 @@ impl RenderOnce for CommandCard {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .font_family(MONO_FONT)
-                                .with_font_fallbacks(typography::mono_fallbacks())
-                                .text_size(px(typography::DIFF_SIZE))
-                                .line_height(px(typography::DIFF_LINE_HEIGHT))
+                                .typography(TypographyRole::ToolCommand)
                                 .text_color(rgb(TEXT))
                                 .child(
-                                    SelectableText::new(
-                                        SharedString::from(format!("{id}-out")),
-                                        out_text,
-                                    )
-                                    .highlights(out_spans),
+                                    SelectableText::new(child_id(&id, "out"), out_text)
+                                        .highlights(out_spans),
                                 ),
                         )
                     })
                     .when_some(note, |area, note| {
-                        area.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(note))
+                        area.child(
+                            div()
+                                .typography(TypographyRole::SecondaryLabel)
+                                .text_color(rgb(MUTED))
+                                .child(note),
+                        )
                     });
                 let viewport = div()
-                    .id(SharedString::from(format!("{id}-out-viewport")))
+                    .id(child_id(&id, "out-viewport"))
                     .relative()
                     .w_full()
                     .min_w_0()
                     .child(scrollable)
                     .child(
                         Scrollbar::new(&scroll_handle)
-                            .id(SharedString::from(format!("{id}-out-scrollbar")))
+                            .id(child_id(&id, "out-scrollbar"))
                             .mode(ScrollbarMode::Always),
                     );
                 card.child(scroll::isolate_scrollable(scroll_handle, viewport))
