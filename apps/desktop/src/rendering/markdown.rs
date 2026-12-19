@@ -711,8 +711,8 @@ fn render_table(prepared: &PreparedTable, style: &TextViewStyle) -> Div {
                     })
                     .child(
                         markdown_text(cell.id.clone(), cell.source.clone(), cell_style)
-                            .text_size(px(if header { 12. } else { 13.5 }))
-                            .line_height(px(if header { 16. } else { 20. }))
+                            .text_size(px(if header { 15. } else { 13.5 }))
+                            .line_height(px(if header { 20. } else { 20. }))
                             .font_weight(if header {
                                 FontWeight::MEDIUM
                             } else {
@@ -772,22 +772,20 @@ fn render_table(prepared: &PreparedTable, style: &TextViewStyle) -> Div {
                                 .child(div().flex().flex_none().min_w_full().children(columns)),
                         ),
                 )
-                .when(table.overflow, |view| {
-                    view.child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .min_w_0()
-                            .mt(px(4.))
-                            .h(Scrollbar::width())
-                            .child(
-                                Scrollbar::horizontal(&prepared.scroll)
-                                    .id(prepared.scrollbar_id.clone())
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
-                    )
-                }),
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .mt(px(4.))
+                        .h(Scrollbar::width())
+                        .child(
+                            Scrollbar::horizontal(&prepared.scroll)
+                                .id(prepared.scrollbar_id.clone())
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                        ),
+                ),
         )
         .when(table.overflow, |view| {
             let source = prepared.raw_source.clone();
