@@ -258,6 +258,7 @@ impl Desktop {
             undoing_run: None,
             diff_preview: None,
             plan_preview: None,
+            context_preview: None,
             plan_contents: HashMap::new(),
             revising_plan: None,
             plan_revision_input,

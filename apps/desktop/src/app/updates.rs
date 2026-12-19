@@ -62,6 +62,9 @@ impl Desktop {
             Update::Reply(Reply::PlanArtifact(key, plan_id, digest), result) => {
                 self.apply_plan_artifact(&key, &plan_id, &digest, *result);
             }
+            Update::Reply(Reply::ContextSnapshot(key, seq), result) => {
+                self.apply_context_snapshot(&key, seq, *result);
+            }
             Update::Disconnected(epoch, message) if epoch == self.generation => {
                 if self.smoke.is_some() {
                     eprintln!("{message}");

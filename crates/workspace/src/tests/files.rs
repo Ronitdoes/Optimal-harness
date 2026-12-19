@@ -1,6 +1,44 @@
 use super::*;
 use crate::files;
 
+#[test]
+fn sibling_reads_share_only_a_live_parent_pin() {
+    let dir = scratch();
+    let folder = dir.path().join("src");
+    fs::create_dir(&folder).unwrap();
+    let workspace = workspace(dir.path());
+    let root = &workspace.0.root;
+    let first = Relative::parse("src/one").unwrap();
+    let second = Relative::parse("src/two").unwrap();
+    let (a, _) = root.read_target(&first).unwrap();
+    let (b, target) = root.read_target(&second).unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(target, b.path.join("two"));
+    drop((a, b));
+    fs::rename(folder, dir.path().join("old")).unwrap();
+    assert!(root.read_target(&first).is_err());
+}
+
+#[test]
+fn sized_reads_keep_the_file_limit_and_reject_short_input() {
+    let dir = scratch();
+    let path = dir.path().join("example");
+    fs::write(&path, b"hello").unwrap();
+    let path = fs::canonicalize(path).unwrap();
+    let open = || paths::open_file(&path).unwrap();
+    assert_eq!(paths::read_sized(&open(), 5, 5).unwrap(), b"hello");
+    assert!(matches!(
+        paths::read_sized(&open(), 5, 4),
+        Err(Error::ReadFileLimit { limit: 4 })
+    ));
+    assert!(matches!(
+        paths::read_sized(&open(), 6, 6),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+    fs::write(&path, []).unwrap();
+    assert!(paths::read_sized(&open(), 0, 0).unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn revision_checked_delete_previews_rejects_stale_and_restores_exact_bytes() {
     let directory = scratch();

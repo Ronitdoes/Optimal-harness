@@ -1,6 +1,7 @@
 pub(crate) mod approvals;
 pub(crate) mod attachments;
 pub(crate) mod composer;
+pub(crate) mod context_view;
 pub(crate) mod files;
 pub(crate) mod history;
 pub(crate) mod model_picker;

@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod compaction_tests;
 mod compactor;
+pub mod inspector;
 pub(super) mod records;
 use super::{RunError, RunLimits};
 use crate::{
@@ -1239,6 +1240,8 @@ mod tests {
             prompt_tokens: 300,
             completion_tokens: 14,
             total_tokens: 314,
+            cached_input_tokens: None,
+            cache_creation_tokens: None,
             cost: None,
         });
         let request = ModelRequest {

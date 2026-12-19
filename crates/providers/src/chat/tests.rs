@@ -176,6 +176,33 @@ fn messages_usage_includes_anthropic_prompt_cache_tokens() {
     assert_eq!(usage.prompt_tokens, 46_205);
     assert_eq!(usage.completion_tokens, 17);
     assert_eq!(usage.total_tokens, 46_222);
+    assert_eq!(usage.cached_input_tokens, Some(45_000));
+    assert_eq!(usage.cache_creation_tokens, Some(1_200));
+}
+
+#[test]
+fn responses_usage_captures_cached_tokens() {
+    let mut stream = NativeStream::default();
+    let mut latest_usage = None;
+    let mut sink = |event| {
+        if let ModelEvent::UsageUpdated(usage) = event {
+            latest_usage = Some(usage);
+        }
+        Ok(())
+    };
+    for frame in [
+        r#"{"type":"response.created","response":{"id":"resp_cache"}}"#,
+        r#"{"type":"response.output_text.delta","delta":"ok"}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_cache","usage":{"input_tokens":2000,"output_tokens":50,"input_tokens_details":{"cached_tokens":1500}}}}"#,
+    ] {
+        stream.push(Format::Responses, frame, &mut sink).unwrap();
+    }
+    assert_eq!(stream.finish().unwrap(), FinishReason::Stop);
+    let usage = latest_usage.unwrap();
+    assert_eq!(usage.prompt_tokens, 2_000);
+    assert_eq!(usage.completion_tokens, 50);
+    assert_eq!(usage.cached_input_tokens, Some(1_500));
+    assert_eq!(usage.cache_creation_tokens, None);
 }
 
 #[test]

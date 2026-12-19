@@ -385,6 +385,7 @@ impl Writer<'_> {
                     provider_requests: requests,
                     provider_retries: requests.saturating_sub(1),
                     outcome: Some(attempt_outcome(terminal.as_ref().err())),
+                    setup_breakdown: None,
                 })
                 .await?;
             self.fence.check_until(self.deadline)?;

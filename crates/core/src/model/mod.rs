@@ -213,6 +213,10 @@ pub struct TokenUsage {
     #[serde(default)]
     pub total_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<serde_json::Number>,
 }
 
@@ -239,6 +243,8 @@ pub struct ModelAttempt {
     pub provider_retries: u32,
     #[serde(default)]
     pub outcome: Option<ModelAttemptOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_breakdown: Option<crate::agent::ContextSetupSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

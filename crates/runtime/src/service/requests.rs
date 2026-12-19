@@ -23,6 +23,12 @@ impl Service {
                     None => Frame::SessionUnavailable,
                 });
             }
+            Request::ContextSnapshot { key } => {
+                return Ok(match self.database.context_snapshot(key).await? {
+                    Some(snapshot) => Frame::ContextSnapshot { snapshot },
+                    None => Frame::SessionUnavailable,
+                });
+            }
             Request::HistoryDetail {
                 key,
                 sequence,

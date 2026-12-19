@@ -741,6 +741,35 @@ async fn git_status_skips_gitignored_large_dirs_and_reparse_points() {
 }
 
 #[tokio::test]
+async fn git_refreshes_missing_ignore_files_between_inspections() {
+    let scratch = scratch();
+    let root = scratch.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/example.txt"), "first").unwrap();
+    fs::write(root.join("tracked"), "tracked").unwrap();
+    git(root, &["add", "tracked"]);
+    git(root, &["commit", "-qm", "initial"]);
+    let run = workspace(root).start_run();
+    for ignored in [false, true, false] {
+        if ignored {
+            fs::write(root.join("src/.gitignore"), "example.txt\n").unwrap();
+        }
+        let status = result(tool(&run, "git_status", json!({})).await);
+        assert_eq!(
+            status["porcelain"]
+                .as_str()
+                .unwrap()
+                .contains("src/example.txt"),
+            !ignored
+        );
+        if ignored {
+            fs::remove_file(root.join("src/.gitignore")).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_git_handles_packed_objects_and_autocrlf() {
     let scratch = scratch();
     let root = scratch.path();

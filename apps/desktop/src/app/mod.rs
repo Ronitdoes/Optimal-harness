@@ -10,6 +10,7 @@ pub(crate) use crate::components::motion;
 pub(crate) use crate::components::scroll;
 pub(crate) use crate::features::attachments;
 pub(crate) use crate::features::composer;
+pub(crate) use crate::features::context_view;
 pub(crate) use crate::features::files;
 pub(crate) use crate::features::history;
 pub(crate) use crate::features::planning;

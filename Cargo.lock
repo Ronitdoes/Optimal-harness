@@ -4684,7 +4684,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "optimal-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "futures-util",
  "serde",
@@ -4698,7 +4698,7 @@ dependencies = [
 
 [[package]]
 name = "optimal-desktop"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4728,7 +4728,7 @@ dependencies = [
 
 [[package]]
 name = "optimal-integration"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "optimal-core",
  "optimal-providers",
@@ -4743,7 +4743,7 @@ dependencies = [
 
 [[package]]
 name = "optimal-providers"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4766,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "optimal-runtime"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4787,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "optimal-workspace"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

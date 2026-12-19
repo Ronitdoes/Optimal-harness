@@ -186,7 +186,15 @@ def trial(agent, case, binary, home, temp, large, timeout, stream_tail_ms=0, *, 
     with (nullcontext(service.peer) if service else Peer(agent, case, stream_tail_ms)) as peer:
         if service:
             peer.reset(agent, case, stream_tail_ms)
+            # A fresh 50k-file fixture plus the other host's turn can exceed
+            # the 60 s pipe idle timeout. Reconnect on the next request rather
+            # than retrying an operation whose delivery is uncertain.
+            if time.perf_counter() - getattr(service, "last_trial_end", float("inf")) > 50:
+                service.api.close()
+        peer.large = large
         args = configure(agent, env, home, db, f"http://127.0.0.1:{peer.server_port}/v1", case)
+        # A failed snapshot must not leave a listener running on the shared peer.
+        prior = service.api.call(type="profile") if profile and service else {}
         server = threading.Thread(target=peer.serve_forever, args=(0.02,), daemon=True)
         server.start()
         output, first, approved = [], [], set()
@@ -204,6 +212,8 @@ def trial(agent, case, binary, home, temp, large, timeout, stream_tail_ms=0, *, 
         try:
             if agent == "optimal":
                 with (nullcontext(service.api) if service else benchmark(binary, env, root)) as api:
+                    if profile:
+                        ready = time.perf_counter()
                     when, cancelled, approved = exercise(api, peer, root, case, PROMPT, FINAL,
                                                          start + timeout, polling=polling)
                     if when:
@@ -211,7 +221,11 @@ def trial(agent, case, binary, home, temp, large, timeout, stream_tail_ms=0, *, 
                     if profile:
                         output.append("OPTIMAL_PROFILE " + json.dumps(api.call(type="profile")))
                     peak = peak_rss(api.process)
+                    if profile:
+                        before_close = time.perf_counter()
                 end = time.perf_counter()
+                if service:
+                    service.last_trial_end = end
             else:
                 with subprocess.Popen(cmd + args, env=env, cwd=root, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags,
@@ -258,7 +272,11 @@ def trial(agent, case, binary, home, temp, large, timeout, stream_tail_ms=0, *, 
     metrics = {}
     if profile:
         line, = (line for line in output if line.startswith("OPTIMAL_PROFILE "))
-        metrics["profile"] = json.loads(line.split(" ", 1)[1])
+        snapshot = json.loads(line.split(" ", 1)[1])
+        metrics["profile"] = {k: v - prior.get(k, 0) for k, v in snapshot.items()}
+        if not service:
+            metrics.update(host_ready_ms=ms(ready - start), shutdown_ms=ms(end - before_close))
+        metrics["task_setup_ms"] = ms(peer.first - ready)
     return {**metrics, "total_ms": ms(end - start), "startup_ms": ms(peer.first - start),
             "first_response_ms": ms(min(first) - start) if first else None,
             "warm_ms": ms(end - peer.first), "tool_round_ms": peer.gaps,

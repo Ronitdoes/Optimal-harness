@@ -9,11 +9,18 @@ gpui_kit::assets::icon_assets!(
         CircleMinus,
         CircleX,
         Code,
+        Download,
         FileDiff,
+        Globe,
         Hand,
+        Info,
         ListTodo,
+        MessageSquare,
         ShieldAlert,
-        TextWrap
+        SlidersHorizontal,
+        Sparkles,
+        TextWrap,
+        Wrench
     ]
 );
 

@@ -132,6 +132,9 @@ pub enum Request {
         plan_id: String,
         action: optimal_core::planning::PlanAction,
     },
+    ContextSnapshot {
+        key: SessionKey,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,6 +634,9 @@ pub enum Frame {
         run_id: i64,
         info: RunCompletion,
     },
+    ContextSnapshot {
+        snapshot: ContextSnapshot,
+    },
 }
 
 pub async fn read<T: de::DeserializeOwned>(
@@ -709,6 +715,8 @@ pub struct PromptContext {
     pub window_tokens: Option<u64>,
     pub estimated: bool,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_ratio: Option<f64>,
 }
 
 impl PromptContext {
@@ -717,6 +725,15 @@ impl PromptContext {
             .as_u64()
             .filter(|&count| count > 0);
         let estimated = payload["estimated_input_tokens"].as_u64();
+        let cache_hit_ratio = match (
+            reported,
+            payload["usage"]["cached_input_tokens"].as_u64(),
+        ) {
+            (Some(prompt), Some(cached)) if prompt > 0 => {
+                Some((cached as f64 / prompt as f64).clamp(0., 1.))
+            }
+            _ => None,
+        };
         Some(Self {
             input_tokens: reported.or(estimated)?,
             window_tokens: payload["context_window_tokens"]
@@ -728,8 +745,113 @@ impl PromptContext {
                 }),
             estimated: reported.is_none(),
             model,
+            cache_hit_ratio,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextContributor {
+    pub label: String,
+    pub tokens: u64,
+    pub is_input: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextCategoryBreakdown {
+    pub category: optimal_core::agent::ContextCategory,
+    pub tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub share_pct: f64,
+    pub count: usize,
+    #[serde(default)]
+    pub top_items: Vec<ContextContributor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextSetupRow {
+    pub id: String,
+    pub label: String,
+    pub tokens: u64,
+    pub share_pct: f64,
+    pub estimated: bool,
+    #[serde(default)]
+    pub items: Vec<optimal_core::agent::ContextSetupItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextTurnPoint {
+    /// 1-based model request index (`#1..#N`).
+    pub index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+    pub sequence: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub total_tokens: u64,
+    pub added_tokens: u64,
+    /// Per-category delta tokens aligned to `ContextCategory::ALL`.
+    pub category_deltas: [u64; 7],
+    /// Cumulative per-category tokens aligned to `ContextCategory::ALL`.
+    pub category_totals: [u64; 7],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncached_tokens: Option<u64>,
+    #[serde(default)]
+    pub compaction_before: bool,
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub used_tokens: u64,
+    pub local_estimated_tokens: u64,
+    /// `used_tokens as i64 - local_estimated_tokens as i64` when provider usage is present.
+    #[serde(default)]
+    pub calibration_delta: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
+    pub estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_threshold_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_output_tokens: Option<u64>,
+    pub cache_reported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_cache_hit_ratio: Option<f64>,
+    pub cached_input_tokens: u64,
+    pub uncached_input_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub session_total: u64,
+    pub setup_total: u64,
+    #[serde(default)]
+    pub categories: Vec<ContextCategoryBreakdown>,
+    #[serde(default)]
+    pub setup_rows: Vec<ContextSetupRow>,
+    #[serde(default)]
+    pub timeline: Vec<ContextTurnPoint>,
+    pub peak_added_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_added_index: Option<usize>,
+    pub excluded_reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_checkpoint_through: Option<usize>,
+    pub compaction_count: usize,
+    pub message_count: usize,
+    pub attempt_count: usize,
 }
 
 /// One branch's desktop projection, retained across pipe reconnects.

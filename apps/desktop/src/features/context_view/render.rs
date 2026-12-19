@@ -1,0 +1,788 @@
+use super::*;
+use crate::app::{Desktop, files::Load, theme::*};
+use gpui_kit::base::SelectableText;
+use gpui_kit::component::{Sizable, button::ButtonVariants, tooltip::Tooltip};
+use gpui_kit::{
+    ClipboardItem, Context, Div, Entity, FontWeight, SharedString, div, prelude::*, px, rgb, rgba,
+};
+use optimal_runtime::protocol::desktop::ContextSnapshot;
+
+impl Desktop {
+    pub(crate) fn context_preview(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.context_preview.as_ref()?;
+        let entity = cx.entity();
+        let is_raw = state.view_mode == ViewMode::Raw;
+        let has_ready = matches!(state.data, Load::Ready(_));
+
+        let header = div()
+            .h(px(53.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .border_b_1()
+            .border_color(rgba(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(icon(CIRCLE, 14.).text_color(rgb(MUTED)))
+                    .child(title("Context")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        icon_button("refresh-context-view", REFRESH, "Refresh context breakdown")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_context_view(cx);
+                            })),
+                    )
+                    .child(
+                        icon_button("close-context-view", CLOSE, "Close context viewer")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_context_view();
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let body: gpui_kit::AnyElement = match &state.data {
+            Load::Pending(_) => div()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(skeleton_bar(240., 22.))
+                .child(skeleton_bar(420., 84.).rounded(px(10.)))
+                .child(skeleton_bar(420., 84.).rounded(px(10.)))
+                .child(skeleton_stack(&[360., 320., 280., 240.], 16., 10.))
+                .into_any_element(),
+            Load::Failed(message) => div()
+                .p_5()
+                .child(muted(message.clone()).text_color(rgb(DANGER)))
+                .into_any_element(),
+            Load::Ready(snapshot) if is_raw => {
+                let raw_text = state
+                    .raw_json
+                    .clone()
+                    .unwrap_or_else(|| "{}".into());
+                let copy_text = raw_text.clone();
+                let container = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .child(self.context_summary_strip(snapshot, state, has_ready, cx))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgba(LINE))
+                            .bg(rgba(TASK_CARD_BG))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(rgba(LINE))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(MUTED))
+                                            .child("Raw snapshot JSON"),
+                                    )
+                                    .child(
+                                        button("copy-context-raw", "Copy")
+                                            .ghost()
+                                            .small()
+                                            .on_click(move |_, _, app| {
+                                                app.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_text.to_string(),
+                                                ));
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_3()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(rgb(0xd4d4d8))
+                                    .child(SelectableText::new("context-raw-json", raw_text)),
+                            ),
+                    );
+                state
+                    .raw_scroll
+                    .vertical(
+                        div()
+                            .id("context-raw-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(container),
+                    )
+                    .into_any_element()
+            }
+            Load::Ready(snapshot) => {
+                if snapshot.message_count == 0 && snapshot.attempt_count == 0 {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .p_8()
+                        .gap_2()
+                        .child(icon(CIRCLE, 22.).text_color(rgb(DIM)))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child("No context usage yet"),
+                        )
+                        .child(
+                            muted("Send a message to inspect token breakdown, timeline, and cache metrics."),
+                        )
+                        .into_any_element()
+                } else {
+                    let content = div()
+                        .w_full()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap(px(18.))
+                        .child(self.context_summary_strip(snapshot, state, has_ready, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(section_heading("Context used", None))
+                                .child(charts::treemap_strip(
+                                    &entity,
+                                    snapshot,
+                                    state.selected_category,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(self.timeline_header(state.chart_mode, cx))
+                                .child(charts::timeline_chart(
+                                    snapshot,
+                                    state.chart_mode,
+                                    state.hovered_bar,
+                                )),
+                        )
+                        .child(self.session_section(&entity, snapshot, state))
+                        .child(self.setup_section(&entity, snapshot, state));
+
+                    state
+                        .scroll
+                        .vertical(
+                            div()
+                                .id("context-visual-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(content),
+                        )
+                        .into_any_element()
+                }
+            }
+        };
+
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .rounded(px(SURFACE_RADIUS))
+                .overflow_hidden()
+                .bg(rgb(WORKSPACE))
+                .child(header)
+                .child(div().flex_1().min_h_0().flex().flex_col().child(body)),
+        )
+    }
+
+    fn context_summary_strip(
+        &self,
+        snapshot: &ContextSnapshot,
+        state: &ContextViewState,
+        has_ready: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let prefix = if snapshot.estimated { "≈" } else { "" };
+        let ratio = snapshot
+            .window_tokens
+            .filter(|&w| w > 0)
+            .map(|w| (snapshot.used_tokens as f64 / w as f64).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let pct_label = snapshot
+            .window_tokens
+            .filter(|&w| w > 0)
+            .map(|w| format!("{prefix}{:.0}%", (snapshot.used_tokens as f64 / w as f64) * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let frac_label = match snapshot.window_tokens.filter(|&w| w > 0) {
+            Some(window) => format!(
+                "{prefix}{} / {}",
+                compact_tokens(snapshot.used_tokens),
+                compact_tokens(window)
+            ),
+            None => format!("{prefix}{} used", compact_tokens(snapshot.used_tokens)),
+        };
+        let is_raw = state.view_mode == ViewMode::Raw;
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .flex_wrap()
+                            .child(charts::context_progress_ring(ratio as f32, 16.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(pct_label),
+                            )
+                            .child(div().text_color(rgb(DIM)).child("·"))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(MUTED))
+                                    .child(frac_label),
+                            )
+                            .when_some(snapshot.cache_hit_ratio, |row, hit| {
+                                row.child(div().text_color(rgb(DIM)).child("·")).child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(MUTED))
+                                        .child(format!("Cache hit {}", format_cache_hit(hit))),
+                                )
+                            })
+                            .when(snapshot.compaction_count > 0, |row| {
+                                row.child(div().text_color(rgb(DIM)).child("·")).child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(GOLD))
+                                        .child(format!("{} compacted", snapshot.compaction_count)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_none()
+                            .child(
+                                div()
+                                    .id("context-toggle-raw")
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .bg(rgba(if is_raw { SELECTED } else { 0 }))
+                                    .border_1()
+                                    .border_color(rgba(if is_raw { LINE } else { 0 }))
+                                    .text_size(px(12.5))
+                                    .font_weight(if is_raw {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_raw { TEXT } else { MUTED }))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(HOVER)).text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(state) = &mut this.context_preview {
+                                            state.view_mode = match state.view_mode {
+                                                ViewMode::Visual => ViewMode::Raw,
+                                                ViewMode::Raw => ViewMode::Visual,
+                                            };
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Raw"),
+                            )
+                            .when(has_ready, |bar| {
+                                bar.child(
+                                    icon_button(
+                                        "context-export-json",
+                                        DOWNLOAD,
+                                        "Export context snapshot as JSON",
+                                    )
+                                    .size(px(26.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export_context_json(window, cx);
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+            .child(charts::context_stacked_bar(snapshot))
+    }
+
+    fn timeline_header(&self, mode: ChartMode, cx: &mut Context<Self>) -> Div {
+        let tab = |id: &'static str, label: &'static str, target: ChartMode| {
+            let active = mode == target;
+            div()
+                .id(id)
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(rgb(if active { TEXT } else { DIM }))
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(state) = &mut this.context_preview {
+                        state.chart_mode = target;
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        };
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(MUTED))
+                    .child("Added over time"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(tab("ctx-chart-added", "Added", ChartMode::Added))
+                    .child(tab("ctx-chart-total", "Total", ChartMode::Total))
+                    .child(tab("ctx-chart-cache", "Cache", ChartMode::Cache)),
+            )
+    }
+
+    fn session_section(
+        &self,
+        entity: &Entity<Desktop>,
+        snapshot: &ContextSnapshot,
+        state: &ContextViewState,
+    ) -> Div {
+        let denom = snapshot.used_tokens.max(1);
+        let rows: Vec<_> = snapshot
+            .categories
+            .iter()
+            .filter(|c| c.tokens > 0 || matches!(c.category, optimal_core::agent::ContextCategory::Messages))
+            .collect();
+
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+
+        for (i, item) in rows.iter().enumerate() {
+            let cat = item.category;
+            let row_id = cat.as_id();
+            let expanded = state.expanded_rows.contains(row_id);
+            let selected = state.selected_category == Some(cat);
+            let color = category_color(cat);
+            let bar_frac = (item.tokens as f32 / denom as f32).clamp(0.0, 1.0);
+            let in_hint = if item.tokens > 0
+                && item.input_tokens > 0
+                && item.output_tokens > 0
+            {
+                let in_pct = ((item.input_tokens as f64 / item.tokens as f64) * 100.0).round() as u64;
+                Some(format!("{in_pct}% in"))
+            } else {
+                None
+            };
+            let has_details = !item.top_items.is_empty();
+            let handle = entity.clone();
+            let key = row_id.to_owned();
+
+            let row_el = div()
+                .id(SharedString::from(format!("ctx-row-{row_id}")))
+                .w_full()
+                .min_h(px(30.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .when(selected, |r| r.bg(rgba(NAV_HOVER)))
+                .when(has_details, |r| {
+                    r.cursor_pointer()
+                        .hover(|s| s.bg(rgba(NAV_HOVER)))
+                        .on_click(move |_, _, app| {
+                            handle.update(app, |this, cx| {
+                                if let Some(state) = &mut this.context_preview {
+                                    if !state.expanded_rows.insert(key.clone()) {
+                                        state.expanded_rows.remove(&key);
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        })
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_1()
+                        .min_w_0()
+                        .child(icon(category_icon(cat), 13.).text_color(rgb(color)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(if item.tokens >= 5_000 {
+                                    FontWeight::NORMAL
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(if item.tokens >= 5_000 && !expanded && !selected {
+                                    MUTED
+                                } else {
+                                    TEXT
+                                }))
+                                .child(cat.label()),
+                        )
+                        .when_some(in_hint, |r, hint| {
+                            r.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(DIM))
+                                    .child(hint),
+                            )
+                        }),
+                )
+                .child(progress_meter(bar_frac, color))
+                .child(
+                    div()
+                        .w(px(46.))
+                        .flex_none()
+                        .text_right()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(compact_tokens(item.tokens)),
+                )
+                .child(
+                    div()
+                        .w(px(40.))
+                        .flex_none()
+                        .text_right()
+                        .text_size(px(12.))
+                        .text_color(rgb(DIM))
+                        .child(format_pct(item.share_pct)),
+                );
+
+            list = list.child(row_el);
+            if expanded && has_details {
+                list = list.child(
+                    div()
+                        .pl(px(28.))
+                        .pr(px(10.))
+                        .pb(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .children(item.top_items.iter().map(|contrib| {
+                            let tip = contrib.label.clone();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "ctx-contrib-{row_id}-{i}-{}",
+                                    contrib.tokens
+                                )))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_size(px(11.5))
+                                .tooltip(move |w, a| Tooltip::new(tip.clone()).build(w, a))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .font_family(MONO_FONT)
+                                        .text_color(rgb(DIM))
+                                        .child(contrib.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(MUTED))
+                                        .child(compact_tokens(contrib.tokens)),
+                                )
+                        })),
+                );
+            }
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(section_heading(
+                "Session",
+                Some(compact_tokens(snapshot.session_total)),
+            ))
+            .child(list)
+            .when(snapshot.excluded_reasoning_tokens > 0, |sec| {
+                sec.child(
+                    div()
+                        .px(px(8.))
+                        .text_size(px(11.5))
+                        .text_color(rgb(DIM))
+                        .child(format!(
+                            "{} reasoning tokens from a different model are excluded from active context.",
+                            compact_tokens(snapshot.excluded_reasoning_tokens)
+                        )),
+                )
+            })
+    }
+
+    fn setup_section(
+        &self,
+        entity: &Entity<Desktop>,
+        snapshot: &ContextSnapshot,
+        state: &ContextViewState,
+    ) -> Div {
+        let denom = snapshot.used_tokens.max(1);
+        let mut card = div()
+            .w_full()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(LINE))
+            .bg(rgba(TASK_CARD_BG))
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+
+        for row in &snapshot.setup_rows {
+            let row_key = format!("setup:{}", row.id);
+            let expanded = state.expanded_rows.contains(&row_key);
+            let bar_frac = (row.tokens as f32 / denom as f32).clamp(0.0, 1.0);
+            let has_items = !row.items.is_empty();
+            let handle = entity.clone();
+            let toggle_key = row_key.clone();
+
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("ctx-setup-{}", row.id)))
+                    .w_full()
+                    .min_h(px(30.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .when(has_items, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgba(NAV_HOVER)))
+                            .on_click(move |_, _, app| {
+                                handle.update(app, |this, cx| {
+                                    if let Some(state) = &mut this.context_preview {
+                                        if !state.expanded_rows.insert(toggle_key.clone()) {
+                                            state.expanded_rows.remove(&toggle_key);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(icon(setup_icon(&row.id), 13.).text_color(rgb(MUTED)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT))
+                                    .child(row.label.clone()),
+                            )
+                            .when(row.estimated && row.tokens > 0, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(DIM))
+                                        .child("est."),
+                                )
+                            }),
+                    )
+                    .child(progress_meter(bar_frac, 0x9a9aa2))
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .flex_none()
+                            .text_right()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child(compact_tokens(row.tokens)),
+                    )
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .flex_none()
+                            .text_right()
+                            .text_size(px(12.))
+                            .text_color(rgb(DIM))
+                            .child(format_pct(row.share_pct)),
+                    ),
+            );
+
+            if expanded && has_items {
+                card = card.child(
+                    div()
+                        .pl(px(28.))
+                        .pr(px(10.))
+                        .pb(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .children(row.items.iter().map(|item| {
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_size(px(11.5))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(MONO_FONT)
+                                        .text_color(rgb(DIM))
+                                        .child(item.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(MUTED))
+                                        .child(compact_tokens(item.tokens)),
+                                )
+                        })),
+                );
+            }
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(section_heading(
+                "Setup & rules",
+                Some(compact_tokens(snapshot.setup_total)),
+            ))
+            .child(card)
+    }
+}
+
+fn section_heading(label: &'static str, right: Option<String>) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(2.))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
+        .when_some(right, |row, value| {
+            row.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(DIM))
+                    .child(value),
+            )
+        })
+}
+
+fn progress_meter(frac: f32, color: u32) -> Div {
+    let pct = (frac.clamp(0.0, 1.0) * 100.0) as f32;
+    div()
+        .w(px(72.))
+        .h(px(3.5))
+        .flex_none()
+        .rounded_full()
+        .bg(rgb(0x2a2a2d))
+        .overflow_hidden()
+        .when(frac > 0.0, |track| {
+            track.child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .bg(rgb(color))
+                    .w(gpui_kit::relative(pct / 100.0)),
+            )
+        })
+}

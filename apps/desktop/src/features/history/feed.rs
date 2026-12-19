@@ -231,6 +231,31 @@ impl Desktop {
                     self.rebuild_conversation_rows();
                 }
             }
+            Frame::Durable { ref event }
+                if matches!(
+                    event.kind.as_str(),
+                    "model_attempt" | "compaction" | "run_finished"
+                ) =>
+            {
+                self.transcript.apply(frame)?;
+                if self.context_preview.is_some() {
+                    let next_seq = self
+                        .context_preview
+                        .as_mut()
+                        .map(|state| {
+                            state.request_seq += 1;
+                            state.request_seq
+                        })
+                        .unwrap_or(1);
+                    if let Some(key) = self.selected.clone() {
+                        self.send(
+                            Request::ContextSnapshot { key: key.clone() },
+                            Reply::ContextSnapshot(key, next_seq),
+                        );
+                    }
+                }
+                self.sync_transcript_list(rows_before, false);
+            }
             frame => {
                 self.transcript.apply(frame)?;
                 self.sync_transcript_list(rows_before, false);

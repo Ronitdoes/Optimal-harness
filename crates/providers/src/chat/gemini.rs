@@ -166,6 +166,8 @@ impl Stream {
                 completion_tokens: tokens("candidatesTokenCount")
                     .saturating_add(tokens("thoughtsTokenCount")),
                 total_tokens: tokens("totalTokenCount"),
+                cached_input_tokens: usage.get("cachedContentTokenCount").and_then(Value::as_u64),
+                cache_creation_tokens: None,
                 cost: None,
             });
         }

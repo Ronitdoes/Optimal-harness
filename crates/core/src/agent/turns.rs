@@ -549,6 +549,10 @@ impl Run<'_> {
                 max_output_tokens: prepared.output,
                 reasoning: prompt.reasoning,
             };
+            let setup_breakdown = Some(context::inspector::estimate_setup(
+                prompt.instructions,
+                &prepared.tools,
+            ));
             let attempt = ModelAttempt {
                 requested_output_tokens: prepared.output,
                 output_limit_source: prepared.source,
@@ -562,6 +566,7 @@ impl Run<'_> {
                 provider_requests: 0,
                 provider_retries: 0,
                 outcome: None,
+                setup_breakdown,
             };
             match self
                 .model_turn(provider, request, attempt, store, deadline)

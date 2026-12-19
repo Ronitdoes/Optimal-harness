@@ -10,6 +10,7 @@ use std::{
     },
     path::{Component, Path, PathBuf, Prefix},
     ptr::null_mut,
+    sync::{Arc, Mutex, Weak},
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::{
@@ -163,6 +164,7 @@ pub(super) struct Root {
     pub(super) identity: Identity,
     // Retain each ancestor so the resolved path cannot be redirected by a rename.
     _ancestors: Vec<File>,
+    read_parent: Mutex<Weak<Directory>>,
 }
 
 impl Root {
@@ -316,6 +318,7 @@ impl Root {
             path,
             identity: identity(root)?,
             _ancestors: ancestors,
+            read_parent: Mutex::default(),
         })
     }
 
@@ -350,6 +353,29 @@ impl Root {
             _guards: guards,
             _parent: None,
         })
+    }
+
+    /// Concurrent sibling reads can share the live pin that prevents ancestor
+    /// renames. A weak reference releases all handles with the last reader.
+    pub(super) fn read_target(&self, path: &Relative) -> Result<(Arc<Directory>, PathBuf)> {
+        if path.external() || !path.text().contains('/') {
+            return self.target(path).map(|(dir, file)| (Arc::new(dir), file));
+        }
+        let target = path.absolute(self);
+        let parent = target.parent().ok_or(Error::Denied)?;
+        let mut last = self.read_parent.lock().expect("read parent pin");
+        if let Some(pin) = last.upgrade() {
+            if pin.path == parent {
+                return Ok((pin, target));
+            }
+            // A different directory is busy. Do not serialize its readers.
+            drop(last);
+            return self.target(path).map(|(dir, file)| (Arc::new(dir), file));
+        }
+        let (dir, target) = self.target(path)?;
+        let pin = Arc::new(dir);
+        *last = Arc::downgrade(&pin);
+        Ok((pin, target))
     }
 
     pub(super) fn target(&self, path: &Relative) -> Result<(Directory, PathBuf)> {
@@ -983,6 +1009,18 @@ pub(super) fn read(mut file: &File, limit: usize) -> Result<Vec<u8>> {
     (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(Error::ReadFileLimit { limit });
+    }
+    Ok(bytes)
+}
+
+/// Use only the size obtained from this same write-denying file handle.
+pub(super) fn read_sized(file: &File, size: u64, limit: usize) -> Result<Vec<u8>> {
+    if size > limit as u64 {
+        return Err(Error::ReadFileLimit { limit });
+    }
+    let mut bytes = Vec::new();
+    if !read_exact_into(file, size as usize, limit, &mut bytes)? {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
     }
     Ok(bytes)
 }

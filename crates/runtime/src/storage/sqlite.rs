@@ -2,6 +2,8 @@
 
 mod backup;
 #[cfg(feature = "service")]
+mod context;
+#[cfg(feature = "service")]
 mod feed;
 #[cfg(feature = "service")]
 mod history;
@@ -212,13 +214,13 @@ impl Drop for ReadPool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Event {
+pub struct Event<T = Value> {
     pub id: i64,
     pub sequence: i64,
     pub run_id: Option<i64>,
     pub branch: String,
     pub kind: String,
-    pub payload: Value,
+    pub payload: T,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,13 +470,7 @@ impl Database {
         if let Some(lease) = shared.upgrade() {
             return Ok(lease);
         }
-        let lease = Arc::new(self.take_owner().await?);
-        let worker_lease = Arc::clone(&lease);
-        self.work(move |db| {
-            let _lease = worker_lease;
-            journal::recover(db)
-        })
-        .await?;
+        let lease = self.recover_with_lease().await?;
         *shared = Arc::downgrade(&lease);
         Ok(lease)
     }
@@ -519,15 +515,41 @@ impl Database {
     }
 
     pub async fn recover(&self) -> Result<()> {
-        let lease = self.take_owner().await?;
+        self.recover_with_lease().await.map(drop)
+    }
+
+    async fn recover_with_lease(&self) -> Result<Arc<File>> {
+        // The worker already runs off the async executor. Acquire the
+        // nonblocking lock there so recovery needs only one queue round trip.
+        let path = self.path.clone();
         self.work(move |db| {
-            let _lease = lease;
-            journal::recover(db)
+            let lease = Arc::new(Self::take_owner_sync(&path)?);
+            journal::recover(db)?;
+            Ok(lease)
         })
         .await
     }
 
     pub async fn replay(&self, session: &str, after: i64) -> Result<Vec<Event>> {
+        self.replay_as(session, after).await
+    }
+
+    /// Validate JSON without building a full tree when the caller only
+    /// needs to forward the journal to another JSON consumer.
+    #[cfg(feature = "desktop")]
+    pub async fn replay_raw(
+        &self,
+        session: &str,
+        after: i64,
+    ) -> Result<Vec<Event<Box<serde_json::value::RawValue>>>> {
+        self.replay_as(session, after).await
+    }
+
+    async fn replay_as<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        session: &str,
+        after: i64,
+    ) -> Result<Vec<Event<T>>> {
         if after < 0 {
             return Err(error("the replay cursor must be nonnegative"));
         }
@@ -1321,11 +1343,56 @@ fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            Ok(std::fs::canonicalize(parent)
+            let resolved = std::fs::canonicalize(parent)
                 .map_err(|_| error("could not resolve the database directory"))?
-                .join(name))
+                .join(name);
+            stage_new_database(&resolved)?;
+            std::fs::canonicalize(resolved).map_err(|_| error("could not resolve the new database"))
         }
         Err(_) => Err(error("could not resolve the database path")),
+    }
+}
+
+fn create_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("sqlite/migrations/schema_v11.sql"))?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+// Build a complete, standalone database before publishing its name. This
+// avoids syncing a rollback journal just to switch an empty file to WAL.
+// The scratch connection never contains user data. Only the final, closed
+// image needs to be flushed, and the live connection uses normal WAL settings.
+fn stage_new_database(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("missing database directory"))?;
+    let staged = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| error("could not stage a new database"))?;
+    let mut db = Connection::open_with_flags(staged.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch(
+        "PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY; PRAGMA foreign_keys=ON;",
+    )?;
+    let tx = db.transaction()?;
+    create_schema(&tx)?;
+    tx.commit()?;
+    // Switch only after the last write. No committed pages may be left in
+    // a sidecar when the main file is renamed.
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    if mode != "wal" {
+        return Err(error("SQLite could not enable WAL"));
+    }
+    db.close().map_err(|(_, err)| err)?;
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|_| error("could not flush the new database"))?;
+    match staged.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        // Another creator won. Open and validate their file as usual.
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(error("could not publish the new database")),
     }
 }
 
@@ -1340,13 +1407,17 @@ fn attach_session_on_worker(
         journal::recover(db)?;
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.prepare_cached("INSERT OR IGNORE INTO sessions(name) VALUES (?)")?
+    // Standalone callers create sessions here. Service starts have already
+    // resolved a configured branch and must not recreate a missing session.
+    if recover_all {
+        tx.prepare_cached("INSERT OR IGNORE INTO sessions(name) VALUES (?)")?
+            .execute([session])?;
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO branches(session_id,name)
+             SELECT id,'main' FROM sessions WHERE name=?",
+        )?
         .execute([session])?;
-    tx.prepare_cached(
-        "INSERT OR IGNORE INTO branches(session_id,name)
-         SELECT id,'main' FROM sessions WHERE name=?",
-    )?
-    .execute([session])?;
+    }
     let branch = branch_id(&tx, session, name)?;
     if !was_fresh && !recover_all {
         // The service has reserved this branch. Other branches may be running.
@@ -1409,9 +1480,7 @@ fn connect_with_freshness(path: &Path, create: bool) -> Result<(Connection, bool
                     |row| row.get::<_, bool>(0),
                 )? =>
         {
-            tx.execute_batch(include_str!("sqlite/migrations/schema_v11.sql"))?;
-            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            create_schema(&tx)?;
             tx.commit()?;
             return Ok((db, true));
         }
@@ -1528,6 +1597,65 @@ impl From<serde_json::Error> for StorageError {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
+
+    #[test]
+    fn staged_database_is_standalone_and_never_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite");
+        stage_new_database(&path).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let db = connect(&path, false).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let sync: i64 = db
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(sync, 1);
+        db.execute("INSERT INTO sessions(name) VALUES ('keep')", [])
+            .unwrap();
+        drop(db);
+        stage_new_database(&path).unwrap();
+        let reopened = connect(&path, false).unwrap();
+        let name: String = reopened
+            .query_row("SELECT name FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "keep");
+        let integrity: String = reopened
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_open_uses_one_session_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite");
+        assert!(Database::open_existing(&path).await.is_err());
+        assert!(!path.exists());
+        let (left, right) = tokio::try_join!(Database::open(&path), Database::open(&path)).unwrap();
+        drop(left.attach("shared", "main").await.unwrap());
+        assert!(right.replay("shared", 0).await.unwrap().is_empty());
+    }
+
+    #[cfg(feature = "service")]
+    #[tokio::test]
+    async fn service_lease_is_shared_without_creating_an_unconfigured_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("sessions.sqlite"))
+            .await
+            .unwrap();
+        let mut shared = Weak::new();
+        let lease = db.share_execution(&mut shared).await.unwrap();
+        let second = db.share_execution(&mut shared).await.unwrap();
+        assert!(Arc::ptr_eq(&lease, &second));
+        assert!(db.attach_service("missing", "main", second).await.is_err());
+        assert!(db.recover().await.is_err());
+        drop(lease);
+        db.recover().await.unwrap();
+        assert!(db.attach("standalone", "main").await.is_ok());
+    }
 
     #[tokio::test]
     async fn readers_grow_only_on_overlapping_jobs() {

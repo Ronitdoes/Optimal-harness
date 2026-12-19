@@ -10,6 +10,72 @@ from workloads import CASES, FINAL, PROMPT, SEARCH_PAIRS, Peer, verify, fixture,
 
 
 class BenchmarkChecks(unittest.TestCase):
+    def test_failed_profile_snapshot_does_not_start_a_listener(self):
+        from run import trial
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        with tempfile.TemporaryDirectory() as folder, patch("run.threading.Thread") as thread:
+            root = Path(folder)
+            peer = Mock(server_port=1234)
+            api = Mock()
+            api.call.side_effect = RuntimeError("no profile")
+            with self.assertRaisesRegex(RuntimeError, "no profile"):
+                trial("optimal", "parallel", root / "unused.exe", root / "home", root, 1, 10,
+                      profile=True, service=SimpleNamespace(peer=peer, api=api))
+            thread.assert_not_called()
+
+    def test_optimal_checks_match_count_order_and_git_sections(self):
+        from workloads import check_optimal_result
+        hits = [f"tree/group000/item{i:05d}.txt:1:common_marker {i}" for i in range(100)]
+        valid = dict(matches=hits, truncated=True, truncation_reason="match_limit")
+        check_optimal_result("grep", "common_marker", valid, 50000)
+        for bad in [hits[:1], hits[::-1], hits[:-1] + [hits[0]]]:
+            with self.assertRaises(ValueError):
+                check_optimal_result("grep", "common_marker", dict(valid, matches=bad), 50000)
+        status = dict(porcelain="?? new.txt\n M src/f01.py\nA  staged.txt\n",
+                      staged="+STAGED_MARK", unstaged="+UNSTAGED_MARK", truncated=False)
+        check_optimal_result("git", None, status, 0)
+        with self.assertRaises(ValueError):
+            check_optimal_result("git", None, dict(status, staged=""), 0)
+
+    def test_stop_requires_cancelled_outcome(self):
+        from desktop_api import exercise
+        from types import SimpleNamespace
+        from time import perf_counter
+        from unittest.mock import Mock
+        peer = SimpleNamespace(error=None, cancel_at=1)
+        for status in ("completed", "failed", "cancelled", None):
+            events = [dict(kind="run_finished", payload=status)] if status else []
+            api = SimpleNamespace(wait_run=True, call=Mock(side_effect=[
+                None, None, None, dict(active=False, pending=[]), events]))
+            args = api, peer, Path.cwd(), "cancel", PROMPT, FINAL, perf_counter() + 1
+            if status == "cancelled":
+                self.assertIsNotNone(exercise(*args)[1])
+            else:
+                with self.assertRaisesRegex(ValueError, "Cancellation"):
+                    exercise(*args)
+
+    def test_service_comparison_requires_matching_complete_runs_and_uses_stop_time(self):
+        from overall_report import compare_services, render
+        def checkpoint(build, duration):
+            config = dict(mode="service", cases=["cancel"], builds={"candidate": build},
+                          warmups=1, runs=1, large=50000, runner="runner")
+            rows = [dict(case="cancel", iteration=i, build="candidate", total_ms=100,
+                         cancel_ms=90 if i < 0 else duration, peak_bytes=100) for i in (-1, 0)]
+            return dict(config=config, samples=rows)
+        a, b = checkpoint("A", 15), checkpoint("B", 5)
+        self.assertIn("3.00×", render(compare_services(a, b)))
+        self.assertEqual(a["samples"][0]["build"], "candidate")
+        b["config"]["large"] = 10
+        with self.assertRaisesRegex(ValueError, "settings"):
+            compare_services(a, b)
+        b = checkpoint("B", 5)
+        b["samples"].pop()
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            compare_services(a, b)
+        with self.assertRaisesRegex(ValueError, "stop duration"):
+            render(checkpoint("B", None))
+
     def test_desktop_wait_and_poll_verify_the_same_edit(self):
         from desktop_api import exercise
         from types import SimpleNamespace
@@ -101,6 +167,34 @@ class BenchmarkChecks(unittest.TestCase):
             peer.reset("optimal", "fix")
             self.assertEqual((peer.round, peer.request_bytes, peer.expected), (0, 0, {}))
             self.assertEqual(len(peer.steps), 4)
+
+    def test_paired_service_uses_distinct_hosts_and_alternates_order(self):
+        import overall
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        from overall_report import render
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "checkpoint.json"
+            calls = []
+            def sample(agent, case, exe, home, *args, service, **kwargs):
+                self.assertEqual(home, service)
+                calls.append((exe.read_text(), home))
+                return dict(total_ms=5, peak_bytes=100)
+            argv = ["overall", "--mode", "service-paired", "--cases", "parallel",
+                    "--runs", "2", "--warmups", "0", "--out", str(path),
+                    "--baseline", str(root / "before"), "--candidate", str(root / "after")]
+            with patch("sys.argv", argv), patch("run.PERF", root), \
+                    patch("overall.warm_service", side_effect=lambda exe, home, profile: nullcontext(home)) as hosts, \
+                    patch("overall.trial", side_effect=sample), patch("builtins.print"):
+                (root / "before").write_text("before")
+                (root / "after").write_text("after")
+                overall.main()
+            self.assertEqual(hosts.call_count, 2)
+            self.assertEqual([exe for exe, _ in calls], ["before", "after", "after", "before"])
+            self.assertNotEqual(calls[0][1], calls[1][1])
+            self.assertEqual(calls[0], calls[3])
+            self.assertIn("alternate", render(json.loads(path.read_text())))
 
     @unittest.skipUnless(__import__("sys").platform == "win32", "Windows benchmark host")
     def test_suite_lock_and_snapshot(self):

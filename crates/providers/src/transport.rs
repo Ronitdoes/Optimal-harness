@@ -67,7 +67,7 @@ pub(super) fn retry_delay(error: &ModelError, attempt: u32, attempts: u32) -> Op
             (delay <= MAX_RETRY_DELAY).then_some(delay)
         }
         ModelError::Provider {
-            code: Some(408 | 429 | 500 | 502..=504),
+            code: None | Some(408 | 429 | 500 | 502..=504),
         } => Some(delay),
         _ => None,
     }
@@ -200,6 +200,10 @@ mod tests {
         assert_eq!(retry_delay(&unavailable(26), 1, CHAT_ATTEMPTS), None);
         assert_eq!(
             retry_delay(&ModelError::Provider { code: Some(503) }, 1, CHAT_ATTEMPTS),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            retry_delay(&ModelError::Provider { code: None }, 1, CHAT_ATTEMPTS),
             Some(Duration::from_millis(500))
         );
         assert_eq!(

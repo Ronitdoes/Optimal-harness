@@ -46,6 +46,7 @@ struct SessionView {
     undoing_run: Option<i64>,
     diff_preview: Option<crate::app::run_summary::DiffPreview>,
     plan_preview: Option<crate::app::planning::PlanPreview>,
+    context_preview: Option<crate::app::context_view::ContextViewState>,
     notice: Option<String>,
 }
 
@@ -137,6 +138,7 @@ impl Desktop {
             undoing_run: self.undoing_run.take(),
             diff_preview: self.diff_preview.take(),
             plan_preview: self.plan_preview.take(),
+            context_preview: self.context_preview.take(),
             notice: self.notice.take(),
         };
         if self.selected.is_none()
@@ -214,6 +216,7 @@ impl Desktop {
             self.undoing_run = saved.undoing_run;
             self.diff_preview = saved.diff_preview;
             self.plan_preview = saved.plan_preview;
+            self.context_preview = saved.context_preview;
             self.notice = saved.notice;
         }
         if !self.history.seeded
@@ -293,6 +296,7 @@ impl Desktop {
             saved.expanded_run_summaries.clear();
             saved.diff_preview = None;
             saved.plan_preview = None;
+            saved.context_preview = None;
             if !saved.local_prompts.is_empty() {
                 saved.list.splice(0..0, saved.local_prompts.len());
             }

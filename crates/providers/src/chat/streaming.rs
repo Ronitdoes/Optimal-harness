@@ -13,6 +13,8 @@ pub(super) struct NativeStream {
     reason: Option<FinishReason>,
     tools: bool,
     prompt_tokens: u64,
+    cached_input_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
     thinking: std::collections::BTreeMap<u32, ThinkingBlock>,
 }
 
@@ -27,6 +29,13 @@ pub(super) fn anthropic_input_tokens(usage: &Value) -> Option<u64> {
         base.unwrap_or(0)
             .saturating_add(cache_creation.unwrap_or(0))
             .saturating_add(cache_read.unwrap_or(0)),
+    )
+}
+
+fn anthropic_cache_tokens(usage: &Value) -> (Option<u64>, Option<u64>) {
+    (
+        usage["cache_read_input_tokens"].as_u64(),
+        usage["cache_creation_input_tokens"].as_u64(),
     )
 }
 
@@ -70,8 +79,15 @@ impl NativeStream {
             }
             (Format::Messages, "message_start") => {
                 self.start(&event["message"]["id"], emit)?;
-                self.prompt_tokens =
-                    anthropic_input_tokens(&event["message"]["usage"]).unwrap_or(0);
+                let usage = &event["message"]["usage"];
+                self.prompt_tokens = anthropic_input_tokens(usage).unwrap_or(0);
+                let (cached, created) = anthropic_cache_tokens(usage);
+                if cached.is_some() {
+                    self.cached_input_tokens = cached;
+                }
+                if created.is_some() {
+                    self.cache_creation_tokens = created;
+                }
             }
             (Format::Responses, "response.output_text.delta") => {
                 text_event(&event["delta"], ModelEvent::TextDelta, emit)?
@@ -114,6 +130,12 @@ impl NativeStream {
                 });
                 let usage = &event["response"]["usage"];
                 self.prompt_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
+                if let Some(cached) = usage["input_tokens_details"]["cached_tokens"].as_u64() {
+                    self.cached_input_tokens = Some(cached);
+                }
+                if let Some(created) = usage["cache_creation_input_tokens"].as_u64() {
+                    self.cache_creation_tokens = Some(created);
+                }
                 if !usage.is_null() {
                     self.usage(usage, emit)?;
                 }
@@ -211,6 +233,13 @@ impl NativeStream {
                 if let Some(input) = anthropic_input_tokens(&event["usage"]) {
                     self.prompt_tokens = input;
                 }
+                let (cached, created) = anthropic_cache_tokens(&event["usage"]);
+                if cached.is_some() {
+                    self.cached_input_tokens = cached;
+                }
+                if created.is_some() {
+                    self.cache_creation_tokens = created;
+                }
                 self.usage(&event["usage"], emit)?;
             }
             (Format::Messages, "message_stop") => self.terminal = true,
@@ -257,6 +286,8 @@ impl NativeStream {
             prompt_tokens: self.prompt_tokens,
             completion_tokens,
             total_tokens: self.prompt_tokens.saturating_add(completion_tokens),
+            cached_input_tokens: self.cached_input_tokens,
+            cache_creation_tokens: self.cache_creation_tokens,
             cost: None,
         }))
     }

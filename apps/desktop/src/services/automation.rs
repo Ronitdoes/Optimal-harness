@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use optimal_runtime::{
     protocol::desktop::{Request, SessionKey, Start},
     service::{self, Endpoint},
-    storage::sqlite::backup_database,
+    storage::sqlite::{Event as JournalEvent, backup_database},
 };
 use ring::hmac;
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,20 @@ impl Automation {
     }
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Value(Value),
+    Replay(Vec<JournalEvent<Box<serde_json::value::RawValue>>>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Envelope {
+    Result(Reply),
+    Error(String),
+}
+
 impl Host {
     async fn exchange(&self, req: Request) -> Result<Value> {
         let reply = service::exchange(&mut self.service.local_client(), req).await?;
@@ -181,6 +195,21 @@ impl Host {
     }
 
     pub async fn execute(&self, body: Value, script: Option<&str>) -> Result<Value> {
+        match self.dispatch(body, script).await? {
+            Reply::Value(value) => Ok(value),
+            Reply::Replay(events) => Ok(serde_json::to_value(events)?),
+        }
+    }
+
+    async fn encoded_reply(&self, body: Value, id: &str) -> serde_json::Result<Vec<u8>> {
+        let envelope = match self.dispatch(body, Some(id)).await {
+            Ok(reply) => Envelope::Result(reply),
+            Err(error) => Envelope::Error(error.to_string()),
+        };
+        serde_json::to_vec(&envelope)
+    }
+
+    async fn dispatch(&self, body: Value, script: Option<&str>) -> Result<Reply> {
         self.automation.working.fetch_add(1, Ordering::AcqRel);
         struct Guard<'a>(&'a AtomicUsize);
         impl Drop for Guard<'_> {
@@ -189,6 +218,17 @@ impl Host {
             }
         }
         let _guard = Guard(&self.automation.working);
+        if body["type"] == "replay" {
+            let session = body["session"].as_str().context("Missing session")?;
+            let after = body["after"].as_i64().unwrap_or(0);
+            return Ok(Reply::Replay(
+                self.database.replay_raw(session, after).await?,
+            ));
+        }
+        self.execute_value(body, script).await.map(Reply::Value)
+    }
+
+    async fn execute_value(&self, body: Value, script: Option<&str>) -> Result<Value> {
         let field = |key: &str| body[key].as_str().with_context(|| format!("Missing {key}"));
         match field("type")? {
             #[cfg(feature = "bench")]
@@ -215,11 +255,6 @@ impl Host {
                         .await?,
                 )?)
             }
-            "replay" => Ok(serde_json::to_value(
-                self.database
-                    .replay(field("session")?, body["after"].as_i64().unwrap_or(0))
-                    .await?,
-            )?),
             "backup" if script.is_none() => {
                 backup_database(
                     self.directory.join("sessions.sqlite"),
@@ -349,12 +384,11 @@ impl Host {
                         return;
                     }
                     if !persistent {
-                        let result = match host.execute(first_body, Some(&id)).await {
-                            Ok(value) => json!({"result":value}),
-                            Err(e) => json!({"error":e.to_string()}),
+                        let Ok(encoded) = host.encoded_reply(first_body, &id).await else {
+                            return;
                         };
                         let _ = tokio::time::timeout(Duration::from_secs(10), async {
-                            pipe.write_all(result.to_string().as_bytes()).await?;
+                            pipe.write_all(&encoded).await?;
                             pipe.write_all(b"\n").await?;
                             pipe.flush().await
                         })
@@ -381,15 +415,13 @@ impl Host {
                         if cancel.is_cancelled() {
                             return;
                         }
-                        let result = match host.execute(body, Some(&id)).await {
-                            Ok(value) => json!({"result":value}),
-                            Err(e) => json!({"error":e.to_string()}),
+                        let Ok(encoded) = host.encoded_reply(body, &id).await else {
+                            return;
                         };
-                        let encoded = result.to_string();
                         let written = tokio::time::timeout(Duration::from_secs(10), async {
                             let len = u32::try_from(encoded.len()).context("Response too large")?;
                             pipe.write_u32(len).await?;
-                            pipe.write_all(encoded.as_bytes()).await?;
+                            pipe.write_all(&encoded).await?;
                             pipe.flush().await?;
                             Ok::<_, anyhow::Error>(())
                         })
@@ -635,6 +667,23 @@ mod tests {
         assert_eq!(status["pending"], json!([]));
         assert!(repo.path().join("optimal-demo.txt").is_file());
         assert_eq!(host.execute(wait, None).await.unwrap(), status);
+
+        let events = host.database.replay("wait", 0).await.unwrap();
+        assert!(!events.is_empty());
+        for after in [0, events[0].sequence, events.last().unwrap().sequence] {
+            let body = json!({"type":"replay","session":"wait","after":after});
+            let expected =
+                serde_json::to_value(host.database.replay("wait", after).await.unwrap()).unwrap();
+            let encoded = host.encoded_reply(body.clone(), "test").await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&encoded).unwrap(),
+                json!({"result":expected})
+            );
+            assert_eq!(host.execute(body, None).await.unwrap(), expected);
+        }
+        let invalid = json!({"type":"replay","session":"wait","after":-1});
+        let encoded = host.encoded_reply(invalid, "test").await.unwrap();
+        assert!(serde_json::from_slice::<Value>(&encoded).unwrap()["error"].is_string());
     }
 
     #[tokio::test]

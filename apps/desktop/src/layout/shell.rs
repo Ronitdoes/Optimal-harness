@@ -67,6 +67,7 @@ impl Render for Desktop {
         let editor = self
             .run_diff_preview(cx)
             .or_else(|| self.plan_preview(cx))
+            .or_else(|| self.context_preview(cx))
             .or_else(|| self.file_preview(cx))
             .map(|editor| {
                 reveal(editor, motion.preview, 16., 0., 0.68).track_focus(&self.focus.preview)
@@ -216,7 +217,8 @@ impl Desktop {
             right,
             self.files.is_preview_open()
                 || self.diff_preview.is_some()
-                || self.plan_preview.is_some(),
+                || self.plan_preview.is_some()
+                || self.context_preview.is_some(),
             self.pane_widths,
         )
     }

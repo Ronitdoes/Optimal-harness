@@ -239,10 +239,55 @@ fn reassemble_reasoning(details: &Value) -> Result<Vec<Value>, ModelError> {
 }
 
 #[derive(Deserialize)]
+struct PromptTokensDetails {
+    cached_tokens: Option<u64>,
+    #[serde(alias = "cache_write_tokens")]
+    cache_creation_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    total_tokens: u64,
+    #[serde(default)]
+    cost: Option<serde_json::Number>,
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+}
+
+impl From<RawUsage> for TokenUsage {
+    fn from(raw: RawUsage) -> Self {
+        let cached_input_tokens = raw
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cached_tokens)
+            .or(raw.cache_read_input_tokens);
+        let cache_creation_tokens = raw
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cache_creation_tokens)
+            .or(raw.cache_creation_input_tokens);
+        Self {
+            prompt_tokens: raw.prompt_tokens,
+            completion_tokens: raw.completion_tokens,
+            total_tokens: raw.total_tokens,
+            cached_input_tokens,
+            cache_creation_tokens,
+            cost: raw.cost,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct Chunk {
     id: Option<String>,
     choices: Option<Vec<Choice>>,
-    usage: Option<TokenUsage>,
+    usage: Option<RawUsage>,
     error: Option<ErrorBody>,
 }
 
@@ -441,7 +486,7 @@ impl StreamCodec {
             if std::mem::replace(&mut self.usage_received, true) {
                 return Err(ModelError::Protocol("duplicate usage frame"));
             }
-            emit(ModelEvent::UsageUpdated(usage))?;
+            emit(ModelEvent::UsageUpdated(usage.into()))?;
         }
         Ok(())
     }

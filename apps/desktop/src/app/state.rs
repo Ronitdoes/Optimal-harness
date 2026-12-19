@@ -20,6 +20,7 @@ pub(crate) enum Reply {
     ResolvePlan(SessionKey, String),
     AnswerQuestions(SessionKey, i64),
     PlanArtifact(SessionKey, String, String),
+    ContextSnapshot(SessionKey, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,6 +248,7 @@ pub(crate) struct Desktop {
     pub(crate) undoing_run: Option<i64>,
     pub(crate) diff_preview: Option<run_summary::DiffPreview>,
     pub(crate) plan_preview: Option<planning::PlanPreview>,
+    pub(crate) context_preview: Option<context_view::ContextViewState>,
     pub(crate) plan_contents: HashMap<String, String>,
     pub(crate) revising_plan: Option<String>,
     pub(crate) plan_revision_input: Entity<InputState>,

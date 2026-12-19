@@ -47,8 +47,14 @@ fn identity_and_stamp(
 
 impl Base {
     fn read(root: &Root, path: &Relative) -> Result<Self> {
-        let (_parent, file) = root.file(path)?;
-        Self::from_file(&file)
+        let (_parent, target) = root.read_target(path)?;
+        // The validated handle denies writes and deletion. Use its original
+        // metadata for both the read and the revision, without another stat.
+        let (file, info) =
+            paths::open_file_with_access(&target, windows_sys::Win32::Foundation::GENERIC_READ)?;
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        let bytes = paths::read_sized(&file, size, MAX_FILE)?;
+        Self::from_bytes(paths::identity(&file)?, info.ftLastWriteTime, bytes)
     }
 
     fn from_file(file: &File) -> Result<Self> {
@@ -62,6 +68,14 @@ impl Base {
         stamp: windows_sys::Win32::Foundation::FILETIME,
     ) -> Result<Self> {
         let bytes = paths::read(file, MAX_FILE)?;
+        Self::from_bytes(identity, stamp, bytes)
+    }
+
+    fn from_bytes(
+        identity: paths::Identity,
+        stamp: windows_sys::Win32::Foundation::FILETIME,
+        bytes: Vec<u8>,
+    ) -> Result<Self> {
         let revision = revision_for_bytes(stamp, identity, &bytes);
         Ok(Self {
             revision,

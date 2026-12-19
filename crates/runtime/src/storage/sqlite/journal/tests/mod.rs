@@ -85,6 +85,8 @@ fn answer() -> Message {
         prompt_tokens: 17,
         completion_tokens: 3,
         total_tokens: 20,
+        cached_input_tokens: None,
+        cache_creation_tokens: None,
         cost: Some(serde_json::Number::from_f64(0.00025).unwrap()),
     });
     answer

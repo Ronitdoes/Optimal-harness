@@ -231,6 +231,12 @@ impl Stream {
                         prompt_tokens: value("inputTokens"),
                         completion_tokens: value("outputTokens"),
                         total_tokens: value("totalTokens"),
+                        cached_input_tokens: usage
+                            .get("cacheReadInputTokens")
+                            .and_then(Value::as_u64),
+                        cache_creation_tokens: usage
+                            .get("cacheWriteInputTokens")
+                            .and_then(Value::as_u64),
                         cost: None,
                     }))?;
                 }

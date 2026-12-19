@@ -111,11 +111,13 @@ impl Desktop {
         if !self.files.is_preview_open()
             && self.diff_preview.is_none()
             && self.plan_preview.is_none()
+            && self.context_preview.is_none()
         {
             self.motion.open_preview();
         }
         self.files.close_preview();
         self.close_run_diff_preview();
+        self.close_context_view();
 
         let inline_or_cached = if !plan.content.is_empty() {
             Some(plan.content.clone())

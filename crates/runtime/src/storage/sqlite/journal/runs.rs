@@ -83,7 +83,7 @@ pub(super) fn messages_in_batch(
     Ok(())
 }
 
-pub(super) const BRANCH_TRAIL: &str = "WITH RECURSIVE trail(id,parent_id) AS (
+pub(in crate::storage::sqlite) const BRANCH_TRAIL: &str = "WITH RECURSIVE trail(id,parent_id) AS (
     SELECT e.id,e.parent_id FROM events e
         JOIN branches b ON b.head=e.id WHERE b.id=?1
     UNION ALL
@@ -185,11 +185,11 @@ pub(in crate::storage::sqlite) fn load_branch(db: &Connection, branch: i64) -> R
     Ok(projection)
 }
 
-pub(in crate::storage::sqlite) fn replay(
+pub(in crate::storage::sqlite) fn replay<T: serde::de::DeserializeOwned>(
     db: &Connection,
     session: &str,
     after: i64,
-) -> Result<Vec<Event>> {
+) -> Result<Vec<Event<T>>> {
     let session = db
         .prepare_cached("SELECT id FROM sessions WHERE name=?")?
         .query_row([session], |row| row.get::<_, i64>(0))

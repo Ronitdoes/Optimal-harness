@@ -34,6 +34,24 @@ pub const PLAN_BADGE_BORDER: u32 = 0x479eff38;
 pub const TASK_PENDING_TEXT: u32 = 0xd4d4d4;
 pub const TASK_SKIPPED_TEXT: u32 = 0x737373;
 
+pub const CTX_SHELL: u32 = 0x5d9973;
+pub const CTX_SHELL_BG: u32 = 0x263129;
+pub const CTX_FILES: u32 = 0x6f86bc;
+pub const CTX_FILES_BG: u32 = 0x252831;
+pub const CTX_THINKING: u32 = 0xa99460;
+pub const CTX_THINKING_BG: u32 = 0x2d2922;
+pub const CTX_HTTP: u32 = 0x9077ad;
+pub const CTX_HTTP_BG: u32 = 0x2b2530;
+pub const CTX_PLANNING: u32 = 0x6494a8;
+pub const CTX_PLANNING_BG: u32 = 0x232b2f;
+pub const CTX_MESSAGES: u32 = 0xe8e8ea;
+pub const CTX_MESSAGES_BG: u32 = 0x28282b;
+pub const CTX_NOTICES: u32 = 0xb4b4ba;
+pub const CTX_NOTICES_BG: u32 = 0x262629;
+pub const CTX_CACHE_READ: u32 = 0x5d9973;
+pub const CTX_CACHE_WRITE: u32 = 0xa99460;
+pub const CTX_CACHE_MISS: u32 = 0x4b4b52;
+
 pub const PANEL: u32 = 0x141414ff;
 pub const CARD: u32 = 0x202020ff;
 pub const TASK_CARD_BG: u32 = 0x18181aff;
@@ -78,6 +96,13 @@ pub const CIRCLE_CHECK: &str = "icons/circle-check.svg";
 pub const CIRCLE_X: &str = "icons/circle-x.svg";
 pub const CIRCLE_MINUS: &str = "icons/circle-minus.svg";
 pub const PLAN_ICON: &str = "icons/list-todo.svg";
+pub const DOWNLOAD: &str = "icons/download.svg";
+pub const INFO: &str = "icons/info.svg";
+pub const MESSAGE: &str = "icons/message-square.svg";
+pub const SLIDERS: &str = "icons/sliders-horizontal.svg";
+pub const WRENCH: &str = "icons/wrench.svg";
+pub const GLOBE: &str = "icons/globe.svg";
+pub const SPARKLES: &str = "icons/sparkles.svg";
 pub const BRAND_SVG: &[u8] = include_bytes!("../../assets/theta.svg");
 
 pub fn init(app: &mut App) {

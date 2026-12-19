@@ -151,7 +151,8 @@ def exercise(api, peer, root, case, prompt, final, deadline, *, polling=False):
             if any(final in json.dumps(e["payload"]) for e in events if e["kind"] == "message"):
                 first = time.perf_counter()
             if case == "cancel":
-                if not cancelled or first:
+                outcomes = [e["payload"] for e in events if e["kind"] == "run_finished"]
+                if not cancelled or first or outcomes != ["cancelled"]:
                     raise ValueError("Cancellation was not confirmed")
             elif not first or peer.round != len(peer.steps) + 1:
                 raise ValueError(f"Incomplete run after {peer.round} turns: {str(events[-1:])[-450:]}")

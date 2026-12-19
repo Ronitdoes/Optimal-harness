@@ -39,6 +39,7 @@ fn older_usage_uses_the_request_models_context_limit() {
         window_tokens: None,
         estimated: false,
         model: Some("provider/large".into()),
+        cache_hit_ratio: None,
     };
     let windows = BTreeMap::from([("provider/large".into(), 475_000)]);
     assert_eq!(

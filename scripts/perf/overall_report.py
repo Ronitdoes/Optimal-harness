@@ -8,14 +8,14 @@ from overall import CORE, summarize
 
 LABELS = dict(parallel="Parallel reads", fix="Bug fix", refactor="Ten-file refactor",
               git="Git inspection", history="History", explore="Exploration",
-              search="Large search", launch="Version command")
+              search="Large search", launch="Version command", cancel="Cancellation")
 LABELS.update({"search-content": "Repeated content search", "search-filename": "Repeated filename search"})
 
 
 def checked_summary(data):
     cfg = data["config"]
     builds = list(cfg["builds"])
-    if cfg["mode"] in ("cold", "legacy") and builds != ["baseline", "candidate"]:
+    if cfg["mode"] in ("cold", "legacy", "service-paired") and builds != ["baseline", "candidate"]:
         raise ValueError("Expected a paired comparison")
     order = [(c, n, b) for c in cfg["cases"] for n in range(-cfg["warmups"], cfg["runs"])
              for b in builds[::1 if n % 2 == 0 else -1]]
@@ -33,6 +33,26 @@ def checked_summary(data):
     return summary, len(order)
 
 
+def compare_services(before, after):
+    """Combine two independent, complete service checkpoints for reporting only."""
+    for data in (before, after):
+        cfg = data["config"]
+        if cfg["mode"] != "service" or list(cfg["builds"]) != ["candidate"]:
+            raise ValueError("Expected single-build service runs")
+        _, count = checked_summary(data)
+        if len(data["samples"]) != count:
+            raise ValueError("Incomplete service run")
+    a, b = before["config"], after["config"]
+    if dict(a, builds=None) != dict(b, builds=None):
+        raise ValueError("Service settings differ")
+    cfg = dict(b, builds=dict(baseline=a["builds"]["candidate"], **b["builds"]))
+    rows = []
+    for old, new in zip(before["samples"], after["samples"], strict=True):
+        pair = [dict(old, build="baseline"), new]
+        rows.extend(pair[::-1] if old["iteration"] % 2 else pair)
+    return dict(config=cfg, samples=rows)
+
+
 def render(data):
     cfg = data["config"]
     summary, count = checked_summary(data)
@@ -41,8 +61,19 @@ def render(data):
     fixture = (f' The search fixture adds {cfg["large"]:,} files.'
                if any(c.startswith("search") for c in cfg["cases"]) else '')
     lines = [f'# Optimal {cfg["mode"]} performance', '',
-             f'{measured} of {count} launches verified, including warm-ups. '
+             f'{measured} of {count} trials verified, including warm-ups. '
              f'Each workload has {cfg["warmups"]} warm-ups and {cfg["runs"]} measured runs per build.{fixture}', '']
+    if cfg["mode"].startswith("service"):
+        lines += ["Each build uses a separate persistent host. Peak memory covers its lifetime.", ""]
+    if cfg["mode"] == "service-paired":
+        lines += ["The two hosts alternate which build runs first in each pair.", ""]
+    if "cancel" in cfg["cases"]:
+        end = "replay after inactivity" if cfg["mode"].startswith("service") else "host exit"
+        lines += [f"Cancellation uses stop to {end} in the comparison. Process details show total time.", ""]
+        if "cancel" in complete and len(cfg["builds"]) == 1:
+            duration = complete["cancel"]["candidate"]["cancel_ms"]
+            lines += [f'Stop latency was {duration["median"]:.2f} ms at the median '
+                      f'and {duration["p95"]:.2f} ms at p95.', '']
     if measured != count:
         lines += ['**In progress.** Only completed workloads are shown. The overall score is pending.', '']
         for case in cfg["cases"]:
@@ -61,13 +92,16 @@ def render(data):
                   f'The geometric mean of median launch-to-exit times went from {means["baseline"]:,.2f} ms '
                   f'to {means["candidate"]:,.2f} ms. The tenfold target was {summary["tenfold_target_ms"]:,.2f} ms. '
                   f'The result {"met" if summary["tenfold_met"] else "missed"} the target.', '']
+    elif "speedup" in summary and cfg["mode"] in ("service", "service-paired"):
+        lines += [f'**{summary["speedup"]:.3f}× overall** across seven service workloads.', '']
     else:
         lines += ['Diagnostic run. Excluded from the seven-workload headline.', '']
     if list(cfg["builds"]) == ["baseline", "candidate"]:
         lines += ['| Workload | Before median (ms) | After median (ms) | Speedup | Before p95 (ms) | After p95 (ms) |',
                   '|---|---:|---:|---:|---:|---:|']
         for case, builds in complete.items():
-            a, b = (builds[k]["total_ms"] for k in ("baseline", "candidate"))
+            metric = "cancel_ms" if case == "cancel" else "total_ms"
+            a, b = (builds[k][metric] for k in ("baseline", "candidate"))
             lines.append(f'| {LABELS[case]} | {a["median"]:,.2f} | {b["median"]:,.2f} | '
                          f'{a["median"]/b["median"]:.2f}× | {a["p95"]:,.2f} | {b["p95"]:,.2f} |')
         lines.append('')
@@ -109,9 +143,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--service-baseline", type=Path, help="Completed service checkpoint for the original build")
     parser.add_argument("--watch", action="store_true", help="Update the report as new trials finish")
     args = parser.parse_args()
-    if args.out.resolve() == args.checkpoint.resolve():
+    if args.service_baseline and args.watch:
+        parser.error("Service comparison requires two completed runs")
+    if args.out.resolve() in [p.resolve() for p in (args.checkpoint, args.service_baseline) if p]:
         parser.error("Choose an output distinct from the input")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     previous = None
@@ -119,6 +156,8 @@ if __name__ == "__main__":
         stamp = args.checkpoint.stat().st_mtime_ns
         if stamp != previous:
             data = json.loads(args.checkpoint.read_text(encoding="utf8"))
+            if args.service_baseline:
+                data = compare_services(json.loads(args.service_baseline.read_text(encoding="utf8")), data)
             output = render(data)
             args.out.write_text(output, encoding="utf8")
             previous = stamp

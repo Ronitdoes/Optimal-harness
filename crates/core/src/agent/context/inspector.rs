@@ -1,0 +1,604 @@
+use super::{IMAGE_TOKENS, Prompt, READ_OUTPUT, estimate_tokens, records, replay_reasoning};
+use crate::{
+    model::{Content, Message, ReasoningSetting, Role},
+    tools::ToolDefinition,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Logical context buckets mapped to OPTIMAL's real tools and message content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextCategory {
+    Shell,
+    Files,
+    Thinking,
+    HttpMedia,
+    Planning,
+    Messages,
+    Notices,
+}
+
+impl ContextCategory {
+    pub const ALL: [Self; 7] = [
+        Self::Shell,
+        Self::Files,
+        Self::Thinking,
+        Self::HttpMedia,
+        Self::Planning,
+        Self::Messages,
+        Self::Notices,
+    ];
+
+    pub const fn as_id(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Files => "files",
+            Self::Thinking => "thinking",
+            Self::HttpMedia => "http_media",
+            Self::Planning => "planning",
+            Self::Messages => "messages",
+            Self::Notices => "notices",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Shell => "Shell",
+            Self::Files => "Files",
+            Self::Thinking => "Thinking",
+            Self::HttpMedia => "HTTP & Media",
+            Self::Planning => "Planning & Q&A",
+            Self::Messages => "Messages",
+            Self::Notices => "Notices",
+        }
+    }
+}
+
+/// Maps an OPTIMAL tool name to its session context category.
+pub fn classify_tool(name: &str) -> ContextCategory {
+    match name {
+        "execute_command" | "read_command_output" | "bg_process" | "wait_for" => {
+            ContextCategory::Shell
+        }
+        "read_file" | "list_files" | "search" | "write_file" | "propose_edit" | "edit_file"
+        | "delete_file" | "delete_directory" | "batch_file_ops" | "git_status" | "git_diff" => {
+            ContextCategory::Files
+        }
+        "http_request" | "generate_image" | "generate_video" => ContextCategory::HttpMedia,
+        "manage_tasks" | "submit_plan" | "ask_user" => ContextCategory::Planning,
+        READ_OUTPUT | records::READ | records::SEARCH => ContextCategory::Notices,
+        _ => ContextCategory::Notices,
+    }
+}
+
+/// Per-item token estimate inside Setup & rules (tool schema or instruction block).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSetupItem {
+    pub name: String,
+    pub tokens: u64,
+}
+
+/// Lightweight, secret-free setup breakdown recorded on a `model_attempt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSetupSnapshot {
+    #[serde(default)]
+    pub tools: Vec<ContextSetupItem>,
+    #[serde(default)]
+    pub instructions: Vec<ContextSetupItem>,
+    #[serde(default)]
+    pub tool_tokens: u64,
+    #[serde(default)]
+    pub instruction_tokens: u64,
+    #[serde(default)]
+    pub framing_tokens: u64,
+}
+
+impl ContextSetupSnapshot {
+    pub fn total_tokens(&self) -> u64 {
+        self.tool_tokens
+            .saturating_add(self.instruction_tokens)
+            .saturating_add(self.framing_tokens)
+    }
+}
+
+fn instruction_label(index: usize, message: &Message) -> String {
+    let text = message
+        .content
+        .iter()
+        .find_map(|part| match part {
+            Content::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .trim();
+    if text.starts_with("Write one short, user-facing sentence") {
+        "Agent guidance".into()
+    } else if text.contains("plan_submission") || text.contains("# Planning") || index == 0 {
+        if message.role == Role::System && text.len() > 80 {
+            "Agent guidance".into()
+        } else {
+            format!("Instruction {}", index + 1)
+        }
+    } else if text.starts_with("Local paths may be workspace-relative") {
+        "Path & secret policy".into()
+    } else if text.starts_with("Investigate first. Use ask_user") {
+        "Clarification rules".into()
+    } else if text.starts_with("Commands run as the Windows user") {
+        "Shell guidance".into()
+    } else if text.starts_with("Shell commands and tests are unavailable") {
+        "Shell unavailable notice".into()
+    } else if text.starts_with("The user approved the following implementation plan") {
+        "Approved plan context".into()
+    } else if text.starts_with("Revise the previous plan") {
+        "Plan revision context".into()
+    } else {
+        format!("Instruction {}", index + 1)
+    }
+}
+
+/// Estimates the fixed request prefix (`16` base + offered tool schemas + instructions).
+pub fn estimate_setup(instructions: &[Message], tools: &[ToolDefinition]) -> ContextSetupSnapshot {
+    let tool_items: Vec<ContextSetupItem> = tools
+        .iter()
+        .map(|tool| {
+            let tokens = 16
+                + estimate_tokens(
+                    tool.name.len()
+                        + tool.description.len()
+                        + tool.shared_schema().to_string().len(),
+                );
+            ContextSetupItem {
+                name: tool.name.clone(),
+                tokens,
+            }
+        })
+        .collect();
+    let tool_tokens = tool_items.iter().map(|item| item.tokens).sum();
+
+    let instruction_items: Vec<ContextSetupItem> = instructions
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let bytes: usize = message
+                .content
+                .iter()
+                .map(|part| match part {
+                    Content::Text { text } => text.len(),
+                    Content::Image { .. } => 0,
+                    Content::Reasoning { text } => text.len(),
+                    Content::ToolCall(call) => {
+                        call.id.len() + call.name.len() + call.arguments.len() + 16
+                    }
+                    Content::ToolResult { call_id, result } => {
+                        call_id.len() + result.to_string().len()
+                    }
+                })
+                .sum();
+            let images: u64 = message
+                .content
+                .iter()
+                .filter(|part| matches!(part, Content::Image { .. }))
+                .count() as u64
+                * IMAGE_TOKENS;
+            ContextSetupItem {
+                name: instruction_label(index, message),
+                tokens: 16 + images + estimate_tokens(bytes),
+            }
+        })
+        .collect();
+    let instruction_tokens = instruction_items.iter().map(|item| item.tokens).sum();
+
+    ContextSetupSnapshot {
+        tools: tool_items,
+        instructions: instruction_items,
+        tool_tokens,
+        instruction_tokens,
+        framing_tokens: 16,
+    }
+}
+
+/// Computes the compaction trigger threshold matching `context::Budget` and `compactor::due()`.
+pub fn compaction_threshold_tokens(
+    window_tokens: u64,
+    input_limit_tokens: Option<u64>,
+    reserve_tokens: u64,
+    fixed_tokens: u64,
+) -> Option<u64> {
+    if window_tokens == 0 {
+        return None;
+    }
+    let room = window_tokens.saturating_sub(window_tokens.div_ceil(100));
+    let input_limit = input_limit_tokens
+        .filter(|&n| n > 0)
+        .unwrap_or(window_tokens)
+        .min(room.saturating_sub(1));
+    let target = input_limit.min(room.saturating_sub(reserve_tokens));
+    if target <= fixed_tokens {
+        return Some(target);
+    }
+    let usable_delta = target.saturating_sub(fixed_tokens);
+    Some(fixed_tokens.saturating_add((usable_delta as u128 * 80 / 100) as u64))
+}
+
+/// Per-part accounting entry emitted by [`estimate_message_parts`].
+#[derive(Debug, Clone)]
+pub struct MessagePartTokens {
+    pub category: ContextCategory,
+    pub tokens: u64,
+    /// `true` for tool call requests or user-supplied inputs; `false` for tool results/outputs.
+    pub is_input: bool,
+    pub call_id: Option<String>,
+    pub detail_label: Option<String>,
+    pub is_tool_call: bool,
+    pub is_tool_result: bool,
+}
+
+/// Result of classifying a single message into OPTIMAL context categories.
+#[derive(Debug, Clone, Default)]
+pub struct MessageTokens {
+    pub parts: Vec<MessagePartTokens>,
+    pub framing_tokens: u64,
+    pub excluded_reasoning_tokens: u64,
+}
+
+fn short_tool_detail(name: &str, args_raw: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(args_raw).ok();
+    if let Some(args) = parsed {
+        if let Some(path) = args.get("path").and_then(Value::as_str) {
+            return format!("{name}: {path}");
+        }
+        if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+            let trimmed = cmd.lines().next().unwrap_or(cmd).trim();
+            let clipped = if trimmed.chars().count() > 48 {
+                let end = trimmed.floor_char_boundary(48);
+                format!("{}…", &trimmed[..end])
+            } else {
+                trimmed.to_owned()
+            };
+            return format!("{name}: {clipped}");
+        }
+        if let Some(pattern) = args.get("pattern").and_then(Value::as_str) {
+            return format!("{name}: {pattern}");
+        }
+        if let Some(url) = args.get("url").and_then(Value::as_str) {
+            return format!("{name}: {url}");
+        }
+        if let Some(action) = args.get("action").and_then(Value::as_str) {
+            return format!("{name}: {action}");
+        }
+    }
+    name.to_owned()
+}
+
+/// Classifies a single message using the exact same rules as `context::cost()`.
+/// `tool_names` maps `call_id -> tool_name` so `ToolResult` blocks inherit their call's category.
+pub fn estimate_message_parts(
+    message: &Message,
+    provider: Option<&str>,
+    model: Option<&str>,
+    tool_names: &std::collections::HashMap<String, String>,
+) -> MessageTokens {
+    if message.is_incomplete() {
+        return MessageTokens::default();
+    }
+    let dummy_prompt;
+    let replay = if let (Some(provider), Some(model)) = (provider, model) {
+        dummy_prompt = Prompt {
+            provider,
+            model,
+            instructions: &[],
+            tools: &[],
+            choice: None,
+            retrieval: false,
+            task_start: None,
+            reasoning: ReasoningSetting::Auto,
+        };
+        replay_reasoning(message, &dummy_prompt)
+    } else {
+        true
+    };
+    let mut out = MessageTokens {
+        parts: Vec::new(),
+        framing_tokens: 16,
+        excluded_reasoning_tokens: 0,
+    };
+    let mut attached_index = 0usize;
+    for (idx, part) in message.content.iter().enumerate() {
+        match part {
+            Content::Text { text } => {
+                let tokens = estimate_tokens(text.len());
+                if tokens == 0 {
+                    continue;
+                }
+                let (category, label) = if message.metadata.hidden {
+                    (ContextCategory::Notices, Some("Hidden system notice".into()))
+                } else if message.role == Role::System || message.role == Role::Developer {
+                    (ContextCategory::Notices, Some("System notice".into()))
+                } else if idx > 0
+                    && message.role == Role::User
+                    && text.trim_start().starts_with("Attached file ")
+                {
+                    let name = message
+                        .metadata
+                        .attachments
+                        .get(attached_index)
+                        .cloned()
+                        .unwrap_or_else(|| "attachment".into());
+                    attached_index += 1;
+                    (ContextCategory::Files, Some(format!("Attached: {name}")))
+                } else {
+                    let who = match message.role {
+                        Role::User => "User prompt",
+                        Role::Assistant => "Assistant reply",
+                        _ => "Message",
+                    };
+                    (ContextCategory::Messages, Some(who.into()))
+                };
+                out.parts.push(MessagePartTokens {
+                    category,
+                    tokens,
+                    is_input: message.role != Role::Assistant,
+                    call_id: None,
+                    detail_label: label,
+                    is_tool_call: false,
+                    is_tool_result: false,
+                });
+            }
+            Content::Image { .. } => {
+                let name = message
+                    .metadata
+                    .attachments
+                    .get(attached_index)
+                    .cloned()
+                    .unwrap_or_else(|| "image".into());
+                attached_index += 1;
+                out.parts.push(MessagePartTokens {
+                    category: ContextCategory::Files,
+                    tokens: IMAGE_TOKENS,
+                    is_input: true,
+                    call_id: None,
+                    detail_label: Some(format!("Image: {name}")),
+                    is_tool_call: false,
+                    is_tool_result: false,
+                });
+            }
+            Content::Reasoning { text } => {
+                let tokens = estimate_tokens(text.len());
+                if tokens == 0 {
+                    continue;
+                }
+                if replay && message.metadata.continuation.is_none() {
+                    out.parts.push(MessagePartTokens {
+                        category: ContextCategory::Thinking,
+                        tokens,
+                        is_input: false,
+                        call_id: None,
+                        detail_label: Some("Reasoning".into()),
+                        is_tool_call: false,
+                        is_tool_result: false,
+                    });
+                } else if !replay {
+                    out.excluded_reasoning_tokens =
+                        out.excluded_reasoning_tokens.saturating_add(tokens);
+                }
+            }
+            Content::ToolCall(call) => {
+                let bytes = call.id.len() + call.name.len() + call.arguments.len() + 16;
+                let category = classify_tool(&call.name);
+                out.parts.push(MessagePartTokens {
+                    category,
+                    tokens: estimate_tokens(bytes),
+                    is_input: true,
+                    call_id: Some(call.id.clone()),
+                    detail_label: Some(short_tool_detail(&call.name, &call.arguments)),
+                    is_tool_call: true,
+                    is_tool_result: false,
+                });
+            }
+            Content::ToolResult { call_id, result } => {
+                let bytes = call_id.len() + result.to_string().len();
+                let name = tool_names.get(call_id).map(String::as_str).unwrap_or("");
+                let category = classify_tool(name);
+                let label = if name.is_empty() {
+                    "Tool result".into()
+                } else {
+                    format!("{name} output")
+                };
+                out.parts.push(MessagePartTokens {
+                    category,
+                    tokens: estimate_tokens(bytes),
+                    is_input: false,
+                    call_id: Some(call_id.clone()),
+                    detail_label: Some(label),
+                    is_tool_call: false,
+                    is_tool_result: true,
+                });
+            }
+        }
+    }
+    if replay && let Some(details) = &message.metadata.continuation {
+        let tokens = estimate_tokens(details.to_string().len());
+        if tokens > 0 {
+            out.parts.push(MessagePartTokens {
+                category: ContextCategory::Thinking,
+                tokens,
+                is_input: false,
+                call_id: None,
+                detail_label: Some("Reasoning continuation".into()),
+                is_tool_call: false,
+                is_tool_result: false,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{TokenUsage, ToolCall};
+    use crate::tools::{Field, FieldType};
+
+    #[test]
+    fn classifies_all_registered_optimal_tools() {
+        for tool in [
+            "execute_command",
+            "read_command_output",
+            "bg_process",
+            "wait_for",
+        ] {
+            assert_eq!(classify_tool(tool), ContextCategory::Shell);
+        }
+        for tool in [
+            "read_file",
+            "list_files",
+            "search",
+            "write_file",
+            "propose_edit",
+            "edit_file",
+            "delete_file",
+            "delete_directory",
+            "batch_file_ops",
+            "git_status",
+            "git_diff",
+        ] {
+            assert_eq!(classify_tool(tool), ContextCategory::Files);
+        }
+        for tool in ["http_request", "generate_image", "generate_video"] {
+            assert_eq!(classify_tool(tool), ContextCategory::HttpMedia);
+        }
+        for tool in ["manage_tasks", "submit_plan", "ask_user"] {
+            assert_eq!(classify_tool(tool), ContextCategory::Planning);
+        }
+        for tool in [READ_OUTPUT, records::READ, records::SEARCH] {
+            assert_eq!(classify_tool(tool), ContextCategory::Notices);
+        }
+    }
+
+    #[test]
+    fn estimate_setup_matches_context_fixed_cost() {
+        let instructions = vec![
+            Message::text(Role::System, "Write one short, user-facing sentence."),
+            Message::text(
+                Role::System,
+                "Local paths may be workspace-relative or absolute.",
+            ),
+        ];
+        let tools = vec![ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a UTF-8 file.".into(),
+            fields: [(
+                "path".into(),
+                Field {
+                    kind: FieldType::String,
+                    required: true,
+                },
+            )]
+            .into(),
+        }];
+        let snapshot = estimate_setup(&instructions, &tools);
+        let prompt = Prompt {
+            provider: "fixture",
+            model: "fixture",
+            instructions: &instructions,
+            tools: &tools,
+            choice: None,
+            retrieval: false,
+            task_start: None,
+            reasoning: ReasoningSetting::Auto,
+        };
+        assert_eq!(snapshot.total_tokens(), super::super::fixed_cost(&prompt));
+        assert_eq!(snapshot.instructions[0].name, "Agent guidance");
+        assert_eq!(snapshot.instructions[1].name, "Path & secret policy");
+    }
+
+    #[test]
+    fn token_usage_deserializes_legacy_and_roundtrips_cache_fields() {
+        let legacy: TokenUsage =
+            serde_json::from_str(r#"{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}"#)
+                .unwrap();
+        assert_eq!(legacy.cached_input_tokens, None);
+        assert_eq!(legacy.cache_creation_tokens, None);
+
+        let serialized_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized_legacy.contains("cached_input_tokens"));
+
+        let cached = TokenUsage {
+            prompt_tokens: 1000,
+            completion_tokens: 50,
+            total_tokens: 1050,
+            cached_input_tokens: Some(800),
+            cache_creation_tokens: Some(100),
+            cost: None,
+        };
+        let encoded = serde_json::to_string(&cached).unwrap();
+        let decoded: TokenUsage = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cached);
+    }
+
+    #[test]
+    fn compaction_threshold_matches_compactor_due() {
+        let window = 100_000;
+        let reserve = 25_000;
+        let fixed = 4_000;
+        let threshold = compaction_threshold_tokens(window, None, reserve, fixed).unwrap();
+        let room = window - window.div_ceil(100);
+        let target = room - reserve;
+        assert!(!super::super::compactor::due(threshold - 1, target, fixed));
+        assert!(super::super::compactor::due(threshold + 1, target, fixed));
+    }
+
+    #[test]
+    fn message_parts_inherit_tool_call_category_and_gate_reasoning() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("c1".into(), "execute_command".into());
+        let call_msg = Message {
+            role: Role::Assistant,
+            content: vec![
+                Content::Reasoning {
+                    text: "thinking about it".into(),
+                },
+                Content::ToolCall(ToolCall {
+                    id: "c1".into(),
+                    name: "execute_command".into(),
+                    arguments: r#"{"command":"dir"}"#.into(),
+                }),
+            ],
+            metadata: crate::model::MessageMetadata {
+                provider: Some("anthropic".into()),
+                model: Some("claude".into()),
+                ..Default::default()
+            },
+        };
+        let same_model = estimate_message_parts(&call_msg, Some("anthropic"), Some("claude"), &map);
+        assert_eq!(same_model.excluded_reasoning_tokens, 0);
+        assert!(
+            same_model
+                .parts
+                .iter()
+                .any(|p| p.category == ContextCategory::Thinking)
+        );
+        let other_model = estimate_message_parts(&call_msg, Some("openai"), Some("gpt"), &map);
+        assert!(other_model.excluded_reasoning_tokens > 0);
+        assert!(
+            !other_model
+                .parts
+                .iter()
+                .any(|p| p.category == ContextCategory::Thinking)
+        );
+
+        let result_msg = Message {
+            role: Role::Tool,
+            content: vec![Content::ToolResult {
+                call_id: "c1".into(),
+                result: serde_json::json!({"status": "success", "stdout": "hello"}),
+            }],
+            metadata: Default::default(),
+        };
+        let res = estimate_message_parts(&result_msg, Some("anthropic"), Some("claude"), &map);
+        assert_eq!(res.parts.len(), 1);
+        assert_eq!(res.parts[0].category, ContextCategory::Shell);
+        assert!(!res.parts[0].is_input);
+    }
+}

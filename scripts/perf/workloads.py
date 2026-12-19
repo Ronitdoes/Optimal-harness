@@ -124,6 +124,27 @@ def operation(agent, kind, i, revisions):
     return ("edit_file" if opt else "edit"), args
 
 
+def check_optimal_result(kind, query, result, large):
+    if kind == "git":
+        expected = {"?? new.txt", " M src/f01.py", "A  staged.txt"}
+        if (sorted(result["porcelain"].splitlines()) != sorted(expected)
+                or result["truncated"] or "+STAGED_MARK" not in result["staged"].splitlines()
+                or "+UNSTAGED_MARK" not in result["unstaged"].splitlines()):
+            raise ValueError("Incomplete Git inspection")
+    elif kind == "grep":
+        if query == "common_marker":
+            expected = [f"tree/group{i // 250:03d}/item{i:05d}.txt:1:common_marker {i}"
+                        for i in range(min(100, large))]
+        elif query == "absent_marker":
+            expected = []
+        else:
+            expected = [f"src/f{query[-2:]}.py:2:def {query}(value):"]
+        capped = query == "common_marker" and large > 100
+        if (result["matches"] != expected or result["truncated"] != capped
+                or (capped and result.get("truncation_reason") != "match_limit")):
+            raise ValueError(f"Wrong search results for {query}")
+
+
 def check(kind, i, value, edited=False):
     if re.search(r'"status"\s*:\s*"(failed|denied|skipped)"', value):
         raise ValueError(f"failed {kind} {i}: {value[:300]}")
@@ -159,6 +180,7 @@ class Peer(ThreadingHTTPServer):
 
     def reset(self, agent, case, stream_tail_ms=0):
         self.agent, self.case = agent, case
+        self.large = 50000
         self.stream_tail_ms = stream_tail_ms
         self.steps = script(case)
         self.round = self.request_bytes = 0
@@ -179,6 +201,9 @@ class Peer(ThreadingHTTPServer):
             value = results[key]
             edited = self.case in ("fix", "refactor") and self.round == len(self.steps)
             check(kind, i, value if isinstance(value, str) else json.dumps(value), edited)
+            if self.agent == "optimal" and kind in ("grep", "git"):
+                result = json.loads(value) if isinstance(value, str) else value
+                check_optimal_result(kind, i, result["result"], self.large)
             if kind == "read" and self.agent == "optimal":
                 self.revisions[i] = json.loads(value)["result"]["revision"]
         self.pending = {}

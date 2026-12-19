@@ -604,7 +604,7 @@ fn read_git_small_file(
             if size as usize > limit {
                 return Ok(None);
             }
-            Ok(Some(paths::read(&file, limit)?))
+            Ok(Some(paths::read_sized(&file, size, limit)?))
         }
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(Vec::new())),
         Err(Error::Denied | Error::IsADirectory) => Ok(None),
@@ -634,7 +634,7 @@ fn resolve_head(workspace: &WorkspaceInner, head: &str) -> Result<HeadResolution
     let rel = Relative::parse(&format!(".git/{refname}"))?;
     match workspace.root.file_with_size(&rel) {
         Ok((_p, f, sz)) if sz <= 256 => {
-            let bytes = paths::read(&f, 256)?;
+            let bytes = paths::read_sized(&f, sz, 256)?;
             if let Ok(s) = std::str::from_utf8(&bytes)
                 && let Some(oid) = parse_hex_oid(s.trim())
             {
@@ -689,7 +689,7 @@ fn read_index(workspace: &WorkspaceInner) -> Result<Option<(BTreeMap<String, Ind
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs() as u32);
-            (paths::read(&f, MAX_INDEX_BYTES)?, modified)
+            (paths::read_sized(&f, size, MAX_INDEX_BYTES)?, modified)
         }
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some((BTreeMap::new(), 0)));
@@ -934,7 +934,11 @@ fn collect_untracked(
         }
         entries.push(Entry { child, is_dir });
     }
-    let _ = presence;
+    // Reuse the directory enumeration instead of probing for two missing
+    // ignore files per directory. Keep the cache local to this inspection.
+    if !presence.gitignore && !presence.ignore {
+        rules.note_no_rules(path);
+    }
     for entry in entries {
         if entry.child.text() == ".git" {
             continue;

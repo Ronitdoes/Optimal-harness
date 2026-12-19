@@ -29,11 +29,13 @@ impl Desktop {
         if !self.files.is_preview_open()
             && self.diff_preview.is_none()
             && self.plan_preview.is_none()
+            && self.context_preview.is_none()
         {
             self.motion.open_preview();
         }
         self.files.close_preview();
         self.close_plan_preview();
+        self.close_context_view();
         let cached = self
             .diff_preview
             .as_ref()

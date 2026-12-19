@@ -361,11 +361,13 @@ impl Desktop {
             if self.files.tab.as_ref().is_none_or(|tab| tab.path != path)
                 && self.diff_preview.is_none()
                 && self.plan_preview.is_none()
+                && self.context_preview.is_none()
             {
                 self.motion.open_preview();
             }
             self.close_run_diff_preview();
             self.close_plan_preview();
+            self.close_context_view();
             self.files.sequence += 1;
             let id = self.files.sequence;
             self.files.close_preview();

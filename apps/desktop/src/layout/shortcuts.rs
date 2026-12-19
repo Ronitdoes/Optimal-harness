@@ -85,6 +85,7 @@ impl Desktop {
             self.files.close_preview();
             self.close_run_diff_preview();
             self.close_plan_preview();
+            self.close_context_view();
             cx.notify();
         }
         self.focus_prompt(window, cx);

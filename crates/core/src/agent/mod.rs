@@ -13,6 +13,10 @@ use stop_conditions::*;
 use transitions::*;
 use validation::is_harness_tool;
 mod context;
+pub use context::inspector::{
+    ContextCategory, ContextSetupItem, ContextSetupSnapshot, MessagePartTokens, MessageTokens,
+    classify_tool, compaction_threshold_tokens, estimate_message_parts, estimate_setup,
+};
 #[cfg(feature = "test-support")]
 pub use context::prepare_fixture;
 mod response;

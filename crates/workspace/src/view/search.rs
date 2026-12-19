@@ -75,6 +75,10 @@ fn is_lockfile(path: &Relative) -> bool {
     )
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Workers share one Arc<Pattern> per search. Boxing the literal adds another allocation."
+)]
 enum Pattern {
     Literal(memchr::memmem::Finder<'static>),
     Regex {
@@ -1288,7 +1292,7 @@ impl<'a> Search<'a> {
             return Ok(());
         }
         charge_copy(size, path.text(), &mut self.remaining)?;
-        let bytes = paths::read(&file, size as usize)?;
+        let bytes = paths::read_sized(&file, size, MAX_COPY_FILE as usize)?;
         self.scan(path, &bytes)
     }
 
@@ -1349,6 +1353,11 @@ struct Rule {
 }
 
 impl<'a> IgnoreRules<'a> {
+    pub(super) fn note_no_rules(&mut self, path: &Relative) {
+        let key = if path.text() == "." { "" } else { path.text() };
+        self.directories.entry(key.into()).or_default();
+    }
+
     pub(crate) fn new(workspace: &'a WorkspaceInner) -> Self {
         Self {
             workspace,

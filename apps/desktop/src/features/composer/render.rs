@@ -264,7 +264,7 @@ impl Desktop {
                                             }),
                                         ),
                                     )
-                                    .child(self.context_window())
+                                    .child(self.context_window(cx))
                                     .child(models)
                                     .children(self.reasoning_picker(compact, locked || active, cx)),
                             )
@@ -322,16 +322,20 @@ impl Desktop {
             .when(show_attachment_menu, |composer| composer.child(self.attachment_menu(cx)))
     }
 
-    fn context_window(&self) -> impl IntoElement {
+    fn context_window(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let configured = self
             .selected_config()
             .map_or(&self.new_tokens, |config| &config.tokens)
             .max_context_tokens;
-        let (ratio, summary, detail) = match self.transcript.prompt_context.as_ref() {
+        let open = self.context_preview.is_some();
+        let (ratio, summary, detail, cache_line) = match self.transcript.prompt_context.as_ref() {
             Some(context) => {
                 let input = context.input_tokens;
                 let prefix = if context.estimated { "≈" } else { "" };
                 let used = compact_tokens(input);
+                let cache_line = context
+                    .cache_hit_ratio
+                    .map(|r| format!("Cache hit {:.2}%", r * 100.));
                 match self.context_limit(context) {
                     Some(window) => {
                         let ratio = input as f64 / window as f64;
@@ -344,14 +348,25 @@ impl Desktop {
                                 "{prefix}{used} / {} tokens used",
                                 compact_tokens(window)
                             )),
+                            cache_line,
                         )
                     }
-                    None => (0., format!("{prefix}{used} tokens used"), None),
+                    None => (0., format!("{prefix}{used} tokens used"), None, cache_line),
                 }
             }
             None => match configured {
-                Some(window) => (0., format!("{} token cap", compact_tokens(window)), None),
-                None => (0., "Usage appears after a model request".into(), None),
+                Some(window) => (
+                    0.,
+                    format!("{} token cap", compact_tokens(window)),
+                    None,
+                    None,
+                ),
+                None => (
+                    0.,
+                    "Usage appears after a model request".into(),
+                    None,
+                    None,
+                ),
             },
         };
         div()
@@ -361,10 +376,19 @@ impl Desktop {
             .items_center()
             .justify_center()
             .size(px(24.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(open, |el| el.bg(rgba(SELECTED)))
+            .hover(|s| s.bg(rgba(HOVER)))
+            .active(|s| s.bg(rgba(PRESSED)))
             .aria_label(format!("Context window, {summary}"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_context_view(cx);
+            }))
             .tooltip(move |window, cx| {
                 let summary = summary.clone();
                 let detail = detail.clone();
+                let cache_line = cache_line.clone();
                 Tooltip::element(move |_, _| {
                     div()
                         .flex()
@@ -376,6 +400,8 @@ impl Desktop {
                         .child(muted("Context window"))
                         .child(div().child(summary.clone()))
                         .children(detail.clone().map(|text| div().child(text)))
+                        .children(cache_line.clone().map(|text| muted(text)))
+                        .child(muted("Click for breakdown"))
                 })
                 .build(window, cx)
             })

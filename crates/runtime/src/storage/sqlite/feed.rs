@@ -275,21 +275,18 @@ impl Database {
         let session = session.to_owned();
         self.work(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO sessions(name) VALUES (?)",
-                [&session],
-            )?;
-            let id: i64 =
-                tx.query_row("SELECT id FROM sessions WHERE name=?", [&session], |row| {
-                    row.get(0)
-                })?;
-            let saved = tx
-                .query_row(
-                    "SELECT config FROM desktop_sessions WHERE session_id=?",
-                    [id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
+            let inserted = tx
+                .prepare_cached("INSERT OR IGNORE INTO sessions(name) VALUES (?)")?
+                .execute([&session])?;
+            let (id, saved): (i64, Option<String>) = if inserted == 1 {
+                (tx.last_insert_rowid(), None)
+            } else {
+                tx.prepare_cached(
+                    "SELECT s.id,d.config FROM sessions s
+                     LEFT JOIN desktop_sessions d ON d.session_id=s.id WHERE s.name=?",
+                )?
+                .query_row([&session], |row| Ok((row.get(0)?, row.get(1)?)))?
+            };
             if let Some(saved) = saved {
                 let saved: SessionConfig = serde_json::from_str(&saved)?;
                 if saved.workspace != config.workspace {
@@ -310,15 +307,13 @@ impl Database {
                     ));
                 }
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO branches(session_id,name) VALUES (?,'main')",
-                [id],
-            )?;
-            tx.execute(
+            tx.prepare_cached("INSERT OR IGNORE INTO branches(session_id,name) VALUES (?,'main')")?
+                .execute([id])?;
+            tx.prepare_cached(
                 "INSERT INTO desktop_sessions VALUES (?1,?2) ON CONFLICT(session_id)
                 DO UPDATE SET config=excluded.config",
-                params![id, serde_json::to_string(&config)?],
-            )?;
+            )?
+            .execute(params![id, serde_json::to_string(&config)?])?;
             tx.commit()?;
             Ok(())
         })
