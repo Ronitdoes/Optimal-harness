@@ -1,5 +1,17 @@
 # Harness end-to-end test problems (2026-12-19)
 
+## Resolution
+
+All five issues below have fixes in `optimal-workspace`. The original observations and reproductions follow for reference.
+
+- Commands retain up to 1 MiB and continue draining both streams until exit, cancellation, or timeout.
+- Creates and restores reopen the published file through the held parent handle, verify its identity and contents, and return its revision. Reopening newly created directories could conflict with Windows delete access held for rollback.
+- Long lines use the largest UTF-8 prefix that fits after JSON escaping and entry overhead.
+- Duplicate restores report `destination_exists`.
+- HTTP body files are read during execution after path authorization. Missing files report `not_found` with a message identifying `body_file`.
+
+## Original report
+
 Problems reproduced while testing the Optimal tool harness directly and through its desktop automation host. Each item includes observed behavior, likely cause, impact, and reproduction notes.
 
 ## High: commands are terminated at the 1 MiB output cap but reported as success

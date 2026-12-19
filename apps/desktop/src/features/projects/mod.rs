@@ -460,11 +460,9 @@ impl Desktop {
                                     .py_1(),
                             )
                         })
-                        .children(
-                            groups
-                                .iter()
-                                .map(|project| self.project_group(project, searching, now, cx)),
-                        ),
+                        .children(groups.iter().map(|project| {
+                            self.project_group(project, searching, now, window, cx)
+                        })),
                 ),
             )
     }
@@ -474,6 +472,7 @@ impl Desktop {
         project: &Project,
         searching: bool,
         now: Instant,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let workspace = project.workspace.as_str();
@@ -606,11 +605,9 @@ impl Desktop {
                                     )
                                 })
                                 .children(
-                                    project
-                                        .chats
-                                        .iter()
-                                        .take(limit)
-                                        .map(|&index| self.chat_row(&self.sessions[index], cx)),
+                                    project.chats.iter().take(limit).map(|&index| {
+                                        self.chat_row(&self.sessions[index], window, cx)
+                                    }),
                                 )
                                 .when(has_more, |list| {
                                     let workspace = workspace.to_owned();
@@ -643,7 +640,7 @@ impl Desktop {
             })
     }
 
-    fn chat_row(&self, entry: &SessionEntry, cx: &mut Context<Self>) -> Div {
+    fn chat_row(&self, entry: &SessionEntry, window: &Window, cx: &mut Context<Self>) -> Div {
         let key = entry.key.clone();
         let name = self.session_title(&key).to_owned();
         let active = self.selected.as_ref() == Some(&key);
@@ -689,7 +686,24 @@ impl Desktop {
                             .child(self.status_loader.clone()),
                     )
                 })
-                .child(div().min_w_0().flex_1().truncate().child(name))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .child(crate::layout::faded_title(
+                            name,
+                            if active {
+                                TypographyRole::ActiveSession
+                            } else {
+                                TypographyRole::SessionTitle
+                            },
+                            if active { TEXT } else { MUTED },
+                            window,
+                        )),
+                )
                 .when(key.branch != "main", |row| {
                     row.child(muted(key.branch.clone()).max_w(px(48.)).truncate())
                 }),

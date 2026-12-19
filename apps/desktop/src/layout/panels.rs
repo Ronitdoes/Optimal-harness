@@ -265,17 +265,22 @@ impl Desktop {
                             .text_color(rgb(if selected { TEXT } else { MUTED }))
                             .focus_visible(|style| style.border_color(rgba(FOCUS)))
                             .child(
-                                div().w_full().min_w_0().flex().items_center().child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .typography(if selected {
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .child(faded_title(
+                                        name.clone(),
+                                        if selected {
                                             TypographyRole::ActiveSession
                                         } else {
                                             TypographyRole::SessionTitle
-                                        })
-                                        .child(name),
-                                ),
+                                        },
+                                        if selected { TEXT } else { MUTED },
+                                        window,
+                                    )),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.switch_session(switch_key.clone(), window, cx)
@@ -332,6 +337,91 @@ impl Desktop {
         )
     }
 }
+pub(crate) fn faded_title(
+    text: String,
+    role: TypographyRole,
+    color_hex: u32,
+    window: &Window,
+) -> impl IntoElement {
+    let spec = role.spec();
+    let font_size = px(spec.size);
+    let line_height = px(spec.line_height);
+    let base_color: Hsla = rgb(color_hex).into();
+    let run = TextRun {
+        len: text.len(),
+        font: typography::role_font(role),
+        color: base_color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(SharedString::from(text), font_size, &[run], None);
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            const FADE_WIDTH: f32 = 28.;
+            let avail_w = f32::from(bounds.size.width);
+            if avail_w <= 0. {
+                return;
+            }
+            let overflows = f32::from(shaped.width) > avail_w + 0.5;
+            let fade_start = (avail_w - FADE_WIDTH).max(0.);
+            let padding_top = (line_height - shaped.ascent - shaped.descent) / 2.0;
+            let baseline_y = bounds.origin.y + padding_top + shaped.ascent;
+            for run in &shaped.runs {
+                for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                    let gx = f32::from(glyph.position.x);
+                    if gx >= avail_w {
+                        break;
+                    }
+                    let color = if overflows && gx > fade_start {
+                        let next_x = run
+                            .glyphs
+                            .get(glyph_ix + 1)
+                            .map(|next| f32::from(next.position.x))
+                            .unwrap_or(f32::from(shaped.width))
+                            .max(gx);
+                        let center_x = (gx + next_x) * 0.5;
+                        let t = ((center_x - fade_start) / (avail_w - fade_start).max(1.))
+                            .clamp(0., 1.);
+                        let alpha = (1. - t).powf(1.2);
+                        base_color.opacity(alpha)
+                    } else {
+                        base_color
+                    };
+                    if color.a <= 0.01 {
+                        continue;
+                    }
+                    let glyph_origin = point(
+                        bounds.origin.x + glyph.position.x,
+                        baseline_y + glyph.position.y,
+                    );
+                    if glyph.is_emoji {
+                        let _ = window.paint_emoji(
+                            glyph_origin,
+                            run.font_id,
+                            glyph.id,
+                            shaped.font_size,
+                        );
+                    } else {
+                        let _ = window.paint_glyph(
+                            glyph_origin,
+                            run.font_id,
+                            glyph.id,
+                            shaped.font_size,
+                            color,
+                        );
+                    }
+                }
+            }
+        },
+    )
+    .w_full()
+    .h(line_height)
+}
+
 pub(crate) fn caption_button(
     id: &'static str,
     path: &'static str,

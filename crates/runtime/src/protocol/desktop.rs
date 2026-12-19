@@ -725,10 +725,7 @@ impl PromptContext {
             .as_u64()
             .filter(|&count| count > 0);
         let estimated = payload["estimated_input_tokens"].as_u64();
-        let cache_hit_ratio = match (
-            reported,
-            payload["usage"]["cached_input_tokens"].as_u64(),
-        ) {
+        let cache_hit_ratio = match (reported, payload["usage"]["cached_input_tokens"].as_u64()) {
             (Some(prompt), Some(cached)) if prompt > 0 => {
                 Some((cached as f64 / prompt as f64).clamp(0., 1.))
             }

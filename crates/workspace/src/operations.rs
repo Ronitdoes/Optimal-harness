@@ -92,7 +92,7 @@ pub(super) enum Operation<'a> {
     CommandOutput(&'a str, output::Stream, usize, usize, Option<&'a str>),
     BgProcess(BgOp<'a>),
     WaitFor(wait::WaitParams),
-    HttpRequest(http::HttpRequest),
+    HttpRequest(http::HttpRequest, Option<Relative>),
 }
 
 fn parse_revision(raw: &str) -> Result<&str> {
@@ -493,15 +493,13 @@ impl<'a> Operation<'a> {
                 let method = http::HttpRequest::parse_method(string("method").unwrap_or("GET"))?;
                 let url = http::HttpRequest::parse_url(required("url")?)?;
                 let headers = http::HttpRequest::parse_headers(string("headers"))?;
-                let body = match (string("body"), string("body_file")) {
-                    (Some(_), Some(_)) => return Err(Error::Invalid),
-                    (Some(inline), None) => Some(inline.as_bytes().to_vec()),
-                    (None, Some(rel)) => {
-                        let rel = workspace.scoped(rel)?;
-                        Some(http::HttpRequest::read_body_file(&workspace.root, &rel)?)
-                    }
-                    (None, None) => None,
-                };
+                let body_file = string("body_file")
+                    .map(|path| workspace.scoped(path))
+                    .transpose()?;
+                let body = string("body").map(|inline| inline.as_bytes().to_vec());
+                if body.is_some() && body_file.is_some() {
+                    return Err(Error::Invalid);
+                }
                 let timeout_secs = call
                     .arguments()
                     .get("timeout_seconds")
@@ -515,14 +513,17 @@ impl<'a> Operation<'a> {
                 if !(64..=http::MAX_HTTP_BYTES).contains(&max_bytes) {
                     return Err(Error::Invalid);
                 }
-                Ok(Self::HttpRequest(http::HttpRequest {
-                    method,
-                    url,
-                    headers,
-                    body,
-                    timeout: Duration::from_secs(timeout_secs),
-                    max_bytes,
-                }))
+                Ok(Self::HttpRequest(
+                    http::HttpRequest {
+                        method,
+                        url,
+                        headers,
+                        body,
+                        timeout: Duration::from_secs(timeout_secs),
+                        max_bytes,
+                    },
+                    body_file,
+                ))
             }
             _ => Err(Error::Denied),
         }
@@ -849,7 +850,12 @@ impl<'a> Operation<'a> {
                 Ok((StepOutcome::Done(val, false), None))
             }
             Self::WaitFor(params) => Ok((StepOutcome::Wait(params), None)),
-            Self::HttpRequest(req) => Ok((StepOutcome::Http(req), None)),
+            Self::HttpRequest(mut req, body_file) => {
+                if let Some(path) = body_file {
+                    req.body = Some(http::HttpRequest::read_body_file(root, &path)?);
+                }
+                Ok((StepOutcome::Http(req), None))
+            }
         }
     }
 }

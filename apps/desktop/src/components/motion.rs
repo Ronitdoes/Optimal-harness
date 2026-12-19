@@ -23,7 +23,7 @@ pub(crate) const MAX_RIGHT_WIDTH: f32 = 480.;
 pub(crate) const TERMINAL_DEFAULT_HEIGHT: f32 = 240.;
 pub(crate) const MIN_TERMINAL_HEIGHT: f32 = 140.;
 pub(crate) const MAX_TERMINAL_HEIGHT: f32 = 520.;
-const STACKED_COMPOSER_WIDTH: f32 = 520.;
+const STACKED_COMPOSER_WIDTH: f32 = 620.;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Dock {

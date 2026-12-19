@@ -211,7 +211,7 @@ impl Desktop {
 
         if matches!(
             call.name.as_str(),
-            "edit_file" | "write_file" | "delete_file" | "delete_directory"
+            "edit_file" | "write_file" | "propose_edit" | "delete_file" | "delete_directory"
         ) {
             let full_path = paired
                 .and_then(|res| res["result"]["path"].as_str())
@@ -221,8 +221,14 @@ impl Desktop {
                 .unwrap_or("file")
                 .to_owned();
             let (_dir, basename) = crate::app::run_summary::split_dir_and_name(&full_path);
+            let restored = call.name == "write_file"
+                && args.as_ref().and_then(|v| v["restore_deleted"].as_bool()) == Some(true);
             let verb = if call.name.starts_with("delete") {
                 "Deleted"
+            } else if call.name == "propose_edit" {
+                "Proposed"
+            } else if restored {
+                "Restored"
             } else {
                 "Edited"
             };
@@ -333,7 +339,8 @@ impl Desktop {
                 .into_any_element();
         }
 
-        tool_call_row(call).into_any_element()
+        tool_call_row_interactive(call, failed, entity, paired_item.unwrap_or(row))
+            .into_any_element()
     }
 }
 pub(crate) fn is_command_tool(name: &str) -> bool {
@@ -412,7 +419,7 @@ pub(crate) fn read_line_range_label(
         .and_then(|v| v["start_line"].as_u64())
         .filter(|n| *n > 0);
     let count = args
-        .and_then(|v| v["line_count"].as_u64())
+        .and_then(|v| v["max_lines"].as_u64().or_else(|| v["line_count"].as_u64()))
         .filter(|n| *n > 0);
     match (start, count) {
         (Some(start), Some(count)) if count > 1 => Some(format!("#L{start}-{}", start + count - 1)),
@@ -428,9 +435,12 @@ pub(crate) fn compact_discovery_summary(
     let args = args?;
     match call.name.as_str() {
         "search" => {
-            let query = args["query"].as_str().and_then(compact_inline_text)?;
+            let pattern = args["pattern"]
+                .as_str()
+                .or_else(|| args["query"].as_str())
+                .and_then(compact_inline_text)?;
             let path = non_root_path(args).map(|p| format!("in {p}"));
-            Some(("Searched", SEARCH, query, path))
+            Some(("Searched", SEARCH, pattern, path))
         }
         "list_files" => {
             let path = args["path"]
@@ -441,7 +451,16 @@ pub(crate) fn compact_discovery_summary(
                 .to_owned();
             Some(("Listed", FOLDER, path, None))
         }
-        "git_status" | "git_diff" => {
+        "git_status" => {
+            let target = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .unwrap_or("workspace")
+                .to_owned();
+            Some(("Git status", FILE_DIFF, target, None))
+        }
+        "git_diff" => {
             let target = args["file"]
                 .as_str()
                 .or_else(|| args["path"].as_str())
@@ -449,7 +468,7 @@ pub(crate) fn compact_discovery_summary(
                 .filter(|p| !p.is_empty())
                 .unwrap_or("workspace")
                 .to_owned();
-            Some(("Checked", FILE_DIFF, target, None))
+            Some(("Git diff", FILE_DIFF, target, None))
         }
         _ => None,
     }
@@ -478,36 +497,246 @@ pub(crate) fn non_root_path(value: &serde_json::Value) -> Option<String> {
 
 pub(crate) fn tool_call_summary(call: &ToolCall) -> Option<ToolCallSummary> {
     let value = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
+    let trimmed = |key: &str| {
+        value[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let short_ref = |raw: &str| -> String {
+        if raw.len() > 12 {
+            let end = raw.floor_char_boundary(12);
+            format!("{}…", &raw[..end])
+        } else {
+            raw.to_owned()
+        }
+    };
     match call.name.as_str() {
         "execute_command" => {
             let raw = command_text_from_value(&value)?;
             let primary = compact_inline_text(&raw)?;
-            let trimmed = raw.trim().to_owned();
+            let tip = raw.trim().to_owned();
             Some(ToolCallSummary {
                 primary,
-                tooltip: (!trimmed.is_empty()).then_some(trimmed),
+                tooltip: (!tip.is_empty()).then_some(tip),
                 context: non_root_path(&value),
                 is_command: true,
             })
         }
-        "read_command_output" => {
-            let id = value["command_id"].as_str()?.trim();
-            (!id.is_empty()).then(|| ToolCallSummary {
-                primary: format!("#{id}"),
-                tooltip: None,
-                context: None,
+        "bg_process" => {
+            let action = trimmed("action")?;
+            let (primary, tooltip, context) = match action.as_str() {
+                "start" => {
+                    let cmd = command_text_from_value(&value);
+                    let inline = cmd.as_deref().and_then(compact_inline_text);
+                    let primary = match inline {
+                        Some(c) => format!("start {c}"),
+                        None => "start".into(),
+                    };
+                    (primary, cmd, non_root_path(&value))
+                }
+                "logs" => {
+                    let id = trimmed("session_id").unwrap_or_else(|| "?".into());
+                    let stream = trimmed("stream");
+                    let pattern = trimmed("pattern");
+                    let primary = match stream {
+                        Some(s) => format!("logs {id} ({s})"),
+                        None => format!("logs {id}"),
+                    };
+                    let ctx = pattern.map(|p| format!("matching {p}"));
+                    (primary, trimmed("session_id"), ctx)
+                }
+                "write" => {
+                    let id = trimmed("session_id").unwrap_or_else(|| "?".into());
+                    let input = value["input"].as_str().and_then(compact_inline_text);
+                    let primary = match input {
+                        Some(text) => format!("write {id}: {text}"),
+                        None => format!("write {id}"),
+                    };
+                    (primary, trimmed("input"), None)
+                }
+                "stop" => {
+                    let id = trimmed("session_id").unwrap_or_else(|| "?".into());
+                    (format!("stop {id}"), None, None)
+                }
+                "port_owner" => {
+                    let port = value["port"].as_u64();
+                    let primary = match port {
+                        Some(p) => format!("port :{p}"),
+                        None => "port_owner".into(),
+                    };
+                    (primary, None, None)
+                }
+                "list" => ("list".into(), None, None),
+                other => (other.to_owned(), None, trimmed("session_id")),
+            };
+            Some(ToolCallSummary {
+                primary,
+                tooltip,
+                context,
                 is_command: true,
             })
         }
+        "wait_for" => {
+            let kind = trimmed("kind")?;
+            let (primary, context) = match kind.as_str() {
+                "port" => {
+                    let host = trimmed("host");
+                    let port = value["port"].as_u64();
+                    let target = match (host, port) {
+                        (Some(h), Some(p)) => format!("port {h}:{p}"),
+                        (None, Some(p)) => format!("port :{p}"),
+                        _ => "port".into(),
+                    };
+                    (target, trimmed("session_id").map(|s| format!("bg {s}")))
+                }
+                "http" => {
+                    let url = trimmed("url").unwrap_or_default();
+                    let status = value["expected_status"]
+                        .as_u64()
+                        .map(|s| format!("expect {s}"));
+                    let primary = if url.is_empty() {
+                        "http".into()
+                    } else {
+                        format!("http {url}")
+                    };
+                    (primary, status)
+                }
+                "sleep" => {
+                    let target = value["duration_ms"]
+                        .as_u64()
+                        .map(|ms| format!("sleep {ms}ms"))
+                        .unwrap_or_else(|| "sleep".into());
+                    (target, None)
+                }
+                other => (other.to_owned(), None),
+            };
+            Some(ToolCallSummary {
+                primary,
+                tooltip: trimmed("url"),
+                context,
+                is_command: true,
+            })
+        }
+        "http_request" => {
+            let method = trimmed("method")
+                .map(|m| m.to_ascii_uppercase())
+                .unwrap_or_else(|| "GET".into());
+            let url = trimmed("url")?;
+            Some(ToolCallSummary {
+                primary: format!("{method} {url}"),
+                tooltip: Some(url),
+                context: trimmed("body_file").map(|f| format!("body {f}")),
+                is_command: true,
+            })
+        }
+        "batch_file_ops" => {
+            let ops = value["operations"].as_array()?;
+            let count = ops.len();
+            let paths: Vec<String> = ops
+                .iter()
+                .filter_map(|op| op["path"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(|p| crate::app::run_summary::split_dir_and_name(p).1.to_owned())
+                .collect();
+            let first = paths.first().cloned();
+            let primary = match (count, first) {
+                (0, _) => "0 ops".into(),
+                (1, Some(name)) => format!("1 file ({name})"),
+                (n, Some(name)) => format!("{n} files ({name}, +{})", n - 1),
+                (n, None) => format!("{n} ops"),
+            };
+            let tooltip = (!paths.is_empty()).then(|| paths.join("\n"));
+            Some(ToolCallSummary {
+                primary,
+                tooltip,
+                context: None,
+                is_command: false,
+            })
+        }
+        "read_command_output" => {
+            let id = trimmed("output_ref").or_else(|| trimmed("command_id"))?;
+            let stream = trimmed("stream");
+            let pattern = trimmed("pattern");
+            let primary = match stream {
+                Some(s) => format!("{s} #{}", short_ref(&id)),
+                None => format!("#{}", short_ref(&id)),
+            };
+            Some(ToolCallSummary {
+                primary,
+                tooltip: Some(id),
+                context: pattern.map(|p| format!("matching {p}")),
+                is_command: true,
+            })
+        }
+        "read_tool_output" => {
+            let reference = trimmed("output_ref")?;
+            let offset = value["offset"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .map(|n| format!("@{n}"));
+            Some(ToolCallSummary {
+                primary: format!("#{}", short_ref(&reference)),
+                tooltip: Some(reference),
+                context: offset,
+                is_command: true,
+            })
+        }
+        "read_compacted_record" => {
+            let id = trimmed("id")?;
+            Some(ToolCallSummary {
+                primary: id,
+                tooltip: None,
+                context: value["offset"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .map(|n| format!("@{n}")),
+                is_command: true,
+            })
+        }
+        "search_compacted_history" => {
+            let query = trimmed("query").and_then(|q| compact_inline_text(&q))?;
+            Some(ToolCallSummary {
+                primary: query,
+                tooltip: None,
+                context: None,
+                is_command: false,
+            })
+        }
+        "generate_image" | "generate_video" => {
+            let prompt = trimmed("prompt").and_then(|p| compact_inline_text(&p))?;
+            Some(ToolCallSummary {
+                primary: prompt,
+                tooltip: trimmed("prompt"),
+                context: trimmed("model"),
+                is_command: false,
+            })
+        }
+        "manage_tasks" => {
+            let action = trimmed("action")?;
+            Some(ToolCallSummary {
+                primary: action,
+                tooltip: None,
+                context: None,
+                is_command: false,
+            })
+        }
+        "submit_plan" => {
+            let title = trimmed("title")?;
+            Some(ToolCallSummary {
+                primary: title,
+                tooltip: None,
+                context: None,
+                is_command: false,
+            })
+        }
         "search" => {
-            let primary = value["query"]
+            let pattern = value["pattern"]
                 .as_str()
-                .and_then(compact_inline_text)
-                .or_else(|| non_root_path(&value))?;
-            let context = value["query"]
-                .as_str()
-                .and_then(compact_inline_text)
-                .and(non_root_path(&value));
+                .or_else(|| value["query"].as_str())
+                .and_then(compact_inline_text);
+            let primary = pattern.clone().or_else(|| non_root_path(&value))?;
+            let context = pattern.and(non_root_path(&value));
             Some(ToolCallSummary {
                 primary,
                 tooltip: None,
@@ -515,35 +744,69 @@ pub(crate) fn tool_call_summary(call: &ToolCall) -> Option<ToolCallSummary> {
                 is_command: false,
             })
         }
-        _ => value["path"]
-            .as_str()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(|path| ToolCallSummary {
-                primary: path.to_owned(),
-                tooltip: None,
-                context: None,
-                is_command: false,
-            }),
+        _ => non_root_path(&value).map(|path| ToolCallSummary {
+            primary: path,
+            tooltip: None,
+            context: None,
+            is_command: false,
+        }),
     }
 }
 
+pub(crate) fn tool_call_row_interactive(
+    call: &ToolCall,
+    failed: bool,
+    entity: &Entity<Desktop>,
+    item: &TranscriptItem,
+) -> impl IntoElement {
+    tool_call_row_inner(call, failed)
+        .id(SharedString::from(format!("tool-row-{}", call.id)))
+        .cursor_pointer()
+        .rounded(px(6.))
+        .hover(|style| style.bg(rgba(NAV_HOVER)))
+        .on_click(open_tool_detail(entity, item))
+}
+
+#[allow(dead_code)]
 pub(crate) fn tool_call_row(call: &ToolCall) -> Div {
+    tool_call_row_inner(call, false)
+}
+
+fn tool_call_row_inner(call: &ToolCall, failed: bool) -> Div {
     let summary = tool_call_summary(call);
     let call_id = call.id.clone();
+    let label = match call.name.as_str() {
+        "bg_process" => "bg".to_owned(),
+        "wait_for" => "wait".to_owned(),
+        "http_request" => "http".to_owned(),
+        "batch_file_ops" => "batch edit".to_owned(),
+        "read_command_output" => "read output".to_owned(),
+        other => other.replace('_', " "),
+    };
+    let icon_path = match call.name.as_str() {
+        "http_request" => GLOBE,
+        "batch_file_ops" => FILE,
+        "generate_image" | "generate_video" => SPARKLES,
+        "manage_tasks" | "submit_plan" => PLAN_ICON,
+        "read_compacted_record" | "search_compacted_history" | "read_tool_output" => INFO,
+        _ => TERMINAL,
+    };
     div()
         .flex()
         .items_center()
         .gap_2()
         .px_2()
         .py_1()
-        .text_color(rgb(DIM))
-        .child(icon(TERMINAL, 12.))
+        .min_w_0()
+        .max_w_full()
+        .text_color(rgb(if failed { DANGER } else { DIM }))
+        .child(icon(icon_path, 12.).flex_none())
         .child(
             div()
+                .flex_none()
                 .typography(TypographyRole::ToolLabel)
-                .text_color(rgb(MUTED))
-                .child(call.name.replace('_', " ")),
+                .text_color(rgb(if failed { DANGER } else { MUTED }))
+                .child(label),
         )
         .when_some(summary, |line, summary| {
             let pill = div()
@@ -570,7 +833,7 @@ pub(crate) fn tool_call_row(call: &ToolCall) -> Div {
                 .child(summary.primary);
             line.child(pill)
                 .when_some(summary.context, |line, context| {
-                    line.child(muted(format!("in {context}")).min_w_0().truncate())
+                    line.child(muted(context).min_w_0().truncate())
                 })
         })
 }
@@ -655,6 +918,80 @@ mod tool_call_summary_tests {
             tool_call_summary(&call("read_command_output", r#"{"command_id":"cmd-4"}"#)).unwrap();
         assert_eq!(output.primary, "#cmd-4");
         assert!(output.is_command);
+
+        let output_ref = tool_call_summary(&call(
+            "read_command_output",
+            r#"{"output_ref":"abc123def4567890","stream":"stdout","pattern":"ERROR"}"#,
+        ))
+        .unwrap();
+        assert_eq!(output_ref.primary, "stdout #abc123def456…");
+        assert_eq!(output_ref.context.as_deref(), Some("matching ERROR"));
+        assert!(output_ref.is_command);
+
+        let search_pattern =
+            tool_call_summary(&call("search", r#"{"pattern":"fn main","path":"src"}"#)).unwrap();
+        assert_eq!(search_pattern.primary, "fn main");
+        assert_eq!(search_pattern.context.as_deref(), Some("src"));
+
+        let bg_start = tool_call_summary(&call(
+            "bg_process",
+            r#"{"action":"start","command":"npm run dev","path":"web"}"#,
+        ))
+        .unwrap();
+        assert_eq!(bg_start.primary, "start npm run dev");
+        assert_eq!(bg_start.context.as_deref(), Some("web"));
+
+        let bg_logs = tool_call_summary(&call(
+            "bg_process",
+            r#"{"action":"logs","session_id":"srv-1","stream":"stderr"}"#,
+        ))
+        .unwrap();
+        assert_eq!(bg_logs.primary, "logs srv-1 (stderr)");
+
+        let bg_stop = tool_call_summary(&call(
+            "bg_process",
+            r#"{"action":"stop","session_id":"srv-1"}"#,
+        ))
+        .unwrap();
+        assert_eq!(bg_stop.primary, "stop srv-1");
+
+        let bg_port = tool_call_summary(&call(
+            "bg_process",
+            r#"{"action":"port_owner","port":3000}"#,
+        ))
+        .unwrap();
+        assert_eq!(bg_port.primary, "port :3000");
+
+        let wait_port = tool_call_summary(&call(
+            "wait_for",
+            r#"{"kind":"port","host":"127.0.0.1","port":8080,"session_id":"api"}"#,
+        ))
+        .unwrap();
+        assert_eq!(wait_port.primary, "port 127.0.0.1:8080");
+        assert_eq!(wait_port.context.as_deref(), Some("bg api"));
+
+        let wait_http = tool_call_summary(&call(
+            "wait_for",
+            r#"{"kind":"http","url":"http://localhost:3000/health","expected_status":200}"#,
+        ))
+        .unwrap();
+        assert_eq!(wait_http.primary, "http http://localhost:3000/health");
+        assert_eq!(wait_http.context.as_deref(), Some("expect 200"));
+
+        let http = tool_call_summary(&call(
+            "http_request",
+            r#"{"method":"post","url":"https://example.com/api","body_file":"payload.json"}"#,
+        ))
+        .unwrap();
+        assert_eq!(http.primary, "POST https://example.com/api");
+        assert_eq!(http.context.as_deref(), Some("body payload.json"));
+
+        let batch = tool_call_summary(&call(
+            "batch_file_ops",
+            r#"{"operations":[{"action":"edit","path":"src/a.rs"},{"action":"write","path":"src/b.rs"}]}"#,
+        ))
+        .unwrap();
+        assert_eq!(batch.primary, "2 files (a.rs, +1)");
 
         assert_eq!(
             tool_call_summary(&call("execute_command", r#"{"command":"#)),

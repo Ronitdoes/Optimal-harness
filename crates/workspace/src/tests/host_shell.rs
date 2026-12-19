@@ -558,12 +558,19 @@ async fn shell_output_pages_reconstruct_both_streams_and_expire_with_the_run() {
             &run,
             "execute_command",
             json!({
-                "command": "for /L %i in (1,1,40000) do @echo 012345678901234567890123456789"
+                "command": "(for /L %i in (1,1,40000) do @echo 012345678901234567890123456789) & echo done>after-big.txt"
             }),
         )
         .await,
     );
     assert_eq!(capped["capture_truncated"], true);
+    assert_eq!(capped["exit_code"], 0);
+    assert_eq!(
+        fs::read_to_string(scratch.path().join("after-big.txt"))
+            .unwrap()
+            .trim(),
+        "done"
+    );
     let page = result(
         tool(
             &run,

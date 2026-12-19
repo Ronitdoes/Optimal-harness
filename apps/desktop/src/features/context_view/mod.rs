@@ -229,7 +229,8 @@ impl Desktop {
             }
             Ok(_) => {
                 state.raw_json = None;
-                state.data = Load::Failed("The service returned an unexpected context reply.".into());
+                state.data =
+                    Load::Failed("The service returned an unexpected context reply.".into());
             }
             Err(error) => {
                 if !matches!(state.data, Load::Ready(_)) {
@@ -271,7 +272,8 @@ impl Desktop {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| path.display().to_string());
-                            this.notice = Some(format!("Exported context snapshot to {file_name}."));
+                            this.notice =
+                                Some(format!("Exported context snapshot to {file_name}."));
                         }
                         Err(err) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(

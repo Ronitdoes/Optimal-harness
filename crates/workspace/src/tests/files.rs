@@ -89,7 +89,7 @@ async fn revision_checked_delete_previews_rejects_stale_and_restores_exact_bytes
     assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
     assert_eq!(
         tool(&run, "write_file", restore).await,
-        Error::Conflict.tool_failure()
+        Error::DestinationExists.tool_failure()
     );
 }
 
@@ -546,6 +546,8 @@ async fn oversized_utf8_line_has_a_forward_continuation() {
         let Some(next) = page["next_byte_offset"].as_u64() else {
             break;
         };
+        let used = page["lines"][0].to_string().len() + 1;
+        assert!((files::READ_LINES_JSON_BYTES - 2..=files::READ_LINES_JSON_BYTES).contains(&used));
         assert!(next > offset);
         offset = next;
     }
@@ -787,9 +789,10 @@ async fn parallel_writes_to_new_nested_directories_succeed() {
             json!({"path": "tool-test/nested/gamma.txt", "content": "gamma"}),
         ),
     );
-    let _ = result(a);
-    let _ = result(b);
-    let _ = result(c);
+    for created in [a, b, c].map(result) {
+        let read = result(tool(&run, "read_file", json!({"path":created["path"]})).await);
+        assert_eq!(created["revision"], read["revision"]);
+    }
 
     assert_eq!(
         fs::read_to_string(root.join("tool-test/alpha.txt")).unwrap(),

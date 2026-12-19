@@ -1028,6 +1028,7 @@ fn capture(
     };
     let mut last_emit = Instant::now() - Duration::from_millis(200);
     let mut dirty = false;
+    let mut overflow = Vec::new();
     loop {
         if let Err(error) = deadline.check(Error::Timeout) {
             captured.stop = Some(match error {
@@ -1040,18 +1041,18 @@ fn capture(
         }
         let remaining = limit - captured.stdout.len() - captured.stderr.len();
         let progress = if remaining == 0 {
-            let mut overflow = Vec::new();
-            if drain(stdout, &mut overflow, 1)? > 0 || drain(stderr, &mut overflow, 1)? > 0 {
-                captured.truncated = true;
-                return Ok(captured);
-            }
-            false
+            // Keep both pipes flowing until exit, even after retention stops.
+            overflow.clear();
+            let discarded = drain(stdout, &mut overflow, usize::MAX)?
+                + drain(stderr, &mut overflow, usize::MAX)?;
+            captured.truncated |= discarded > 0;
+            discarded > 0
         } else {
             let read_stdout = drain(stdout, &mut captured.stdout, remaining)?;
             let read_stderr = drain(stderr, &mut captured.stderr, remaining - read_stdout)?;
             read_stdout + read_stderr > 0
         };
-        if progress {
+        if progress && remaining > 0 {
             dirty = true;
         }
         if dirty

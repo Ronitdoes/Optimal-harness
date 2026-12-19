@@ -613,6 +613,24 @@ impl CreatedParents {
         )
     }
 
+    // Reopening newly created ancestors can conflict with the DELETE access
+    // held for rollback. Resolve the new name directly under the held parent.
+    pub(super) fn open_published(&self, target: &Path) -> Result<File> {
+        let (parent, _) = self.guards.last().expect("pinned destination directory");
+        optimal_core::perf::FILE_OPENS.add(1);
+        let file = open_child(
+            parent,
+            target.file_name().ok_or(Error::Denied)?,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        )?;
+        validate_file(&file, target)?;
+        Ok(file)
+    }
+
     pub(super) fn publish(&mut self, staged: &File, name: &OsStr) -> Result<()> {
         let (parent, _) = self.guards.last().expect("pinned destination directory");
         let name: Vec<_> = name.encode_wide().collect();

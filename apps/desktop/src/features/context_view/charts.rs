@@ -68,14 +68,20 @@ pub(super) fn context_stacked_bar(snapshot: &ContextSnapshot) -> impl IntoElemen
     let threshold_frac = snapshot
         .compaction_threshold_tokens
         .map(|t| (t as f32 / window_tokens as f32).clamp(0.02, 0.99));
-    let tip = match (snapshot.compaction_threshold_tokens, snapshot.reserve_tokens) {
+    let tip = match (
+        snapshot.compaction_threshold_tokens,
+        snapshot.reserve_tokens,
+    ) {
         (Some(threshold), Some(reserve)) => format!(
             "Compaction triggers at {} tokens ({} reserved for output)",
             compact_tokens(threshold),
             compact_tokens(reserve)
         ),
         (Some(threshold), None) => {
-            format!("Compaction triggers at {} tokens", compact_tokens(threshold))
+            format!(
+                "Compaction triggers at {} tokens",
+                compact_tokens(threshold)
+            )
         }
         _ => "Context window utilization".into(),
     };
@@ -401,21 +407,22 @@ pub(super) fn timeline_chart(
                         ));
                     }
                     let mut y_cursor = baseline_y;
-                    let mut draw_segment = |y_cursor: &mut gpui_kit::Pixels, val: u64, color: u32| {
-                        if val == 0 {
-                            return;
-                        }
-                        let seg_h = ((val as f32 / max_val as f32) * h).max(2.0);
-                        let top = (*y_cursor - px(seg_h)).max(bounds.origin.y);
-                        let actual_h = *y_cursor - top;
-                        if actual_h > px(0.0) {
-                            window.paint_quad(fill(
-                                Bounds::new(point(x, top), size(px(bar_w), actual_h)),
-                                rgb(color),
-                            ));
-                        }
-                        *y_cursor = top;
-                    };
+                    let mut draw_segment =
+                        |y_cursor: &mut gpui_kit::Pixels, val: u64, color: u32| {
+                            if val == 0 {
+                                return;
+                            }
+                            let seg_h = ((val as f32 / max_val as f32) * h).max(2.0);
+                            let top = (*y_cursor - px(seg_h)).max(bounds.origin.y);
+                            let actual_h = *y_cursor - top;
+                            if actual_h > px(0.0) {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(x, top), size(px(bar_w), actual_h)),
+                                    rgb(color),
+                                ));
+                            }
+                            *y_cursor = top;
+                        };
 
                     match mode {
                         ChartMode::Added => {

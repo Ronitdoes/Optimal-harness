@@ -312,7 +312,10 @@ pub fn estimate_message_parts(
                     continue;
                 }
                 let (category, label) = if message.metadata.hidden {
-                    (ContextCategory::Notices, Some("Hidden system notice".into()))
+                    (
+                        ContextCategory::Notices,
+                        Some("Hidden system notice".into()),
+                    )
                 } else if message.role == Role::System || message.role == Role::Developer {
                     (ContextCategory::Notices, Some("System notice".into()))
                 } else if idx > 0
@@ -515,9 +518,10 @@ mod tests {
 
     #[test]
     fn token_usage_deserializes_legacy_and_roundtrips_cache_fields() {
-        let legacy: TokenUsage =
-            serde_json::from_str(r#"{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}"#)
-                .unwrap();
+        let legacy: TokenUsage = serde_json::from_str(
+            r#"{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}"#,
+        )
+        .unwrap();
         assert_eq!(legacy.cached_input_tokens, None);
         assert_eq!(legacy.cache_creation_tokens, None);
 

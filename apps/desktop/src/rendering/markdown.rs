@@ -1,11 +1,11 @@
 use crate::app::{code_view, history::RowMeasurement, theme::*};
 use ::markdown::{ParseOptions, mdast::Node, to_mdast};
-use gpui_kit::base::SelectableText;
 use gpui_kit::base::text::{CodeBlock, TextView, TextViewStyle};
+use gpui_kit::base::{Scrollbar, ScrollbarMode, SelectableText};
 use gpui_kit::component::{Sizable, button::ButtonVariants};
 use gpui_kit::{
-    App, ClipboardItem, Div, FontWeight, HighlightStyle, IntoElement, RenderOnce, SharedString,
-    StyleRefinement, ViewElement, Window, div, prelude::*, px, rgb, rgba,
+    App, ClipboardItem, Div, FontWeight, HighlightStyle, IntoElement, RenderOnce, ScrollHandle,
+    SharedString, StyleRefinement, ViewElement, Window, div, prelude::*, px, rgb, rgba,
 };
 use std::{
     ops::Range,
@@ -362,7 +362,9 @@ struct PreparedTable {
     raw_source: SharedString,
     rows: Vec<Vec<PreparedCell>>,
     table_id: SharedString,
+    scrollbar_id: SharedString,
     copy_id: SharedString,
+    scroll: ScrollHandle,
 }
 
 #[derive(Debug)]
@@ -623,7 +625,9 @@ impl PreparedTable {
             raw_source: SharedString::from(raw.to_owned()),
             rows,
             table_id: SharedString::from(format!("{scope}-{offset}-table")),
+            scrollbar_id: SharedString::from(format!("{scope}-{offset}-table-hscroll")),
             copy_id: SharedString::from(format!("{scope}-{offset}-copy-table")),
+            scroll: ScrollHandle::new(),
         }
     }
 }
@@ -673,41 +677,44 @@ fn numeric_cell(text: &str) -> bool {
 }
 
 fn render_table(prepared: &PreparedTable, style: &TextViewStyle) -> Div {
-    let grid = rgba(0x383838ff);
+    const HEADER_H: f32 = 38.;
+    const ROW_H: f32 = 40.;
+    let outer_bg = rgb(0x1f1f22);
+    let outer_border = rgba(0xffffff10);
+    let body_bg = rgb(0x131315);
+    let divider = rgba(0xffffff0f);
     let table = &prepared.table;
+    let row_count = table.rows.len();
+    let has_body = row_count > 1;
     let columns = table.right.iter().enumerate().map(move |(col, &right)| {
         div()
             .flex()
             .flex_col()
-            .flex_none()
-            .when(col > 0, |column| column.border_l_1().border_color(grid))
+            .flex_grow(1.)
+            .flex_shrink_0()
             .children(table.rows.iter().enumerate().map(move |(row, _)| {
                 let header = row == 0;
+                let is_last_body = row + 1 == row_count;
                 let cell = &prepared.rows[row][col];
                 let cell_style = style
                     .clone()
                     .with_foreground(rgb(if header { MUTED } else { TEXT }).into());
                 div()
-                    .h(px(27.))
+                    .when(header, |c| c.h(px(HEADER_H)))
+                    .when(!header, |c| c.min_h(px(ROW_H)).py(px(10.)))
                     .flex()
                     .items_center()
-                    .px(px(8.))
+                    .px(px(16.))
                     .when(right, |cell| cell.justify_end())
-                    .when(row + 1 < table.rows.len(), |cell| {
-                        cell.border_b_1().border_color(grid)
-                    })
-                    .when(header, |cell| {
-                        cell.text_size(px(12.)).font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!header && row % 2 == 0, |cell| {
-                        cell.bg(rgba((CARD & 0xffffff00) | 0x80))
+                    .when(!header && !is_last_body, |cell| {
+                        cell.border_b_1().border_color(divider)
                     })
                     .child(
                         markdown_text(cell.id.clone(), cell.source.clone(), cell_style)
-                            .text_size(px(if header { 12. } else { 14. }))
-                            .line_height(px(20.))
+                            .text_size(px(if header { 12. } else { 13.5 }))
+                            .line_height(px(if header { 16. } else { 20. }))
                             .font_weight(if header {
-                                FontWeight::SEMIBOLD
+                                FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
@@ -723,20 +730,64 @@ fn render_table(prepared: &PreparedTable, style: &TextViewStyle) -> Div {
         .gap_1()
         .child(
             div()
-                .id(prepared.table_id.clone())
+                .relative()
                 .w_full()
+                .min_w_0()
+                .rounded(px(14.))
+                .bg(outer_bg)
+                .border_1()
+                .border_color(outer_border)
+                .p(px(8.))
                 .flex()
-                .overflow_x_scroll()
+                .flex_col()
                 .child(
                     div()
-                        .flex()
-                        .flex_none()
-                        .border_1()
-                        .border_color(grid)
-                        .rounded_md()
-                        .overflow_hidden()
-                        .children(columns),
-                ),
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .when(has_body, |wrap| {
+                            wrap.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top(px(HEADER_H))
+                                    .bottom_0()
+                                    .rounded(px(10.))
+                                    .bg(body_bg)
+                                    .border_1()
+                                    .border_color(divider),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(prepared.table_id.clone())
+                                .track_scroll(&prepared.scroll)
+                                .w_full()
+                                .min_w_0()
+                                .rounded_b(px(10.))
+                                .flex()
+                                .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
+                                .child(div().flex().flex_none().min_w_full().children(columns)),
+                        ),
+                )
+                .when(table.overflow, |view| {
+                    view.child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .min_w_0()
+                            .mt(px(4.))
+                            .h(Scrollbar::width())
+                            .child(
+                                Scrollbar::horizontal(&prepared.scroll)
+                                    .id(prepared.scrollbar_id.clone())
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
+                    )
+                }),
         )
         .when(table.overflow, |view| {
             let source = prepared.raw_source.clone();

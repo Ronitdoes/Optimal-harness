@@ -114,6 +114,8 @@ impl Desktop {
             .small()
             .typography(TypographyRole::ModelSelector)
             .dropdown_caret(true)
+            .flex_shrink(1.)
+            .min_w_0()
             .max_w(px(if compact { 104. } else { 225. }))
             .tooltip(self.model.clone()),
             cx,
@@ -247,10 +249,12 @@ impl Desktop {
                             .pb_2()
                             .child(
                                 div()
+                                    .flex_1()
                                     .flex()
                                     .items_center()
                                     .gap_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .child(
                                         icon_button(
                                             "composer-media",
@@ -361,12 +365,7 @@ impl Desktop {
                     None,
                     None,
                 ),
-                None => (
-                    0.,
-                    "Usage appears after a model request".into(),
-                    None,
-                    None,
-                ),
+                None => (0., "Usage appears after a model request".into(), None, None),
             },
         };
         div()

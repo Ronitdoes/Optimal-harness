@@ -45,11 +45,12 @@ impl Desktop {
                             })),
                     )
                     .child(
-                        icon_button("close-context-view", CLOSE, "Close context viewer")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        icon_button("close-context-view", CLOSE, "Close context viewer").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.close_context_view();
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     ),
             );
 
@@ -69,10 +70,7 @@ impl Desktop {
                 .child(muted(message.clone()).text_color(rgb(DANGER)))
                 .into_any_element(),
             Load::Ready(snapshot) if is_raw => {
-                let raw_text = state
-                    .raw_json
-                    .clone()
-                    .unwrap_or_else(|| "{}".into());
+                let raw_text = state.raw_json.clone().unwrap_or_else(|| "{}".into());
                 let copy_text = raw_text.clone();
                 let container = div()
                     .w_full()
@@ -242,7 +240,12 @@ impl Desktop {
         let pct_label = snapshot
             .window_tokens
             .filter(|&w| w > 0)
-            .map(|w| format!("{prefix}{:.0}%", (snapshot.used_tokens as f64 / w as f64) * 100.0))
+            .map(|w| {
+                format!(
+                    "{prefix}{:.0}%",
+                    (snapshot.used_tokens as f64 / w as f64) * 100.0
+                )
+            })
             .unwrap_or_else(|| "—".into());
         let frac_label = match snapshot.window_tokens.filter(|&w| w > 0) {
             Some(window) => format!(
@@ -348,9 +351,11 @@ impl Desktop {
                                         "Export context snapshot as JSON",
                                     )
                                     .size(px(26.))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.export_context_json(window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.export_context_json(window, cx);
+                                        },
+                                    )),
                                 )
                             }),
                     ),
@@ -416,14 +421,12 @@ impl Desktop {
         let rows: Vec<_> = snapshot
             .categories
             .iter()
-            .filter(|c| c.tokens > 0 || matches!(c.category, optimal_core::agent::ContextCategory::Messages))
+            .filter(|c| {
+                c.tokens > 0 || matches!(c.category, optimal_core::agent::ContextCategory::Messages)
+            })
             .collect();
 
-        let mut list = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(2.));
+        let mut list = div().w_full().flex().flex_col().gap(px(2.));
 
         for (i, item) in rows.iter().enumerate() {
             let cat = item.category;
@@ -432,11 +435,9 @@ impl Desktop {
             let selected = state.selected_category == Some(cat);
             let color = category_color(cat);
             let bar_frac = (item.tokens as f32 / denom as f32).clamp(0.0, 1.0);
-            let in_hint = if item.tokens > 0
-                && item.input_tokens > 0
-                && item.output_tokens > 0
-            {
-                let in_pct = ((item.input_tokens as f64 / item.tokens as f64) * 100.0).round() as u64;
+            let in_hint = if item.tokens > 0 && item.input_tokens > 0 && item.output_tokens > 0 {
+                let in_pct =
+                    ((item.input_tokens as f64 / item.tokens as f64) * 100.0).round() as u64;
                 Some(format!("{in_pct}% in"))
             } else {
                 None
@@ -488,11 +489,13 @@ impl Desktop {
                                 } else {
                                     FontWeight::MEDIUM
                                 })
-                                .text_color(rgb(if item.tokens >= 5_000 && !expanded && !selected {
-                                    MUTED
-                                } else {
-                                    TEXT
-                                }))
+                                .text_color(rgb(
+                                    if item.tokens >= 5_000 && !expanded && !selected {
+                                        MUTED
+                                    } else {
+                                        TEXT
+                                    },
+                                ))
                                 .child(cat.label()),
                         )
                         .when_some(in_hint, |r, hint| {
@@ -758,12 +761,7 @@ fn section_heading(label: &'static str, right: Option<String>) -> Div {
                 .child(label),
         )
         .when_some(right, |row, value| {
-            row.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(DIM))
-                    .child(value),
-            )
+            row.child(div().text_size(px(12.)).text_color(rgb(DIM)).child(value))
         })
 }
 

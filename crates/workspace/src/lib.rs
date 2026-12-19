@@ -146,6 +146,8 @@ enum Error {
     Timeout,
     #[error("HTTP request failed: {0}")]
     HttpFailed(String),
+    #[error("The HTTP request body_file was not found. Check the file path and try again.")]
+    BodyFileNotFound,
     #[error("Timed out waiting for readiness: {0}")]
     WaitTimeout(String),
     #[error("The workspace subprocess timed out while {0}.")]
@@ -204,7 +206,7 @@ impl Error {
             Self::InvalidByteOffset => (Some(InvalidByteOffset), self.to_string()),
             Self::FileInUse => (Some(FileInUse), self.to_string()),
             Self::RecoveryRequired(_) => (Some(RecoveryRequired), self.to_string()),
-            Self::OutputUnavailable => (Some(NotFound), self.to_string()),
+            Self::OutputUnavailable | Self::BodyFileNotFound => (Some(NotFound), self.to_string()),
             Self::Busy => (Some(Busy), self.to_string()),
             Self::Timeout | Self::WaitTimeout(_) => (Some(CommandTimeout), self.to_string()),
             Self::HttpFailed(_) => (Some(HttpFailed), self.to_string()),

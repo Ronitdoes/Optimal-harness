@@ -85,16 +85,12 @@ impl Base {
     }
 }
 
-fn json_str_escaped_len(text: &str) -> usize {
-    let mut extra = 0usize;
-    for b in text.bytes() {
-        match b {
-            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => extra += 1,
-            0..=0x1f => extra += 5,
-            _ => {}
-        }
+fn json_byte_len(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+        0..=0x1f => 6,
+        _ => 1,
     }
-    text.len() + extra
 }
 
 fn decimal_digits(mut value: usize) -> usize {
@@ -111,7 +107,7 @@ fn json_line_entry_len(number: usize, byte_offset: usize, text: &str) -> usize {
     // compact JSON format (`{"number":1,"text":"..."}` plus optional `,"byte_offset":N`).
     let base = "{\"number\":,\"text\":\"\"}".len()
         + decimal_digits(number)
-        + json_str_escaped_len(text)
+        + text.bytes().map(json_byte_len).sum::<usize>()
         + 1;
     if byte_offset > 0 {
         base + ",\"byte_offset\":".len() + decimal_digits(byte_offset)
@@ -176,11 +172,20 @@ pub(super) fn read(
         }
         next_line = Some(index + 1);
         if lines.is_empty() {
-            // JSON escaping can increase the page size, so size the actual result entry.
-            let mut end = remaining.floor_char_boundary(remaining.len().min(READ_LINES_JSON_BYTES));
-            while entry(&remaining[..end]).to_string().len() + 1 > READ_LINES_JSON_BYTES {
-                end = remaining.floor_char_boundary(end / 2);
-            }
+            let mut budget =
+                READ_LINES_JSON_BYTES - json_line_entry_len(index + 1, byte_offset, "");
+            let bytes = remaining
+                .bytes()
+                .take_while(|&byte| {
+                    let cost = json_byte_len(byte);
+                    if cost > budget {
+                        return false;
+                    }
+                    budget -= cost;
+                    true
+                })
+                .count();
+            let end = remaining.floor_char_boundary(bytes);
             lines.push(entry(&remaining[..end]));
             next_byte_offset = Some(byte_offset + end);
         }
@@ -220,20 +225,14 @@ pub(super) fn create(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let proposed = diff(path.text(), None, contents)?;
-    publish_new(root, path, contents, cancel).map_err(|error| match error {
-        Error::Conflict => Error::DestinationExists,
-        other => other,
-    })?;
-    let mut result = json!({
+    let revision = publish_new(root, path, contents, cancel)?;
+    Ok(json!({
         "path": path.text(),
         "edit": "applied",
         "diff": proposed,
         "bytes": contents.len(),
-    });
-    if let Some(revision) = file_revision(root, path) {
-        result["revision"] = json!(revision);
-    }
-    Ok(result)
+        "revision": revision,
+    }))
 }
 
 fn publish_new(
@@ -241,12 +240,24 @@ fn publish_new(
     path: &Relative,
     contents: &str,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<String> {
     check_cancel(cancel)?;
     let (mut parents, target) = root.create_target(path, cancel)?;
     let stage = StagedFile::new(&parents, target.parent().ok_or(Error::Denied)?, contents)?;
     check_cancel(cancel)?;
-    stage.publish(&target, &mut parents)
+    let identity = paths::identity(&stage.file)?;
+    stage
+        .publish(&target, &mut parents)
+        .map_err(|error| match error {
+            Error::Conflict => Error::DestinationExists,
+            other => other,
+        })?;
+
+    let published = Base::from_file(&parents.open_published(&target)?)?;
+    if published.identity != identity || published.text != contents {
+        return Err(Error::Conflict);
+    }
+    Ok(published.revision)
 }
 
 pub(super) struct DeletedFile {
@@ -264,13 +275,12 @@ impl DeletedFile {
         if self.path.text() != path.text() {
             return Err(Error::Invalid);
         }
-        publish_new(root, path, &self.contents, cancel)?;
-        let restored = Base::read(root, path)?;
+        let revision = publish_new(root, path, &self.contents, cancel)?;
         Ok(json!({
             "path": path.text(),
             "edit": "applied",
             "restored": true,
-            "revision": restored.revision,
+            "revision": revision,
             "revision_note": "Restoring recreates the file on disk with a new identity and revision; use this returned revision for subsequent edits or deletes."
         }))
     }

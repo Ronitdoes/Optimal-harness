@@ -4,8 +4,7 @@ use crate::protocol::desktop::{
     ContextTurnPoint,
 };
 use optimal_core::agent::{
-    ContextCategory, ContextSetupItem, ContextSetupSnapshot, compaction_threshold_tokens,
-    estimate_message_parts,
+    ContextCategory, ContextSetupSnapshot, compaction_threshold_tokens, estimate_message_parts,
 };
 use optimal_core::model::Content;
 use std::collections::HashMap;
@@ -44,6 +43,43 @@ fn share_pct(tokens: u64, denom: u64) -> f64 {
         return 0.0;
     }
     (tokens as f64 / denom as f64) * 100.0
+}
+
+/// Distributes `target` across buckets proportionally to `weights` using largest-remainder
+/// rounding so the returned integers sum exactly to `target` (when at least one weight > 0).
+fn allocate_proportional(weights: &[u64], target: u64) -> Vec<u64> {
+    let total_weight: u128 = weights.iter().map(|&w| w as u128).sum();
+    if total_weight == 0 || target == 0 {
+        return vec![0; weights.len()];
+    }
+    let target_u128 = target as u128;
+    let mut allocated = Vec::with_capacity(weights.len());
+    let mut remainders = Vec::with_capacity(weights.len());
+    let mut assigned: u128 = 0;
+
+    for (idx, &w) in weights.iter().enumerate() {
+        let exact = (w as u128) * target_u128;
+        let floor = exact / total_weight;
+        let rem = exact % total_weight;
+        allocated.push(floor as u64);
+        remainders.push((rem, w, idx));
+        assigned += floor;
+    }
+
+    let mut leftover = target_u128.saturating_sub(assigned) as usize;
+    remainders.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for &(_, _, idx) in remainders.iter() {
+        if leftover == 0 {
+            break;
+        }
+        allocated[idx] = allocated[idx].saturating_add(1);
+        leftover -= 1;
+    }
+    allocated
 }
 
 #[derive(Default)]
@@ -117,53 +153,54 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
     let mut current_model: Option<String> = None;
     let mut last_setup: Option<ContextSetupSnapshot> = None;
 
-    let mut consume = |sequence: i64, run_id: Option<i64>, kind: &str, payload: &str| -> Result<()> {
-        match kind {
-            "run_started" => {
-                let value: Value = serde_json::from_str(payload)?;
-                if let Some(p) = value["provider"].as_str() {
-                    current_provider = Some(p.to_owned());
-                }
-                if let Some(m) = value["model"].as_str() {
-                    current_model = Some(m.to_owned());
-                }
-            }
-            "message" => {
-                let message: Message = serde_json::from_str(payload)?;
-                for part in &message.content {
-                    if let Content::ToolCall(call) = part {
-                        tool_names.insert(call.id.clone(), call.name.clone());
+    let mut consume =
+        |sequence: i64, run_id: Option<i64>, kind: &str, payload: &str| -> Result<()> {
+            match kind {
+                "run_started" => {
+                    let value: Value = serde_json::from_str(payload)?;
+                    if let Some(p) = value["provider"].as_str() {
+                        current_provider = Some(p.to_owned());
+                    }
+                    if let Some(m) = value["model"].as_str() {
+                        current_model = Some(m.to_owned());
                     }
                 }
-                messages.push(message);
-            }
-            "compaction" => {
-                let checkpoint: Checkpoint = serde_json::from_str(payload)?;
-                if checkpoint.through <= messages.len() {
-                    checkpoints.push(checkpoint);
+                "message" => {
+                    let message: Message = serde_json::from_str(payload)?;
+                    for part in &message.content {
+                        if let Content::ToolCall(call) = part {
+                            tool_names.insert(call.id.clone(), call.name.clone());
+                        }
+                    }
+                    messages.push(message);
                 }
-            }
-            "model_attempt" => {
-                let attempt: ModelAttempt = serde_json::from_str(payload)?;
-                if attempt.setup_breakdown.is_some() {
-                    last_setup = attempt.setup_breakdown.clone();
+                "compaction" => {
+                    let checkpoint: Checkpoint = serde_json::from_str(payload)?;
+                    if checkpoint.through <= messages.len() {
+                        checkpoints.push(checkpoint);
+                    }
                 }
-                let checkpoint_through = checkpoints.last().map_or(0, |c| c.through);
-                attempts.push(AttemptRecord {
-                    run_id,
-                    sequence,
-                    model: current_model.clone(),
-                    provider: current_provider.clone(),
-                    attempt,
-                    message_cursor: messages.len(),
-                    compaction_count: checkpoints.len(),
-                    checkpoint_through,
-                });
+                "model_attempt" => {
+                    let attempt: ModelAttempt = serde_json::from_str(payload)?;
+                    if attempt.setup_breakdown.is_some() {
+                        last_setup = attempt.setup_breakdown.clone();
+                    }
+                    let checkpoint_through = checkpoints.last().map_or(0, |c| c.through);
+                    attempts.push(AttemptRecord {
+                        run_id,
+                        sequence,
+                        model: current_model.clone(),
+                        provider: current_provider.clone(),
+                        attempt,
+                        message_cursor: messages.len(),
+                        compaction_count: checkpoints.len(),
+                        checkpoint_through,
+                    });
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     if branch_count == 1 {
         let mut stmt = db.prepare_cached(
@@ -336,26 +373,27 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
             peak_added_index = Some(1);
         }
 
-        let (cached_tokens, cache_creation_tokens, uncached_tokens) =
-            if let Some(usage) = &record.attempt.usage
-                && let Some(cached) = usage.cached_input_tokens
-                && usage.prompt_tokens > 0
-            {
-                let created = usage.cache_creation_tokens.unwrap_or(0);
-                let uncached = usage
-                    .prompt_tokens
-                    .saturating_sub(cached)
-                    .saturating_sub(created);
-                cache_reported = true;
-                total_cached = total_cached.saturating_add(cached);
-                total_cache_creation = total_cache_creation.saturating_add(created);
-                total_uncached = total_uncached.saturating_add(uncached);
-                cache_prompt_denom = cache_prompt_denom.saturating_add(usage.prompt_tokens);
-                latest_cache_hit_ratio = Some((cached as f64 / usage.prompt_tokens as f64).clamp(0., 1.));
-                (Some(cached), usage.cache_creation_tokens, Some(uncached))
-            } else {
-                (None, None, None)
-            };
+        let (cached_tokens, cache_creation_tokens, uncached_tokens) = if let Some(usage) =
+            &record.attempt.usage
+            && let Some(cached) = usage.cached_input_tokens
+            && usage.prompt_tokens > 0
+        {
+            let created = usage.cache_creation_tokens.unwrap_or(0);
+            let uncached = usage
+                .prompt_tokens
+                .saturating_sub(cached)
+                .saturating_sub(created);
+            cache_reported = true;
+            total_cached = total_cached.saturating_add(cached);
+            total_cache_creation = total_cache_creation.saturating_add(created);
+            total_uncached = total_uncached.saturating_add(uncached);
+            cache_prompt_denom = cache_prompt_denom.saturating_add(usage.prompt_tokens);
+            latest_cache_hit_ratio =
+                Some((cached as f64 / usage.prompt_tokens as f64).clamp(0., 1.));
+            (Some(cached), usage.cache_creation_tokens, Some(uncached))
+        } else {
+            (None, None, None)
+        };
 
         timeline.push(ContextTurnPoint {
             index: idx + 1,
@@ -415,8 +453,32 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
         .or_else(|| latest_attempt.and_then(|a| a.estimated_input_tokens))
         .unwrap_or(local_estimated_tokens);
     let calibration_delta = used_tokens as i64 - raw_local_base as i64;
-    let framing_and_padding = used_tokens
-        .saturating_sub(session_total.saturating_add(tool_tokens).saturating_add(instruction_tokens));
+    let raw_setup_sum = tool_tokens.saturating_add(instruction_tokens);
+
+    // Match OpenCode-style accounting: keep Setup & rules to actual fixed setup items
+    // (Tool catalog + System instructions) and distribute the tokenizer calibration delta
+    // and message framing proportionally across active Session categories.
+    // Raw unscaled estimate and calibration_delta remain exposed in the JSON snapshot.
+    let (session_target, scaled_tool_tokens, scaled_instruction_tokens) = if session_total > 0 {
+        if raw_setup_sum <= used_tokens {
+            (used_tokens - raw_setup_sum, tool_tokens, instruction_tokens)
+        } else {
+            let scaled = allocate_proportional(&[tool_tokens, instruction_tokens], used_tokens);
+            (0, scaled[0], scaled[1])
+        }
+    } else if raw_setup_sum > 0 {
+        let scaled = allocate_proportional(&[tool_tokens, instruction_tokens], used_tokens);
+        (0, scaled[0], scaled[1])
+    } else {
+        (0, tool_tokens, instruction_tokens)
+    };
+
+    let raw_cat_weights: Vec<u64> = accums.iter().map(|a| a.tokens).collect();
+    let scaled_cat_tokens = if session_total > 0 {
+        allocate_proportional(&raw_cat_weights, session_target)
+    } else {
+        vec![0; accums.len()]
+    };
 
     let window_tokens = latest_attempt
         .and_then(|a| a.context_window_tokens)
@@ -441,25 +503,52 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
             window,
             None,
             reserve_tokens.unwrap_or(0),
-            fixed_for_threshold.saturating_add(fixed_for_threshold.saturating_mul(15).div_ceil(100)),
+            fixed_for_threshold
+                .saturating_add(fixed_for_threshold.saturating_mul(15).div_ceil(100)),
         )
     });
 
-    let share_denom = used_tokens.max(session_total.saturating_add(tool_tokens).saturating_add(instruction_tokens).saturating_add(framing_and_padding));
+    let total_accounted = scaled_cat_tokens
+        .iter()
+        .copied()
+        .sum::<u64>()
+        .saturating_add(scaled_tool_tokens)
+        .saturating_add(scaled_instruction_tokens);
+    let share_denom = used_tokens.max(total_accounted);
     let mut categories: Vec<ContextCategoryBreakdown> = ContextCategory::ALL
         .into_iter()
         .map(|category| {
-            let mut accum = std::mem::take(&mut accums[category_index(category)]);
+            let idx = category_index(category);
+            let mut accum = std::mem::take(&mut accums[idx]);
+            let raw_tokens = accum.tokens;
+            let tokens = scaled_cat_tokens[idx];
+            let scale = if raw_tokens > 0 {
+                tokens as f64 / raw_tokens as f64
+            } else {
+                1.0
+            };
+            let (input_tokens, output_tokens) = if raw_tokens > 0 && tokens != raw_tokens {
+                let parts =
+                    allocate_proportional(&[accum.input_tokens, accum.output_tokens], tokens);
+                (parts[0], parts[1])
+            } else {
+                (accum.input_tokens, accum.output_tokens)
+            };
             accum
                 .items
                 .sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.label.cmp(&b.label)));
             accum.items.truncate(TOP_ITEMS_LIMIT);
+            if tokens != raw_tokens {
+                for item in &mut accum.items {
+                    item.tokens = ((item.tokens as f64) * scale).round() as u64;
+                }
+            }
             ContextCategoryBreakdown {
                 category,
-                tokens: accum.tokens,
-                input_tokens: accum.input_tokens,
-                output_tokens: accum.output_tokens,
-                share_pct: share_pct(accum.tokens, share_denom),
+                tokens,
+                input_tokens,
+                output_tokens,
+                share_pct: share_pct(tokens, share_denom),
                 count: accum.count,
                 top_items: accum.items,
             }
@@ -467,56 +556,24 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
         .collect();
     // Sort Session rows largest first (keeping zero rows last).
     categories.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    let session_total: u64 = categories.iter().map(|c| c.tokens).sum();
 
     let mut setup_rows = vec![
         ContextSetupRow {
             id: "tool_catalog".into(),
             label: "Tool catalog".into(),
-            tokens: tool_tokens,
-            share_pct: share_pct(tool_tokens, share_denom),
+            tokens: scaled_tool_tokens,
+            share_pct: share_pct(scaled_tool_tokens, share_denom),
             estimated: setup_estimated,
             items: tool_items,
         },
         ContextSetupRow {
             id: "system".into(),
             label: "System instructions".into(),
-            tokens: instruction_tokens,
-            share_pct: share_pct(instruction_tokens, share_denom),
+            tokens: scaled_instruction_tokens,
+            share_pct: share_pct(scaled_instruction_tokens, share_denom),
             estimated: setup_estimated,
             items: instruction_items,
-        },
-        ContextSetupRow {
-            id: "framing".into(),
-            label: "Framing & calibration".into(),
-            tokens: framing_and_padding,
-            share_pct: share_pct(framing_and_padding, share_denom),
-            estimated,
-            items: {
-                let mut items = vec![
-                    ContextSetupItem {
-                        name: "Request base framing".into(),
-                        tokens: base_framing,
-                    },
-                    ContextSetupItem {
-                        name: "Message framing".into(),
-                        tokens: message_framing_tokens,
-                    },
-                ];
-                let diff = framing_and_padding
-                    .saturating_sub(base_framing.saturating_add(message_framing_tokens));
-                if diff > 0 {
-                    items.push(ContextSetupItem {
-                        name: if estimated {
-                            "Estimator headroom (+15%)"
-                        } else {
-                            "Provider tokenizer delta"
-                        }
-                        .into(),
-                        tokens: diff,
-                    });
-                }
-                items
-            },
         },
     ];
     setup_rows.sort_by(|a, b| b.tokens.cmp(&a.tokens));
@@ -560,13 +617,16 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use optimal_core::agent::ContextSetupItem;
     use optimal_core::model::{FinishReason, OutputLimitSource, TokenUsage, ToolCall};
     use optimal_core::session::tool_message;
 
     #[tokio::test]
     async fn snapshot_breaks_down_categories_cache_and_timeline() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(&dir.path().join("ctx.sqlite")).await.unwrap();
+        let db = Database::open(&dir.path().join("ctx.sqlite"))
+            .await
+            .unwrap();
         let mut store = db.attach("ctx-session", "main").await.unwrap();
         store
             .begin(
@@ -683,6 +743,9 @@ mod tests {
         assert_eq!(snap.cache_creation_tokens, 50);
         assert_eq!(snap.uncached_input_tokens, 200);
         assert_eq!(snap.timeline.len(), 1);
+        assert_eq!(snap.setup_total, 200);
+        assert_eq!(snap.session_total, 800);
+        assert!(snap.setup_rows.iter().all(|r| r.id != "framing"));
         assert_eq!(snap.session_total + snap.setup_total, snap.used_tokens);
         assert!(
             snap.categories
@@ -698,5 +761,16 @@ mod tests {
                     .tokens
         );
         assert!(snap.compaction_threshold_tokens.is_some());
+    }
+
+    #[test]
+    fn allocate_proportional_sums_exactly() {
+        let out = allocate_proportional(&[1, 1, 1], 100);
+        assert_eq!(out.iter().sum::<u64>(), 100);
+        assert_eq!(out, vec![34, 33, 33]);
+
+        let skewed = allocate_proportional(&[150, 95, 33, 5], 363);
+        assert_eq!(skewed.iter().sum::<u64>(), 363);
+        assert!(skewed[0] > skewed[1] && skewed[1] > skewed[2] && skewed[2] > skewed[3]);
     }
 }

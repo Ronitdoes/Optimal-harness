@@ -58,7 +58,10 @@ impl HttpRequest {
     }
 
     pub(super) fn read_body_file(root: &paths::Root, path: &paths::Relative) -> Result<Vec<u8>> {
-        let (_parent, file) = root.file(path)?;
+        let (_parent, file) = root.file(path).map_err(|error| match error {
+            Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Error::BodyFileNotFound,
+            other => other,
+        })?;
         paths::read(&file, paths::MAX_FILE)
     }
 }

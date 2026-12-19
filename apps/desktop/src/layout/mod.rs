@@ -39,6 +39,7 @@ pub(crate) use optimal_core::{
     tools::Decision,
 };
 pub(crate) use optimal_runtime::protocol::desktop::{Request, TranscriptItem};
+pub(crate) use panels::faded_title;
 use panels::*;
 use resize::*;
 pub(crate) use std::{

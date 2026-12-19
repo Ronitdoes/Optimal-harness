@@ -4,6 +4,17 @@ use std::{
     net::TcpListener,
 };
 
+#[tokio::test]
+async fn missing_http_body_reports_not_found() {
+    let dir = scratch();
+    let run = workspace(dir.path()).start_run();
+    let args = json!({"method":"POST", "url":"http://127.0.0.1:1/", "body_file":"missing.txt"});
+    assert!(matches!(
+        tool(&run, "http_request", args).await,
+        ToolOutcome::Failed { code: Some(ToolFailureCode::NotFound), message, .. } if message.contains("body_file")
+    ));
+}
+
 #[test]
 fn bg_http_fixture() {
     let Some(port_file) = std::env::var_os("OPTIMAL_BG_PORT_FILE") else {
