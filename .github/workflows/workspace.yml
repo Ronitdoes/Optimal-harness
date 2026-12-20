@@ -63,7 +63,7 @@ jobs:
       - name: Test project access, editing, command cleanup and recovery
         env:
           OPTIMAL_REQUIRE_MACOS_COMMAND_CLEANUP: ${{ inputs.require_macos_cleanup && '1' || '0' }}
-        run: cargo test --locked -p optimal-workspace --features desktop --lib -- --show-output
+        run: cargo test --locked -p optimal-workspace --features desktop --lib -- --test-threads=1 --show-output
       - name: Test desktop and offline conversation
         run: cargo test --locked -p optimal-desktop --all-targets -- --test-threads=1
       - name: Package the native desktop and verify the payload

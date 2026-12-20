@@ -194,14 +194,14 @@ impl Desktop {
                                         && (!long || detail_open)
                                         && draft_retained;
                                     smoke.done.set(passed);
+                                    self.smoke = None;
                                     if !passed {
                                         eprintln!(
                                             "Smoke checks: preview renders={}, rows={rows}, local prompts={local_prompts}, tool output open={detail_open}, draft retained={draft_retained}",
                                             self.preview_renders,
                                         );
+                                        cx.quit();
                                     }
-                                    self.smoke = None;
-                                    cx.quit();
                                 }
                         }
                         Err(error) => {

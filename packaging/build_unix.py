@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -245,7 +246,15 @@ def build_dmg(work, binary, version, artifact, identity, profile, smoke=False, h
             subprocess.run([bundled / "Contents/MacOS" / BIN, "--data-dir", work / "profile",
                             "--service-smoke"], check=True, timeout=90, cwd=work)
     finally:
-        run("hdiutil", "detach", mount)
+        for attempt in range(5):
+            try:
+                run("hdiutil", "detach", mount)
+                break
+            except subprocess.CalledProcessError:
+                if attempt == 4:
+                    run("hdiutil", "detach", "-force", mount)
+                else:
+                    time.sleep(1)
 
 
 def digest(path):

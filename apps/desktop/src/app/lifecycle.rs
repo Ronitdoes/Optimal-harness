@@ -483,8 +483,10 @@ pub fn run() -> Result<()> {
     ))?;
     let handle = runtime.handle().clone();
     let verified = Rc::new(Cell::new(false));
+    let printed = Rc::new(Cell::new(false));
     let opened = Rc::new(Cell::new(false));
     let result = verified.clone();
+    let pass_printed = printed.clone();
     let window_opened = opened.clone();
     let verify = smoke.is_some();
     let check_message = match &smoke {
@@ -626,6 +628,12 @@ pub fn run() -> Result<()> {
                             race.pending, race.submitted, race.decisions
                         );
                     }
+                    if result.get() {
+                        // macOS terminate() inside cx.quit() exits before run() returns.
+                        println!("PASS: {check_message}");
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        pass_printed.set(true);
+                    }
                     cx.update(|cx| cx.quit());
                 }
             })
@@ -637,7 +645,9 @@ pub fn run() -> Result<()> {
             verified.get(),
             "the GPUI service smoke did not reach its expected state"
         );
-        println!("PASS: {check_message}");
+        if !printed.get() {
+            println!("PASS: {check_message}");
+        }
     }
     Ok(())
 }
