@@ -1,4 +1,9 @@
 mod menus;
+pub(crate) fn permission_menu() -> impl Iterator<Item = (Permissions, &'static str)> {
+    menus::PERMISSION_OPTIONS
+        .iter()
+        .map(|option| (option.mode, option.title))
+}
 mod model_popover;
 mod render;
 mod ripple;

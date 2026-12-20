@@ -19,7 +19,6 @@ pub async fn backup_database(
         .map_err(|_| error("the database backup worker stopped"))?
 }
 
-#[cfg(unix)]
 pub(super) fn require_standalone(path: &Path) -> Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
@@ -47,7 +46,6 @@ pub(super) fn snapshot(source: &Path, destination: &Path) -> Result<()> {
         Err(_) => return Err(error("could not inspect the backup destination")),
     }
 
-    #[cfg(unix)]
     require_standalone(destination)?;
     let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let application =

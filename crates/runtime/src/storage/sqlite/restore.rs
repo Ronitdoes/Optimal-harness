@@ -1,11 +1,12 @@
 use super::{Result, SessionConfig, backup, connect, error, journal};
+#[cfg(unix)]
 use rustix::fs::{RenameFlags, renameat_with};
+#[cfg(unix)]
 use std::{
     fs::{File, Permissions},
-    io,
     os::unix::fs::PermissionsExt,
-    path::Path,
 };
+use std::{io, path::Path};
 
 /// Restore a trusted, standalone Optimal snapshot into a new private profile.
 /// This is a blocking operation for the offline desktop maintenance command.
@@ -21,6 +22,7 @@ pub fn restore_profile(source: &Path, destination: &Path) -> Result<()> {
     let parent = parent
         .canonicalize()
         .map_err(|_| error("the profile parent must already exist"))?;
+    #[cfg(unix)]
     let directory = File::open(&parent).map_err(|_| error("could not open the profile parent"))?;
     match destination.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -33,33 +35,62 @@ pub fn restore_profile(source: &Path, destination: &Path) -> Result<()> {
         return Err(error("choose a regular Optimal backup file"));
     }
     backup::require_standalone(source)?;
-    let staged = tempfile::Builder::new()
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(Permissions::from_mode(0o700));
+    let staged = builder
         .prefix(".optimal-restore-")
-        .permissions(Permissions::from_mode(0o700))
         .tempdir_in(&parent)
         .map_err(|_| error("could not stage a private profile"))?;
     let path = staged.path().join("sessions.sqlite");
     backup::snapshot(source, &path)?;
     prepare_copy(&path)?;
     backup::require_standalone(&path)?;
-    File::open(&path)
-        .and_then(|db| db.sync_all())
-        .and_then(|_| File::open(staged.path())?.sync_all())
-        .map_err(|_| error("could not flush the restored profile"))?;
+    #[cfg(windows)]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| error("could not flush restored database"))?;
+        // MoveFileW fails atomically if the destination already exists.
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let src = wide(staged.path());
+        let dst = wide(&parent.join(name));
+        if dst[..dst.len() - 1].contains(&0)
+            || unsafe {
+                windows_sys::Win32::Storage::FileSystem::MoveFileW(src.as_ptr(), dst.as_ptr())
+            } == 0
+        {
+            return Err(error(
+                "could not publish the profile without replacing an existing path",
+            ));
+        }
+        let _ = staged.keep();
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        File::open(&path)
+            .and_then(|db| db.sync_all())
+            .and_then(|_| File::open(staged.path())?.sync_all())
+            .map_err(|_| error("could not flush the restored profile"))?;
 
-    // The earlier existence check alone cannot protect a concurrent creator.
-    renameat_with(
-        &directory,
-        staged.path().file_name().unwrap(),
-        &directory,
-        name,
-        RenameFlags::NOREPLACE,
-    )
-    .map_err(|_| error("could not publish the profile without replacing an existing path"))?;
-    let _ = staged.keep();
-    directory
-        .sync_all()
-        .map_err(|_| error("profile restored but syncing its parent failed"))
+        // The earlier existence check alone cannot protect a concurrent creator.
+        renameat_with(
+            &directory,
+            staged.path().file_name().unwrap(),
+            &directory,
+            name,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| error("could not publish the profile without replacing an existing path"))?;
+        let _ = staged.keep();
+        directory
+            .sync_all()
+            .map_err(|_| error("profile restored but syncing its parent failed"))
+    }
 }
 
 fn prepare_copy(path: &Path) -> Result<()> {
@@ -82,9 +113,9 @@ fn prepare_copy(path: &Path) -> Result<()> {
             )?;
         }
     }
-    // Check the history relationships and Unix undo columns before publication.
+    // Check the history relationships before publication.
     tx.prepare(
-        "SELECT s.name,b.head,e.sequence,r.unix_root,r.unix_mode
+        "SELECT s.name,b.head,e.sequence,r.run_id
          FROM sessions s JOIN branches b ON b.session_id=s.id
          LEFT JOIN events e ON e.id=b.head LEFT JOIN run_baselines r ON r.run_id=e.run_id",
     )?;
@@ -106,10 +137,9 @@ mod tests {
     use super::*;
     use crate::storage::sqlite::{APPLICATION_ID, Database, SCHEMA_VERSION};
     use rusqlite::Connection;
-    use std::{
-        fs,
-        os::unix::fs::{MetadataExt, symlink},
-    };
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     fn legacy(path: &Path) {
         let db = Connection::open(path).unwrap();
@@ -139,7 +169,9 @@ mod tests {
         let bytes = fs::read(&source).unwrap();
         restore_profile(&source, &profile).unwrap();
         let path = profile.join("sessions.sqlite");
+        #[cfg(unix)]
         assert_eq!(profile.metadata().unwrap().mode() & 0o777, 0o700);
+        #[cfg(unix)]
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::read_dir(&profile).unwrap().count(), 1);
         let db = Database::open_existing(&path).await.unwrap();
@@ -204,11 +236,14 @@ mod tests {
         let file = scratch.path().join("source");
         let profile = scratch.path().join("copy");
         legacy(&file);
-        let alias = scratch.path().join("alias");
-        symlink(&file, &alias).unwrap();
-        assert!(restore_profile(&alias, &profile).is_err());
-        symlink(&profile, scratch.path().join("link")).unwrap();
-        assert!(restore_profile(&file, &scratch.path().join("link")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = scratch.path().join("alias");
+            symlink(&file, &alias).unwrap();
+            assert!(restore_profile(&alias, &profile).is_err());
+            symlink(&profile, scratch.path().join("link")).unwrap();
+            assert!(restore_profile(&file, &scratch.path().join("link")).is_err());
+        }
         std::thread::scope(|s| {
             let a = s.spawn(|| restore_profile(&file, &profile));
             let b = s.spawn(|| restore_profile(&file, &profile));

@@ -2,6 +2,8 @@
 import hashlib
 import hmac
 import json
+import os
+import socket
 import struct
 import subprocess
 import time
@@ -17,6 +19,23 @@ def exact(pipe, size):
             raise EOFError("Optimal closed the pipe")
         data.extend(chunk)
     return bytes(data)
+
+
+def connect_endpoint(endpoint):
+    if os.name == "nt":
+        return open(endpoint, "r+b", buffering=0)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.connect(endpoint)
+        return client.makefile("rwb", buffering=0)
+
+
+def write_packet(pipe, packet):
+    remaining = memoryview(packet)
+    while remaining:
+        count = pipe.write(remaining)
+        if not count:
+            raise IOError("Short automation write")
+        remaining = remaining[count:]
 
 
 class DesktopAPI:
@@ -39,17 +58,16 @@ class DesktopAPI:
                 self._seq = 0
 
     def _call_oneshot(self, body):
-        with open(self.pipe, "r+b", buffering=0) as pipe:
+        with connect_endpoint(self.pipe) as pipe:
             challenge = exact(pipe, 32)
             mac = hmac.digest(self.key, challenge + body, hashlib.sha256)
             packet = struct.pack(">I", len(body)) + mac + body
-            if pipe.write(packet) != len(packet):
-                raise IOError("Short automation write")
+            write_packet(pipe, packet)
             return json.loads(pipe.read())
 
     def _call_persistent(self, body):
         if self._conn is None:
-            pipe = open(self.pipe, "r+b", buffering=0)
+            pipe = connect_endpoint(self.pipe)
             try:
                 challenge = exact(pipe, 32)
             except Exception:
@@ -66,9 +84,11 @@ class DesktopAPI:
             hashlib.sha256,
         )
         packet = struct.pack(">I", header) + mac + body
-        if self._conn.write(packet) != len(packet):
+        try:
+            write_packet(self._conn, packet)
+        except OSError:
             self.close()
-            raise IOError("Short automation write")
+            raise
         self._seq = seq + 1
         resp_len = struct.unpack(">I", exact(self._conn, 4))[0]
         return json.loads(exact(self._conn, resp_len))
@@ -85,7 +105,7 @@ class DesktopAPI:
 def benchmark(exe, env, root):
     with subprocess.Popen([exe, "--automation-smoke"], cwd=root, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
         api = None
         try:
             hello = proc.stdout.readline()

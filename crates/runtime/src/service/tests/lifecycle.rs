@@ -75,8 +75,8 @@ async fn plan_mode_creates_read_only_tools_for_a_writable_session() {
             .to_string_lossy()
             .into_owned(),
         allow_write: true,
-        allow_shell: cfg!(any(windows, target_os = "linux")),
-        full_control: cfg!(windows),
+        allow_shell: true,
+        full_control: true,
         ..config()
     };
     let (planning, _) = backend::tools_with_tracker(&configuration, &db, None, true, None)

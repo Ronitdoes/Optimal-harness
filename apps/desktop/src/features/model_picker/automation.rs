@@ -1,4 +1,3 @@
-#[cfg(windows)]
 use crate::services::automation::Workflow;
 use crate::{app::Update, layout::*};
 use serde_json::{Value, json};
@@ -18,7 +17,6 @@ impl Desktop {
         cx.notify();
     }
 
-    #[cfg(windows)]
     fn workflow_controls(
         &self,
         section: gpui_kit::Stateful<Div>,
@@ -60,6 +58,12 @@ impl Desktop {
                             cx.notify();
                         }))))
             }))
+            .child(button("stop-background","Stop background processes").on_click(cx.listener(|this,_,_,cx|{
+                let service=this.connection.0.service.clone();
+                this.runtime.spawn_blocking(move|| service.stop_background());
+                cx.notify();
+            })))
+            .child(button("quit-optimal","Quit Optimal").on_click(cx.listener(|_,_,_,cx|cx.quit())))
             .child(muted("Local API"))
             .child(muted("Anyone with this key can access conversations and approve requests, including their own. Keep the key private. Disabling the API revokes it."))
             .child(button("automation-api",if enabled{"Disable API and revoke key"}else{"Enable API and copy key"}).on_click(cx.listener(|this,_,_,cx|{
@@ -72,7 +76,7 @@ impl Desktop {
                     this.automation_result=match host.enable(){
                         Ok(key)=>{
                             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(key));
-                            format!("Key copied. Clear clipboard history after saving it. Pipe: {}",optimal_runtime::service::Endpoint::for_user(&format!("api-{}",host.instance)).unwrap().pipe_name())
+                            format!("Key copied. Clear clipboard history after saving it. Endpoint: {}",optimal_runtime::service::Endpoint::for_user(&format!("api-{}",host.instance)).unwrap().pipe_name())
                         }
                         Err(e)=>e.to_string()
                     };
@@ -91,7 +95,6 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_2();
-        #[cfg(windows)]
         let section = self.workflow_controls(section, cx);
         let section = section
             .child(muted("Session tools"))
@@ -122,7 +125,6 @@ impl Desktop {
                     |this, _, _, cx| this.dispatch_automation(json!({"type":"diagnostics"}), cx),
                 )),
             );
-        #[cfg(windows)]
         let section = section
             .child(muted("Advanced request · JSON"))
             .child(Input::new(&self.fields.operation).small())

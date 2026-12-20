@@ -1,4 +1,6 @@
-use super::{Error, Relative, Result, runner};
+use super::{Error, Result};
+#[cfg(windows)]
+use super::{Relative, runner};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
@@ -7,6 +9,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(windows)]
+use runner::OUTPUT_LIMIT;
+#[cfg(unix)]
+const OUTPUT_LIMIT: usize = 48 * 1024;
 pub(super) const CAPTURE_LIMIT: usize = 1024 * 1024;
 pub(super) const MAX_PAGE: usize = 16 * 1024;
 const RETAINED: usize = 16;
@@ -16,14 +22,43 @@ pub(super) struct Command {
     stderr: String,
     exit_code: Option<u32>,
     capture_truncated: bool,
-    working_directory: Relative,
+    working_directory: String,
     elapsed_ms: u64,
     timeout_seconds: u64,
     self_termination_note: Option<&'static str>,
+    #[cfg(windows)]
     pub(super) stop: Option<runner::CommandStop>,
 }
 
 impl Command {
+    #[cfg(unix)]
+    pub(super) fn from_unix(
+        result: &mut Value,
+        path: &str,
+        elapsed_ms: u64,
+        timeout_seconds: u64,
+    ) -> Self {
+        Self {
+            stdout: result["stdout"]
+                .take()
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            stderr: result["stderr"]
+                .take()
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            exit_code: result["exit_code"].as_u64().map(|v| v as u32),
+            capture_truncated: result["truncated"] == true,
+            working_directory: path.to_owned(),
+            elapsed_ms,
+            timeout_seconds,
+            self_termination_note: None,
+        }
+    }
+
+    #[cfg(windows)]
     pub(super) fn new(
         output: runner::Captured,
         unicode: bool,
@@ -36,7 +71,7 @@ impl Command {
             stderr: runner::decode_shell_output(&output.stderr, unicode, output.truncated),
             exit_code: output.code,
             capture_truncated: output.truncated,
-            working_directory: scope,
+            working_directory: scope.text().to_owned(),
             elapsed_ms: output.elapsed_ms,
             timeout_seconds: output.timeout_seconds,
             self_termination_note,
@@ -65,7 +100,7 @@ pub(super) struct History(VecDeque<(String, Command)>);
 
 impl History {
     pub(super) fn result(&mut self, command: Command) -> Value {
-        let limit = runner::OUTPUT_LIMIT;
+        let limit = OUTPUT_LIMIT;
         let stderr = command.stderr.len().min(limit / 2);
         let stdout = command.stdout.floor_char_boundary(limit - stderr);
         let stderr = command.stderr.floor_char_boundary(limit - stdout);
@@ -80,13 +115,14 @@ impl History {
             "output_limit_bytes": limit,
             "capture_limit_bytes": CAPTURE_LIMIT,
             "execution_mode": "host",
-            "working_directory": command.working_directory.text(),
+            "working_directory": command.working_directory,
             "elapsed_ms": command.elapsed_ms,
             "timeout_seconds": command.timeout_seconds,
         });
         if let Some(note) = command.self_termination_note {
             result["self_termination_note"] = json!(note);
         }
+        #[cfg(windows)]
         if let Some(stop) = command.stop {
             result["interruption_reason"] = json!(match stop {
                 runner::CommandStop::Cancelled => "cancelled",
@@ -177,14 +213,15 @@ mod tests {
         let mut references = Vec::new();
         for _ in 0..=RETAINED {
             let result = history.result(Command {
-                stdout: "x".repeat(runner::OUTPUT_LIMIT + 4),
+                stdout: "x".repeat(OUTPUT_LIMIT + 4),
                 stderr: String::new(),
                 exit_code: Some(0),
                 capture_truncated: false,
-                working_directory: Relative::parse(".").unwrap(),
+                working_directory: ".".into(),
                 elapsed_ms: 0,
                 timeout_seconds: 240,
                 self_termination_note: None,
+                #[cfg(windows)]
                 stop: None,
             });
             references.push(result["command_output_ref"].as_str().unwrap().to_owned());
@@ -196,13 +233,7 @@ mod tests {
         for reference in &references[1..] {
             assert_eq!(
                 history
-                    .page(
-                        reference,
-                        Stream::Stdout,
-                        runner::OUTPUT_LIMIT,
-                        MAX_PAGE,
-                        None
-                    )
+                    .page(reference, Stream::Stdout, OUTPUT_LIMIT, MAX_PAGE, None)
                     .unwrap()["text"],
                 "xxxx"
             );

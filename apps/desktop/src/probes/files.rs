@@ -12,8 +12,62 @@ pub fn run(root: &Path) -> Result<()> {
     create_if_absent(scratch.path())?;
     #[cfg(windows)]
     windows::protected_replacement(scratch.path())?;
-    #[cfg(not(windows))]
-    println!("UNQUALIFIED: existing-file replacement requires the unapplied-patch fallback.");
+
+    Ok(())
+}
+
+#[cfg(unix)]
+pub async fn check_replacement(root: &Path) -> Result<()> {
+    use optimal_core::{
+        model::ToolCall,
+        tools::{ToolFailureCode, ToolOutcome, ToolRegistry},
+    };
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    let scratch = tempfile::tempdir_in(root)?;
+    let workspace =
+        optimal_workspace::Workspace::open_with_edits(&scratch.path().canonicalize()?, true)?;
+    let write = workspace
+        .definitions()
+        .iter()
+        .find(|d| d.name == "write_file")
+        .ok_or_else(|| anyhow::anyhow!("Missing write_file"))?;
+    let command = |args: serde_json::Value| {
+        write.validate(&ToolCall {
+            id: "diagnostics".into(),
+            name: write.name.clone(),
+            arguments: args.to_string(),
+        })
+    };
+    let cancel = CancellationToken::new();
+    let create = command(json!({"path":"sample","content":"before"}))?;
+    let ToolOutcome::Applied { result } = workspace.execute(&create, &cancel).await else {
+        anyhow::bail!("Could not create the diagnostic file");
+    };
+    let replace =
+        command(json!({"path":"sample","revision":result["revision"],"content":"after"}))?;
+    ensure!(
+        matches!(
+            workspace.execute(&replace, &cancel).await,
+            ToolOutcome::Applied { .. }
+        ),
+        "Could not replace the diagnostic file"
+    );
+    ensure!(
+        matches!(
+            workspace.execute(&replace, &cancel).await,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::RevisionMismatch),
+                ..
+            }
+        ),
+        "An outdated revision was not rejected"
+    );
+    ensure!(
+        fs::read(scratch.path().join("sample"))? == b"after",
+        "Unexpected file contents"
+    );
     Ok(())
 }
 

@@ -166,7 +166,7 @@ pub(super) async fn execute(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::runner::ShellInvocation;

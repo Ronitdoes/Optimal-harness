@@ -4,9 +4,9 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-#[cfg(all(target_os = "linux", feature = "workspace"))]
+#[cfg(all(unix, feature = "workspace"))]
 #[tokio::test]
-async fn linux_denial_never_dispatches_an_approved_mode_command() {
+async fn unix_denial_never_dispatches_an_approved_mode_command() {
     let scratch = crate::test_scratch();
     let workspace = scratch.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -411,12 +411,13 @@ async fn unix_workspace_rechecks_saved_grants_when_opening_tools() {
         configuration.allow_write = write;
         configuration.allow_shell = shell;
         configuration.full_control = full;
-        if cfg!(target_os = "linux") && write && !full {
+        if write {
             backend::validate(&mut configuration, true, &database)
                 .await
                 .unwrap();
             let tools = backend::tools(&configuration, &database).await.unwrap();
             assert_eq!(tools.approval_scope()["shell_execution"], "host");
+            assert_eq!(tools.approval_scope()["full_control"], full);
             continue;
         }
         assert!(

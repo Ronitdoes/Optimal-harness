@@ -366,25 +366,21 @@ impl Render for TerminalPane {
                             .flex_none()
                             .child({
                                 #[cfg(windows)]
-                                {
-                                    let next_shell = match self.shell {
-                                        ShellKind::Default => ShellKind::Cmd,
-                                        ShellKind::Cmd => ShellKind::Default,
-                                    };
-                                    button("terminal-shell-switch", next_shell.label())
-                                        .ghost()
-                                        .small()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.shell = next_shell;
-                                            this.restart(cx);
-                                            this.focus(window, cx);
-                                        }))
-                                        .into_any_element()
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    div().into_any_element()
-                                }
+                                let alternate = ShellKind::Cmd;
+                                #[cfg(unix)]
+                                let alternate = ShellKind::Sh;
+                                let next_shell = match self.shell {
+                                    ShellKind::Default => alternate,
+                                    _ => ShellKind::Default,
+                                };
+                                button("terminal-shell-switch", next_shell.label())
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.shell = next_shell;
+                                        this.restart(cx);
+                                        this.focus(window, cx);
+                                    }))
                             })
                             .child(button("terminal-clear", "Clear").ghost().small().on_click(
                                 cx.listener(|this, _, window, cx| {

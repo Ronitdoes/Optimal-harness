@@ -8,12 +8,15 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+
+from parity import probe
 
 
 def require(ok, message):
@@ -151,10 +154,12 @@ def command_cancel(binary, root):
             peer.close()
             try:
                 parent.settimeout(8)
-                script = (
-                    'printf "%s" "${OPTIMAL_TEST_SECRET-filtered}"; '
-                    "setsid sh -c 'echo $$ > pid; exec sleep 15' </dev/null >/dev/null 2>&1 & wait"
-                )
+                # macOS has no setsid command. Use the same fixture on both systems.
+                fixture = ("import os,time; os.setsid(); "
+                           "open('pid','w').write(str(os.getpid())); time.sleep(15)")
+                script = ('printf "%s" "${OPTIMAL_TEST_SECRET-filtered}"; '
+                          f'{shlex.quote(sys.executable)} -c {shlex.quote(fixture)} '
+                          '</dev/null >/dev/null 2>&1 & wait')
                 parent.sendall((json.dumps({"command": script, "timeout_seconds": 10}) + "\n").encode())
                 ready = work / "pid"
                 end = time.monotonic() + 6
@@ -168,7 +173,12 @@ def command_cancel(binary, root):
                 require(worker.wait(timeout=5) == 0, "Command supervisor failed")
                 require(outcome["status"] == "interrupted", "Expected cancellation")
                 require(outcome["result"]["stdout"] == "filtered", "Test secret reached command")
-                require(not Path(f"/proc/{pid}").exists(), "Detached child survived cancellation")
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise RuntimeError("Detached child survived cancellation")
             finally:
                 if worker.poll() is None:
                     parent.close()
@@ -193,14 +203,14 @@ def qualify(binary, history, report):
         results.update(approvals(binary, root))
         profile = restore_history(binary, root, history)
         results["long_history"] = launch(binary, profile, "--stress-smoke")
-        if sys.platform == "linux":
-            command_cancel(binary, root)
+        command_cancel(binary, root)
     data = {
         "version": version, "executable_sha256": digest,
         "backup_restore": "passed",
         "platform": platform.platform(), "architecture": platform.machine(),
         "session": "Wayland" if sys.platform == "linux" else "macOS",
-        "command_cancellation": "passed" if sys.platform == "linux" else "blocked",
+        "command_cancellation": "passed",
+        "parity": probe(binary),
         "checks": results,
     }
     report.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

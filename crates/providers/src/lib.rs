@@ -3,7 +3,7 @@
 mod catalog;
 mod chat;
 mod codec;
-#[cfg(all(windows, feature = "keychain"))]
+#[cfg(feature = "keychain")]
 pub mod copilot;
 #[cfg(feature = "keychain")]
 pub mod credentials;

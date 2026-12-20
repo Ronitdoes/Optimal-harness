@@ -165,14 +165,11 @@ impl Desktop {
                         )
                     })
                     .map(|section| {
-                        #[cfg(unix)]
-                        {
-                            match current_provider.filter(|p| !p.local && !p.env.is_empty()) {
+                        let section = match current_provider.filter(|p| !p.local && !p.env.is_empty()) {
                                 Some(provider) => section.child(muted(format!("Environment: {}", provider.env.join(", ")))),
                                 None => section,
                             }
-                        }
-                        #[cfg(windows)]
+                        ;
                         section.when(self.catalog_provider == "github-copilot", |section| {
                             section.child(button("copilot-connect", if self.copilot_signing_in { "Waiting for GitHub…" } else { "Sign in with GitHub" })
                                 .on_click(cx.listener(|this, _, _, cx| this.connect_copilot(cx))))

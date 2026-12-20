@@ -38,12 +38,8 @@ fn call(args: Value) -> ValidatedCall {
 
 fn project() -> (tempfile::TempDir, Workspace) {
     let dir = tempfile::tempdir().unwrap();
-    let ws = Workspace::open_with_permissions(
-        &dir.path().canonicalize().unwrap(),
-        true,
-        cfg!(target_os = "linux"),
-    )
-    .unwrap();
+    let ws =
+        Workspace::open_with_permissions(&dir.path().canonicalize().unwrap(), true, true).unwrap();
     (dir, ws)
 }
 
@@ -62,10 +58,7 @@ async fn command_grants_and_validation() {
     assert_eq!(c.arguments()["shell"], "sh");
     assert!(ws.requires_approval(&c));
     assert!(!ws.supports_parallel(&c));
-    assert_eq!(
-        ws.authorize(&c).await == Decision::Allow,
-        cfg!(target_os = "linux")
-    );
+    assert_eq!(ws.authorize(&c).await, Decision::Allow);
     let edit = Workspace::open_with_edits(&dir.path().canonicalize().unwrap(), true).unwrap();
     assert_eq!(
         edit.execute(&c, &CancellationToken::new()).await,
@@ -74,7 +67,6 @@ async fn command_grants_and_validation() {
     let protected = call(json!({"command":"cat .env"}));
     assert_eq!(ws.authorize(&protected).await, Decision::Deny);
     assert!(!dir.path().join("forbidden").exists());
-    #[cfg(target_os = "linux")]
     {
         let approved = call(json!({"program":"printf","args":["%s", "approved"]}));
         let outcome = ws.execute(&approved, &CancellationToken::new()).await;
@@ -120,7 +112,12 @@ fn literal_argv_shell_working_directory_and_output() {
     assert_eq!(result["stderr"], "warn\n");
     assert_eq!(result["exit_code"], 7);
     assert!(dir.path().join("a b/check").exists());
-    for path in ["..", "/"] {
+    // Absolute local directories are valid, including the filesystem root.
+    assert_eq!(
+        run(&ws, json!({"command":"pwd","path":"/"}))["stdout"],
+        "/\n"
+    );
+    for path in [".git", "/.git", "../.git"] {
         assert!(matches!(
             execute(
                 &ws.root,
@@ -132,7 +129,7 @@ fn literal_argv_shell_working_directory_and_output() {
     }
     let result = run(
         &ws,
-        json!({"command":"head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2"}),
+        json!({"command":"head -c 1200000 /dev/zero; head -c 1200000 /dev/zero >&2"}),
     );
     assert_eq!(result["stdout"].as_str().unwrap().len(), CAP);
     assert_eq!(result["stderr"].as_str().unwrap().len(), CAP);
@@ -279,82 +276,25 @@ fn command_marker_survives_stdio_redirection_until_exit() {
     check_descendants(&marker).unwrap();
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn macos_detached_command_qualification() {
-    let (dir, ws) = project();
-    let outcome = execute(&ws.root, &detached_request(true), &CancellationToken::new());
-    let pid = wait_pid(&dir);
-    assert!(pid > 1);
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        retire_fixture(&dir, pid);
-        assert!(
-            matches!(
-                outcome,
-                ToolOutcome::Failed {
-                    code: Some(Code::CleanupUnconfirmed),
-                    ..
-                }
-            ),
-            "{outcome:?}"
+fn detached_commands_cannot_survive_even_with_redirected_streams() {
+    for redirected in [true, false] {
+        let (dir, ws) = project();
+        let outcome = execute(
+            &ws.root,
+            &detached_request(redirected),
+            &CancellationToken::new(),
         );
-        assert!(publish::lease(&ws.root).is_err());
-        eprintln!(
-            "BLOCKED: a detached command survived with redirected streams. Outcome {outcome:?}"
-        );
-        assert!(
-            std::env::var("OPTIMAL_REQUIRE_MACOS_COMMAND_CLEANUP").as_deref() != Ok("1"),
-            "Cannot promote macOS while a detached command survives."
-        );
-        assert!(
-            Workspace::open_with_permissions(&dir.path().canonicalize().unwrap(), true, true)
-                .is_err()
-        );
-    } else {
+        let pid = wait_pid(&dir);
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            fs::write(dir.path().join("retire"), []).unwrap();
+            panic!("Detached child survived. {outcome:?}");
+        }
         gone(pid);
         assert!(
             matches!(outcome, ToolOutcome::Success { .. }),
             "{outcome:?}"
         );
         assert!(publish::lease(&ws.root).is_ok());
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn retire_fixture(dir: &tempfile::TempDir, pid: i32) {
-    fs::write(dir.path().join("retire"), []).unwrap();
-    let end = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < end && unsafe { libc::kill(pid, 0) } == 0 {
-        thread::sleep(TICK);
-    }
-    gone(pid);
-}
-
-#[test]
-fn escaped_session_is_reaped_or_blocks_later_writes() {
-    let (dir, ws) = project();
-    let request = detached_request(cfg!(target_os = "linux"));
-    let result = execute(&ws.root, &request, &CancellationToken::new());
-    let pid = wait_pid(&dir);
-    #[cfg(target_os = "linux")]
-    {
-        gone(pid);
-        assert!(matches!(result, ToolOutcome::Success { .. }), "{result:?}");
-        assert!(publish::lease(&ws.root).is_ok());
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        retire_fixture(&dir, pid);
-        assert!(
-            matches!(
-                result,
-                ToolOutcome::Failed {
-                    code: Some(Code::CleanupUnconfirmed),
-                    ..
-                }
-            ),
-            "{result:?}"
-        );
-        assert!(publish::lease(&ws.root).is_err());
     }
 }

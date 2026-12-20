@@ -106,7 +106,7 @@ def dependency_list(output):
     require(len(values) == 1 and values[0], "dpkg-shlibdeps returned no runtime dependencies")
     # Vulkan and Wayland can be loaded at runtime instead of appearing in DT_NEEDED.
     deps = values[0].split(", ")
-    for lib in ("libvulkan1", "libegl1", "libwayland-client0", "libwayland-cursor0",
+    for lib in ("lsof", "libvulkan1", "libegl1", "libwayland-client0", "libwayland-cursor0",
                 "libwayland-egl1", "libxkbcommon0", "libfontconfig1"):
         if not any(dep.split()[0] == lib for dep in deps):
             deps.append(lib)

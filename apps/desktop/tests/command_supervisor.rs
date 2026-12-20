@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use optimal_core::tools::ToolOutcome;
 use std::{

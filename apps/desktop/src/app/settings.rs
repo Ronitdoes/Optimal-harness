@@ -269,10 +269,7 @@ impl Desktop {
     pub(crate) fn permissions(&self) -> Option<Permissions> {
         if let Some(config) = self.selected_config() {
             if !config.allow_write {
-                #[cfg(unix)]
                 return Some(Permissions::ReadOnly);
-                #[cfg(windows)]
-                return None;
             }
             return Some(if config.full_control {
                 Permissions::FullControl
@@ -434,7 +431,6 @@ impl Desktop {
         );
     }
 
-    #[cfg(windows)]
     pub(crate) fn connect_copilot(&mut self, cx: &mut Context<Self>) {
         if self.copilot_signing_in {
             return;

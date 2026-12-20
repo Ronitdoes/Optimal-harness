@@ -4,6 +4,7 @@ mod http;
 mod output;
 pub(crate) mod paths;
 pub(crate) mod processes;
+mod requests;
 pub(crate) mod runner;
 #[cfg(test)]
 mod tests;

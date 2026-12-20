@@ -33,15 +33,7 @@ impl Workspace {
             grant.allow_shell = false;
             grant.full_control = false;
         }
-        let mut tools = definitions();
-        tools.retain(|tool| match tool.name.as_str() {
-            "read_file" | "list_files" | "search" | "git_status" | "git_diff" => true,
-            "write_file" | "propose_edit" | "edit_file" | "delete_file" | "delete_directory"
-            | "batch_file_ops" => grant.allow_write,
-            "execute_command" | "bg_process" | "wait_for" | "http_request" => grant.allow_shell,
-            "read_command_output" => grant.allow_shell,
-            _ => false,
-        });
+        let tools = crate::definitions::enabled(grant.allow_write, grant.allow_shell);
         Self::open_with_tools(root, grant, programs, tools, processes)
     }
 

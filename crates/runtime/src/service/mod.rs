@@ -61,7 +61,7 @@ pub struct Service {
 #[derive(Default)]
 struct Live {
     branches: HashMap<SessionKey, LiveBranch>,
-    #[cfg(all(windows, feature = "workspace"))]
+    #[cfg(feature = "workspace")]
     process_registries: HashMap<SessionKey, optimal_workspace::ProcessRegistry>,
     stopping: bool,
 }
@@ -101,7 +101,7 @@ mod shutdown;
 mod subscriptions;
 pub use client::*;
 impl Service {
-    #[cfg(all(windows, feature = "workspace"))]
+    #[cfg(feature = "workspace")]
     fn process_registry(&self, key: &SessionKey) -> optimal_workspace::ProcessRegistry {
         self.live
             .lock()

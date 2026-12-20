@@ -46,9 +46,9 @@ impl Service {
             }
             _ => None,
         };
-        #[cfg(all(windows, feature = "workspace"))]
+        #[cfg(feature = "workspace")]
         let processes = Some(self.process_registry(key));
-        #[cfg(not(all(windows, feature = "workspace")))]
+        #[cfg(not(feature = "workspace"))]
         let processes = None;
         // Opening and validating the workspace is independent of connecting
         // the provider. Neither may dispatch tools until both have succeeded.
@@ -162,7 +162,7 @@ impl Service {
             #[cfg(all(unix, feature = "workspace"))]
             Message::text(
                 Role::System,
-                "Use exact project-relative paths for file tools and working directories. Links and parent paths are unavailable. Only edit when write tools are offered. Every mutation requires approval. Use the current revision and existing parent directories. Stop on recovery_required and tell the user the record location. Never edit protected dotenv files. Never access .env or .env.* unless the user explicitly requests each filename. Only .env.example is exempt. Use read_file with a separate approval for each access. Never bypass this through commands or indirect methods. Avoid disclosing secrets.",
+                "Use exact local paths, absolute or relative to the project. Leading parent components are allowed. Links are unavailable. Stay within the requested scope. Only edit when write tools are offered. Use the current revision and existing parent directories. Stop on recovery_required and tell the user the record location. Never edit protected dotenv files. Never access .env or .env.* unless the user explicitly requests each filename. Only .env.example is exempt. Use read_file with a separate approval for each access. Never bypass this through commands or indirect methods. Avoid disclosing secrets.",
             ),
             #[cfg(not(all(any(windows, unix), feature = "workspace")))]
             Message::text(
@@ -216,7 +216,7 @@ impl Service {
                     .iter()
                     .any(|tool| tool.name == "execute_command");
             let shell_guidance = if shell && cfg!(unix) {
-                "Each foreground command needs approval. Use sh with command for /bin/sh or argv with program and literal args. Commands run as the user, can access files outside the project and cannot be undone by Optimal. Stay within the requested scope. Never start daemons or background jobs. Stop and alert the user if cleanup is unconfirmed."
+                "Use sh with command for /bin/sh or argv with program and literal args. Commands run as the user, can access files outside the project and cannot be undone by Optimal. Stay within the requested scope. Use bg_process for persistent processes. Stop and alert the user if cleanup is unconfirmed."
             } else if shell {
                 "Commands run as the Windows user on live files. Proposals are diffs only. Verify actual changes after applying them."
             } else {

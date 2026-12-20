@@ -106,9 +106,7 @@ pub(crate) enum Update {
         workspace: String,
         files: Vec<String>,
     },
-    #[cfg(windows)]
     CopilotCode(String, String),
-    #[cfg(windows)]
     CopilotConnected(std::result::Result<(), String>),
 }
 
@@ -122,11 +120,8 @@ pub(crate) struct Fields {
     pub(crate) chat_search: Entity<InputState>,
     pub(crate) model_search: Entity<InputState>,
     pub(crate) provider_search: Entity<InputState>,
-    #[cfg(windows)]
     pub(crate) workflow_name: Entity<InputState>,
-    #[cfg(windows)]
     pub(crate) workflow_prompt: Entity<InputState>,
-    #[cfg(windows)]
     pub(crate) workflow_minutes: Entity<InputState>,
     pub(crate) operation: Entity<InputState>,
     pub(crate) composer_models: Entity<InputState>,
@@ -146,12 +141,10 @@ pub(crate) struct FocusScopes {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Permissions {
-    #[cfg(unix)]
-    #[default]
     ReadOnly,
     ShellOff,
+    #[default]
     ShellOn,
-    #[cfg_attr(windows, default)]
     FullControl,
 }
 
@@ -241,9 +234,7 @@ pub(crate) struct Desktop {
     pub(crate) provider: String,
     pub(crate) catalog_provider: String,
     pub(crate) providers: Vec<optimal_providers::ProviderInfo>,
-    #[cfg(windows)]
     pub(crate) copilot_signing_in: bool,
-    #[cfg(windows)]
     pub(crate) copilot_code: Option<(String, String)>,
     pub(crate) provider_picker_open: bool,
     pub(crate) automation_open: bool,

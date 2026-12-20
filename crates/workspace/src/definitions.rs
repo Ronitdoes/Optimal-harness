@@ -33,7 +33,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
     const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 
     let scope = if cfg!(unix) {
-        "in the selected project using an exact relative path"
+        "on a local filesystem using an absolute or project-relative path"
     } else {
         "on a fixed local NTFS drive with a revision for edits"
     };
@@ -54,7 +54,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         (
             "list_files",
             if cfg!(unix) {
-                "List a project-relative directory. Use . for the project root. Set include_revisions for file revisions."
+                "List a local directory using an absolute or project-relative path. Use . for the project root. Set include_revisions for file revisions."
             } else {
                 "List a directory on a fixed local NTFS drive. Paths can be absolute or relative to the workspace. Set include_revisions for file revisions."
             },
@@ -205,9 +205,10 @@ fn build_definitions() -> Vec<ToolDefinition> {
         .map(|(name, description, fields)| ToolDefinition {
             name: name.into(),
             description: match name {
-                "execute_command" if cfg!(unix) => "Run one approved foreground command as the current user. Use command for /bin/sh (sh), or program with literal args (argv). Set path to a project-relative directory and timeout_seconds to 1–600 (default 60). Commands can access files outside the project. Changes are live and cannot be undone by Optimal. Do not start background jobs.".into(),
-                "delete_file" if cfg!(unix) => "Delete one UTF-8 project file using its current revision. Set preview to true to check the diff, size and SHA-256 first. A successful deletion retains a private recovery record.".into(),
-                "write_file" if cfg!(unix) => "Create a UTF-8 file in an existing project directory or replace one using its revision. Set propose to true with a revision for a preview. Use restore_deleted alone with the path to restore a deletion in this run.".into(),
+                "bg_process" if cfg!(unix) => "Manage session background processes. Use start (sh command or argv program/args, optional path and pty), list, logs, write, stop, or port_owner. Use session_id for logs, write and stop.".into(),
+                "execute_command" if cfg!(unix) => "Run one approved foreground command as the current user. Use command for /bin/sh (sh), or program with literal args (argv). Set path to an absolute or project-relative directory and timeout_seconds to 1–600 (default 60). Commands can access files outside the project. Changes are live and cannot be undone by Optimal. Do not start background jobs.".into(),
+                "delete_file" if cfg!(unix) => "Delete one UTF-8 local file using its current revision. Set preview to true to check the diff, size and SHA-256 first. A successful deletion retains a private recovery record.".into(),
+                "write_file" if cfg!(unix) => "Create a UTF-8 file in an existing local directory or replace one using its revision. Set propose to true with a revision for a preview. Use restore_deleted alone with the path to restore a deletion in this run.".into(),
                 _ => description.into(),
             },
             fields: fields
@@ -216,4 +217,17 @@ fn build_definitions() -> Vec<ToolDefinition> {
                 .collect(),
         })
         .collect()
+}
+
+pub(super) fn enabled(write: bool, shell: bool) -> Vec<ToolDefinition> {
+    let mut tools = definitions();
+    tools.retain(|tool| match tool.name.as_str() {
+        "read_file" | "list_files" | "search" | "git_status" | "git_diff" => true,
+        "write_file" | "propose_edit" | "edit_file" | "delete_file" | "delete_directory"
+        | "batch_file_ops" => write,
+        "execute_command" | "bg_process" | "wait_for" | "http_request" => shell,
+        "read_command_output" => shell,
+        _ => false,
+    });
+    tools
 }

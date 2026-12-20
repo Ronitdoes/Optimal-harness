@@ -126,17 +126,15 @@ impl Desktop {
                                 }
                             })),
                     )
-                    .when(cfg!(windows), |bar| {
-                        bar.child(
-                            icon_button("toggle-terminal", TERMINAL, "Toggle terminal (Ctrl+`)")
-                                .size(px(30.))
-                                .selected(self.terminal_open)
-                                .toggled(self.terminal_open)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_terminal(window, cx);
-                                })),
-                        )
-                    }),
+                    .child(
+                        icon_button("toggle-terminal", TERMINAL, "Toggle terminal (Ctrl+`)")
+                            .size(px(30.))
+                            .selected(self.terminal_open)
+                            .toggled(self.terminal_open)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_terminal(window, cx);
+                            })),
+                    ),
             )
             .when(cfg!(windows), |bar| {
                 bar.child(

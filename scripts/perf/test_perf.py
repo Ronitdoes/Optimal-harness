@@ -10,6 +10,17 @@ from workloads import CASES, FINAL, PROMPT, SEARCH_PAIRS, Peer, verify, fixture,
 
 
 class BenchmarkChecks(unittest.TestCase):
+    def test_automation_retries_partial_writes_and_rejects_zero_progress(self):
+        from desktop_api import write_packet
+        from unittest.mock import Mock
+        stream = Mock()
+        stream.write.side_effect = [2, 3]
+        write_packet(stream, b"hello")
+        self.assertEqual(stream.write.call_args.args[0], b"llo")
+        stream.write.side_effect = [0]
+        with self.assertRaises(IOError):
+            write_packet(stream, b"x")
+
     def test_failed_profile_snapshot_does_not_start_a_listener(self):
         from run import trial
         from types import SimpleNamespace

@@ -1,4 +1,6 @@
-use super::{Error, Result, paths};
+#[cfg(windows)]
+use super::paths;
+use super::{Error, Result};
 use reqwest::{
     Method, Url,
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -57,6 +59,7 @@ impl HttpRequest {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn read_body_file(root: &paths::Root, path: &paths::Relative) -> Result<Vec<u8>> {
         let (_parent, file) = root.file(path).map_err(|error| match error {
             Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Error::BodyFileNotFound,

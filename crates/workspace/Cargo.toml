@@ -19,6 +19,8 @@ optimal-core.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
 tokio.workspace = true
@@ -28,9 +30,7 @@ base64.workspace = true
 globset.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
-reqwest.workspace = true
 serde.workspace = true
-tempfile.workspace = true
 windows-sys.workspace = true
 
 [target.'cfg(unix)'.dependencies]

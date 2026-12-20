@@ -9,11 +9,11 @@ mod feed;
 mod history;
 mod journal;
 pub use backup::backup_database;
-#[cfg(all(unix, feature = "service"))]
+#[cfg(feature = "service")]
 mod restore;
 #[cfg(feature = "service")]
 pub use feed::{FeedHead, SessionConfig, SessionEntry, SessionKey};
-#[cfg(all(unix, feature = "service"))]
+#[cfg(feature = "service")]
 pub use restore::restore_profile;
 
 use optimal_core::{

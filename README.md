@@ -1,25 +1,113 @@
 # Optimal
 
-Optimal is a Windows coding agent. One desktop executable hosts the interface, agent runtime, workflows and local SQLite history. Commands started by tools can still create child processes.
+Optimal is a native Rust coding agent for Windows, macOS and Linux. The desktop app hosts the agent, integrated terminal, scheduled workflows and local SQLite conversation history.
 
-See [Desktop automation](docs/automation.md) for workflows, script migration and tray behavior.
+## Install and connect
 
-## Install on Windows
+Check [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases) for the packages published for your version. Download the package and its matching `.sha256` file. If a package is missing, see [Build from source](#build-from-source).
 
-1. Download **optimal-0.1.7-windows-x64-setup.exe** and its `.sha256` sidecar from [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases/latest).
-2. Verify the download in PowerShell:
+| Target | Package | Installation |
+| --- | --- | --- |
+| Windows 11 x64, build 26100 or later | `optimal-<version>-windows-x64-setup.exe` | Run Setup and open Optimal from Start. |
+| macOS 15 or later on Apple silicon | `optimal-<version>-macos-arm64.dmg` | Open the image and drag Optimal to Applications. |
+| Ubuntu 24.04 amd64 with Wayland | `optimal-<version>-linux-amd64.deb` | Run `sudo apt install ./optimal-<version>-linux-amd64.deb` with the actual filename. |
 
-   ```powershell
-   Get-FileHash .\optimal-0.1.7-windows-x64-setup.exe -Algorithm SHA256
-   ```
+**Verification status.** These are build targets. Full parity still requires passing native reports for all three packages from one commit, including macOS command cancellation. CI previews are for testing. Local Windows installers are unsigned. Public macOS distribution requires signing and notarization.
 
-3. Run Setup and launch **Optimal** from the Start menu. Enter **/connect** in the prompt to connect a provider, then use **/models** to choose a model.
+Before installing, verify your download from its directory. Substitute the actual version. In PowerShell, compare the result with the value in the checksum file.
 
-Requires Windows 11 x64 build 26100 or later. Local qualification installers are unsigned. See the [Windows install guide](docs/phase-5.md#build-and-install) for build requirements, upgrades, and recovery.
+```powershell
+Get-FileHash -LiteralPath '.\optimal-<version>-windows-x64-setup.exe' -Algorithm SHA256
+```
 
-## Benchmarks vs. Other Harnesses
+```sh
+# macOS
+shasum -a 256 -c 'optimal-<version>-macos-arm64.dmg.sha256'
+# Ubuntu
+sha256sum -c 'optimal-<version>-linux-amd64.deb.sha256'
+```
 
-Measured on Windows 11 x64 using [scripts/perf](scripts/perf/) against **Pi 1.6.0**, **OMP 19.1.1**, and **OpenCode 2.4.1** with a local scripted model. Optimal desktop numbers reflect the latest `0.1.7` (`a6d586d2…`) Optimal-only paired verification run (`target/perf/plan-verify/`).
+Enter **/connect** to choose a provider and **/models** to select a model. GitHub Copilot uses a device sign-in code. To try Optimal without credentials, open **Models and providers → Automation → Run offline demo**.
+
+## Work with a project
+
+- Select a project and start a chat. Use **@** for project files and **+** for attachments. Available media types depend on your model.
+- Enter **/plan** to inspect files and Git changes with edits and shell commands disabled.
+- Review file diffs, tool output and pending approvals. Reopen conversations from the sidebar.
+- Open the integrated terminal from the toolbar or press **Ctrl + backtick**. Switch between PowerShell and cmd on Windows or your default shell and sh on macOS and Linux. Switching restarts the terminal. Commands you type there run independently of the agent permission menu.
+- Open **Automation** to save prompts, schedule runs, manage the local API or run an advanced JSON request. See [desktop automation](docs/automation.md) for background behavior and scripts.
+
+### Session permissions
+
+| Mode | File changes | Agent commands |
+| --- | --- | --- |
+| Read only | Off | Off |
+| Ask before edits | Ask each time | Off |
+| **Ask before edits and commands** (default) | Ask each time | Ask each time |
+| Full control | Automatic | Automatic |
+
+Selecting a project sets the working directory. **File tools can read local files outside it without a folder prompt.** Their contents can reach the model and remain in history. Operating system permissions and protected-file checks still apply. Use local NTFS on Windows, APFS on macOS or ext4 on Ubuntu. The app can refuse links, special files and unsafe replacements.
+
+Shell commands run as your user. They can change live files outside the project, and file undo cannot reverse shell effects. Scheduled workflows inherit the saved conversation’s permissions.
+
+### Back up and restore conversations
+
+Choose **Back up conversations** in Automation or use the desktop executable as shown below. Store the backup in a private location. Restoring into a new profile resets file and shell grants and interrupts unfinished runs. Backups exclude project files and provider credentials.
+
+```sh
+optimal-desktop --backup-conversations conversations.sqlite
+optimal-desktop --restore-conversations conversations.sqlite --data-dir restored-profile
+optimal-desktop --data-dir restored-profile
+```
+
+## Build from source
+
+Use Rust 1.100.0, the checked-in lockfile and Python 3.11 or later for package verification. Run the build on the target OS.
+
+### Windows x64
+
+Follow the [Windows toolchain guide](docs/phase-0.md#reproduce-on-windows-x64) for GNU Rust and the Windows SDK shader compiler. The [installer](docs/phase-5.md#build-and-install) requires Inno Setup 7.1.1.
+
+```powershell
+$env:RUSTUP_TOOLCHAIN = '1.100.0-x86_64-pc-windows-gnu'
+$env:RUSTFLAGS = '-C link-self-contained=yes'
+cargo build --locked --release -p optimal-desktop
+.\packaging\build-windows.ps1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe'
+```
+
+### macOS and Ubuntu
+
+On macOS, install the Xcode command line tools and `librsvg` for rendering the icon. On Ubuntu, install these build and desktop dependencies.
+
+```sh
+sudo apt update
+sudo apt install build-essential pkg-config libfontconfig-dev libwayland-dev \
+  libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1 mesa-vulkan-drivers \
+  dbus-daemon gnome-keyring lsof dpkg-dev desktop-file-utils
+```
+
+On either system, run the following from a clean checkout. Packages and checksums go to `target/dist/preview/`.
+
+```sh
+cargo build --locked --release -p optimal-desktop
+python3 -B packaging/build_unix.py
+```
+
+## Verify a build
+
+Run `cargo run --locked -p optimal-desktop -- --parity-smoke` to check permissions, file access, commands, terminal input, scheduling, local API startup and restore in a temporary profile. This uses an offline model.
+
+The [Rust workspace workflow](.github/workflows/workspace.yml) runs native checks on every pull request. Before publishing, run it manually on the release commit or push a version tag such as `v1.2.3`. For Windows, build the installer on a clean checkout of that commit. Stage the installer and checksum in a GitHub draft release named with the version tag. Set the draft target to the full commit SHA before pushing the tag. The workflow downloads the staged files and tests the installed application on a fresh Windows runner.
+
+Alternatively, set `OPTIMAL_WINDOWS_PACKAGE_RUNNER` to the label of a disposable desktop runner with Inno Setup 7.1.1 and a graphical session. That runner builds the installer directly. Set `ISCC_PATH` there if the compiler is outside the default folder.
+
+Use the packages that passed **Verify all three release packages**. The workflow checks the version, commit, checksums, permission menus and tool lists. Review native results and check live provider sign-in, shortcuts, layout and reopening with work in progress on each desktop. Publishing is separate.
+
+See [architecture](docs/architecture.md), [native verification commands](docs/phases.md#native-verification) and [provider setup](docs/phase-1.md#connect-a-model-provider).
+
+## Windows benchmarks for Optimal 0.1.7
+
+Measured on Windows 11 x64 using [scripts/perf](scripts/perf/) against **Pi 1.6.0**, **OMP 19.1.1**, and **OpenCode 2.4.1** with a local scripted model. Optimal desktop numbers reflect the `0.1.7` (`a6d586d2…`) Optimal-only paired verification run (`target/perf/plan-verify/`).
 
 ### Overall Geometric Mean (6 Shared Tasks)
 
@@ -50,49 +138,4 @@ Optimal uses **19.6%** of the fastest native Windows competitor's geometric-mean
 - **Cold startup**: Optimal starts in **46.6–75.4 ms** across shared tasks vs. **282.0–562.7 ms** (Pi), **562.3–1,500.6 ms** (OMP), and **873.0–2,369.1 ms** (OpenCode).
 - **Peak memory**: Optimal uses **20.5–26.0 MiB** working set vs. **91.6–118.0 MiB** (Pi), **252.4–287.8 MiB** (OMP), and **88.4–90.7 MiB** (OpenCode).
 
-## Memory Footprint: Native Rust/GPUI vs. Electron
-
-Electron-based coding apps bundle a full Chromium renderer, V8 JavaScript runtime, and Node.js backend, spawning multiple helper processes (main, GPU, renderer, utility/extension hosts) for each window.
-
-Optimal is compiled to native x64 machine code with no browser engine or JS VM:
-
-The performance figures above describe the previous release. Measure the current desktop with [desktop-memory.ps1](scripts/perf/desktop-memory.ps1). The script checks for a single Optimal process.
-
-## Work with a Project
-
-- **Set the workspace.** Open a project folder, start a chat, and choose file and shell permissions for the session.
-- **Plan before editing.** Enter **/plan** to inspect files and Git changes without shell access or file edits.
-- **Review access before starting.** File tools can access sensitive files anywhere on fixed local NTFS drives, including outside the selected project. Commands run as your Windows user and change live files.
-- **Give the agent context.** Type **@** to select a project file, or use **+** to add media (image input depends on the selected model).
-- **Review what changed.** Inspect diffs, tool output, and approvals in the desktop. Reopen prior chats from the project sidebar.
-
-## Try the offline demo
-
-Open **Models and providers → Automation → Run offline demo** to exercise the local agent and its arithmetic tools.
-
-## Build from Source
-
-Follow the [Windows toolchain setup](docs/phase-0.md#reproduce-on-windows-x64) and set the GNU toolchain variables in PowerShell before running `cargo`:
-
-```powershell
-$env:RUSTUP_TOOLCHAIN = '1.100.0-x86_64-pc-windows-gnu'
-$env:RUSTFLAGS = '-C link-self-contained=yes'
-cargo build --locked --release -p optimal-desktop
-```
-
-To build the Windows installer:
-
-```powershell
-.\packaging\build-windows.ps1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -Offline
-```
-
-See [architecture](docs/architecture.md), [native verification commands](docs/phases.md#native-verification), [workspace permissions](docs/phase-2.md#files-commands-and-git), and [provider setup](docs/phase-1.md#connect-a-model-provider) for details.
-
-## Rust Workspace
-
-The [desktop](apps/desktop/) hosts the runtime. Shared code lives in [crates](crates/).
-
-```powershell
-cargo run -p optimal-desktop
-cargo test --workspace --locked
-```
+Measure the current Windows build with [desktop-memory.ps1](scripts/perf/desktop-memory.ps1). Commands and terminals can start additional processes.

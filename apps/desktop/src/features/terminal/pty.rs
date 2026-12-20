@@ -288,7 +288,7 @@ mod pty_unix {
     impl UnixPty {
         pub(super) fn spawn(
             cwd: &Path,
-            _shell: ShellKind,
+            shell: ShellKind,
             cols: u16,
             rows: u16,
             events: mpsc::Sender<PtyEvent>,
@@ -325,16 +325,20 @@ mod pty_unix {
             }
             let mut reader = writer.try_clone()?;
 
-            #[cfg(test)]
-            let shell_path = "/bin/sh";
-            #[cfg(not(test))]
-            let shell_path = std::env::var("SHELL").unwrap_or_else(|_| {
-                if Path::new("/bin/zsh").exists() {
-                    "/bin/zsh".into()
-                } else {
-                    "/bin/sh".into()
-                }
-            });
+            let shell_path = match shell {
+                ShellKind::Sh => "/bin/sh".to_owned(),
+                ShellKind::Default if cfg!(test) => "/bin/sh".to_owned(),
+                ShellKind::Default => std::env::var("SHELL")
+                    .ok()
+                    .filter(|path| Path::new(path).is_absolute())
+                    .unwrap_or_else(|| {
+                        if Path::new("/bin/zsh").exists() {
+                            "/bin/zsh".into()
+                        } else {
+                            "/bin/bash".into()
+                        }
+                    }),
+            };
             let mut cmd = Command::new(shell_path);
             cmd.current_dir(cwd);
             cmd.stdin(Stdio::from(slave.try_clone()?));

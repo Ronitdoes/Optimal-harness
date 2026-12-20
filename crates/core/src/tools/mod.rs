@@ -235,7 +235,10 @@ impl ToolDefinition {
                 return Err(ToolError::MissingField(diagnostic_name(name)));
             }
         }
-        if call.name == "execute_command" && shell_modes.is_some_and(|m| m.contains(&"sh")) {
+        if (call.name == "execute_command"
+            || (call.name == "bg_process" && arguments.get("action").is_some_and(|a| a == "start")))
+            && shell_modes.is_some_and(|m| m.contains(&"sh"))
+        {
             validate_unix_command(&arguments)?;
         }
         Ok(ValidatedCall {

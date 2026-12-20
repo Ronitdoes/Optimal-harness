@@ -362,10 +362,6 @@ impl Desktop {
     }
 
     pub(crate) fn set_draft_workspace(&mut self, workspace: String) {
-        #[cfg(unix)]
-        if self.workspace != workspace {
-            self.new_permissions = Permissions::ReadOnly;
-        }
         self.workspace = workspace;
     }
 

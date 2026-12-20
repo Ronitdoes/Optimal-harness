@@ -366,8 +366,9 @@ pub(crate) fn reduced_motion() -> bool {
 
 #[cfg(not(windows))]
 fn read_reduced_motion() -> bool {
-    // Avoid motion until the platform preference can be queried.
-    true
+    // gpui_kit::init already supplies the App preference from AppKit or the
+    // desktop portal. Do not unconditionally override it on Unix.
+    false
 }
 
 #[cfg(windows)]

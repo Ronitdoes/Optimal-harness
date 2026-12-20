@@ -81,12 +81,11 @@ impl Service {
             .branches
             .values()
             .any(|b| b.controls.is_some() || b.activity.active);
-        #[cfg(windows)]
         let busy = busy || live.process_registries.values().any(|r| r.has_running());
         (busy || pending, pending)
     }
 
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     pub fn stop_background(&self) {
         let registries: Vec<_> = self
             .live

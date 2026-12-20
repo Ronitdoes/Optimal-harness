@@ -100,6 +100,11 @@ pub(super) fn inspect(
     diff: bool,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    if fs::external(path) {
+        let tree = root.directory_root(path)?;
+        let relative = file.map(|name| tree.display_path(name)).transpose()?;
+        return inspect(&tree, ".", relative.as_deref(), diff, cancel);
+    }
     root.open(path, true, false)?;
     let scope =
         |name: &str| path == "." || name.strip_prefix(path).is_some_and(|s| s.starts_with('/'));

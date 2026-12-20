@@ -80,15 +80,16 @@ async fn open_project(
     planning: bool,
 ) -> Result<optimal_workspace::Workspace> {
     ensure!(
-        !config.full_control
-            && (!config.allow_shell || (cfg!(target_os = "linux") && config.allow_write)),
-        "Full control is unavailable. Approved commands require an editable Linux project."
+        !config.allow_shell || config.allow_write,
+        "Host commands require an editable project."
     );
+    let full_control = config.full_control && !planning;
     let path = config.workspace.clone();
     let write = config.allow_write && !planning;
     let shell = config.allow_shell && !planning;
     tokio::task::spawn_blocking(move || {
-        optimal_workspace::Workspace::open_with_permissions(Path::new(&path), write, shell)
+        optimal_workspace::Workspace::open_with_permissions(Path::new(&path), write, shell)?
+            .with_full_control(full_control)
     })
     .await?
 }
@@ -125,9 +126,9 @@ pub(super) type BaselineRecorderOpt =
 #[cfg(not(all(windows, feature = "workspace")))]
 pub(super) type BaselineRecorderOpt = Option<()>;
 
-#[cfg(all(windows, feature = "workspace"))]
+#[cfg(feature = "workspace")]
 pub(super) type ProcessRegistryOpt = Option<optimal_workspace::ProcessRegistry>;
-#[cfg(not(all(windows, feature = "workspace")))]
+#[cfg(not(feature = "workspace"))]
 pub(super) type ProcessRegistryOpt = Option<()>;
 
 pub(super) async fn tools_with_tracker(
@@ -175,8 +176,10 @@ pub(super) async fn tools_with_tracker(
     }
     #[cfg(all(unix, feature = "workspace"))]
     {
-        let _ = (database, recorder, processes);
-        let workspace = open_project(config, planning).await?;
+        let _ = (database, recorder);
+        let workspace = open_project(config, planning)
+            .await?
+            .with_processes(processes.unwrap_or_default());
         let tracker = workspace.tracker();
         Ok((Box::new(workspace), tracker))
     }
@@ -340,7 +343,6 @@ pub(super) async fn workspace_view(
             name: name.into(),
             arguments: arguments.to_string(),
         })?;
-    #[cfg(unix)]
     ensure!(
         !call.targets_dotenv(),
         "Protected files require a separate chat approval."
@@ -774,7 +776,7 @@ impl ModelProvider for Demo {
                 }"#.into() })?;
                 return Ok(FinishReason::ToolCalls);
             }
-            #[cfg(all(test, any(windows, target_os = "linux"), feature = "workspace"))]
+            #[cfg(all(test, feature = "workspace"))]
             if request
                 .tools
                 .iter()
@@ -794,7 +796,7 @@ impl ModelProvider for Demo {
                     index: 0,
                     #[cfg(windows)]
                     delta: r#"{"shell":" CMD.exe ","command":"echo once>>alias-test.txt"}"#.into(),
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     delta: r#"{"shell":" SH ","command":"echo once >> alias-test.txt"}"#.into(),
                 })?;
                 return Ok(FinishReason::ToolCalls);

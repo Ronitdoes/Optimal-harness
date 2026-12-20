@@ -97,6 +97,18 @@ pub(super) fn safe_name(name: &str) -> bool {
             })
 }
 
+pub(super) fn external(path: &str) -> bool {
+    path.starts_with('/') || path.starts_with("../") || path == ".."
+}
+
+pub(super) fn visible_target(path: &str) -> bool {
+    let mut rest = path.strip_prefix('/').unwrap_or(path);
+    while let Some(tail) = rest.strip_prefix("../") {
+        rest = tail;
+    }
+    visible(rest)
+}
+
 pub(super) fn visible(path: &str) -> bool {
     path.split('/')
         .all(|name| safe_name(name) && !protected_dotenv(name))
@@ -106,7 +118,7 @@ impl Root {
     // The runtime canonicalizes a newly selected directory once. Reopening a stored
     // path walks from / without following replacement links in any component.
     pub(super) fn pin(path: &Path) -> Result<Self> {
-        if !path.is_absolute() || path.parent().is_none() {
+        if !path.is_absolute() {
             return Err(Error::Denied);
         }
         let mut directory = File::from(fs::open("/", flags(true), Mode::empty())?);
@@ -134,7 +146,98 @@ impl Root {
         Ok(())
     }
 
+    // Resolve leading parent components before opening anything. Never normalize
+    // through an untrusted link or let a caller walk out of a pinned directory.
+    pub(super) fn target(&self, path: &str) -> Result<(Self, String)> {
+        if !external(path) {
+            return Ok((self.clone(), path.to_owned()));
+        }
+        self.verify()?;
+        let mut absolute = self.path.as_ref().clone();
+        let mut leading = true;
+        for component in Path::new(path).components() {
+            match component {
+                Component::RootDir => absolute = "/".into(),
+                Component::ParentDir if leading => {
+                    if !absolute.pop() {
+                        return Err(Error::Denied);
+                    }
+                }
+                Component::Normal(part) => {
+                    leading = false;
+                    let name = part.to_str().ok_or(Error::Denied)?;
+                    if !safe_name(name) {
+                        return Err(Error::Denied);
+                    }
+                    absolute.push(part);
+                }
+                _ => return Err(Error::Denied),
+            }
+        }
+        if let Ok(local) = absolute.strip_prefix(&*self.path) {
+            let relative = local.to_str().ok_or(Error::Denied)?;
+            return Ok((
+                self.clone(),
+                if relative.is_empty() { "." } else { relative }.to_owned(),
+            ));
+        }
+        let Some(parent) = absolute.parent() else {
+            return Ok((Self::pin(&absolute)?, ".".to_owned()));
+        };
+        let name = absolute
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::Denied)?;
+        if !parent.components().all(|c| match c {
+            Component::Normal(n) => n.to_str().is_some_and(visible),
+            Component::RootDir => true,
+            _ => false,
+        }) {
+            return Err(Error::Denied);
+        }
+        if parent.parent().is_none()
+            && visible(name)
+            && let Ok(directory) = Self::pin(&absolute)
+        {
+            return Ok((directory, ".".to_owned()));
+        }
+        Ok((Self::pin(parent)?, name.to_owned()))
+    }
+
+    // Repository metadata and working files must come from the same pinned tree.
+    pub(super) fn directory_root(&self, path: &str) -> Result<Self> {
+        let (base, local) = self.target(path)?;
+        if local == "." {
+            return Ok(base);
+        }
+        let directory = base.open(&local, true, false)?;
+        let meta = directory.metadata()?;
+        Ok(Self {
+            path: Arc::new(base.path.join(local)),
+            mount: mount(&directory)?,
+            device: meta.dev(),
+            inode: meta.ino(),
+            directory: Arc::new(directory),
+        })
+    }
+
+    pub(super) fn display_path(&self, path: &str) -> Result<String> {
+        let (base, local) = self.target(path)?;
+        if base.path == self.path {
+            return Ok(local);
+        }
+        base.path
+            .join(local)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::Denied)
+    }
+
     pub(super) fn open(&self, path: &str, directory: bool, git: bool) -> Result<File> {
+        if !git && external(path) {
+            let (base, local) = self.target(path)?;
+            return base.open(&local, directory, false);
+        }
         if path == "." && directory {
             return Ok(self.directory.try_clone()?);
         }

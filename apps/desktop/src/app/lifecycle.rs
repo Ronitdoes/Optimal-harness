@@ -30,11 +30,8 @@ impl Desktop {
             chat_search: input(cx, "Search"),
             model_search: input(cx, "Search models"),
             provider_search: input(cx, "Search providers"),
-            #[cfg(windows)]
             workflow_name: input(cx, "Workflow name"),
-            #[cfg(windows)]
             workflow_prompt: input(cx, "Prompt for this conversation"),
-            #[cfg(windows)]
             workflow_minutes: input(cx, "Repeat every N minutes (blank for manual)"),
             operation: input(cx, "Operation JSON"),
             composer_models: input(cx, "Search models"),
@@ -262,9 +259,7 @@ impl Desktop {
             provider: optimal_providers::default_provider(),
             catalog_provider: optimal_providers::default_provider(),
             providers: optimal_providers::list(),
-            #[cfg(windows)]
             copilot_signing_in: false,
-            #[cfg(windows)]
             copilot_code: None,
             provider_picker_open: false,
             automation_open: false,
@@ -365,6 +360,18 @@ async fn open_window(
                 #[cfg(windows)]
                 if smoke.is_none() {
                     crate::services::tray::install(window, connection.clone(), runtime.clone());
+                }
+                #[cfg(unix)]
+                if smoke.is_none() {
+                    let host = connection.0.clone();
+                    window.on_window_should_close(cx, move |window, _| {
+                        if host.automation.busy() || host.service.desktop_activity().0 {
+                            window.minimize_window();
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
                 let desktop =
                     cx.new(|cx| Desktop::new(connection, runtime, updates, smoke, window, cx));

@@ -10,7 +10,7 @@ fn join(dir: &str, name: &str) -> String {
     if dir == "." {
         name.to_owned()
     } else {
-        format!("{dir}/{name}")
+        format!("{}/{name}", dir.trim_end_matches('/'))
     }
 }
 
@@ -232,7 +232,7 @@ pub(super) fn search(
         }
         Ok(true)
     };
-    let complete = if fs::visible(path) && root.open(path, false, false).is_ok() {
+    let complete = if fs::visible_target(path) && root.open(path, false, false).is_ok() {
         visit(path)?
     } else {
         walk(

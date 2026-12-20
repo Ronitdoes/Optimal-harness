@@ -53,13 +53,41 @@ pub(super) fn execute(
     call: &ValidatedCall,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    if call.name() == "batch_file_ops" {
+        return batch(root, tracker, call, cancel);
+    }
     let args = call.arguments();
     let field = |name: &str| args.get(name).and_then(Value::as_str).ok_or(Error::Invalid);
-    let path = field("path")?;
+    let project = root;
+    let label = project.display_path(field("path")?)?;
+    let (target, local) = project.target(&label)?;
+    let root = &target;
+    let path = local.as_str();
     if !fs::visible(path) {
         return Err(Error::Denied);
     }
+    let _project_lease = if fs::external(&label) {
+        Some(lease(project)?)
+    } else {
+        None
+    };
     let _lease = lease(root)?;
+    if call.name() == "delete_directory" {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
+        let dir = root.open(parent, true, false)?;
+        let child = root.open(path, true, false)?;
+        let meta = child.metadata()?;
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) == (project.device, project.inode) {
+            return Err(Error::Denied);
+        }
+        // AT_REMOVEDIR only removes an empty directory and never follows a link.
+        rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::REMOVEDIR)?;
+        return Ok(json!({"edit":"applied","path":label,"deleted":true}));
+    }
     let mut records = tracker.0.lock().map_err(|_| Error::Busy)?;
     let current = Snapshot::load(root, path)?;
     let before = current.as_ref();
@@ -81,7 +109,7 @@ pub(super) fn execute(
             let last = records
                 .iter()
                 .rev()
-                .find(|r| r.path == path)
+                .find(|r| r.path == label)
                 .filter(|r| r.after.is_none())
                 .ok_or(Error::Invalid)?;
             mode = last.mode;
@@ -121,7 +149,7 @@ pub(super) fn execute(
             return Err(Error::Text);
         }
     }
-    let mut result = json!({"path":path, "revision":before.map(|s|&s.revision)});
+    let mut result = json!({"path":label, "revision":before.map(|s|&s.revision)});
     if old == after.as_deref() {
         result["edit"] = "unchanged".into();
         return Ok(result);
@@ -156,7 +184,7 @@ pub(super) fn execute(
     {
         return Err(Error::Limit);
     }
-    if let Some(last) = records.iter().rev().find(|r| r.path == path)
+    if let Some(last) = records.iter().rev().find(|r| r.path == label)
         && last.after.as_deref() != old.map(str::as_bytes)
     {
         return Err(Error::Changed);
@@ -180,7 +208,7 @@ pub(super) fn execute(
         result["content"] = json!(old);
     }
     records.push(EditRecord {
-        path: path.into(),
+        path: label,
         root: identity(root),
         before: old.map(|s| s.as_bytes().to_vec()),
         after: after.map(String::into_bytes),
@@ -214,8 +242,19 @@ impl Workspace {
         let _lease = lease(root)?;
         let mut changes = Vec::new();
         let mut conflicts = Vec::new();
+        let mut leases = std::collections::HashMap::new();
         for entry in entries {
-            let path = entry.path;
+            let label = entry.path;
+            let (target, path) = root.target(&label)?;
+            if fs::external(&label) {
+                leases
+                    .entry(identity(&target))
+                    .or_insert_with(|| lease(&target));
+                if leases[&identity(&target)].is_err() {
+                    return Err(Error::Busy.into());
+                }
+            }
+            let root = &target;
             let current = Snapshot::load(root, &path);
             if entry.snapshot_omitted
                 || entry.root != identity(root)
@@ -233,7 +272,7 @@ impl Workspace {
                     != entry.expected_current_sha256
             {
                 conflicts.push(UndoConflict {
-                    path,
+                    path: label,
                     reason: "The project, file or backup changed or is unavailable.".into(),
                 });
                 continue;
@@ -241,7 +280,7 @@ impl Workspace {
             let before = current?;
             let after = entry.target_baseline.map(page::text).transpose()?;
             if before.as_ref().map(|s| s.text.as_str()) != after.as_deref() {
-                changes.push((path, before, after, entry.mode));
+                changes.push((target, path, before, after, entry.mode));
             }
         }
         if preview || !conflicts.is_empty() {
@@ -249,7 +288,7 @@ impl Workspace {
         }
         let token = CancellationToken::new();
         let mut applied = Vec::new();
-        for (path, before, after, mode) in &changes {
+        for (root, path, before, after, mode) in &changes {
             let update = Update {
                 path,
                 before: before.as_ref(),
@@ -257,10 +296,10 @@ impl Workspace {
                 mode: *mode,
             };
             match update.publish(root, &token) {
-                Ok(done) => applied.push((path, done.current, before.as_ref())),
+                Ok(done) => applied.push((root, path, done.current, before.as_ref())),
                 Err(err) => {
                     let mut failed = Vec::new();
-                    for (path, current, original) in applied.into_iter().rev() {
+                    for (root, path, current, original) in applied.into_iter().rev() {
                         let rollback = Update {
                             path,
                             before: current.as_ref(),
@@ -351,4 +390,64 @@ pub fn summarize(
         });
     }
     Ok((summary, patch))
+}
+
+fn batch(
+    root: &Root,
+    tracker: &RunEditTracker,
+    call: &ValidatedCall,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    use optimal_core::model::ToolCall;
+    let items = call
+        .arguments()
+        .get("operations")
+        .and_then(Value::as_array)
+        .ok_or(Error::Invalid)?;
+    if items.is_empty() || items.len() > 64 {
+        return Err(Error::Invalid);
+    }
+    let tools = crate::definitions::enabled(true, false);
+    // Validate every nested operation before applying the first edit.
+    let mut calls = Vec::with_capacity(items.len());
+    for item in items {
+        let mut args = item.as_object().ok_or(Error::Invalid)?.clone();
+        let name = match args.remove("action").as_ref().and_then(Value::as_str) {
+            Some("write") => "write_file",
+            Some("edit") => "edit_file",
+            Some("delete") => "delete_file",
+            _ => return Err(Error::Invalid),
+        };
+        let def = tools
+            .iter()
+            .find(|d| d.name == name)
+            .ok_or(Error::Invalid)?;
+        let op = def
+            .validate(&ToolCall {
+                id: "batch".into(),
+                name: name.into(),
+                arguments: Value::Object(args).to_string(),
+            })
+            .map_err(|_| Error::Invalid)?;
+        if op.targets_dotenv() {
+            return Err(Error::Denied);
+        }
+        calls.push(op);
+    }
+    let mut applied = false;
+    let mut results = Vec::new();
+    for op in calls {
+        let result = match execute(root, tracker, &op, cancel) {
+            Ok(mut value) => {
+                value["status"] = value["edit"].clone();
+                applied |= value["edit"] == "applied";
+                value
+            }
+            Err(err) => {
+                json!({"status":"failed","path":op.arguments().get("path"),"message":err.to_string()})
+            }
+        };
+        results.push(result);
+    }
+    Ok(json!({"results":results,"edit":if applied {"applied"}else{"unchanged"}}))
 }

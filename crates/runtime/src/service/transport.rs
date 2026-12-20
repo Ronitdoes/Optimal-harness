@@ -243,6 +243,10 @@ mod platform {
             Ok(Self(root.join(format!("{instance}.sock"))))
         }
 
+        pub fn pipe_name(&self) -> &str {
+            self.0.to_str().expect("endpoint consists of ASCII fields")
+        }
+
         pub async fn connect(&self) -> io::Result<Client> {
             UnixStream::connect(&self.0).await
         }

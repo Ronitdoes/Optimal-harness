@@ -69,7 +69,6 @@ fn check_profile(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 pub(crate) fn maintain_profile(args: &[std::ffi::OsString]) -> Result<()> {
     use optimal_runtime::storage::sqlite::{backup_database, restore_profile};
     use std::path::Path;
@@ -83,6 +82,7 @@ pub(crate) fn maintain_profile(args: &[std::ffi::OsString]) -> Result<()> {
     };
     let file = Path::new(file);
     if operation == "--backup-conversations" {
+        #[cfg(unix)]
         check_profile(&profile)?;
         let source = profile.join("sessions.sqlite");
         anyhow::ensure!(
@@ -116,15 +116,12 @@ pub(crate) struct Host {
     pub database: Database,
     pub directory: PathBuf,
     pub automation: Automation,
-    #[cfg(any(windows, test))]
     pub instance: String,
     _lock: StartupLog,
 }
 
 impl Connection {
     pub async fn new(instance: String, state: Option<PathBuf>, demo: bool) -> Result<Self> {
-        #[cfg(not(any(windows, test)))]
-        let _ = instance;
         let directory = match state {
             Some(path) => path,
             None if demo => {
@@ -172,11 +169,9 @@ impl Connection {
             database,
             directory,
             automation,
-            #[cfg(any(windows, test))]
             instance,
             _lock: log,
         });
-        #[cfg(windows)]
         Automation::start(&host);
         Ok(Self(host))
     }

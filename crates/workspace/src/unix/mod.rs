@@ -1,7 +1,15 @@
 //! Descriptor-relative project access and separately approved host commands.
-#[cfg(any(target_os = "linux", test))]
 mod command;
-#[cfg(target_os = "linux")]
+mod processes;
+pub use processes::ProcessRegistry;
+#[path = "../http.rs"]
+mod http;
+#[path = "../output.rs"]
+mod output;
+#[path = "../requests.rs"]
+mod requests;
+#[path = "../wait.rs"]
+mod wait;
 pub use command::run_command_supervisor;
 #[path = "../changes.rs"]
 mod changes;
@@ -35,7 +43,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error(
-        "Use a regular file or directory inside the project. Links, special files and reserved paths are unavailable."
+        "Use a regular local file or directory. Links, special files and reserved paths are unavailable."
     )]
     Denied,
     #[error("Choose a local APFS project on macOS or an ext filesystem with mount IDs on Linux.")]
@@ -62,6 +70,16 @@ enum Error {
     Changed,
     #[error("The operation reached its size or traversal limit. Narrow the scope.")]
     Limit,
+    #[error("HTTP request failed: {0}")]
+    HttpFailed(String),
+    #[error("Wait timed out: {0}")]
+    WaitTimeout(String),
+    #[error("{0}")]
+    Scope(String),
+    #[error("Invalid search pattern.")]
+    InvalidSearchPattern,
+    #[error("Command output is no longer available.")]
+    OutputUnavailable,
     #[error("Invalid workspace arguments.")]
     Invalid,
     #[error("Expected UTF-8 text without NUL bytes.")]
@@ -74,7 +92,7 @@ enum Error {
     InvalidByteOffset,
     #[error("Read up to {limit} lines at a time.")]
     ReadLineLimit { limit: usize },
-    #[error("This Git repository or change cannot be inspected safely in the read-only preview.")]
+    #[error("This Git repository or change cannot be inspected safely.")]
     Git,
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -87,6 +105,9 @@ impl From<rustix::io::Errno> for Error {
 }
 
 impl Error {
+    fn scope(_: Option<String>, detail: String) -> Self {
+        Self::Scope(detail)
+    }
     fn outcome(self) -> ToolOutcome {
         use ToolFailureCode as Code;
         let code = match &self {
@@ -99,7 +120,10 @@ impl Error {
             Self::EditTextNotFound => Code::EditTextNotFound,
             Self::AmbiguousEdit => Code::AmbiguousEdit,
             Self::Changed => Code::Conflict,
-            Self::Unsupported => Code::ScopeUnavailable,
+            Self::WaitTimeout(_) => Code::CommandTimeout,
+            Self::HttpFailed(_) => Code::HttpFailed,
+            Self::OutputUnavailable => Code::NotFound,
+            Self::Scope(_) | Self::Unsupported => Code::ScopeUnavailable,
             Self::Limit | Self::ReadLineLimit { .. } => Code::LimitExceeded,
             Self::InvalidByteOffset => Code::InvalidByteOffset,
             Self::StartLineOutOfRange(_) => Code::StartLineOutOfRange,
@@ -119,11 +143,30 @@ pub struct Workspace {
     root: Root,
     definitions: Vec<ToolDefinition>,
     tracker: Option<RunEditTracker>,
+    full_control: bool,
+    processes: ProcessRegistry,
+    history: std::sync::Mutex<output::History>,
 }
 
 impl Workspace {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         Self::open_with_edits(path, false)
+    }
+
+    pub fn with_processes(mut self, processes: ProcessRegistry) -> Self {
+        self.processes = processes;
+        self
+    }
+
+    pub fn with_full_control(mut self, full_control: bool) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !full_control
+                || (self.tracker.is_some()
+                    && self.definitions.iter().any(|d| d.name == "execute_command")),
+            "Full control requires edits and commands."
+        );
+        self.full_control = full_control;
+        Ok(self)
     }
 
     pub fn tracker(&self) -> Option<RunEditTracker> {
@@ -136,22 +179,17 @@ impl Workspace {
 
     pub fn open_with_permissions(path: &Path, write: bool, shell: bool) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            !shell || (cfg!(target_os = "linux") && write),
-            "Host commands require an editable Linux project."
+            !shell || write,
+            "Host commands require an editable project."
         );
         let root = Root::pin(path)?;
-        let mut definitions = crate::definitions::definitions();
-        definitions.retain(|d| {
-            (shell && d.name == "execute_command")
-                || (write && edit::is_edit(&d.name))
-                || matches!(
-                    d.name.as_str(),
-                    "list_files" | "read_file" | "search" | "git_status" | "git_diff"
-                )
-        });
+        let definitions = crate::definitions::enabled(write, shell);
         Ok(Self {
             root,
             definitions,
+            full_control: false,
+            processes: Default::default(),
+            history: Default::default(),
             tracker: write.then(RunEditTracker::default),
         })
     }
@@ -190,7 +228,7 @@ impl ToolPolicy for Workspace {
                         .arguments()
                         .get("path")
                         .and_then(Value::as_str)
-                        .is_some_and(fs::visible))
+                        .is_some_and(fs::visible_target))
                 && (!call.targets_dotenv() || call.name() == "read_file")
             {
                 Decision::Allow
@@ -201,14 +239,22 @@ impl ToolPolicy for Workspace {
     }
 
     fn requires_approval(&self, call: &ValidatedCall) -> bool {
-        call.name() == "execute_command"
-            || call.targets_dotenv()
-            || (edit::is_edit(call.name()) && !edit::preview(call))
+        call.targets_dotenv()
+            || !self.full_control
+                && (matches!(
+                    call.name(),
+                    "execute_command" | "http_request" | "batch_file_ops" | "delete_directory"
+                ) || (call.name() == "bg_process"
+                    && matches!(
+                        call.arguments().get("action").and_then(Value::as_str),
+                        Some("start" | "write" | "stop")
+                    ))
+                    || (edit::is_edit(call.name()) && !edit::preview(call)))
     }
 
     fn approval_scope(&self) -> Value {
         let shell = self.definitions.iter().any(|d| d.name == "execute_command");
-        json!({"write":self.tracker.is_some(),"shell":shell,"shell_execution":shell.then_some("host"),"read_only":self.tracker.is_none(), "device":self.root.device, "inode":self.root.inode})
+        json!({"full_control": self.full_control, "path_scope":"local","write":self.tracker.is_some(),"shell":shell,"shell_execution":shell.then_some("host"),"read_only":self.tracker.is_none(), "device":self.root.device, "inode":self.root.inode})
     }
 }
 
@@ -237,14 +283,52 @@ impl ToolRegistry for Workspace {
             if self.authorize(call).await == Decision::Deny {
                 return ToolOutcome::Denied;
             }
-            let (root, call, token) = (self.root.clone(), call.clone(), cancel.clone());
-            #[cfg(target_os = "linux")]
-            if call.name() == "execute_command" {
-                return tokio::task::spawn_blocking(move || command::execute(&root, &call, &token))
-                    .await
-                    .unwrap_or(ToolOutcome::OutcomeUnknown);
+            if matches!(
+                call.name(),
+                "http_request" | "wait_for" | "read_command_output" | "bg_process"
+            ) {
+                return match self.auxiliary(call, cancel).await {
+                    Ok(result) => ToolOutcome::Success { result },
+                    Err(err) => err.outcome(),
+                };
             }
-            if edit::is_edit(call.name()) {
+            let (root, call, token) = (self.root.clone(), call.clone(), cancel.clone());
+            if call.name() == "execute_command" {
+                let start = std::time::Instant::now();
+                let args = call.arguments();
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".")
+                    .to_owned();
+                let timeout = args
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60);
+                let outcome =
+                    tokio::task::spawn_blocking(move || command::execute(&root, &call, &token))
+                        .await
+                        .unwrap_or(ToolOutcome::OutcomeUnknown);
+                if let ToolOutcome::Success { mut result } = outcome {
+                    let capture = output::Command::from_unix(
+                        &mut result,
+                        &path,
+                        start.elapsed().as_millis() as u64,
+                        timeout,
+                    );
+                    let mut page = self
+                        .history
+                        .lock()
+                        .expect("command output history")
+                        .result(capture);
+                    page["signal"] = result["signal"].take();
+                    return ToolOutcome::Success { result: page };
+                }
+                return outcome;
+            }
+            if edit::is_edit(call.name())
+                || matches!(call.name(), "delete_directory" | "batch_file_ops")
+            {
                 let Some(tracker) = self.tracker.clone() else {
                     return ToolOutcome::Denied;
                 };
@@ -314,5 +398,52 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
             cancel,
         ),
         _ => Err(Error::Denied),
+    }
+}
+
+impl Workspace {
+    async fn auxiliary(&self, call: &ValidatedCall, cancel: &CancellationToken) -> Result<Value> {
+        let text = |key: &str| call.arguments().get(key).and_then(Value::as_str);
+        match call.name() {
+            "wait_for" => {
+                wait::execute(&self.processes, requests::wait_params(call)?, cancel).await
+            }
+            "http_request" => {
+                let (mut request, file) = requests::http_params(call)?;
+                if let Some(path) = file {
+                    if !fs::visible_target(path) {
+                        return Err(Error::Denied);
+                    }
+                    let root = self.root.clone();
+                    let path = path.to_owned();
+                    request.body = Some(
+                        tokio::task::spawn_blocking(move || root.read(&path, false, MAX_FILE))
+                            .await
+                            .map_err(|_| Error::Busy)??
+                            .0,
+                    );
+                }
+                http::execute(request, cancel).await
+            }
+            "read_command_output" => self.history.lock().map_err(|_| Error::Busy)?.page(
+                text("output_ref").ok_or(Error::Invalid)?,
+                output::Stream::parse(text("stream").ok_or(Error::Invalid)?)?,
+                number(call, "offset", 0)?,
+                number(call, "max_bytes", output::MAX_PAGE)?,
+                text("pattern"),
+            ),
+            "bg_process" => {
+                let (registry, root, call, cancel) = (
+                    self.processes.clone(),
+                    self.root.clone(),
+                    call.clone(),
+                    cancel.clone(),
+                );
+                tokio::task::spawn_blocking(move || registry.handle(&root, &call, &cancel))
+                    .await
+                    .map_err(|_| Error::Busy)?
+            }
+            _ => Err(Error::Denied),
+        }
     }
 }

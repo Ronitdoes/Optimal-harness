@@ -9,9 +9,10 @@ pub use windows::*;
 
 #[cfg(unix)]
 mod unix;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use unix::run_command_supervisor;
 #[cfg(unix)]
 pub use unix::{
-    CascadeRestoreEntry, EditRecord, RunEditTracker, UndoConflict, Workspace, summarize,
+    CascadeRestoreEntry, EditRecord, ProcessRegistry, RunEditTracker, UndoConflict, Workspace,
+    summarize,
 };

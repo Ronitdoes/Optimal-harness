@@ -3,18 +3,14 @@ on:
   push:
     branches:
       - '**'
+    tags: ['**']
   pull_request:
   workflow_dispatch:
-    inputs:
-      require_macos_cleanup:
-        description: Fail the macOS preview if a detached command survives cleanup
-        type: boolean
-        default: false
 permissions:
   contents: read
 jobs:
   unix-desktop:
-    name: Desktop preview (${{ matrix.os }})
+    name: Desktop checks (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +22,9 @@ jobs:
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: rustup toolchain install 1.100.0 --profile minimal
       - name: Install Wayland and software rendering dependencies
         if: runner.os == 'Linux'
@@ -33,7 +32,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libfontconfig-dev libwayland-dev \
             libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1 mesa-vulkan-drivers \
-            weston xvfb xauth dbus-daemon gnome-keyring dpkg-dev desktop-file-utils
+            weston xvfb xauth dbus-daemon lsof gnome-keyring dpkg-dev desktop-file-utils
       - name: Install SVG renderer for the app icon
         if: runner.os == 'macOS'
         run: command -v rsvg-convert || brew install librsvg
@@ -61,11 +60,11 @@ jobs:
           OPTIMAL_PHASE4_NATIVE_HISTORY: ${{ runner.temp }}/history.sqlite
         run: cargo test --locked -p optimal-runtime --features desktop --all-targets -- --test-threads=1
       - name: Test project access, editing, command cleanup and recovery
-        env:
-          OPTIMAL_REQUIRE_MACOS_COMMAND_CLEANUP: ${{ inputs.require_macos_cleanup && '1' || '0' }}
         run: cargo test --locked -p optimal-workspace --features desktop --lib -- --test-threads=1 --show-output
       - name: Test desktop and offline conversation
         run: cargo test --locked -p optimal-desktop --all-targets -- --test-threads=1
+      - name: Check the optional automation host
+        run: cargo check --locked -p optimal-desktop --features bench
       - name: Package the native desktop and verify the payload
         shell: bash
         run: |
@@ -73,7 +72,7 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then
             options+=(--mac-smoke --history "$RUNNER_TEMP/history.sqlite")
           fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_REF_TYPE" == tag ]]; then
             folder=preview
           else
             options+=(--debug)
@@ -91,9 +90,11 @@ jobs:
           dbus-run-session -- bash scripts/wayland-smoke.sh "$RUNNER_TEMP/payload/usr/bin/optimal-desktop" \
             "$RUNNER_TEMP/history.sqlite" "$PACKAGE_DIR/linux-qualification.json"
       - name: Record desktop qualification measurements
-        run: cat "$PACKAGE_DIR"/*-qualification.json
+        run: |
+          cat "$PACKAGE_DIR"/*-qualification.json
+          python3 -B packaging/parity.py record "$PACKAGE_DIR"
       - name: Verify Ubuntu reinstall and history recovery
-        if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
+        if: (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && runner.os == 'Linux'
         timeout-minutes: 10
         run: |
           docker run --rm -v "$PWD/$PACKAGE_DIR:/preview:ro" \
@@ -101,7 +102,7 @@ jobs:
             -v "$PWD/packaging/check-ubuntu.sh:/check.sh:ro" \
             ubuntu:24.04 bash /check.sh
       - name: Keep internal preview and checksums
-        if: github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
         uses: actions/upload-artifact@v4
         with:
           name: optimal-preview-${{ matrix.os }}-${{ github.sha }}
@@ -109,16 +110,30 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  boundaries:
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: windows-latest
+  windows-desktop:
+    name: Desktop checks (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0-x86_64-pc-windows-gnu
+      RUSTFLAGS: -C link-self-contained=yes
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal --component rustfmt
       - run: cargo fmt --all --check
       - run: ./scripts/check-boundaries.ps1
       - run: cargo test --locked -p optimal-core -p optimal-providers
-      - run: cargo test --locked -p optimal-workspace --lib -- search_preserves_order independent_reads_report_completion search_fallback_honors_ignore_rules search_caps_matches
+      - run: cargo test --locked -p optimal-workspace --features desktop --lib -- --test-threads=1
+      - run: cargo test --locked -p optimal-runtime --features desktop --all-targets -- --test-threads=1
+      - run: cargo test --locked -p optimal-desktop --all-targets -- --test-threads=1
+      - run: cargo build --locked -p optimal-desktop
+      - run: python -B packaging/parity.py probe target/debug/optimal-desktop.exe
+      - run: python -B -m unittest discover -s packaging
       - run: python -B -m unittest discover -s scripts/perf
       - name: Check local tool round trips
         if: github.event_name == 'pull_request'
@@ -131,3 +146,95 @@ jobs:
         with:
           name: windows-harness-smoke
           path: target/perf/latest/
+
+  staged-installer:
+    # Draft releases require push access. This job never checks out or runs project code.
+    if: (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && !vars.OPTIMAL_WINDOWS_PACKAGE_RUNNER
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fetch the Windows installer staged for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF_NAME" --arg kind "$GITHUB_REF_TYPE" '
+            [.[] | select(.draft and .target_commitish == $sha and ($kind != "tag" or .tag_name == $ref))]
+            | if length == 1 then .[0] else error("Stage one draft for this commit") end' releases.json > draft.json
+          tag=$(jq -r .tag_name draft.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir staged
+          name="optimal-${tag#v}-windows-x64-setup.exe"
+          for file in "$name" "$name.sha256"; do
+            id=$(jq -er --arg file "$file" '.assets[] | select(.name == $file) | .id' draft.json)
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "staged/$file"
+          done
+          cd staged
+          sha256sum -c "$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: staged-windows
+          path: staged/
+          retention-days: 1
+
+  windows-package:
+    if: always() && needs.windows-desktop.result == 'success' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && (vars.OPTIMAL_WINDOWS_PACKAGE_RUNNER || needs.staged-installer.result == 'success')
+    needs: [windows-desktop, staged-installer]
+    runs-on: ${{ vars.OPTIMAL_WINDOWS_PACKAGE_RUNNER || 'windows-2025' }}
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0-x86_64-pc-windows-gnu
+      RUSTFLAGS: -C link-self-contained=yes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal
+      - uses: actions/download-artifact@v4
+        if: "!vars.OPTIMAL_WINDOWS_PACKAGE_RUNNER"
+        with:
+          name: staged-windows
+          path: target/dist
+      - name: Build on a provisioned packaging runner
+        if: vars.OPTIMAL_WINDOWS_PACKAGE_RUNNER
+        shell: pwsh
+        run: |
+          if (!$env:ISCC_PATH) { $env:ISCC_PATH = 'C:\Program Files\Inno Setup 7\ISCC.exe' }
+          ./packaging/build-windows.ps1 -IsccPath $env:ISCC_PATH
+      - name: Verify the installed application
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem target/dist/optimal-*-windows-x64-setup.exe)
+          if ($setup.Count -ne 1) { throw 'Expected exactly one installer' }
+          $dest = Join-Path $env:RUNNER_TEMP "optimal-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $process = Start-Process -FilePath $setup[0].FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=""$dest""") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { throw "Installer failed with exit code $($process.ExitCode)" }
+          $app = @(Get-ChildItem -LiteralPath $dest -Recurse -Filter optimal-desktop.exe)
+          if ($app.Count -ne 1) { throw 'Expected one installed executable' }
+          python -B packaging/parity.py record target/dist --binary $app[0].FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optimal-preview-windows-${{ github.sha }}
+          path: target/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  package-parity:
+    name: Verify all three release packages
+    if: always() && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+    needs: [unix-desktop, windows-package]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Reject a failed or skipped native build
+        if: needs.unix-desktop.result != 'success' || needs.windows-package.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: optimal-preview-*-${{ github.sha }}
+          path: packages
+          merge-multiple: true
+      - run: python3 -B packaging/parity.py compare packages --commit "$GITHUB_SHA"

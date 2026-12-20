@@ -37,6 +37,8 @@ pub(crate) enum ShellKind {
     Default,
     #[cfg(windows)]
     Cmd,
+    #[cfg(unix)]
+    Sh,
 }
 
 impl ShellKind {
@@ -54,6 +56,36 @@ impl ShellKind {
             }
             #[cfg(windows)]
             Self::Cmd => "cmd",
+            #[cfg(unix)]
+            Self::Sh => "sh",
         }
     }
+}
+
+pub(crate) fn check_terminal(cwd: &Path) -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    #[cfg(windows)]
+    let shell = ShellKind::Cmd;
+    #[cfg(unix)]
+    let shell = ShellKind::Sh;
+    let mut terminal = pty::spawn_pty(&pty::clean_cwd(cwd), shell, 80, 12, tx)?;
+    terminal.resize(90, 16)?;
+    #[cfg(windows)]
+    terminal.write_input(b"set /a 12345+67890\r\n")?;
+    #[cfg(unix)]
+    terminal.write_input(b"echo $((12345+67890))\n")?;
+    let mut bytes = Vec::new();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while let Ok(pty::PtyEvent::Output(output)) =
+        rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+    {
+        bytes.extend_from_slice(&output);
+        if bytes.windows(5).any(|s| s == b"80235") {
+            return Ok(());
+        }
+        if bytes.len() > 1024 * 1024 || std::time::Instant::now() >= until {
+            break;
+        }
+    }
+    anyhow::bail!("The integrated terminal failed to return the computed result")
 }

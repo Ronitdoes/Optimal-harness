@@ -112,8 +112,8 @@ async fn denies_links_protected_names_and_unwritable_files() {
     let outside = tempfile::tempdir().unwrap();
     symlink(outside.path(), dir.path().join("link")).unwrap();
     for path in [
-        "../out",
-        "/tmp/out",
+        "../.env",
+        "/tmp/.git/out",
         "link/out",
         ".git/config",
         ".env.local",
@@ -333,4 +333,52 @@ async fn undo_checks_all_paths_before_publishing_and_restores_mode() {
         0o750
     );
     assert!(!dir.path().join("new").exists());
+}
+
+#[tokio::test]
+async fn sibling_access_and_batch_preserve_revisions_and_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join("project");
+    let shared = home.join("shared");
+    disk::create_dir(&project).unwrap();
+    disk::create_dir(&shared).unwrap();
+    disk::create_dir(project.join("empty")).unwrap();
+    let ws = Workspace::open_with_edits(&project, true).unwrap();
+    let path = shared.join("a");
+    disk::write(&path, "old").unwrap();
+    let read = super::tests::call(&ws, "read_file", json!({"path":"../shared/a"}));
+    let ToolOutcome::Success { result } = ws.execute(&read, &CancellationToken::new()).await else {
+        panic!()
+    };
+    let batch = apply(
+        &ws,
+        "batch_file_ops",
+        json!({"operations":[
+            {"action":"write","path":path,"revision":result["revision"],"content":"new"},
+            {"action":"write","path":"note","content":"hello"}
+        ]}),
+    )
+    .await;
+    assert_eq!(applied(batch)["results"][0]["status"], "applied");
+    assert_eq!(disk::read(&path).unwrap(), b"new");
+    let entries = ws
+        .tracker()
+        .unwrap()
+        .take()
+        .into_iter()
+        .map(|r| CascadeRestoreEntry {
+            path: r.path,
+            expected_current_sha256: r.after.as_deref().map(hash),
+            target_baseline: r.before,
+            snapshot_omitted: false,
+            root: r.root,
+            mode: r.mode,
+        })
+        .collect();
+    assert!(ws.undo(entries, false).unwrap().is_empty());
+    assert_eq!(disk::read(&path).unwrap(), b"old");
+    assert!(!project.join("note").exists());
+    applied(apply(&ws, "delete_directory", json!({"path":"empty"})).await);
+    assert!(!project.join("empty").exists());
 }

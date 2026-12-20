@@ -161,7 +161,7 @@ mod smoke {
 }
 
 fn main() -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--optimal-command-supervisor"))
     {
@@ -202,7 +202,13 @@ fn desktop_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 fn run_desktop() -> anyhow::Result<()> {
-    #[cfg(unix)]
+    if std::env::args_os().len() == 2
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|flag| flag == "--parity-smoke")
+    {
+        return desktop_runtime()?.block_on(app::parity::run());
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--backup-conversations" || arg == "--restore-conversations")
@@ -221,7 +227,7 @@ fn run_desktop() -> anyhow::Result<()> {
     }
     #[cfg(windows)]
     let _running = optimal_runtime::service::installation::protect_running_app()?;
-    #[cfg(all(windows, feature = "bench"))]
+    #[cfg(feature = "bench")]
     if std::env::args().nth(1).as_deref() == Some("--automation-smoke") {
         return desktop_runtime()?.block_on(services::automation::benchmark());
     }

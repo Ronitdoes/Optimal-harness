@@ -5,14 +5,11 @@ use optimal_runtime::{
     service,
     storage::sqlite::{Event as JournalEvent, backup_database},
 };
-#[cfg(any(windows, test))]
 use optimal_runtime::{
     protocol::desktop::{SessionKey, Start},
     service::Endpoint,
 };
-#[cfg(any(windows, test))]
 use ring::hmac;
-#[cfg(any(windows, test))]
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -26,12 +23,9 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[cfg(any(windows, test))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(any(windows, test))]
 use tokio_util::sync::CancellationToken;
 
-#[cfg(any(windows, test))]
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Workflow {
     pub name: String,
@@ -49,7 +43,6 @@ fn now() -> u64 {
         .as_secs()
 }
 
-#[cfg(any(windows, test))]
 impl Workflow {
     pub fn new(name: String, key: SessionKey, prompt: String, minutes: u32) -> Result<Self> {
         ensure!(
@@ -80,42 +73,33 @@ impl Workflow {
 }
 
 pub(crate) struct Automation {
-    #[cfg(any(windows, test))]
     file: PathBuf,
     decision_log_path: PathBuf,
     decision_log: Arc<Mutex<Option<fs::File>>>,
-    #[cfg(any(windows, test))]
     jobs: Mutex<Vec<Workflow>>,
-    #[cfg(any(windows, test))]
     api: Mutex<Option<CancellationToken>>,
     working: AtomicUsize,
 }
 
 impl Automation {
     pub fn load(dir: &Path) -> Result<Self> {
-        #[cfg(any(windows, test))]
         let file = dir.join("workflows.json");
-        #[cfg(any(windows, test))]
         let jobs = match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
         Ok(Self {
-            #[cfg(any(windows, test))]
             file,
             decision_log_path: dir.join("automation-decisions.jsonl"),
             decision_log: Arc::default(),
-            #[cfg(any(windows, test))]
             jobs: Mutex::new(jobs),
-            #[cfg(any(windows, test))]
             api: Mutex::default(),
             working: AtomicUsize::new(0),
         })
     }
 }
 
-#[cfg(any(windows, test))]
 impl Automation {
     pub fn workflows(&self) -> Vec<Workflow> {
         self.jobs.lock().unwrap().clone()
@@ -152,7 +136,6 @@ impl Automation {
     pub fn remove(&self, name: &str) -> Result<()> {
         self.change(|jobs| jobs.retain(|j| j.name != name))
     }
-    #[cfg(windows)]
     pub fn start(host: &Arc<Host>) {
         let weak = Arc::downgrade(host);
         tokio::spawn(async move {
@@ -206,7 +189,6 @@ enum Reply {
     Replay(Vec<JournalEvent<Box<serde_json::value::RawValue>>>),
 }
 
-#[cfg(any(windows, test))]
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Envelope {
@@ -227,7 +209,6 @@ impl Host {
         }
     }
 
-    #[cfg(any(windows, test))]
     async fn encoded_reply(&self, body: Value, id: &str) -> serde_json::Result<Vec<u8>> {
         let envelope = match self.dispatch(body, Some(id)).await {
             Ok(reply) => Envelope::Result(reply),
@@ -277,9 +258,7 @@ impl Host {
         match field("type")? {
             #[cfg(feature = "bench")]
             "profile" => Ok(optimal_core::perf::snapshot()),
-            #[cfg(any(windows, test))]
             "workflows" => Ok(serde_json::to_value(self.automation.workflows())?),
-            #[cfg(any(windows, test))]
             "run_workflow" => {
                 let name = field("name")?;
                 let job = self
@@ -317,7 +296,6 @@ impl Host {
                 self.database.recover().await?;
                 Ok(json!("Session recovery complete"))
             }
-            #[cfg(windows)]
             "clear_credential" if script.is_none() => {
                 optimal_providers::credentials::clear_provider(field("provider")?)?;
                 Ok(json!("Credential removed"))
@@ -332,6 +310,8 @@ impl Host {
             "diagnostics" if script.is_none() => {
                 let scratch = tempfile::tempdir()?;
                 crate::probes::files::run(scratch.path())?;
+                #[cfg(unix)]
+                crate::probes::files::check_replacement(scratch.path()).await?;
                 crate::probes::sqlite::run(scratch.path()).await?;
                 tokio::time::timeout(Duration::from_secs(5), crate::probes::http::run()).await??;
                 Ok(json!("File, SQLite, event and HTTP checks passed"))
@@ -345,7 +325,7 @@ impl Host {
                     | Request::SubscribeWindow { .. } => {
                         bail!("Use the desktop controls or replay for this action.")
                     }
-                    #[cfg(all(windows, feature = "bench"))]
+                    #[cfg(feature = "bench")]
                     Request::Configure { configuration, .. }
                         if self.instance.starts_with("bench-")
                             && std::env::args().nth(1).as_deref() == Some("--automation-smoke")
@@ -386,7 +366,6 @@ impl Host {
         }
     }
 
-    #[cfg(any(windows, test))]
     pub fn enable(self: &Arc<Self>) -> Result<String> {
         let mut api = self.automation.api.lock().unwrap();
         ensure!(
@@ -485,10 +464,8 @@ impl Host {
     }
 }
 
-#[cfg(any(windows, test))]
 const PERSISTENT_FLAG: u32 = 1 << 31;
 
-#[cfg(any(windows, test))]
 async fn authenticate(
     pipe: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     key: &hmac::Key,
@@ -519,7 +496,6 @@ async fn authenticate(
     ))
 }
 
-#[cfg(any(windows, test))]
 async fn read_persistent(
     pipe: &mut (impl AsyncReadExt + Unpin),
     key: &hmac::Key,
@@ -545,7 +521,7 @@ async fn read_persistent(
     Ok(Some(serde_json::from_slice(&signed[40..])?))
 }
 
-#[cfg(all(windows, feature = "bench"))]
+#[cfg(feature = "bench")]
 pub async fn benchmark() -> Result<()> {
     use super::connection::Connection;
     if std::env::var_os("OPTIMAL_PROFILE").is_some() {
@@ -553,7 +529,7 @@ pub async fn benchmark() -> Result<()> {
     }
     let name = format!("bench-{}", std::process::id());
     let dir = tempfile::tempdir()?;
-    let host = Connection::new(name.clone(), Some(dir.path().to_owned()), false)
+    let host = Connection::new(name.clone(), Some(dir.path().join("profile")), false)
         .await?
         .0;
     let key = host.enable()?;
@@ -727,12 +703,11 @@ mod tests {
         host.automation.disable();
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn wait_run_observes_manual_approval_and_completion() {
         let dir = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let host = Connection::new("wait-test".into(), Some(dir.path().to_owned()), true)
+        let host = Connection::new("wait-test".into(), Some(dir.path().join("profile")), true)
             .await
             .unwrap()
             .0;
@@ -795,14 +770,17 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn scheduled_prompt_uses_existing_session_and_can_be_backed_up() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Connection::new("schedule-test".into(), Some(dir.path().to_owned()), true)
-            .await
-            .unwrap()
-            .0;
+        let host = Connection::new(
+            "schedule-test".into(),
+            Some(dir.path().join("profile")),
+            true,
+        )
+        .await
+        .unwrap()
+        .0;
         let config = json!({"type":"configure","session":"schedule","configuration":{
             "workspace":"","model":"optimal/demo","allow_write":false,"allow_shell":false,"protected":[]
         }});

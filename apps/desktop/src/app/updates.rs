@@ -35,12 +35,10 @@ impl Desktop {
                 cx.notify();
             }
             Update::Automation(result) => self.automation_result = result,
-            #[cfg(windows)]
             Update::CopilotCode(url, code) => {
                 self.copilot_code = Some((url, code));
                 cx.notify();
             }
-            #[cfg(windows)]
             Update::CopilotConnected(result) => {
                 self.copilot_signing_in = false;
                 self.copilot_code = None;

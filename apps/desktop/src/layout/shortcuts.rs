@@ -30,7 +30,7 @@ impl Desktop {
             ("k", true) => self.toggle_composer_model_picker(cx),
             ("n", true) => self.new_session(window, cx),
             ("b", true) => self.toggle_sessions(window, cx),
-            ("`" | "quoteleft", true) if cfg!(windows) => self.toggle_terminal(window, cx),
+            ("`" | "quoteleft", true) => self.toggle_terminal(window, cx),
             _ => return,
         }
         cx.stop_propagation();

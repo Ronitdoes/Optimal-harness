@@ -19,7 +19,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const CAP: usize = 32 * 1024;
+const CAP: usize = super::output::CAPTURE_LIMIT;
 const MAX_FRAME: usize = 512 * 1024;
 const TICK: Duration = Duration::from_millis(10);
 const GRACE: Duration = Duration::from_secs(3);
@@ -97,6 +97,14 @@ fn finish(mut worker: Child, lease: File, response: io::Result<ToolOutcome>) -> 
 }
 
 fn start(dir: &File, lease: &File) -> io::Result<(Child, UnixStream)> {
+    start_with(dir, Stdio::null(), lease.try_clone()?.into())
+}
+
+pub(super) fn start_with(
+    dir: &File,
+    output: Stdio,
+    errors: Stdio,
+) -> io::Result<(Child, UnixStream)> {
     let (socket, peer) = UnixStream::pair()?;
     socket.set_write_timeout(Some(GRACE))?;
     socket.set_read_timeout(Some(Duration::from_millis(40)))?;
@@ -115,8 +123,8 @@ fn start(dir: &File, lease: &File) -> io::Result<(Child, UnixStream)> {
     // project lock on descriptor 2 until its children have been reaped.
     cmd.process_group(0)
         .stdin(OwnedFd::from(peer))
-        .stdout(Stdio::null())
-        .stderr(lease.try_clone()?);
+        .stdout(output)
+        .stderr(errors);
     let fd = dir.as_raw_fd();
     // SAFETY: dir lives through spawn. fchdir is async-signal-safe.
     unsafe {
@@ -141,7 +149,7 @@ fn exchange(
     let mut stopping = false;
     let mut bytes = Vec::new();
     let mut buf = [0; 8192];
-    while Instant::now() < end && bytes.len() <= MAX_FRAME {
+    while Instant::now() < end && bytes.len() <= 12 * CAP + MAX_FRAME {
         if !stopping && cancel.is_cancelled() {
             socket.shutdown(Shutdown::Write)?;
             stopping = true;
@@ -359,6 +367,9 @@ fn check_descendants(mut watch: &UnixStream) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod darwin;
+
 fn supervise(mut socket: &UnixStream, args: &Value) -> io::Result<ToolOutcome> {
     #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 || children().is_err()
@@ -369,9 +380,19 @@ fn supervise(mut socket: &UnixStream, args: &Value) -> io::Result<ToolOutcome> {
         ));
     }
     let end = Instant::now() + timeout(args);
+    let background = args["action"] == "start";
     let mut cmd = invocation(args);
+    if background {
+        // The control socket is independent of the bidirectional terminal.
+        let data = rustix::io::fcntl_dupfd_cloexec(io::stdout(), 3)?;
+        cmd.stdin(data)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    }
     #[cfg(target_os = "macos")]
     let watch = watch_descendants(&mut cmd)?;
+    #[cfg(target_os = "macos")]
+    let marker = darwin::Marker::install(&mut cmd)?;
     let Ok(mut child) = cmd.spawn() else {
         return Ok(failure(
             Code::ProgramUnavailable,
@@ -379,6 +400,29 @@ fn supervise(mut socket: &UnixStream, args: &Value) -> io::Result<ToolOutcome> {
         ));
     };
     drop(cmd);
+    if background {
+        let watched = (|| -> io::Result<()> {
+            writeln!(socket, "{}", child.id())?;
+            loop {
+                match socket.read(&mut [0]) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    _ => break,
+                }
+                if exited(child.id())? {
+                    break;
+                }
+                thread::sleep(TICK);
+            }
+            Ok(())
+        })();
+        let status = cleanup(&mut child)?;
+        #[cfg(target_os = "macos")]
+        marker.finish(&watch)?;
+        watched?;
+        return Ok(ToolOutcome::Success {
+            result: json!({"exit_code":status.code(),"signal":status.signal()}),
+        });
+    }
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
     let (mut stdout, mut stderr) = (Capture::default(), Capture::default());
@@ -408,7 +452,7 @@ fn supervise(mut socket: &UnixStream, args: &Value) -> io::Result<ToolOutcome> {
     })();
     let status = cleanup(&mut child)?;
     #[cfg(target_os = "macos")]
-    check_descendants(&watch)?;
+    marker.finish(&watch)?;
     let stop = run?;
     if !stdout.drain(&mut out)? || !stderr.drain(&mut err)? {
         return Err(io::Error::other("command streams remain open"));

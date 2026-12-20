@@ -17,14 +17,14 @@ impl Service {
                 controls.input.suspend.cancel();
             }
         }
-        #[cfg(all(windows, feature = "workspace"))]
+        #[cfg(feature = "workspace")]
         let registries: Vec<_> = live
             .process_registries
             .drain()
             .map(|(_, registry)| registry)
             .collect();
         drop(live);
-        #[cfg(all(windows, feature = "workspace"))]
+        #[cfg(feature = "workspace")]
         for registry in registries {
             registry.shutdown_all();
         }

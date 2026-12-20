@@ -98,7 +98,7 @@ fn refuses_escapes_links_devices_and_reserved_entries() {
             .success()
     );
     for path in [
-        "../secret",
+        "../.git/config",
         "file/../secret",
         "link",
         "escape/secret",
@@ -270,6 +270,16 @@ fn git_reads_loose_and_packed_changes_without_running_project_commands() {
                 .contains("other")
         );
     }
+    let (_other, sibling) = project();
+    let repo = dir.path().canonicalize().unwrap();
+    let result = run(
+        &sibling,
+        "git_diff",
+        json!({"path":repo,"file":repo.join("file")}),
+    )
+    .unwrap();
+    assert!(result["unstaged"].as_str().unwrap().contains("+working"));
+    assert!(!result.to_string().contains("other"));
     disk::write(
         dir.path().join(".git/config"),
         "[core]\n fsmonitor = touch SHOULD_NOT_EXIST\n",
@@ -277,4 +287,62 @@ fn git_reads_loose_and_packed_changes_without_running_project_commands() {
     .unwrap();
     run(&ws, "git_status", json!({})).unwrap();
     assert!(!dir.path().join("SHOULD_NOT_EXIST").exists());
+}
+
+#[tokio::test]
+async fn session_process_survives_turns_then_stops() {
+    let (dir, _) = project();
+    let registry = ProcessRegistry::default();
+    let open = || {
+        Workspace::open_with_permissions(&dir.path().canonicalize().unwrap(), true, true)
+            .unwrap()
+            .with_processes(registry.clone())
+    };
+    let first = open();
+    for pty in [false, true] {
+        let request = call(
+            &first,
+            "bg_process",
+            json!({"action":"start","command":"read line; echo received-$line; sleep 60","pty":pty}),
+        );
+        assert!(first.requires_approval(&request));
+        let token = CancellationToken::new();
+        let started = first.execute(&request, &token).await;
+        let ToolOutcome::Success { result } = started else {
+            panic!("{started:?}")
+        };
+        let id = &result["session_id"];
+        let next = open();
+        let send = call(
+            &next,
+            "bg_process",
+            json!({"action":"write","session_id":id,"input":"hello","append_newline":true}),
+        );
+        assert!(matches!(
+            next.execute(&send, &token).await,
+            ToolOutcome::Success { .. }
+        ));
+        let logs = call(
+            &next,
+            "bg_process",
+            json!({"action":"logs","session_id":id}),
+        );
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            if let ToolOutcome::Success { result } = next.execute(&logs, &token).await
+                && result["text"].as_str().unwrap().contains("received-hello")
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < until);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(registry.has_running());
+        registry.shutdown_all();
+        assert!(!registry.has_running());
+        assert_eq!(
+            unsafe { libc::kill(result["pid"].as_u64().unwrap() as i32, 0) },
+            -1
+        );
+    }
 }

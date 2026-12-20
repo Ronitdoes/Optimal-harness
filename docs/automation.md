@@ -1,14 +1,14 @@
 # Desktop automation
 
-Open **Models and providers → Automation**. The runtime shares the desktop process. The normal profile lives in `%LOCALAPPDATA%\Optimal`. A profile can be open in only one process at a time.
+Open **Models and providers → Automation**. The runtime shares the desktop process. The default profile is `%LOCALAPPDATA%\Optimal` on Windows, `$HOME/Library/Application Support/Optimal` on macOS and `$XDG_DATA_HOME/optimal` (normally `$HOME/.local/share/optimal`) on Linux. A profile can be open in only one process at a time.
 
-## Workflows and the tray
+## Workflows and background operation
 
 Open a saved conversation. Enter a workflow name, a prompt and an optional repeat interval in whole minutes. Leave the interval empty for manual runs. Saving the same name replaces the workflow. Choose **Run now** to submit it immediately. Remove the workflow to stop future runs. Work already in progress continues.
 
-Schedules run while Optimal is open or in the tray. After a restart, a missed interval runs once. Schedules do not start Windows or log you in. A run uses the current conversation's workspace settings, including Full Control if enabled. A busy session can decline a scheduled start. Reopen the panel to see the last start status.
+Schedules run while Optimal is running, including when minimized. After a restart, a missed interval runs once. Schedules require a running desktop session. A run uses the current conversation's workspace settings, including Full Control if enabled. A busy session can decline a scheduled start. Reopen the panel to see the last start status.
 
-Closing the window keeps Optimal in the tray for active tasks, pending approvals, background commands, enabled schedules or the local API. Click the tray icon to reopen Optimal. Right-click to stop all background commands or disable the API. With no work left, the app exits. Tool commands can start child processes.
+Closing a busy window sends Optimal to the Windows tray or minimizes it on macOS and Linux. Reopen it from the tray, Dock or desktop task switcher to review approvals. In Automation, use **Stop background processes** to stop managed jobs, **Disable API and revoke key** to disconnect scripts or **Quit Optimal** to exit. Finish active work first.
 
 ## Moving from the CLI
 
@@ -24,7 +24,7 @@ The old command line no longer exists. Scripts must use the new client. Open **A
 | Fork, replay, clear credentials | Use the advanced requests below. |
 | Event, file, HTTP and SQLite checks | Run diagnostics. |
 
-Examples for the advanced request field, one request at a time. Substitute your session and branch names. Clearing a credential removes it from Windows Credential Manager.
+Examples for the advanced request field, one request at a time. Substitute your session and branch names. Clearing a credential removes it from the operating system’s credential store.
 
 ```json
 {"type":"list"}
@@ -36,7 +36,7 @@ Examples for the advanced request field, one request at a time. Substitute your 
 
 ## Local scripts
 
-The API starts disabled. **Enable API and copy key** creates a random key for this launch and shows the local pipe name. Clear clipboard history after storing the key securely. Disabling the API revokes that key. Re-enabling it issues a new key.
+The API starts disabled. **Enable API and copy key** creates a random key for this launch and shows the local endpoint. Clear clipboard history after storing the key securely. Disabling the API revokes that key. Re-enabling it issues a new key.
 
 **All holders of the current key can read conversations and approve pending operations, including their own.** A shared key identifies a credential, not a specific script. Requests to resolve approvals are logged in `automation-decisions.jsonl` in the profile directory. The session journal stores the recorded decision. Disabling access does not cancel work already accepted.
 
@@ -46,7 +46,7 @@ Example from the repository root using Python and the bundled [client](../script
 from getpass import getpass
 from scripts.perf.desktop_api import DesktopAPI
 
-api = DesktopAPI(input("Pipe name: "), getpass("API key: "))
+api = DesktopAPI(input("Endpoint: "), getpass("API key: "))
 sessions = api.call(type="list")["entries"]
 for entry in sessions:
     print(entry["key"])
@@ -64,7 +64,7 @@ After `start`, use `wait_run` to wait for this branch to finish or need input. I
 
 Use `stop` with the same key to cancel. Use `run_workflow` with a saved `name` or list `workflows`. Read session events with `replay` and an `after` sequence. Review the exact operation before submitting `resolve` with an integer `id` and a `decision` of `allow` or `deny`. Scripts cannot change the workspace configuration, delete sessions, shut down the service, or manage credentials through these requests.
 
-Each request opens one current-user Windows named pipe connection. Read a 32-byte challenge. Send a four-byte big-endian JSON byte length, HMAC-SHA256 over the challenge followed by the JSON bytes using the hex-decoded key, then the JSON bytes. Requests are limited to 1 MiB. Read the JSON response containing `result` or `error` until disconnect. An unauthenticated connection closes without a response.
+The client connects through a current-user named pipe on Windows or a private Unix socket on macOS and Linux. Read a 32-byte challenge. Send a four-byte big-endian JSON byte length, HMAC-SHA256 over the challenge followed by the JSON bytes using the hex-decoded key, then the JSON bytes. Requests are limited to 1 MiB. Read the JSON response containing `result` or `error` until disconnect. An unauthenticated connection closes without a response.
 
 ## Developer verification
 

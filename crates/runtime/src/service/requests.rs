@@ -67,7 +67,7 @@ impl Service {
                 self.database
                     .delete_session_with_lease(&session, lease)
                     .await?;
-                #[cfg(all(windows, feature = "workspace"))]
+                #[cfg(feature = "workspace")]
                 let removed_registries: Vec<_> = {
                     let mut live = self.live.lock().expect("service live state");
                     live.branches.retain(|key, _| key.session != session);
@@ -81,11 +81,11 @@ impl Service {
                         .filter_map(|key| live.process_registries.remove(&key))
                         .collect()
                 };
-                #[cfg(all(windows, feature = "workspace"))]
+                #[cfg(feature = "workspace")]
                 for registry in removed_registries {
                     registry.shutdown_all();
                 }
-                #[cfg(not(all(windows, feature = "workspace")))]
+                #[cfg(not(feature = "workspace"))]
                 self.live
                     .lock()
                     .expect("service live state")

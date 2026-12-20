@@ -85,9 +85,9 @@ impl SlashCommand {
     }
 }
 
-struct PermissionOption {
-    mode: Permissions,
-    title: &'static str,
+pub(super) struct PermissionOption {
+    pub(super) mode: Permissions,
+    pub(super) title: &'static str,
     detail: &'static str,
     icon_path: &'static str,
     warning: bool,
@@ -95,8 +95,7 @@ struct PermissionOption {
 
 const PERMISSION_WARN: u32 = 0xea7c38;
 
-#[cfg(unix)]
-const PERMISSION_OPTIONS: &[PermissionOption] = &[
+pub(super) const PERMISSION_OPTIONS: &[PermissionOption] = &[
     PermissionOption {
         mode: Permissions::ReadOnly,
         title: "Read only",
@@ -111,36 +110,17 @@ const PERMISSION_OPTIONS: &[PermissionOption] = &[
         icon_path: "icons/hand.svg",
         warning: false,
     },
-    #[cfg(target_os = "linux")]
     PermissionOption {
         mode: Permissions::ShellOn,
         title: "Ask before edits and commands",
         detail: "Approve each edit or command. Commands can change files outside the project and cannot be undone.",
-        icon_path: "icons/hand.svg",
-        warning: true,
-    },
-];
-
-#[cfg(windows)]
-const PERMISSION_OPTIONS: [PermissionOption; 3] = [
-    PermissionOption {
-        mode: Permissions::ShellOff,
-        title: "Shell off",
-        detail: "Ask before file writes. Windows shell and proposal tests are off.",
-        icon_path: "icons/hand.svg",
-        warning: false,
-    },
-    PermissionOption {
-        mode: Permissions::ShellOn,
-        title: "Shell on",
-        detail: "Ask before file writes or commands. The Windows shell can reach files outside the workspace.",
         icon_path: TERMINAL,
-        warning: false,
+        warning: true,
     },
     PermissionOption {
         mode: Permissions::FullControl,
         title: "Full control",
-        detail: "Automatically allow file writes and commands. The Windows shell can reach files outside the workspace.",
+        detail: "Automatically allow file writes and commands. Commands can reach files outside the project.",
         icon_path: "icons/shield-alert.svg",
         warning: true,
     },
@@ -797,7 +777,7 @@ impl Desktop {
                     .child(
                         div().px(px(10.)).py(px(6.)).text_size(px(12.5)).line_height(px(16.))
                             .text_color(rgb(MUTED))
-                            .child(if cfg!(unix) {"Project tools can read sensitive files. Edits retain private recovery copies in the project. Pause other editors while changes are applied."} else {"File tools can access sensitive files on fixed local NTFS drives. Shell commands run as your Windows user and change live files."}),
+                            .child("File tools can read sensitive local files outside the project. Commands run as you and can change live files."),
                     )
             })
     }
