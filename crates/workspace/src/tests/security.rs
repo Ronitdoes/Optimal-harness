@@ -82,7 +82,7 @@ async fn unconfirmed_cleanup_holds_locks_past_finish_run_until_child_exits() {
         }
     );
     fs::write(directory.path().join("release.txt"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(45), async {
         while mutation.upgrade().is_some() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

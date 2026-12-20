@@ -915,11 +915,31 @@ pub(super) fn open_file_with_access(
     access: u32,
 ) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
     optimal_core::perf::FILE_OPENS.add(1);
-    let file = OpenOptions::new()
+    // Avoid FILE_FLAG_BACKUP_SEMANTICS on regular file opens: with SeBackupPrivilege
+    // enabled it bypasses DACLs and sharing checks.
+    let file = match OpenOptions::new()
         .access_mode(access)
         .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if std::os::windows::fs::MetadataExt::file_attributes(&meta)
+                    & FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+                {
+                    return Err(Error::Denied);
+                }
+                if meta.is_dir() {
+                    return Err(Error::IsADirectory);
+                }
+            }
+            return Err(error.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let info = validate_file(&file, path)?;
     Ok((file, info))
 }

@@ -43,11 +43,18 @@ impl WorkspacePrograms {
             ripgrep: env::var_os("OPTIMAL_RG")
                 .map(PathBuf::from)
                 .or_else(|| find_on_path("rg.exe")),
-            git: env::var_os("OPTIMAL_GIT").map(PathBuf::from).or_else(|| {
-                let directory = PathBuf::from(env::var_os("ProgramFiles")?);
-                let git = directory.join("Git/mingw64/bin/git.exe");
-                git.is_file().then_some(git)
-            }),
+            git: env::var_os("OPTIMAL_GIT")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let directory = PathBuf::from(env::var_os("ProgramFiles")?);
+                    let git = directory.join("Git/mingw64/bin/git.exe");
+                    if git.is_file() {
+                        return Some(git);
+                    }
+                    let cmd_git = directory.join("Git/cmd/git.exe");
+                    cmd_git.is_file().then_some(cmd_git)
+                })
+                .or_else(|| find_on_path("git.exe")),
             command_files: env::var_os("OPTIMAL_TOOL_FILES")
                 .map_or_else(Vec::new, |value| env::split_paths(&value).collect()),
         }
