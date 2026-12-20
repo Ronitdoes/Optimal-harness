@@ -1,6 +1,7 @@
 //! Agent runtime hosted inside the desktop application.
 
 mod backend;
+mod catalog_tools;
 #[cfg(windows)]
 pub mod installation;
 pub mod startup_log;
@@ -15,19 +16,20 @@ use crate::{
     storage::sqlite::Database,
 };
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "workspace")]
+use optimal_core::{agent::RunError, model::ModelError};
 use optimal_core::{
-    agent::{Agent, ModelOutcome, RunError, RunEvent, RunInput, RunLimits, RunQueue, RunState},
-    model::{FinishReason, Message, ModelError, Role},
+    agent::{Agent, ModelOutcome, RunEvent, RunInput, RunLimits, RunQueue, RunState},
+    model::{FinishReason, Message, Role},
     session::SessionStore,
 };
+#[cfg(all(windows, feature = "workspace"))]
+use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
     fs::File,
     io,
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::{Arc, Mutex, Weak, atomic::AtomicI64},
     time::Duration,
 };
 use tokio::{

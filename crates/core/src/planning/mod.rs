@@ -29,6 +29,8 @@ pub fn plan_tool_allowed(name: &str) -> bool {
             | "read_tool_output"
             | "read_compacted_record"
             | "search_compacted_history"
+            | "inspect_catalog"
+            | "fetch_provider_models"
             | MANAGE_TASKS_TOOL
             | SUBMIT_PLAN_TOOL
             | FINISH_DISCUSSION

@@ -167,7 +167,7 @@ async fn host_path_and_credential_fixture() {
         return;
     };
     let run = workspace(Path::new(&root)).start_run();
-    let probe = result(tool(&run, "execute_command", json!({"command":"if defined OPENROUTER_API_KEY (exit /b 51) else (optimal_path_fixture --exact tests::host_shell::path_executable_fixture)"})).await);
+    let probe = result(tool(&run, "execute_command", json!({"command":"if defined OPENROUTER_API_KEY (exit /b 51) else (optimal_path_fixture --exact windows::tests::host_shell::path_executable_fixture)"})).await);
     assert_eq!(probe["exit_code"], 0, "{probe}");
     assert!(
         probe["stdout"].as_str().unwrap().contains("1 passed"),
@@ -197,7 +197,7 @@ fn host_uses_path_without_inheriting_the_provider_key() {
     let output = Command::new(test_exe)
         .args([
             "--exact",
-            "tests::host_shell::host_path_and_credential_fixture",
+            "windows::tests::host_shell::host_path_and_credential_fixture",
         ])
         .env("PATH", search)
         .env("OpenRouter_API_Key", "do-not-inherit-fixture")

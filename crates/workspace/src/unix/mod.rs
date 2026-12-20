@@ -1,0 +1,318 @@
+//! Descriptor-relative project access and separately approved host commands.
+#[cfg(any(target_os = "linux", test))]
+mod command;
+#[cfg(target_os = "linux")]
+pub use command::run_command_supervisor;
+#[path = "../changes.rs"]
+mod changes;
+mod edit;
+#[cfg(test)]
+mod edit_tests;
+mod publish;
+pub use edit::{CascadeRestoreEntry, EditRecord, RunEditTracker, UndoConflict, summarize};
+mod fs;
+mod git;
+#[path = "../page.rs"]
+mod page;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+use fs::{MAX_FILE, Root, revision};
+use optimal_core::{
+    model::BoxFuture,
+    tools::{
+        Decision, ToolDefinition, ToolFailureCode, ToolOutcome, ToolPolicy, ToolRegistry,
+        ValidatedCall,
+    },
+};
+use serde_json::{Value, json};
+use std::{io, path::Path};
+use tokio_util::sync::CancellationToken;
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error(
+        "Use a regular file or directory inside the project. Links, special files and reserved paths are unavailable."
+    )]
+    Denied,
+    #[error("Choose a local APFS project on macOS or an ext filesystem with mount IDs on Linux.")]
+    Unsupported,
+    #[error("The file or project is busy. Try again after other writes finish.")]
+    Busy,
+    #[error("The destination already exists. Read its revision before editing.")]
+    Exists,
+    #[error("The revision is stale. Read the file again.")]
+    Stale,
+    #[error("old_text was not found.")]
+    EditTextNotFound,
+    #[error("old_text matches more than once.")]
+    AmbiguousEdit,
+    #[error(
+        "Changes require an owned, writable file without special mode bits or extended attributes."
+    )]
+    Metadata,
+    #[error("Stop editing. Review the recovery record at '{0}' before continuing.")]
+    Recovery(String),
+    #[error("Cancelled.")]
+    Cancelled,
+    #[error("The file or project changed during the operation. Read it again.")]
+    Changed,
+    #[error("The operation reached its size or traversal limit. Narrow the scope.")]
+    Limit,
+    #[error("Invalid workspace arguments.")]
+    Invalid,
+    #[error("Expected UTF-8 text without NUL bytes.")]
+    Text,
+    #[error("start_line must be positive.")]
+    InvalidStartLine,
+    #[error("start_line {0} is past the end of the file.")]
+    StartLineOutOfRange(usize),
+    #[error("Use a UTF-8 byte boundary on start_line.")]
+    InvalidByteOffset,
+    #[error("Read up to {limit} lines at a time.")]
+    ReadLineLimit { limit: usize },
+    #[error("This Git repository or change cannot be inspected safely in the read-only preview.")]
+    Git,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl From<rustix::io::Errno> for Error {
+    fn from(err: rustix::io::Errno) -> Self {
+        Self::Io(err.into())
+    }
+}
+
+impl Error {
+    fn outcome(self) -> ToolOutcome {
+        use ToolFailureCode as Code;
+        let code = match &self {
+            Self::Denied | Self::Metadata => Code::PermissionDenied,
+            Self::Cancelled => return ToolOutcome::Interrupted { result: None },
+            Self::Recovery(_) => Code::RecoveryRequired,
+            Self::Busy => Code::FileInUse,
+            Self::Exists => Code::DestinationExists,
+            Self::Stale => Code::RevisionMismatch,
+            Self::EditTextNotFound => Code::EditTextNotFound,
+            Self::AmbiguousEdit => Code::AmbiguousEdit,
+            Self::Changed => Code::Conflict,
+            Self::Unsupported => Code::ScopeUnavailable,
+            Self::Limit | Self::ReadLineLimit { .. } => Code::LimitExceeded,
+            Self::InvalidByteOffset => Code::InvalidByteOffset,
+            Self::StartLineOutOfRange(_) => Code::StartLineOutOfRange,
+            Self::Git => Code::GitFailed,
+            Self::Io(err) if err.kind() == io::ErrorKind::NotFound => Code::NotFound,
+            Self::Io(_) => Code::PermissionDenied,
+            _ => Code::InvalidArgument,
+        };
+        ToolOutcome::Failed {
+            message: self.to_string(),
+            code: Some(code),
+        }
+    }
+}
+
+pub struct Workspace {
+    root: Root,
+    definitions: Vec<ToolDefinition>,
+    tracker: Option<RunEditTracker>,
+}
+
+impl Workspace {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_edits(path, false)
+    }
+
+    pub fn tracker(&self) -> Option<RunEditTracker> {
+        self.tracker.clone()
+    }
+
+    pub fn open_with_edits(path: &Path, write: bool) -> anyhow::Result<Self> {
+        Self::open_with_permissions(path, write, false)
+    }
+
+    pub fn open_with_permissions(path: &Path, write: bool, shell: bool) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !shell || (cfg!(target_os = "linux") && write),
+            "Host commands require an editable Linux project."
+        );
+        let root = Root::pin(path)?;
+        let mut definitions = crate::definitions::definitions();
+        definitions.retain(|d| {
+            (shell && d.name == "execute_command")
+                || (write && edit::is_edit(&d.name))
+                || matches!(
+                    d.name.as_str(),
+                    "list_files" | "read_file" | "search" | "git_status" | "git_diff"
+                )
+        });
+        Ok(Self {
+            root,
+            definitions,
+            tracker: write.then(RunEditTracker::default),
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn attachment_paths(&self) -> anyhow::Result<Vec<String>> {
+        let mut paths = Vec::new();
+        scan::walk(
+            &self.root,
+            ".",
+            false,
+            &CancellationToken::new(),
+            &mut |path| {
+                paths.push(path.to_owned());
+                Ok(paths.len() < 2000)
+            },
+        )?;
+        Ok(paths)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn attachment(&self, path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+        if !fs::visible(path) {
+            return Err(Error::Denied.into());
+        }
+        Ok(self.root.read(path, false, limit.min(MAX_FILE))?.0)
+    }
+}
+
+impl ToolPolicy for Workspace {
+    fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+        Box::pin(async move {
+            if self.definitions.iter().any(|d| d.name == call.name())
+                && (!edit::is_edit(call.name())
+                    || call
+                        .arguments()
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(fs::visible))
+                && (!call.targets_dotenv() || call.name() == "read_file")
+            {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            }
+        })
+    }
+
+    fn requires_approval(&self, call: &ValidatedCall) -> bool {
+        call.name() == "execute_command"
+            || call.targets_dotenv()
+            || (edit::is_edit(call.name()) && !edit::preview(call))
+    }
+
+    fn approval_scope(&self) -> Value {
+        let shell = self.definitions.iter().any(|d| d.name == "execute_command");
+        json!({"write":self.tracker.is_some(),"shell":shell,"shell_execution":shell.then_some("host"),"read_only":self.tracker.is_none(), "device":self.root.device, "inode":self.root.inode})
+    }
+}
+
+impl ToolRegistry for Workspace {
+    fn definitions(&self) -> &[ToolDefinition] {
+        &self.definitions
+    }
+
+    fn awaits_cancellation(&self) -> bool {
+        true
+    }
+
+    fn supports_parallel(&self, call: &ValidatedCall) -> bool {
+        matches!(call.name(), "read_file" | "list_files")
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ValidatedCall,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, ToolOutcome> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return ToolOutcome::Interrupted { result: None };
+            }
+            if self.authorize(call).await == Decision::Deny {
+                return ToolOutcome::Denied;
+            }
+            let (root, call, token) = (self.root.clone(), call.clone(), cancel.clone());
+            #[cfg(target_os = "linux")]
+            if call.name() == "execute_command" {
+                return tokio::task::spawn_blocking(move || command::execute(&root, &call, &token))
+                    .await
+                    .unwrap_or(ToolOutcome::OutcomeUnknown);
+            }
+            if edit::is_edit(call.name()) {
+                let Some(tracker) = self.tracker.clone() else {
+                    return ToolOutcome::Denied;
+                };
+                return match tokio::task::spawn_blocking(move || {
+                    edit::execute(&root, &tracker, &call, &token)
+                })
+                .await
+                {
+                    Ok(Ok(result)) if result["edit"] == "applied" => {
+                        ToolOutcome::Applied { result }
+                    }
+                    Ok(Ok(result)) => ToolOutcome::Success { result },
+                    Ok(Err(err)) => err.outcome(),
+                    Err(_) => ToolOutcome::OutcomeUnknown,
+                };
+            }
+            let result = tokio::task::spawn_blocking(move || inspect(&root, &call, &token)).await;
+            if cancel.is_cancelled() {
+                return ToolOutcome::Interrupted { result: None };
+            }
+            match result {
+                Ok(Ok(result)) => ToolOutcome::Success { result },
+                Ok(Err(err)) => err.outcome(),
+                Err(_) => Error::Changed.outcome(),
+            }
+        })
+    }
+}
+
+fn number(call: &ValidatedCall, key: &str, default: usize) -> Result<usize> {
+    match call.arguments().get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| n.try_into().ok())
+            .ok_or(Error::Invalid),
+    }
+}
+
+fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Result<Value> {
+    let args = call.arguments();
+    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    match call.name() {
+        "read_file" => page::read(
+            path,
+            || {
+                let (bytes, meta) = root.read(path, false, MAX_FILE)?;
+                let revision = revision(&meta, &bytes);
+                Ok((page::text(bytes)?, revision))
+            },
+            number(call, "start_line", 1)?,
+            number(call, "max_lines", page::READ_MAX_LINES)?,
+            number(call, "byte_offset", 0)?,
+        ),
+        "list_files" => scan::list(
+            root,
+            path,
+            args.get("include_revisions") == Some(&Value::Bool(true)),
+            cancel,
+        ),
+        "search" => scan::search(root, path, call, cancel),
+        "git_status" | "git_diff" => git::inspect(
+            root,
+            path,
+            args.get("file").and_then(Value::as_str),
+            call.name() == "git_diff",
+            cancel,
+        ),
+        _ => Err(Error::Denied),
+    }
+}

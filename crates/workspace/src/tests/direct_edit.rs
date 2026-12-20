@@ -239,7 +239,10 @@ async fn interrupted_edit_preserves_recovery_and_refuses_to_overwrite_an_externa
     git(root, &["commit", "-qm", "fixture"]);
     let backup = Root::recovery_name(&fs::File::open(&path).unwrap()).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::direct_edit::interrupted_edit_child"])
+        .args([
+            "--exact",
+            "windows::tests::direct_edit::interrupted_edit_child",
+        ])
         .env("OPTIMAL_TEST_EDIT_CRASH_ROOT", root)
         .stdout(Stdio::null())
         .spawn()

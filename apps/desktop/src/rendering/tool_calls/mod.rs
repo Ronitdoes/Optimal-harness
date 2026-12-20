@@ -127,6 +127,10 @@ impl Desktop {
                         paired.and_then(|res| res["result"]["interruption_reason"].as_str())
                     {
                         Some(format!("Interrupted ({})", reason.replace('_', " ")))
+                    } else if cfg!(unix)
+                        && paired.is_some_and(|res| res["result"]["truncated"] == true)
+                    {
+                        Some("Output truncated after 32 KiB per stream.".to_owned())
                     } else if stdout.is_empty() && stderr.is_empty() {
                         Some(match exit_code {
                             Some(code) => format!("Exited with code {code} (no output)"),
@@ -360,21 +364,47 @@ pub(crate) fn command_text_from_value(value: &serde_json::Value) -> Option<Strin
     {
         return Some(raw.to_owned());
     }
-    let program = value["program"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let mut parts = vec![program.to_owned()];
-    if let Some(args) = value["args"].as_array() {
-        for arg in args.iter().filter_map(|item| item.as_str()) {
-            if arg.is_empty() || arg.chars().any(char::is_whitespace) {
-                parts.push(format!("\"{arg}\""));
-            } else {
-                parts.push(arg.to_owned());
+    let program = value["program"].as_str().filter(|s| !s.trim().is_empty())?;
+    #[cfg(unix)]
+    {
+        let args = value["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.as_str());
+        Some(
+            std::iter::once(program)
+                .chain(args)
+                .map(|arg| {
+                    if !arg.is_empty()
+                        && arg
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_+-=./:@%,".contains(&b))
+                    {
+                        arg.to_owned()
+                    } else {
+                        format!("'{}'", arg.replace('\'', "'\\''"))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let program = program.trim();
+        let mut parts = vec![program.to_owned()];
+        if let Some(args) = value["args"].as_array() {
+            for arg in args.iter().filter_map(|item| item.as_str()) {
+                if arg.is_empty() || arg.chars().any(char::is_whitespace) {
+                    parts.push(format!("\"{arg}\""));
+                } else {
+                    parts.push(arg.to_owned());
+                }
             }
         }
+        Some(parts.join(" "))
     }
-    Some(parts.join(" "))
 }
 
 pub(crate) fn raw_command_text(arguments: &str) -> Option<String> {
@@ -391,12 +421,16 @@ pub(crate) fn command_cwd_label(workspace_name: &str, subdir: Option<&str>) -> S
     let sub = subdir
         .map(str::trim)
         .filter(|dir| !dir.is_empty() && *dir != ".");
-    match (workspace_name.trim(), sub) {
-        ("", None) => "...".to_owned(),
-        ("", Some(dir)) => format!("...\\{}", dir.replace('/', "\\")),
-        (ws, None) => format!("...\\{ws}"),
-        (ws, Some(dir)) => format!("...\\{ws}\\{}", dir.replace('/', "\\")),
+    let mut label = "...".to_owned();
+    for component in [Some(workspace_name.trim()), sub]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+    {
+        label.push(std::path::MAIN_SEPARATOR);
+        label.push_str(&component.replace('/', std::path::MAIN_SEPARATOR_STR));
     }
+    label
 }
 
 pub(crate) fn read_line_range_label(
@@ -846,6 +880,7 @@ impl Desktop {
         self.artifact = None;
         self.artifact_loading = false;
         self.model_picker_open = false;
+        self.composer_model_popover_open = false;
     }
 }
 
@@ -1026,20 +1061,38 @@ mod tool_call_summary_tests {
             Some("#L42")
         );
 
-        assert_eq!(command_cwd_label("OPTIMAL", None), "...\\OPTIMAL");
+        assert_eq!(
+            command_cwd_label("OPTIMAL", None),
+            if cfg!(unix) {
+                ".../OPTIMAL"
+            } else {
+                "...\\OPTIMAL"
+            }
+        );
         assert_eq!(
             command_cwd_label("OPTIMAL", Some("src/bin")),
-            "...\\OPTIMAL\\src\\bin"
+            if cfg!(unix) {
+                ".../OPTIMAL/src/bin"
+            } else {
+                "...\\OPTIMAL\\src\\bin"
+            }
         );
 
         let argv_args =
             r#"{"shell":"argv","program":"dotnet","args":["build","My Overlay.csproj"]}"#;
+        let expected = if cfg!(unix) {
+            "dotnet build 'My Overlay.csproj'"
+        } else {
+            r#"dotnet build "My Overlay.csproj""#
+        };
+        assert_eq!(raw_command_text(argv_args).as_deref(), Some(expected));
+        #[cfg(unix)]
         assert_eq!(
-            raw_command_text(argv_args).as_deref(),
-            Some(r#"dotnet build "My Overlay.csproj""#)
+            raw_command_text(r#"{"program":"a b","args":["","$HOME","isn't"]}"#).as_deref(),
+            Some(r#"'a b' '' '$HOME' 'isn'\''t'"#)
         );
         let argv_summary = tool_call_summary(&call("execute_command", argv_args)).unwrap();
-        assert_eq!(argv_summary.primary, r#"dotnet build "My Overlay.csproj""#);
+        assert_eq!(argv_summary.primary, expected);
         assert!(argv_summary.is_command);
     }
 }

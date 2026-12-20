@@ -45,6 +45,7 @@ use windows_sys::Win32::{
 
 const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SESSIONS: usize = 32;
+const MAX_RETAINED_SESSIONS: usize = 64;
 pub(super) const DEFAULT_LOG_BYTES: usize = 8 * 1024;
 pub(super) const MAX_LOG_PAGE_BYTES: usize = 32 * 1024;
 
@@ -90,17 +91,41 @@ impl Drop for ConPtyHandle {
 struct StreamBuffer {
     bytes: Vec<u8>,
     dropped_bytes: usize,
+    unicode: bool,
 }
 
 impl StreamBuffer {
+    fn new(unicode: bool) -> Self {
+        Self {
+            bytes: Vec::new(),
+            dropped_bytes: 0,
+            unicode,
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) {
         self.bytes.extend_from_slice(chunk);
         if self.bytes.len() > MAX_LOG_BYTES {
-            let excess = self.bytes.len() - MAX_LOG_BYTES;
-            let cut = self.bytes[excess..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(excess, |pos| excess + pos + 1);
+            let mut excess = self.bytes.len() - MAX_LOG_BYTES;
+            let cut = if self.unicode {
+                // Keep UTF-16LE code units intact when trimming past the cap.
+                if excess % 2 == 1 {
+                    excess += 1;
+                }
+                if excess >= self.bytes.len() {
+                    self.bytes.len() & !1
+                } else {
+                    self.bytes[excess..]
+                        .chunks_exact(2)
+                        .position(|unit| unit == [b'\n', 0])
+                        .map_or(excess, |pos| excess + (pos + 1) * 2)
+                }
+            } else {
+                self.bytes[excess..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(excess, |pos| excess + pos + 1)
+            };
             self.bytes.drain(..cut);
             self.dropped_bytes += cut;
         }
@@ -115,6 +140,7 @@ struct SessionState {
     _staged_script: Option<tempfile::TempPath>,
     stdout: StreamBuffer,
     stderr: StreamBuffer,
+    top_exit_code: Option<u32>,
     exit_code: Option<u32>,
     unicode: bool,
 }
@@ -237,8 +263,9 @@ impl ProcessRegistry {
             stdin_writer: Some(stdin_writer),
             _hpcon: hpcon,
             _staged_script: staged_script,
-            stdout: StreamBuffer::default(),
-            stderr: StreamBuffer::default(),
+            stdout: StreamBuffer::new(unicode),
+            stderr: StreamBuffer::new(unicode),
+            top_exit_code: None,
             exit_code: None,
             unicode,
         }));
@@ -258,11 +285,23 @@ impl ProcessRegistry {
             started_at: Instant::now(),
             state,
         });
-        self.0
-            .sessions
-            .lock()
-            .expect("process registry")
-            .insert(id.clone(), Arc::clone(&session));
+        let mut guard = self.0.sessions.lock().expect("process registry");
+        guard.insert(id.clone(), Arc::clone(&session));
+        if guard.len() > MAX_RETAINED_SESSIONS {
+            let mut exited: Vec<(Instant, String)> = guard
+                .iter()
+                .filter(|(key, s)| *key != &id && !s.is_running())
+                .map(|(key, s)| (s.started_at, key.clone()))
+                .collect();
+            exited.sort_by_key(|(started, _)| *started);
+            for (_, old_id) in exited {
+                if guard.len() <= MAX_RETAINED_SESSIONS {
+                    break;
+                }
+                guard.remove(&old_id);
+            }
+        }
+        drop(guard);
 
         Ok(session.summary(&listening_ports_by_pid()))
     }
@@ -521,18 +560,28 @@ impl ProcessSession {
         if state.exit_code.is_some() {
             return;
         }
-        let Some(process) = state.process.as_ref() else {
-            return;
-        };
-        if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+        if state.top_exit_code.is_none()
+            && let Some(process) = state.process.as_ref()
+            && unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0
+        {
             let mut code = 0;
             if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0 {
-                state.exit_code = Some(code);
+                state.top_exit_code = Some(code);
             } else {
-                state.exit_code = Some(1);
+                state.top_exit_code = Some(1);
             }
             state.stdin_writer = None;
             state._staged_script = None;
+        }
+        if let Some(code) = state.top_exit_code {
+            let job_empty = state
+                .job
+                .as_ref()
+                .is_none_or(|job| job.is_empty().unwrap_or(false));
+            if job_empty {
+                state.exit_code = Some(code);
+                state.job = None;
+            }
         }
     }
 
@@ -850,4 +899,75 @@ fn process_image_name(pid: u32) -> Option<String> {
     Path::new(&full)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16le_stream_buffer_trims_on_even_code_unit_boundaries() {
+        let mut buf = StreamBuffer::new(true);
+        let mut line = Vec::new();
+        for unit in "hello world\n".encode_utf16() {
+            line.extend_from_slice(&unit.to_le_bytes());
+        }
+        let repeats = (MAX_LOG_BYTES / line.len()) + 5;
+        let mut payload = Vec::with_capacity(line.len() * repeats);
+        for _ in 0..repeats {
+            payload.extend_from_slice(&line);
+        }
+        buf.push(&payload);
+        assert!(buf.bytes.len() <= MAX_LOG_BYTES);
+        assert_eq!(buf.bytes.len() % 2, 0);
+        assert_eq!(buf.dropped_bytes % 2, 0);
+        assert!(
+            buf.bytes.starts_with(
+                &"hello world\n"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
+
+    #[test]
+    fn session_stays_running_until_job_descendants_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("child-started.txt");
+        let cmd = format!(
+            "start \"\" /b cmd.exe /d /c \"echo READY>{} & ping -n 4 127.0.0.1 >nul\" & exit /b 0",
+            marker.display()
+        );
+        let registry = ProcessRegistry::new();
+        let started = registry
+            .start(
+                None,
+                dir.path(),
+                ".",
+                ShellInvocation::Cmd {
+                    command: &cmd,
+                    unicode: false,
+                },
+                false,
+            )
+            .unwrap();
+        let id = started["session_id"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(marker.exists(), "detached child should have started");
+        let list = registry.list();
+        let entry = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == id.as_str())
+            .unwrap();
+        assert_eq!(entry["status"], "running");
+        assert!(registry.has_running());
+        registry.stop(&id).unwrap();
+        assert!(!registry.has_running());
+    }
 }

@@ -725,8 +725,12 @@ impl<'a> Operation<'a> {
                     let (path_text, outcome) = item.expect("batch outcome");
                     match outcome {
                         Ok(mut val) => {
-                            any_applied = true;
-                            val["status"] = serde_json::json!("applied");
+                            if val.get("edit").and_then(Value::as_str) == Some("unchanged") {
+                                val["status"] = serde_json::json!("unchanged");
+                            } else {
+                                any_applied = true;
+                                val["status"] = serde_json::json!("applied");
+                            }
                             results.push(val);
                         }
                         Err(err) => {

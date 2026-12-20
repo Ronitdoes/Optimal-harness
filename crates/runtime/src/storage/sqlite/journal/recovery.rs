@@ -1,5 +1,26 @@
 use super::*;
 
+// A backup may predate effects already performed by the original profile.
+// Only an ordinary restart can safely offer to resume its open batch.
+#[cfg(all(unix, feature = "service"))]
+pub(in crate::storage::sqlite) fn interrupt_restored_runs(tx: &Transaction<'_>) -> Result<()> {
+    let mut query = tx.prepare(
+        "SELECT id,branch_id FROM runs WHERE status IN ('active','waiting') ORDER BY id",
+    )?;
+    let runs = query
+        .query_map([], |row| {
+            Ok(Run {
+                id: row.get(0)?,
+                branch: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for run in runs {
+        end(tx, run, RunStatus::Interrupted, None, true)?;
+    }
+    Ok(())
+}
+
 pub(in crate::storage::sqlite) fn recover(db: &mut Connection) -> Result<()> {
     let has_active: bool = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM runs WHERE status='active')")?

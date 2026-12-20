@@ -10,7 +10,7 @@ Use [Architecture](architecture.md) for the current design. Phases 0–5 cover t
 | 3 · Persistence | [SQLite sessions and approvals](phase-3.md) | Recover completed answers and pending approvals. Surface uncertain execution and claim a tool call at most once. |
 | 4 · Desktop | [Build, launch, and reconnect](phase-4.md) | Exercise the core GPUI workflows, history paging, reconnect, and competing approval responses. |
 | 5 · Release hardening | [Windows installer, diagnostics, and recovery](phase-5.md) | Qualify clean install, upgrade, uninstall, and recovery on the Windows 11 x64 release matrix. Verify runtime limits and the file and shell permission labels. |
-| 6 · Expansion | Additional providers, skills, MCP, interactive terminals, Git worktrees, and code indexing | Qualify each new capability against the existing provider, permission, persistence, and recovery contracts. |
+| 6 · Expansion | [macOS and Linux desktop release plan](macos-linux-release.md), additional providers, skills, MCP, interactive terminals, Git worktrees, and code indexing | Qualify each new platform and capability against the existing provider, permission, persistence, and recovery contracts. |
 
 ## Native verification
 

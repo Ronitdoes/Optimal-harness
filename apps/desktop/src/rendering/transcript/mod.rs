@@ -283,6 +283,26 @@ pub(crate) fn compact_user_file_chip(name: String) -> gpui_kit::AnyElement {
         .into_any_element()
 }
 
+pub(crate) fn inline_user_file_chip(name: String) -> gpui_kit::AnyElement {
+    div()
+        .flex_none()
+        .h(px(22.))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px(px(6.))
+        .rounded_md()
+        .bg(rgba(PANEL))
+        .border_1()
+        .border_color(rgba(LINE))
+        .text_size(px(UI_FONT_SIZE - 1.))
+        .line_height(px(16.))
+        .text_color(rgb(TEXT))
+        .child(icon(FILE, 12.).text_color(rgb(MUTED)))
+        .child(div().max_w(px(205.)).truncate().child(name))
+        .into_any_element()
+}
+
 pub(crate) fn compact_user_image_chip(
     id: (&'static str, usize),
     name: String,
@@ -352,6 +372,23 @@ pub(crate) fn transcript_row(
     });
     let prompt_preview = user_text.as_deref().and_then(collapsed_prompt_preview);
     let is_long_prompt = prompt_preview.is_some();
+    let inline_rendered =
+        if row.message.role == Role::User && !row.message.metadata.attachments.is_empty() {
+            user_text.as_deref().map(|full_text| {
+                let shown = if !prompt_expanded {
+                    prompt_preview.as_deref().unwrap_or(full_text)
+                } else {
+                    full_text
+                };
+                attachments::split_inline_attachments(shown, &row.message.metadata.attachments)
+            })
+        } else {
+            None
+        };
+    let inline_indices = inline_rendered
+        .as_ref()
+        .map(|(_, indices)| indices.clone())
+        .unwrap_or_default();
 
     let body =
         div()
@@ -386,15 +423,61 @@ pub(crate) fn transcript_row(
                 } else {
                     full_text
                 };
+                let has_inline = inline_rendered
+                    .as_ref()
+                    .is_some_and(|(_, indices)| !indices.is_empty());
                 body.when(!shown.is_empty(), |body| {
-                    body.child(
-                        Markdown::new(
-                            shown,
-                            format!("u-{}-{prompt_expanded}", row.id),
-                            measurement.clone(),
+                    if has_inline {
+                        let (segments, _) = inline_rendered.as_ref().expect("inline segments");
+                        let mut lines: Vec<Vec<gpui_kit::AnyElement>> = vec![Vec::new()];
+                        for segment in segments {
+                            match segment {
+                                attachments::PromptSegment::FileChip(name) => {
+                                    lines
+                                        .last_mut()
+                                        .expect("line")
+                                        .push(inline_user_file_chip((*name).to_owned()));
+                                }
+                                attachments::PromptSegment::Text(text) => {
+                                    for (line_ix, chunk) in text.split('\n').enumerate() {
+                                        if line_ix > 0 {
+                                            lines.push(Vec::new());
+                                        }
+                                        let trimmed = chunk.trim_matches(' ');
+                                        if !trimmed.is_empty() {
+                                            lines.last_mut().expect("line").push(
+                                                div()
+                                                    .typography(TypographyRole::UserMessage)
+                                                    .text_color(rgb(TEXT))
+                                                    .child(trimmed.to_owned())
+                                                    .into_any_element(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        body.child(div().flex().flex_col().gap(px(2.)).min_w_0().children(
+                            lines.into_iter().map(|items| {
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .children(items)
+                            }),
+                        ))
+                    } else {
+                        body.child(
+                            Markdown::new(
+                                shown,
+                                format!("u-{}-{prompt_expanded}", row.id),
+                                measurement.clone(),
+                            )
+                            .role(MarkdownRole::User),
                         )
-                        .role(MarkdownRole::User),
-                    )
+                    }
                 })
                 .when(is_long_prompt, |body| {
                     body.child(
@@ -419,6 +502,9 @@ pub(crate) fn transcript_row(
             .when(row.message.role == Role::User, |body| {
                 let mut chips: Vec<gpui_kit::AnyElement> = Vec::new();
                 for (attach_ix, name) in row.message.metadata.attachments.iter().enumerate() {
+                    if inline_indices.contains(&attach_ix) {
+                        continue;
+                    }
                     if let Some(Content::Image { url }) = row.message.content.get(1 + attach_ix)
                         && let Some(decoded) = attachments::cached_data_url_image(url)
                     {

@@ -138,12 +138,7 @@ fn safe_component(part: &str) -> bool {
     true
 }
 
-pub(super) fn same_name(left: &str, right: &str) -> bool {
-    if left.is_ascii() && right.is_ascii() {
-        return left.eq_ignore_ascii_case(right);
-    }
-    let left: Vec<_> = left.encode_utf16().collect();
-    let right: Vec<_> = right.encode_utf16().collect();
+fn same_wide(left: &[u16], right: &[u16]) -> bool {
     // Explicit lengths let Windows compare ordinal names without locale rules.
     unsafe {
         CompareStringOrdinal(
@@ -154,6 +149,15 @@ pub(super) fn same_name(left: &str, right: &str) -> bool {
             1,
         ) == CSTR_EQUAL
     }
+}
+
+pub(super) fn same_name(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(right);
+    }
+    let left: Vec<_> = left.encode_utf16().collect();
+    let right: Vec<_> = right.encode_utf16().collect();
+    same_wide(&left, &right)
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -977,8 +981,9 @@ fn check_name(file: &File, expected: &Path) -> Result<()> {
         if count == 0 || count >= buffer.len() {
             return Err(Error::scope(None, "failed to verify canonical file path"));
         }
-        let actual = std::ffi::OsString::from_wide(&buffer[..count]);
-        if !expected.as_os_str().eq_ignore_ascii_case(&actual) {
+        let actual = &buffer[..count];
+        let expected_wide: Vec<u16> = expected.as_os_str().encode_wide().collect();
+        if !same_wide(&expected_wide, actual) {
             return Err(Error::Denied);
         }
         Ok(())
@@ -1075,4 +1080,23 @@ pub(super) fn read_exact_into(
 
 pub(super) fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_name_accepts_unicode_case_variants_and_rejects_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("café.txt");
+        fs::write(&lower, b"ok").unwrap();
+        let canonical = fs::canonicalize(&lower).unwrap();
+        let upper = canonical.with_file_name("CAFÉ.TXT");
+        let wrong = canonical.with_file_name("cafe.txt");
+        let file = File::open(&lower).unwrap();
+        check_name(&file, &canonical).unwrap();
+        check_name(&file, &upper).unwrap();
+        assert!(check_name(&file, &wrong).is_err());
+    }
 }

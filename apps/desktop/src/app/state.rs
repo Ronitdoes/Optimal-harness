@@ -7,6 +7,9 @@ pub(crate) enum Reply {
     Control(SessionKey),
     Resolve(SessionKey),
     Settings(String),
+    PickerCatalog(String),
+    ConfiguredProviders,
+    CatalogReset,
     Catalog,
     ProviderOperation,
     ProviderJobs,
@@ -89,6 +92,10 @@ pub(crate) struct Race {
 }
 
 pub(crate) enum Update {
+    CredentialChanged {
+        provider: String,
+        result: Result<bool, String>,
+    },
     Automation(String),
     Reply(Reply, Box<std::result::Result<Frame, ReplyError>>),
     Feed(u64, Box<Frame>),
@@ -99,7 +106,9 @@ pub(crate) enum Update {
         workspace: String,
         files: Vec<String>,
     },
+    #[cfg(windows)]
     CopilotCode(String, String),
+    #[cfg(windows)]
     CopilotConnected(std::result::Result<(), String>),
 }
 
@@ -113,8 +122,11 @@ pub(crate) struct Fields {
     pub(crate) chat_search: Entity<InputState>,
     pub(crate) model_search: Entity<InputState>,
     pub(crate) provider_search: Entity<InputState>,
+    #[cfg(windows)]
     pub(crate) workflow_name: Entity<InputState>,
+    #[cfg(windows)]
     pub(crate) workflow_prompt: Entity<InputState>,
+    #[cfg(windows)]
     pub(crate) workflow_minutes: Entity<InputState>,
     pub(crate) operation: Entity<InputState>,
     pub(crate) composer_models: Entity<InputState>,
@@ -134,9 +146,12 @@ pub(crate) struct FocusScopes {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Permissions {
+    #[cfg(unix)]
+    #[default]
+    ReadOnly,
     ShellOff,
     ShellOn,
-    #[default]
+    #[cfg_attr(windows, default)]
     FullControl,
 }
 
@@ -148,6 +163,7 @@ pub(crate) struct Desktop {
     pub(crate) fields: Fields,
     pub(crate) draft_has_text: bool,
     pub(crate) attachments: Vec<PromptAttachment>,
+    pub(crate) inline_file_tags: std::collections::HashSet<String>,
     pub(crate) attachment_picker_open: bool,
     pub(crate) attachment_menu_dismissed: bool,
     pub(crate) at_selection: usize,
@@ -199,6 +215,8 @@ pub(crate) struct Desktop {
     pub(crate) next_local_prompt: i64,
     pub(crate) model_picker_open: bool,
     pub(crate) model_picker_focus: Option<FocusHandle>,
+    pub(crate) composer_model_popover_open: bool,
+    pub(crate) composer_model_highlight: usize,
     pub(crate) token_limits_open: bool,
     pub(crate) new_permissions: Permissions,
     pub(crate) new_tokens: TokenLimits,
@@ -223,7 +241,9 @@ pub(crate) struct Desktop {
     pub(crate) provider: String,
     pub(crate) catalog_provider: String,
     pub(crate) providers: Vec<optimal_providers::ProviderInfo>,
+    #[cfg(windows)]
     pub(crate) copilot_signing_in: bool,
+    #[cfg(windows)]
     pub(crate) copilot_code: Option<(String, String)>,
     pub(crate) provider_picker_open: bool,
     pub(crate) automation_open: bool,
@@ -234,8 +254,14 @@ pub(crate) struct Desktop {
     pub(crate) models: Vec<String>,
     pub(crate) reasoning_models: BTreeMap<String, ReasoningCapabilities>,
     pub(crate) context_windows: BTreeMap<String, u64>,
+    pub(crate) model_info: BTreeMap<String, optimal_providers::ModelDisplayInfo>,
+    pub(crate) configured_providers: Vec<String>,
+    pub(crate) provider_catalogs: BTreeMap<String, model_picker::recent::ProviderCatalog>,
+    pub(crate) recent_models: Vec<model_picker::recent::RecentModel>,
     pub(crate) models_loading: bool,
     pub(crate) credential: String,
+    pub(crate) key_pending: bool,
+    pub(crate) has_saved_key: bool,
     pub(crate) detail: Option<(i64, i64)>,
     pub(crate) detail_item: Option<Arc<TranscriptItem>>,
     pub(crate) inline_diffs: diff_view::InlineDiffs,

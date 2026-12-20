@@ -227,16 +227,22 @@ impl Stream {
             "metadata" => {
                 if let Some(usage) = body["usage"].as_object() {
                     let value = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    let (cached_input_tokens, cache_creation_tokens) =
+                        crate::codec::extract_cache_tokens(&body["usage"], value("inputTokens"));
+                    // Bedrock Converse `inputTokens` excludes cacheReadInputTokens and
+                    // cacheWriteInputTokens, matching Anthropic Messages.
+                    let prompt_tokens = value("inputTokens")
+                        .saturating_add(cached_input_tokens.unwrap_or(0))
+                        .saturating_add(cache_creation_tokens.unwrap_or(0));
+                    let completion_tokens = value("outputTokens");
+                    let total_tokens =
+                        value("totalTokens").max(prompt_tokens.saturating_add(completion_tokens));
                     emit(ModelEvent::UsageUpdated(TokenUsage {
-                        prompt_tokens: value("inputTokens"),
-                        completion_tokens: value("outputTokens"),
-                        total_tokens: value("totalTokens"),
-                        cached_input_tokens: usage
-                            .get("cacheReadInputTokens")
-                            .and_then(Value::as_u64),
-                        cache_creation_tokens: usage
-                            .get("cacheWriteInputTokens")
-                            .and_then(Value::as_u64),
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens,
+                        cached_input_tokens,
+                        cache_creation_tokens,
                         cost: None,
                     }))?;
                 }
@@ -346,5 +352,33 @@ mod tests {
             Stream::default().push(&invalid, None, &mut sink),
             Err(ModelError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn bedrock_metadata_sums_cache_read_and_write_into_prompt_tokens() {
+        let mut stream = Stream::default();
+        let mut usage = None;
+        let mut sink = |event| {
+            if let ModelEvent::UsageUpdated(u) = event {
+                usage = Some(u);
+            }
+            Ok(())
+        };
+        let start = frame("messageStart", br#"{"role":"assistant"}"#);
+        let stop = frame("messageStop", br#"{"stopReason":"end_turn"}"#);
+        let meta = frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":100,"outputTokens":200,"totalTokens":300,"cacheReadInputTokens":45000,"cacheWriteInputTokens":2000}}"#,
+        );
+        stream.push(&start, None, &mut sink).unwrap();
+        stream.push(&stop, None, &mut sink).unwrap();
+        stream.push(&meta, None, &mut sink).unwrap();
+        assert_eq!(stream.finish().unwrap(), FinishReason::Stop);
+        let u = usage.unwrap();
+        assert_eq!(u.prompt_tokens, 47_100);
+        assert_eq!(u.completion_tokens, 200);
+        assert_eq!(u.total_tokens, 47_300);
+        assert_eq!(u.cached_input_tokens, Some(45_000));
+        assert_eq!(u.cache_creation_tokens, Some(2_000));
     }
 }

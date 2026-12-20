@@ -18,8 +18,9 @@ foreach ($package in $workspace.packages) {
         }
     }
 }
+$target = if ($IsLinux) { 'x86_64-unknown-linux-gnu' } elseif ($IsMacOS) { 'aarch64-apple-darwin' } else { 'x86_64-pc-windows-gnu' }
 foreach ($package in @('optimal-core', 'optimal-runtime')) {
-    $tree = & cargo tree --locked -p $package --all-features --target x86_64-pc-windows-gnu --prefix none
+    $tree = & cargo tree --locked -p $package --all-features --target $target --prefix none
     if ($LASTEXITCODE) { throw "Failed to inspect $package" }
     if ($tree -match '^gpui') { throw "Unexpected GPUI dependency in $package" }
 }

@@ -11,22 +11,30 @@ impl Desktop {
         let mut input = |cx: &mut Context<Self>, hint| {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint))
         };
+        #[cfg(windows)]
         let executable_directory = std::env::current_exe().ok().and_then(|path| {
             path.parent()
                 .map(|parent| parent.canonicalize().unwrap_or_else(|_| parent.to_owned()))
         });
+        #[cfg(windows)]
         let current = std::env::current_dir()
             .ok()
             .map(|path| path.canonicalize().unwrap_or(path))
             .filter(|path| executable_directory.as_ref() != Some(path))
             .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        // Unix users explicitly select a project before granting read access.
+        #[cfg(unix)]
+        let current = String::new();
         let fields = Fields {
             key: cx.new(|cx| Input::new("Provider API key", String::new(), false, true, cx)),
             chat_search: input(cx, "Search"),
             model_search: input(cx, "Search models"),
             provider_search: input(cx, "Search providers"),
+            #[cfg(windows)]
             workflow_name: input(cx, "Workflow name"),
+            #[cfg(windows)]
             workflow_prompt: input(cx, "Prompt for this conversation"),
+            #[cfg(windows)]
             workflow_minutes: input(cx, "Repeat every N minutes (blank for manual)"),
             operation: input(cx, "Operation JSON"),
             composer_models: input(cx, "Search models"),
@@ -59,10 +67,28 @@ impl Desktop {
                 "up" | "down" | "tab" | "escape"
             ) {
                 let _ = desktop.update(cx, |this, cx| {
+                    if this.navigate_model_popover(&event.keystroke, window, cx) {
+                        return;
+                    }
                     this.navigate_slash_menu(&event.keystroke, window, cx);
                 });
             }
         });
+        cx.subscribe(&fields.composer_models, |this, _, event, cx| match event {
+            InputEvent::Change => {
+                this.composer_model_highlight = 0;
+                this.composer_models_scroll.wheel.cancel();
+                this.composer_models_scroll
+                    .handle
+                    .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                this.accept_highlighted_model(cx);
+            }
+            _ => {}
+        })
+        .detach();
         cx.subscribe(&fields.model_search, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -118,6 +144,7 @@ impl Desktop {
             }
         })
         .detach();
+        let recent_models = model_picker::recent::load_recent(&connection.0.directory);
         let this = Self {
             question_drafts: BTreeMap::new(),
             connection,
@@ -126,6 +153,7 @@ impl Desktop {
             fields,
             draft_has_text: false,
             attachments: Vec::new(),
+            inline_file_tags: std::collections::HashSet::new(),
             attachment_picker_open: false,
             attachment_menu_dismissed: false,
             at_selection: 0,
@@ -177,8 +205,10 @@ impl Desktop {
             next_local_prompt: -1,
             model_picker_open: false,
             model_picker_focus: None,
+            composer_model_popover_open: false,
+            composer_model_highlight: 0,
             token_limits_open: false,
-            new_permissions: Permissions::FullControl,
+            new_permissions: Permissions::default(),
             new_tokens: TokenLimits::default(),
             new_reasoning: ReasoningSetting::Auto,
             sessions_open: true,
@@ -232,7 +262,9 @@ impl Desktop {
             provider: optimal_providers::default_provider(),
             catalog_provider: optimal_providers::default_provider(),
             providers: optimal_providers::list(),
+            #[cfg(windows)]
             copilot_signing_in: false,
+            #[cfg(windows)]
             copilot_code: None,
             provider_picker_open: false,
             automation_open: false,
@@ -243,8 +275,14 @@ impl Desktop {
             models: Vec::new(),
             reasoning_models: BTreeMap::new(),
             context_windows: BTreeMap::new(),
+            model_info: BTreeMap::new(),
+            configured_providers: vec![optimal_providers::default_provider()],
+            provider_catalogs: BTreeMap::new(),
+            recent_models,
             models_loading: true,
             credential: String::new(),
+            key_pending: false,
+            has_saved_key: false,
             detail: None,
             detail_item: None,
             inline_diffs: diff_view::InlineDiffs::default(),
@@ -274,6 +312,7 @@ impl Desktop {
         };
         this.send(Request::List, Reply::List);
         this.send(Request::Settings { load_models: true }, Reply::Catalog);
+        this.send(Request::ConfiguredProviders, Reply::ConfiguredProviders);
         this
     }
 }
@@ -301,14 +340,20 @@ async fn open_window(
     }
     let (updates, mut incoming) = mpsc::channel(48);
     let options = WindowOptions {
+        #[cfg(target_os = "linux")]
+        app_id: Some("io.github.ronitdoes.Optimal".into()),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(gpui_kit::TitlebarOptions {
             title: Some("Optimal".into()),
-            appears_transparent: true,
+            appears_transparent: cfg!(windows),
             ..Default::default()
         }),
         window_min_size: Some(size(px(700.), px(500.))),
-        window_background: WindowBackgroundAppearance::MicaBackdrop,
+        window_background: if cfg!(windows) {
+            WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
         // Keep on-demand transitions responsive when power or focus changes.
         inactive_frame_interval: Some(Duration::from_millis(16)),
         low_power_frame_interval: None,
@@ -317,6 +362,7 @@ async fn open_window(
     let (window, entity) = app
         .update(|app| {
             gpui_kit::open_window(options, app, move |window, cx| {
+                #[cfg(windows)]
                 if smoke.is_none() {
                     crate::services::tray::install(window, connection.clone(), runtime.clone());
                 }
@@ -399,11 +445,18 @@ pub fn run() -> Result<()> {
             }
             "--service-smoke" => smoke = Some(SmokeMode::Conversation { long: false }),
             "--stress-smoke" => smoke = Some(SmokeMode::Conversation { long: true }),
+            #[cfg(windows)]
             "--prepare-approval-smoke" => {
                 smoke = Some(SmokeMode::Prepare {
                     workspace: args
                         .next()
                         .context("--prepare-approval-smoke needs a scratch workspace")?,
+                })
+            }
+            #[cfg(unix)]
+            "--prepare-approval-smoke" => {
+                smoke = Some(SmokeMode::Prepare {
+                    workspace: String::new(),
                 })
             }
             "--approval-smoke" => {
@@ -414,6 +467,13 @@ pub fn run() -> Result<()> {
             }
             _ => bail!("unknown desktop option"),
         }
+    }
+    #[cfg(unix)]
+    if let Some(SmokeMode::Prepare { workspace }) = &mut smoke {
+        let directory = state
+            .as_deref()
+            .context("Provide a fresh --data-dir for the approval test")?;
+        *workspace = smoke::create_test_project(directory)?;
     }
     let runtime = crate::desktop_runtime()?;
     let connection = runtime.block_on(Connection::new(
@@ -491,23 +551,49 @@ pub fn run() -> Result<()> {
                     let executor = cx.background_executor().clone();
                     let deadline = std::time::Instant::now() + Duration::from_secs(30);
                     let mut last_activation = None;
+                    #[cfg(unix)]
+                    let mut resumed = false;
                     while std::time::Instant::now() < deadline && !result.get() {
                         executor.timer(Duration::from_millis(40)).await;
                         if let SmokeMode::Vote { race, .. } = &mode {
                             let mut race = race.borrow_mut();
+                            #[cfg(unix)]
+                            if race.submitted
+                                && !resumed
+                                && let Some(id) = race.pending[0]
+                            {
+                                resumed = windows[0].1.update(cx, |view, _| {
+                                    if view.resumable_approval() != Some(id) {
+                                        return false;
+                                    }
+                                    view.resume_approval(id);
+                                    true
+                                });
+                            }
                             if let [Some(first), Some(second)] = race.pending
                                 && first == second
                                 && !race.submitted
                             {
                                 race.submitted = true;
+                                // Unix verifies one published edit even when both
+                                // windows approve the same restored request.
+                                let other = if cfg!(unix) {
+                                    Decision::Allow
+                                } else {
+                                    Decision::Deny
+                                };
                                 for ((_, view), decision) in
-                                    windows.iter().zip([Decision::Allow, Decision::Deny])
+                                    windows.iter().zip([Decision::Allow, other])
                                 {
                                     view.update(cx, |view, _| view.resolve(first, decision));
                                 }
                             }
                             if let [Some(left), Some(right)] = race.decisions {
-                                result.set(race.submitted && left == right);
+                                result.set(
+                                    race.submitted
+                                        && left == right
+                                        && Some(left.0) == race.pending[0],
+                                );
                                 break;
                             }
                             // Windows can suspend presentation for a covered window.

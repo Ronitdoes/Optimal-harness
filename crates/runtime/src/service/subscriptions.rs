@@ -25,11 +25,23 @@ impl Service {
         let mut ticks = time::interval(Duration::from_millis(500));
         ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut prior: Option<(Activity, Option<Preview>)> = None;
+        let mut last_catalog_version = optimal_providers::catalog_version();
         loop {
             tokio::select! {
                 _ = reader.read_u8() => return Ok(()),
                 _ = ticks.tick() => (),
                 _ = changes.changed() => (),
+            }
+            let current_catalog_version = optimal_providers::catalog_version();
+            if current_catalog_version != last_catalog_version {
+                last_catalog_version = current_catalog_version;
+                wire::write(
+                    &mut writer,
+                    Frame::CatalogUpdated {
+                        version: current_catalog_version,
+                    },
+                )
+                .await?;
             }
             // Sample live state before reading the journal. A committed event
             // can retire a stale sample, and a cleared sample follows its commit.

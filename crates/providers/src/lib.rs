@@ -5,19 +5,25 @@ mod chat;
 mod codec;
 #[cfg(all(windows, feature = "keychain"))]
 pub mod copilot;
-#[cfg(all(windows, feature = "keychain"))]
+#[cfg(feature = "keychain")]
 pub mod credentials;
 mod operation;
 mod overrides;
 mod sse;
 mod transport;
 
+pub use catalog::{
+    CatalogModelSnapshot, CatalogProviderSnapshot, CatalogSnapshot, catalog_version,
+    has_user_overrides, inspect_catalog, is_provider_overridden, mutate_user_catalog,
+    set_user_catalog_path,
+};
+pub use chat::discovery::{DiscoveredModel, fetch_live_models};
 pub use operation::{Operation, OperationResult, ProviderJob, run_operation};
 #[cfg(feature = "service")]
 pub use operation::{generate_image, write_output};
+pub use overrides::{CatalogMutation, ModelPatch, MutationSummary};
 
 use anyhow::{Context, Result, ensure};
-use catalog::CATALOG;
 use optimal_core::model::{
     AccessError, BoxFuture, FinishReason, ModelCapabilities, ModelError, ModelProvider,
     ModelRequest, ModelSink, ReasoningCapabilities, ReasoningEffort,
@@ -41,6 +47,13 @@ pub struct ProviderInfo {
     pub local: bool,
     pub chat: bool,
     pub operations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDisplayInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -98,20 +111,20 @@ struct CatalogModel {
     body: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Modalities {
     input: Vec<String>,
     output: Vec<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Limits {
     context: Option<u64>,
     input: Option<u64>,
     output: Option<u64>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Reasoning {
     #[serde(default)]
     supported: bool,
@@ -136,7 +149,7 @@ struct Route {
 }
 
 pub fn configuration_error() -> Option<String> {
-    CATALOG.configuration_error.clone()
+    catalog::current().configuration_error.clone()
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -160,7 +173,7 @@ pub struct CatalogEntry {
 }
 
 pub fn list() -> Vec<ProviderInfo> {
-    let catalog = &*CATALOG;
+    let catalog = catalog::current();
     catalog
         .providers
         .iter()
@@ -181,12 +194,12 @@ pub fn list() -> Vec<ProviderInfo> {
 }
 
 fn provider(id: &str) -> Result<Arc<Provider>> {
-    if std::env::var_os("OPTIMAL_PROVIDERS_FILE").is_none() {
+    if !catalog::has_overrides() {
         return catalog::fast_provider(id)
             .map(Arc::new)
             .with_context(|| format!("unknown provider {id}"));
     }
-    CATALOG
+    catalog::current()
         .providers
         .get(id)
         .filter(|_| !matches!(id, "openai-codex" | "openai-chatgpt"))
@@ -200,10 +213,10 @@ pub fn environment_names(id: &str) -> Result<Vec<String>> {
 
 pub fn credential_environment(name: &std::ffi::OsStr) -> bool {
     let upper = name.to_string_lossy().to_ascii_uppercase();
-    if std::env::var_os("OPTIMAL_PROVIDERS_FILE").is_none() {
+    if !catalog::has_overrides() {
         return catalog::is_static_credential(&upper);
     }
-    CATALOG.credential_names.contains(&upper)
+    catalog::current().credential_names.contains(&upper)
 }
 
 fn credential_name(name: &str) -> bool {
@@ -214,15 +227,53 @@ fn credential_name(name: &str) -> bool {
 
 pub fn credential_status(id: &str) -> Result<(bool, bool)> {
     let provider = provider(id)?;
-    #[cfg(all(windows, feature = "keychain"))]
+    #[cfg(feature = "keychain")]
     let saved = crate::credentials::load_provider(id)?.is_some();
-    #[cfg(not(all(windows, feature = "keychain")))]
+    #[cfg(not(feature = "keychain"))]
     let saved = false;
     Ok((
         saved,
         environment_key(id, &provider).is_some()
             || id == "amazon-bedrock" && chat::aws_environment_configured(),
     ))
+}
+
+pub struct CredentialStatus {
+    pub saved: bool,
+    pub environment: bool,
+    pub unavailable: bool,
+}
+
+pub async fn provider_credentials(id: &str) -> Result<CredentialStatus> {
+    #[cfg(all(unix, feature = "keychain"))]
+    let status = {
+        let name = id.to_owned();
+        tokio::task::spawn_blocking(move || credential_status(&name)).await?
+    };
+    #[cfg(not(all(unix, feature = "keychain")))]
+    let status = credential_status(id);
+    match status {
+        Ok((saved, environment)) => Ok(CredentialStatus {
+            saved,
+            environment,
+            unavailable: false,
+        }),
+        #[cfg(all(unix, feature = "keychain"))]
+        Err(error)
+            if matches!(
+                error.downcast_ref::<credentials::CredentialError>(),
+                Some(credentials::CredentialError::Unavailable)
+            ) =>
+        {
+            Ok(CredentialStatus {
+                saved: false,
+                environment: import_environment_key(id)?.is_some()
+                    || id == "amazon-bedrock" && chat::aws_environment_configured(),
+                unavailable: true,
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn import_environment_key(id: &str) -> Result<Option<String>> {
@@ -247,6 +298,56 @@ pub fn entries(id: &str) -> Result<Vec<CatalogEntry>> {
 
 pub fn chat_models(id: &str) -> Result<Vec<ModelCapabilities>> {
     Ok(chat_models_in(id, provider(id)?.as_ref()))
+}
+
+pub fn chat_model_metadata(id: &str) -> Result<BTreeMap<String, ModelDisplayInfo>> {
+    let definition = provider(id)?;
+    Ok(definition
+        .models
+        .iter()
+        .filter_map(|(key, model)| {
+            chat::route(id, definition.chat_policy, model).map(|_| {
+                (
+                    key.clone(),
+                    ModelDisplayInfo {
+                        name: model.name.clone(),
+                        free: model.free,
+                    },
+                )
+            })
+        })
+        .collect())
+}
+
+/// Returns provider IDs that have a saved credential, a configured environment
+/// key, or support chat by default (OpenRouter).
+pub async fn configured_providers() -> Result<Vec<String>> {
+    tokio::task::spawn_blocking(|| {
+        let catalog = catalog::current();
+        let mut ids = std::collections::BTreeSet::new();
+        ids.insert(DEFAULT_PROVIDER.to_owned());
+        #[cfg(feature = "keychain")]
+        for id in crate::credentials::list_saved_providers() {
+            if !matches!(id.as_str(), "openai-codex" | "openai-chatgpt")
+                && catalog.providers.contains_key(&id)
+            {
+                ids.insert(id);
+            }
+        }
+        for (id, provider) in &catalog.providers {
+            if matches!(id.as_str(), "openai-codex" | "openai-chatgpt") {
+                continue;
+            }
+            if environment_key(id, provider).is_some()
+                || (id == "amazon-bedrock" && chat::aws_environment_configured())
+            {
+                ids.insert(id.clone());
+            }
+        }
+        ids.into_iter().collect()
+    })
+    .await
+    .context("provider discovery interrupted")
 }
 
 fn chat_models_in(id: &str, definition: &Provider) -> Vec<ModelCapabilities> {
@@ -356,11 +457,36 @@ fn read_key(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
+async fn provider_key(id: &str) -> Result<Option<String>> {
+    #[cfg(all(unix, feature = "keychain"))]
+    {
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || saved_or_environment(&id)).await?
+    }
+    #[cfg(not(all(unix, feature = "keychain")))]
+    saved_or_environment(id)
+}
+
 fn saved_or_environment(id: &str) -> Result<Option<String>> {
     let provider = provider(id)?;
-    #[cfg(all(windows, feature = "keychain"))]
-    if let Some(key) = crate::credentials::load_provider(id)? {
-        return Ok(Some(key.to_string()));
+    #[cfg(feature = "keychain")]
+    match crate::credentials::load_provider(id) {
+        Ok(Some(key)) => return Ok(Some(key.to_string())),
+        Ok(None) => (),
+        #[cfg(unix)]
+        Err(credentials::CredentialError::Unavailable) => {
+            let key = environment_key(id, &provider);
+            if key.is_none()
+                && !provider.env.is_empty()
+                && local_base(id).is_none()
+                && id != "opencode"
+                && !(id == "amazon-bedrock" && chat::aws_environment_configured())
+            {
+                return Err(credentials::CredentialError::Unavailable.into());
+            }
+            return Ok(key);
+        }
+        Err(error) => return Err(error.into()),
     }
     Ok(environment_key(id, &provider))
 }
@@ -522,7 +648,8 @@ pub struct OpenRouter {
 
 impl OpenRouter {
     pub async fn connect_configured() -> anyhow::Result<Self> {
-        let key = saved_or_environment(OPENROUTER_ID)?
+        let key = provider_key(OPENROUTER_ID)
+            .await?
             .context("set an OpenRouter API key in the keychain or environment")?;
         Ok(Self::connect(&key).await?)
     }

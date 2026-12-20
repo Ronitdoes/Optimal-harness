@@ -1,24 +1,15 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(windows)]
 mod app;
-#[cfg(windows)]
 mod components;
-#[cfg(windows)]
 mod features;
-#[cfg(windows)]
 mod layout;
-#[cfg(windows)]
 mod probes;
-#[cfg(windows)]
 mod rendering;
-#[cfg(windows)]
 mod services;
-#[cfg(windows)]
 mod theme;
 
-#[cfg(windows)]
-mod windows {
+mod smoke {
     use anyhow::{Result, ensure};
     use gpui_kit::{
         App, Bounds, Context, IntoElement, Window, WindowBounds, WindowOptions, div, prelude::*,
@@ -169,9 +160,15 @@ mod windows {
     }
 }
 
-#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--optimal-command-supervisor"))
+    {
+        return optimal_workspace::run_command_supervisor().map_err(Into::into);
+    }
     let result = run_desktop();
+    #[cfg(windows)]
     if std::env::args_os().len() == 1
         && let Err(error) = &result
     {
@@ -194,7 +191,6 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
-#[cfg(windows)]
 fn desktop_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     // SQLite, file reads and blocking tasks have their own workers. Keep
     // async scheduling proportional to the service's four concurrent runs.
@@ -205,8 +201,16 @@ fn desktop_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-#[cfg(windows)]
 fn run_desktop() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--backup-conversations" || arg == "--restore-conversations")
+    {
+        return services::connection::maintain_profile(
+            &std::env::args_os().skip(1).collect::<Vec<_>>(),
+        );
+    }
     if std::env::args_os().len() == 2
         && std::env::args_os()
             .nth(1)
@@ -215,19 +219,15 @@ fn run_desktop() -> anyhow::Result<()> {
         println!("optimal-desktop {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    #[cfg(windows)]
     let _running = optimal_runtime::service::installation::protect_running_app()?;
-    #[cfg(feature = "bench")]
+    #[cfg(all(windows, feature = "bench"))]
     if std::env::args().nth(1).as_deref() == Some("--automation-smoke") {
         return desktop_runtime()?.block_on(services::automation::benchmark());
     }
     if std::env::args().any(|arg| arg == "--smoke") {
-        windows::run()
+        smoke::run()
     } else {
         app::run()
     }
-}
-
-#[cfg(not(windows))]
-fn main() -> anyhow::Result<()> {
-    anyhow::bail!("This GPUI desktop build targets Windows.")
 }

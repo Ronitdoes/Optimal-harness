@@ -161,13 +161,21 @@ impl Stream {
         }
         if let Some(usage) = frame["usageMetadata"].as_object() {
             let tokens = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let prompt_tokens = tokens("promptTokenCount");
+            let completion_tokens =
+                tokens("candidatesTokenCount").saturating_add(tokens("thoughtsTokenCount"));
+            let (cached, created) =
+                crate::codec::extract_cache_tokens(&frame["usageMetadata"], prompt_tokens);
+            let prev_cached = self.usage.as_ref().and_then(|u| u.cached_input_tokens);
+            let prev_created = self.usage.as_ref().and_then(|u| u.cache_creation_tokens);
+            let total_tokens =
+                tokens("totalTokenCount").max(prompt_tokens.saturating_add(completion_tokens));
             self.usage = Some(TokenUsage {
-                prompt_tokens: tokens("promptTokenCount"),
-                completion_tokens: tokens("candidatesTokenCount")
-                    .saturating_add(tokens("thoughtsTokenCount")),
-                total_tokens: tokens("totalTokenCount"),
-                cached_input_tokens: usage.get("cachedContentTokenCount").and_then(Value::as_u64),
-                cache_creation_tokens: None,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cached_input_tokens: cached.or(prev_cached),
+                cache_creation_tokens: created.or(prev_created),
                 cost: None,
             });
         }
@@ -283,5 +291,35 @@ mod tests {
             stream.finish(&mut sink).unwrap(),
             FinishReason::ContentFilter
         );
+    }
+
+    #[test]
+    fn gemini_preserves_cached_content_tokens_across_usage_frames() {
+        let mut stream = Stream::default();
+        let mut usage = None;
+        let mut sink = |event| {
+            if let ModelEvent::UsageUpdated(u) = event {
+                usage = Some(u);
+            }
+            Ok(())
+        };
+        stream
+            .push(
+                r#"{"responseId":"g2","candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":15000,"candidatesTokenCount":10,"cachedContentTokenCount":12000}}"#,
+                &mut sink,
+            )
+            .unwrap();
+        stream
+            .push(
+                r#"{"responseId":"g2","candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"!"}]}}],"usageMetadata":{"promptTokenCount":15000,"candidatesTokenCount":25,"thoughtsTokenCount":15}}"#,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(stream.finish(&mut sink).unwrap(), FinishReason::Stop);
+        let u = usage.unwrap();
+        assert_eq!(u.prompt_tokens, 15_000);
+        assert_eq!(u.completion_tokens, 40);
+        assert_eq!(u.total_tokens, 15_040);
+        assert_eq!(u.cached_input_tokens, Some(12_000));
     }
 }

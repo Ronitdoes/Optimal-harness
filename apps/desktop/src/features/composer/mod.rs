@@ -1,4 +1,5 @@
 mod menus;
+mod model_popover;
 mod render;
 mod ripple;
 #[cfg(test)]
@@ -6,7 +7,7 @@ mod tests;
 
 pub(crate) use ripple::PromptRipple;
 
-use crate::app::{Desktop, Permissions, SessionKey, attachments, theme::*};
+use crate::app::{Desktop, Permissions, Reply, Request, SessionKey, attachments, theme::*};
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -16,9 +17,9 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use gpui_kit::{
-    Anchor, AnyElement, Bounds, Context, Div, Focusable, FontWeight, IntoElement, Keystroke,
-    MouseButton, PathBuilder, Render, SharedString, Window, canvas, div, fill, point, prelude::*,
-    px, relative, rgb, rgba, size,
+    Anchor, Bounds, Context, Div, Focusable, FontWeight, IntoElement, Keystroke, MouseButton,
+    PathBuilder, Render, SharedString, Window, canvas, div, fill, point, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 use optimal_core::model::{ReasoningCapabilities, ReasoningEffort, ReasoningSetting};
 use optimal_runtime::protocol::desktop::PromptContext;

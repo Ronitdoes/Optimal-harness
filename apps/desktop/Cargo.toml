@@ -26,13 +26,17 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
-[target.'cfg(windows)'.dependencies]
 gpui-ce-motion.workspace = true
 gpui-kit.workspace = true
 markdown.workspace = true
 optimal-providers = { workspace = true, features = ["desktop", "keychain"] }
 optimal-workspace = { workspace = true, features = ["desktop"] }
 syntect.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
 
 [dev-dependencies]

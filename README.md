@@ -4,6 +4,8 @@ Optimal is a Windows coding agent. One desktop executable hosts the interface, a
 
 See [Desktop automation](docs/automation.md) for workflows, script migration and tray behavior.
 
+Experimental [macOS and Linux builds](docs/macos-linux-release.md#run-the-development-preview) support chat, project browsing, search, Git inspection and approved text edits with undo. Projects start read-only. Linux also offers individually approved foreground commands that run with your user access and can change files outside the project. See [internal packages](docs/macos-linux-release.md#internal-packages) for DMG and Debian build instructions. [Back up and restore conversations](docs/macos-linux-release.md#back-up-and-restore-conversations) before testing an upgrade. Windows remains the supported release.
+
 ## Install on Windows
 
 1. Download **optimal-0.1.7-windows-x64-setup.exe** and its `.sha256` sidecar from [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases/latest).

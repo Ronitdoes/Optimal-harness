@@ -462,7 +462,7 @@ fn append_dotenv_negative_pathspecs(args: &mut Vec<OsString>) {
 }
 
 #[cfg(test)]
-pub(crate) fn external_search_for_test(
+pub(in crate::windows) fn external_search_for_test(
     workspace: &WorkspaceInner,
     path: &Relative,
     pattern: &str,

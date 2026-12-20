@@ -266,18 +266,23 @@ mod pty_unix {
     use std::{
         fs::File,
         io::{self, Read, Write},
-        os::unix::io::{FromRawFd, RawFd},
+        os::unix::io::{AsRawFd, FromRawFd, RawFd},
         os::unix::process::CommandExt,
         path::Path,
         process::{Child, Command, Stdio},
-        sync::mpsc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread,
     };
 
     pub(super) struct UnixPty {
-        master_fd: RawFd,
-        writer: Option<File>,
+        writer: File,
         child: Child,
+        stop: Arc<AtomicBool>,
+        reader: Option<thread::JoinHandle<()>>,
     }
 
     impl UnixPty {
@@ -290,7 +295,7 @@ mod pty_unix {
         ) -> io::Result<Self> {
             let mut master_fd: RawFd = -1;
             let mut slave_fd: RawFd = -1;
-            let ws = libc::winsize {
+            let mut ws = libc::winsize {
                 ws_row: rows.max(1),
                 ws_col: cols.max(1),
                 ws_xpixel: 0,
@@ -301,14 +306,28 @@ mod pty_unix {
                     &mut master_fd,
                     &mut slave_fd,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &ws,
+                    std::ptr::null_mut(),
+                    std::ptr::from_mut(&mut ws),
                 )
             };
             if res != 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: openpty returned two distinct owned descriptors.
+            let writer = unsafe { File::from_raw_fd(master_fd) };
+            let slave = unsafe { File::from_raw_fd(slave_fd) };
+            // openpty lacks an O_CLOEXEC argument. Command will duplicate
+            // the slave onto stdio. Neither original belongs in the shell.
+            for fd in [master_fd, slave_fd] {
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let mut reader = writer.try_clone()?;
 
+            #[cfg(test)]
+            let shell_path = "/bin/sh";
+            #[cfg(not(test))]
             let shell_path = std::env::var("SHELL").unwrap_or_else(|_| {
                 if Path::new("/bin/zsh").exists() {
                     "/bin/zsh".into()
@@ -317,63 +336,83 @@ mod pty_unix {
                 }
             });
             let mut cmd = Command::new(shell_path);
-            if cwd.is_dir() {
-                cmd.current_dir(cwd);
-            }
-            cmd.stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) });
-            cmd.stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) });
-            cmd.stderr(unsafe { Stdio::from_raw_fd(slave_fd) });
+            cmd.current_dir(cwd);
+            cmd.stdin(Stdio::from(slave.try_clone()?));
+            cmd.stdout(Stdio::from(slave.try_clone()?));
+            cmd.stderr(Stdio::from(slave));
             unsafe {
                 cmd.pre_exec(move || {
-                    libc::setsid();
-                    libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                     Ok(())
                 });
             }
-            let child = cmd.spawn()?;
-            let writer = unsafe { File::from_raw_fd(master_fd) };
-            let read_fd = unsafe { libc::dup(master_fd) };
-            let mut reader = unsafe { File::from_raw_fd(read_fd) };
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut pty = Self {
+                child: cmd.spawn()?,
+                writer,
+                stop: stop.clone(),
+                reader: None,
+            };
+            drop(cmd);
 
-            thread::Builder::new()
-                .name("optimal-pty-reader".into())
-                .spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match reader.read(&mut buf) {
-                            Ok(0) => {
-                                let _ = events.send(PtyEvent::Closed(None));
-                                break;
+            pty.reader = Some(
+                thread::Builder::new()
+                    .name("optimal-pty-reader".into())
+                    .spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let mut poll = libc::pollfd {
+                            fd: reader.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        while !stop.load(Ordering::Acquire) {
+                            // A detached job may keep the slave open after exit.
+                            let ready = unsafe { libc::poll(&mut poll, 1, 50) };
+                            if ready == 0 {
+                                continue;
                             }
-                            Ok(n) => {
-                                if events.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
-                                    break;
+                            if ready < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
                                 }
-                            }
-                            Err(err) => {
                                 let _ = events.send(PtyEvent::Closed(Some(err.to_string())));
                                 break;
                             }
+                            match reader.read(&mut buf) {
+                                Ok(0) => {
+                                    let _ = events.send(PtyEvent::Closed(None));
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if events.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                                    let _ = events.send(PtyEvent::Closed(None));
+                                    break;
+                                }
+                                Err(err) => {
+                                    let _ = events.send(PtyEvent::Closed(Some(err.to_string())));
+                                    break;
+                                }
+                            }
                         }
-                    }
-                })
-                .map_err(io::Error::other)?;
+                    })?,
+            );
 
-            Ok(Self {
-                master_fd,
-                writer: Some(writer),
-                child,
-            })
+            Ok(pty)
         }
     }
 
     impl PtyHandle for UnixPty {
         fn write_input(&mut self, data: &[u8]) -> io::Result<()> {
-            if let Some(writer) = &mut self.writer {
-                writer.write_all(data)?;
-                writer.flush()?;
-            }
-            Ok(())
+            self.writer.write_all(data)?;
+            self.writer.flush()
         }
 
         fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
@@ -383,7 +422,7 @@ mod pty_unix {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
-            if unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ as _, &ws) } != 0 {
+            if unsafe { libc::ioctl(self.writer.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -392,10 +431,63 @@ mod pty_unix {
 
     impl Drop for UnixPty {
         fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            // The shell owns a new session. Job control may have moved the
+            // foreground command to a separate group on this terminal.
+            let foreground = unsafe { libc::tcgetpgrp(self.writer.as_raw_fd()) };
+            if foreground > 1 && unsafe { libc::getsid(foreground) } == self.child.id() as i32 {
+                unsafe {
+                    libc::kill(-foreground, libc::SIGKILL);
+                }
+            }
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
-            self.writer.take();
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
         }
+    }
+
+    #[test]
+    fn unix_terminal_resizes_exits_and_reaps_on_drop() {
+        use std::time::{Duration, Instant};
+        let cwd = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut pty = UnixPty::spawn(cwd.path(), ShellKind::Default, 80, 12, tx).unwrap();
+        let flags = unsafe { libc::fcntl(pty.writer.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        pty.resize(91, 17).unwrap();
+        pty.write_input(b"stty size; exit\n").unwrap();
+        let mut text = String::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                PtyEvent::Output(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+                PtyEvent::Closed(error) => {
+                    assert_eq!(error, None);
+                    break;
+                }
+            }
+        }
+        assert!(text.contains("17 91"), "{text:?}");
+        drop(pty);
+        let (tx, rx) = mpsc::channel();
+        let pty = UnixPty::spawn(cwd.path(), ShellKind::Default, 80, 12, tx).unwrap();
+        let pid = pty.child.id() as i32;
+        drop(pty);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        while rx.try_recv().is_ok() {}
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }
 

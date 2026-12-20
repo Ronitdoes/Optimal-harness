@@ -41,7 +41,7 @@ async fn reasoning_configuration_survives_reopen_and_old_frames_default_to_auto(
     }))
     .unwrap();
     assert!(
-        matches!(frame, Frame::Settings { reasoning_models, .. } if reasoning_models.is_empty())
+        matches!(frame, Frame::Settings { reasoning_models, model_info, .. } if reasoning_models.is_empty() && model_info.is_empty())
     );
 
     let database = Database::open(&path).await.unwrap();
@@ -145,10 +145,11 @@ async fn saved_openrouter_history_reopens_and_unlisted_model_requires_replacemen
     .await
     .unwrap();
     assert!(
-        matches!(settings, Frame::Settings { models, context_windows, .. }
+        matches!(settings, Frame::Settings { models, context_windows, model_info, .. }
         if models.iter().any(|id| id == "openrouter/auto")
             && !models.contains(&saved.model)
-            && context_windows.get("openrouter/auto").is_some_and(|&limit| limit > 0))
+            && context_windows.get("openrouter/auto").is_some_and(|&limit| limit > 0)
+            && model_info.get("openrouter/auto").is_some_and(|info| !info.name.is_empty()))
     );
     let result = command(
         &reopened.endpoint,

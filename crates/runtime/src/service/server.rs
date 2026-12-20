@@ -70,7 +70,7 @@ impl Service {
         client
     }
 
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     pub fn desktop_activity(&self) -> (bool, bool) {
         let live = self.live.lock().expect("service live state");
         let pending = live
@@ -80,8 +80,9 @@ impl Service {
         let busy = live
             .branches
             .values()
-            .any(|b| b.controls.is_some() || b.activity.active)
-            || live.process_registries.values().any(|r| r.has_running());
+            .any(|b| b.controls.is_some() || b.activity.active);
+        #[cfg(windows)]
+        let busy = busy || live.process_registries.values().any(|r| r.has_running());
         (busy || pending, pending)
     }
 

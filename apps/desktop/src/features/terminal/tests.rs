@@ -1,4 +1,6 @@
-use super::{pty::*, screen::*, *};
+#[cfg(windows)]
+use super::pty::*;
+use super::{screen::*, *};
 
 #[test]
 fn screen_parses_ansi_sgr_colors_cursor_and_osc_title() {

@@ -1,6 +1,6 @@
 use super::{
     OperationResult, authenticate, base_url, catalog_route, checked, client, endpoint, provider,
-    read_bytes, read_json, saved_or_environment,
+    provider_key, read_bytes, read_json,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
@@ -22,8 +22,9 @@ pub(super) async fn connect(
     let route =
         catalog_route(id, model).context("this realtime route is unavailable in OPTIMAL")?;
     let base = base_url(id, route.base_url.as_deref().unwrap())?;
-    let api_key =
-        saved_or_environment(id)?.context("connect the realtime provider with an API key")?;
+    let api_key = provider_key(id)
+        .await?
+        .context("connect the realtime provider with an API key")?;
     let http = client(&base)?;
     let mut session = options.remove("session").unwrap_or_else(|| json!({}));
     ensure!(session.is_object(), "session options must be a JSON object");

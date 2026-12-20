@@ -61,6 +61,7 @@ impl Desktop {
     pub(crate) fn toggle_pane(&mut self, pane: RightPane, cx: &mut Context<Self>) {
         let already_open = !self.model_picker_open && self.right_pane == pane;
         self.model_picker_open = false;
+        self.composer_model_popover_open = false;
         self.right_pane = if already_open { RightPane::None } else { pane };
         if self.right_pane == RightPane::Files {
             if self.selected.is_none() && !self.submitting && !self.workspace.is_empty() {

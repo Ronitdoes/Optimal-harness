@@ -2,21 +2,18 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum Picker {
-    Model,
     Project,
 }
 
 impl Picker {
     fn id(self) -> &'static str {
         match self {
-            Self::Model => "composer-models",
             Self::Project => "composer-projects",
         }
     }
 
     fn search_label(self) -> &'static str {
         match self {
-            Self::Model => "Search models",
             Self::Project => "Search projects",
         }
     }
@@ -98,6 +95,33 @@ struct PermissionOption {
 
 const PERMISSION_WARN: u32 = 0xea7c38;
 
+#[cfg(unix)]
+const PERMISSION_OPTIONS: &[PermissionOption] = &[
+    PermissionOption {
+        mode: Permissions::ReadOnly,
+        title: "Read only",
+        detail: "Browse, search and inspect Git changes. File edits are off.",
+        icon_path: SHIELD,
+        warning: false,
+    },
+    PermissionOption {
+        mode: Permissions::ShellOff,
+        title: "Ask before edits",
+        detail: "Approve each creation, change or deletion. Shell commands stay off.",
+        icon_path: "icons/hand.svg",
+        warning: false,
+    },
+    #[cfg(target_os = "linux")]
+    PermissionOption {
+        mode: Permissions::ShellOn,
+        title: "Ask before edits and commands",
+        detail: "Approve each edit or command. Commands can change files outside the project and cannot be undone.",
+        icon_path: "icons/hand.svg",
+        warning: true,
+    },
+];
+
+#[cfg(windows)]
 const PERMISSION_OPTIONS: [PermissionOption; 3] = [
     PermissionOption {
         mode: Permissions::ShellOff,
@@ -134,6 +158,31 @@ impl Desktop {
 
     pub(crate) fn prompt_changed(&mut self, text: &str, cx: &mut Context<Self>) {
         self.draft_has_text = !text.trim().is_empty();
+        if !self.inline_file_tags.is_empty() {
+            let present: std::collections::HashSet<String> = self
+                .fields
+                .prompt
+                .read(cx)
+                .tokens()
+                .iter()
+                .map(|span| span.token().id().to_string())
+                .collect();
+            let removed: Vec<String> = self
+                .inline_file_tags
+                .iter()
+                .filter(|name| !present.contains(*name))
+                .cloned()
+                .collect();
+            for name in removed {
+                self.inline_file_tags.remove(&name);
+                self.attachments.retain(|attachment| {
+                    !matches!(
+                        &attachment.content,
+                        optimal_runtime::protocol::desktop::AttachmentContent::Text(_)
+                    ) || attachment.name != name
+                });
+            }
+        }
         let cursor = self.slash_cursor(text, cx);
         self.slash_selection = SlashCommand::matching(text, cursor).next().map(|_| 0);
         self.attachment_menu_dismissed = false;
@@ -303,18 +352,26 @@ impl Desktop {
         self.set_draft(String::new(), window, cx);
         self.notice = None;
         if command != SlashCommand::Plan {
-            let connect = command == SlashCommand::Connect;
-            self.provider_picker_open = connect;
-            if !self.model_picker_open {
-                self.toggle_model_picker(window, cx);
-            }
-            let search = if connect {
-                &self.fields.provider_search
+            if command == SlashCommand::Connect {
+                self.provider_picker_open = true;
+                if !self.model_picker_open {
+                    self.toggle_model_picker(window, cx);
+                }
+                self.fields
+                    .provider_search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.model_picker_focus =
+                    Some(self.fields.provider_search.read(cx).focus_handle(cx));
             } else {
-                &self.fields.model_search
-            };
-            search.update(cx, |input, cx| input.set_value("", window, cx));
-            self.model_picker_focus = Some(search.read(cx).focus_handle(cx));
+                self.model_picker_open = false;
+                self.composer_model_popover_open = true;
+                self.composer_model_highlight = 0;
+                self.fields
+                    .composer_models
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.send(Request::ConfiguredProviders, Reply::ConfiguredProviders);
+                self.ensure_picker_catalogs();
+            }
         }
         cx.notify();
     }
@@ -382,75 +439,6 @@ impl Desktop {
             )
     }
 
-    pub(super) fn reasoning_picker(
-        &self,
-        compact: bool,
-        locked: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let capability = self.reasoning_models.get(&self.model)?;
-        let fixed = fixed_reasoning(capability);
-        let setting = self.reasoning();
-        let label = fixed.unwrap_or_else(|| {
-            if capability.allows(setting) {
-                reasoning_label(setting)
-            } else {
-                "Unavailable"
-            }
-        });
-        let trigger = button("composer-reasoning", reasoning_trigger_text(label, compact))
-            .ghost()
-            .small()
-            .accessibility_label(if fixed.is_some() {
-                format!("Reasoning: {label} (required)")
-            } else {
-                format!("Reasoning: {label}")
-            })
-            .disabled(locked || fixed.is_some());
-        if fixed.is_some() {
-            return Some(
-                trigger
-                    .tooltip("This model requires this reasoning setting")
-                    .into_any_element(),
-            );
-        }
-        let options = reasoning_options(capability);
-        let view = cx.weak_entity();
-        let model = self.model.clone();
-        let tooltip = match (capability.default_enabled, capability.default_effort) {
-            (Some(false), _) => "Model default: Off".to_owned(),
-            (_, Some(effort)) => format!(
-                "Model default: {}",
-                reasoning_label(ReasoningSetting::Effort(effort))
-            ),
-            (Some(true), None) => "Model default: On".to_owned(),
-            (None, None) => "Reasoning effort".to_owned(),
-        };
-        Some(
-            trigger
-                .tooltip(tooltip)
-                .dropdown_caret(true)
-                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                    options
-                        .iter()
-                        .fold(menu.label("Reasoning"), |menu, &option| {
-                            let view = view.clone();
-                            let model = model.clone();
-                            menu.item(
-                                PopupMenuItem::new(reasoning_label(option))
-                                    .checked(option == setting)
-                                    .on_click(move |_, _, app| {
-                                        let _ = view.update(app, |this, cx| {
-                                            this.choose_reasoning(&model, option, cx)
-                                        });
-                                    }),
-                            )
-                        })
-                })
-                .into_any_element(),
-        )
-    }
-
     pub(super) fn branch_context(
         &self,
         key: &SessionKey,
@@ -509,18 +497,11 @@ impl Desktop {
         trigger: Button,
         cx: &mut Context<Self>,
     ) -> Popover {
-        let search = match picker {
-            Picker::Model => self.fields.composer_models.clone(),
-            Picker::Project => self.fields.composer_projects.clone(),
-        };
+        let search = self.fields.composer_projects.clone();
         let focus = search.read(cx).focus_handle(cx);
         let view = cx.weak_entity();
-        let open_view = view.clone();
         let open_search = search.clone();
-        let wheel = match picker {
-            Picker::Model => self.composer_models_scroll.wheel.clone(),
-            Picker::Project => self.composer_projects_scroll.wheel.clone(),
-        };
+        let wheel = self.composer_projects_scroll.wheel.clone();
         Popover::new(picker.id())
             .anchor(Anchor::BottomLeft)
             .track_focus(&focus)
@@ -529,14 +510,6 @@ impl Desktop {
                 wheel.cancel();
                 if *open {
                     open_search.update(app, |input, cx| input.set_value("", window, cx));
-                    if matches!(picker, Picker::Model) {
-                        let _ = open_view.update(app, |this, cx| {
-                            if this.models.is_empty() && !this.models_loading {
-                                this.refresh_provider_catalog();
-                                cx.notify();
-                            }
-                        });
-                    }
                 }
             })
             .content(move |_, _, cx| {
@@ -544,14 +517,10 @@ impl Desktop {
                     return div();
                 };
                 let desktop = desktop.read(cx);
-                let scroll = match picker {
-                    Picker::Model => &desktop.composer_models_scroll,
-                    Picker::Project => &desktop.composer_projects_scroll,
-                };
+                let scroll = &desktop.composer_projects_scroll;
                 let query = search.read(cx).value().trim().to_lowercase();
                 let options = desktop.picker_options(picker, &query);
-                let locked = desktop.submitting
-                    || matches!(picker, Picker::Model) && desktop.transcript.activity.active;
+                let locked = desktop.submitting;
                 div()
                     .w(px(280.))
                     .flex()
@@ -571,27 +540,9 @@ impl Desktop {
                                 .max_h(px(192.))
                                 .flex()
                                 .flex_col()
-                                .when(
-                                    matches!(picker, Picker::Model)
-                                        && desktop.models_loading
-                                        && options.is_empty()
-                                        && query.is_empty(),
-                                    |list| {
-                                        list.children(skeleton_list_rows(
-                                            &[210., 175., 230., 190., 205.],
-                                            14.,
-                                            8.,
-                                            7.,
-                                        ))
-                                    },
-                                )
-                                .when(
-                                    options.is_empty()
-                                        && !(matches!(picker, Picker::Model)
-                                            && desktop.models_loading
-                                            && query.is_empty()),
-                                    |list| list.child(muted("No matches").p_2()),
-                                )
+                                .when(options.is_empty(), |list| {
+                                    list.child(muted("No matches").p_2())
+                                })
                                 .children(options.into_iter().enumerate().map(
                                     |(index, (name, value, selected))| {
                                         let view = view.clone();
@@ -620,20 +571,8 @@ impl Desktop {
                                             )
                                             .on_click(cx.listener(move |popover, _, window, cx| {
                                                 popover.dismiss(window, cx);
-                                                let _ = view.update(cx, |this, cx| match picker {
-                                                    Picker::Model
-                                                        if this.model != value
-                                                            || this.provider
-                                                                != this.catalog_provider =>
-                                                    {
-                                                        this.choose_model(value.clone(), cx)
-                                                    }
-                                                    Picker::Model => (),
-                                                    Picker::Project => this.use_workspace(
-                                                        value.clone(),
-                                                        window,
-                                                        cx,
-                                                    ),
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.use_workspace(value.clone(), window, cx)
                                                 });
                                             }))
                                     },
@@ -649,55 +588,40 @@ impl Desktop {
                             .border_t_1()
                             .border_color(rgba(LINE))
                             .child(
-                                button(
-                                    "picker-extra",
-                                    match picker {
-                                        Picker::Model => "Model settings",
-                                        Picker::Project => "Choose folder…",
-                                    },
-                                )
-                                .ghost()
-                                .small()
-                                .on_click(cx.listener({
-                                    let view = view.clone();
-                                    move |popover, _, window, cx| {
-                                        popover.dismiss(window, cx);
-                                        let _ = view.update(cx, |this, cx| match picker {
-                                            Picker::Model if !this.model_picker_open => {
-                                                this.toggle_model_picker(window, cx)
-                                            }
-                                            Picker::Model => (),
-                                            Picker::Project => this.pick_project(window, cx),
-                                        });
-                                    }
-                                })),
+                                button("picker-extra", "Choose folder…")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener({
+                                        let view = view.clone();
+                                        move |popover, _, window, cx| {
+                                            popover.dismiss(window, cx);
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.pick_project(window, cx)
+                                            });
+                                        }
+                                    })),
                             )
-                            .when(matches!(picker, Picker::Project), |footer| {
-                                let view = view.clone();
-                                footer.child(
-                                    button("picker-no-project", "No workspace")
-                                        .ghost()
-                                        .small()
-                                        .disabled(locked)
-                                        .on_click(cx.listener(move |popover, _, window, cx| {
+                            .child(
+                                button("picker-no-project", "No workspace")
+                                    .ghost()
+                                    .small()
+                                    .disabled(locked)
+                                    .on_click(cx.listener({
+                                        let view = view.clone();
+                                        move |popover, _, window, cx| {
                                             popover.dismiss(window, cx);
                                             let _ = view.update(cx, |this, cx| {
                                                 this.use_workspace(String::new(), window, cx)
                                             });
-                                        })),
-                                )
-                            }),
+                                        }
+                                    })),
+                            ),
                     )
             })
     }
 
     fn picker_options(&self, picker: Picker, query: &str) -> Vec<(String, String, bool)> {
         match picker {
-            Picker::Model => std::iter::once(&self.model)
-                .chain(self.models.iter().filter(|model| *model != &self.model))
-                .filter(|model| !model.is_empty() && model.to_lowercase().contains(query))
-                .map(|model| (model.clone(), model.clone(), *model == self.model))
-                .collect(),
             Picker::Project => self
                 .projects
                 .workspaces()
@@ -720,7 +644,7 @@ impl Desktop {
         if self.selected.is_some() {
             self.new_session_in(workspace, window, cx);
         } else {
-            self.workspace = workspace;
+            self.set_draft_workspace(workspace);
             self.focus_prompt(window, cx);
             cx.notify();
         }
@@ -873,7 +797,7 @@ impl Desktop {
                     .child(
                         div().px(px(10.)).py(px(6.)).text_size(px(12.5)).line_height(px(16.))
                             .text_color(rgb(MUTED))
-                            .child("File tools can access sensitive files on fixed local NTFS drives. Shell commands run as your Windows user and change live files."),
+                            .child(if cfg!(unix) {"Project tools can read sensitive files. Edits retain private recovery copies in the project. Pause other editors while changes are applied."} else {"File tools can access sensitive files on fixed local NTFS drives. Shell commands run as your Windows user and change live files."}),
                     )
             })
     }
@@ -887,6 +811,7 @@ pub(super) fn fixed_reasoning(capability: &ReasoningCapabilities) -> Option<&'st
     }
 }
 
+#[cfg(test)]
 pub(super) fn reasoning_options(capability: &ReasoningCapabilities) -> Vec<ReasoningSetting> {
     [
         ReasoningSetting::Auto,
@@ -919,6 +844,7 @@ fn reasoning_label(setting: ReasoningSetting) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(super) fn reasoning_trigger_text(label: &str, compact: bool) -> String {
     if compact {
         label.to_owned()

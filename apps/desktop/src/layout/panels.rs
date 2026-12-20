@@ -126,40 +126,44 @@ impl Desktop {
                                 }
                             })),
                     )
-                    .child(
-                        icon_button("toggle-terminal", TERMINAL, "Toggle terminal (Ctrl+`)")
-                            .size(px(30.))
-                            .selected(self.terminal_open)
-                            .toggled(self.terminal_open)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_terminal(window, cx);
-                            })),
-                    ),
+                    .when(cfg!(windows), |bar| {
+                        bar.child(
+                            icon_button("toggle-terminal", TERMINAL, "Toggle terminal (Ctrl+`)")
+                                .size(px(30.))
+                                .selected(self.terminal_open)
+                                .toggled(self.terminal_open)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_terminal(window, cx);
+                                })),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .flex()
-                    .h_full()
-                    .child(caption_button(
-                        "minimize",
-                        "icons/window-minimize.svg",
-                        WindowControlArea::Min,
-                    ))
-                    .child(caption_button(
-                        "maximize",
-                        if window.is_maximized() {
-                            "icons/window-restore.svg"
-                        } else {
-                            "icons/window-maximize.svg"
-                        },
-                        WindowControlArea::Max,
-                    ))
-                    .child(caption_button(
-                        "close",
-                        "icons/window-close.svg",
-                        WindowControlArea::Close,
-                    )),
-            )
+            .when(cfg!(windows), |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .h_full()
+                        .child(caption_button(
+                            "minimize",
+                            "icons/window-minimize.svg",
+                            WindowControlArea::Min,
+                        ))
+                        .child(caption_button(
+                            "maximize",
+                            if window.is_maximized() {
+                                "icons/window-restore.svg"
+                            } else {
+                                "icons/window-maximize.svg"
+                            },
+                            WindowControlArea::Max,
+                        ))
+                        .child(caption_button(
+                            "close",
+                            "icons/window-close.svg",
+                            WindowControlArea::Close,
+                        )),
+                )
+            })
     }
 
     pub(crate) fn session_tabs(

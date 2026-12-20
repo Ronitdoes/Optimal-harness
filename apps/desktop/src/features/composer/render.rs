@@ -81,10 +81,6 @@ impl Desktop {
         let focused = input.focus_handle(cx).is_focused(window);
         let has_draft = self.draft_has_text || !self.attachments.is_empty();
         let show_attachment_menu = self.attachment_menu_open(window, cx);
-        let model = self
-            .model
-            .split_once('/')
-            .map_or(self.model.as_str(), |(_, model)| model);
         let projects = self.search_picker(
             Picker::Project,
             action_icon(
@@ -97,29 +93,7 @@ impl Desktop {
             .disabled(locked),
             cx,
         );
-        let models = self.search_picker(
-            Picker::Model,
-            action_icon(
-                button(
-                    "composer-model",
-                    if model.is_empty() {
-                        "Select model"
-                    } else {
-                        model
-                    },
-                )
-                .ghost(),
-                MODEL,
-            )
-            .small()
-            .typography(TypographyRole::ModelSelector)
-            .dropdown_caret(true)
-            .flex_shrink(1.)
-            .min_w_0()
-            .max_w(px(if compact { 104. } else { 225. }))
-            .tooltip(self.model.clone()),
-            cx,
-        );
+        let models = self.model_popover(compact, locked || active, cx);
         div()
             .relative()
             .w_full()
@@ -150,11 +124,7 @@ impl Desktop {
                                 .cached(div().size_full().style().clone()),
                         ),
                     )
-                    .child(
-                        muted(if compact { "Local" } else { "Local workspace" })
-                            .flex_none()
-                            .mr_1(),
-                    )
+                    .child(muted(if compact { "Local" } else { "Local workspace" }).flex_none().mr_1())
                     .child(projects)
                     .when_some(self.selected.as_ref(), |bar, key| {
                         bar.child(muted("/").text_color(rgb(DIM)))
@@ -229,6 +199,32 @@ impl Desktop {
                                     .typography(TypographyRole::ComposerText)
                                     .flex_1()
                                     .min_w(px(160.))
+                                    .token(|ctx, _window, _cx| {
+                                        div()
+                                            .flex_none()
+                                            .h(px(22.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .px(px(6.))
+                                            .rounded_md()
+                                            .bg(rgba(if ctx.is_selected() { HOVER } else { PANEL }))
+                                            .border_1()
+                                            .border_color(rgba(if ctx.is_selected() {
+                                                FOCUS
+                                            } else {
+                                                LINE
+                                            }))
+                                            .text_size(px(UI_FONT_SIZE - 1.))
+                                            .text_color(rgb(TEXT))
+                                            .child(icon(FILE, 12.).text_color(rgb(MUTED)))
+                                            .child(
+                                                div()
+                                                    .max_w(px(175.))
+                                                    .truncate()
+                                                    .child(ctx.token().label().clone()),
+                                            )
+                                    })
                                     .on_paste({
                                         let entity = cx.entity();
                                         move |clipboard, window, app| {
@@ -269,8 +265,7 @@ impl Desktop {
                                         ),
                                     )
                                     .child(self.context_window(cx))
-                                    .child(models)
-                                    .children(self.reasoning_picker(compact, locked || active, cx)),
+                                    .child(models),
                             )
                             .child(
                                 div()

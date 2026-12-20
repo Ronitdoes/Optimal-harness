@@ -1,12 +1,20 @@
 use super::connection::Host;
 use anyhow::{Context, Result, bail, ensure};
 use optimal_runtime::{
-    protocol::desktop::{Request, SessionKey, Start},
-    service::{self, Endpoint},
+    protocol::desktop::Request,
+    service,
     storage::sqlite::{Event as JournalEvent, backup_database},
 };
+#[cfg(any(windows, test))]
+use optimal_runtime::{
+    protocol::desktop::{SessionKey, Start},
+    service::Endpoint,
+};
+#[cfg(any(windows, test))]
 use ring::hmac;
-use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -18,9 +26,12 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(any(windows, test))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(any(windows, test))]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Workflow {
     pub name: String,
@@ -38,6 +49,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
+#[cfg(any(windows, test))]
 impl Workflow {
     pub fn new(name: String, key: SessionKey, prompt: String, minutes: u32) -> Result<Self> {
         ensure!(
@@ -68,31 +80,43 @@ impl Workflow {
 }
 
 pub(crate) struct Automation {
+    #[cfg(any(windows, test))]
     file: PathBuf,
     decision_log_path: PathBuf,
     decision_log: Arc<Mutex<Option<fs::File>>>,
+    #[cfg(any(windows, test))]
     jobs: Mutex<Vec<Workflow>>,
+    #[cfg(any(windows, test))]
     api: Mutex<Option<CancellationToken>>,
     working: AtomicUsize,
 }
 
 impl Automation {
     pub fn load(dir: &Path) -> Result<Self> {
+        #[cfg(any(windows, test))]
         let file = dir.join("workflows.json");
+        #[cfg(any(windows, test))]
         let jobs = match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
         Ok(Self {
+            #[cfg(any(windows, test))]
             file,
             decision_log_path: dir.join("automation-decisions.jsonl"),
             decision_log: Arc::default(),
+            #[cfg(any(windows, test))]
             jobs: Mutex::new(jobs),
+            #[cfg(any(windows, test))]
             api: Mutex::default(),
             working: AtomicUsize::new(0),
         })
     }
+}
+
+#[cfg(any(windows, test))]
+impl Automation {
     pub fn workflows(&self) -> Vec<Workflow> {
         self.jobs.lock().unwrap().clone()
     }
@@ -128,6 +152,7 @@ impl Automation {
     pub fn remove(&self, name: &str) -> Result<()> {
         self.change(|jobs| jobs.retain(|j| j.name != name))
     }
+    #[cfg(windows)]
     pub fn start(host: &Arc<Host>) {
         let weak = Arc::downgrade(host);
         tokio::spawn(async move {
@@ -181,6 +206,7 @@ enum Reply {
     Replay(Vec<JournalEvent<Box<serde_json::value::RawValue>>>),
 }
 
+#[cfg(any(windows, test))]
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Envelope {
@@ -201,6 +227,7 @@ impl Host {
         }
     }
 
+    #[cfg(any(windows, test))]
     async fn encoded_reply(&self, body: Value, id: &str) -> serde_json::Result<Vec<u8>> {
         let envelope = match self.dispatch(body, Some(id)).await {
             Ok(reply) => Envelope::Result(reply),
@@ -218,9 +245,18 @@ impl Host {
             }
         }
         let _guard = Guard(&self.automation.working);
+        let parse_optional_i64 = |body: &Value, field: &str, default: i64| -> Result<i64> {
+            match body.get(field) {
+                None | Some(Value::Null) => Ok(default),
+                Some(value) => value
+                    .as_i64()
+                    .with_context(|| format!("{field} must be an integer")),
+            }
+        };
         if body["type"] == "replay" {
             let session = body["session"].as_str().context("Missing session")?;
-            let after = body["after"].as_i64().unwrap_or(0);
+            let after = parse_optional_i64(&body, "after", 0)?;
+            anyhow::ensure!(after >= 0, "the replay cursor must be nonnegative");
             return Ok(Reply::Replay(
                 self.database.replay_raw(session, after).await?,
             ));
@@ -230,10 +266,20 @@ impl Host {
 
     async fn execute_value(&self, body: Value, script: Option<&str>) -> Result<Value> {
         let field = |key: &str| body[key].as_str().with_context(|| format!("Missing {key}"));
+        let parse_optional_u64 = |body: &Value, field: &str, default: u64| -> Result<u64> {
+            match body.get(field) {
+                None | Some(Value::Null) => Ok(default),
+                Some(value) => value
+                    .as_u64()
+                    .with_context(|| format!("{field} must be a nonnegative integer")),
+            }
+        };
         match field("type")? {
             #[cfg(feature = "bench")]
             "profile" => Ok(optimal_core::perf::snapshot()),
+            #[cfg(any(windows, test))]
             "workflows" => Ok(serde_json::to_value(self.automation.workflows())?),
+            #[cfg(any(windows, test))]
             "run_workflow" => {
                 let name = field("name")?;
                 let job = self
@@ -248,7 +294,7 @@ impl Host {
             "pending" => Ok(serde_json::to_value(self.database.pending().await?)?),
             "wait_run" => {
                 let key = serde_json::from_value(body["key"].clone())?;
-                let ms = body["timeout_ms"].as_u64().unwrap_or(5000).min(5000);
+                let ms = parse_optional_u64(&body, "timeout_ms", 5000)?.min(5000);
                 Ok(serde_json::to_value(
                     self.service
                         .wait_run(&key, Duration::from_millis(ms))
@@ -271,6 +317,7 @@ impl Host {
                 self.database.recover().await?;
                 Ok(json!("Session recovery complete"))
             }
+            #[cfg(windows)]
             "clear_credential" if script.is_none() => {
                 optimal_providers::credentials::clear_provider(field("provider")?)?;
                 Ok(json!("Credential removed"))
@@ -298,7 +345,7 @@ impl Host {
                     | Request::SubscribeWindow { .. } => {
                         bail!("Use the desktop controls or replay for this action.")
                     }
-                    #[cfg(feature = "bench")]
+                    #[cfg(all(windows, feature = "bench"))]
                     Request::Configure { configuration, .. }
                         if self.instance.starts_with("bench-")
                             && std::env::args().nth(1).as_deref() == Some("--automation-smoke")
@@ -339,6 +386,7 @@ impl Host {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub fn enable(self: &Arc<Self>) -> Result<String> {
         let mut api = self.automation.api.lock().unwrap();
         ensure!(
@@ -437,8 +485,10 @@ impl Host {
     }
 }
 
+#[cfg(any(windows, test))]
 const PERSISTENT_FLAG: u32 = 1 << 31;
 
+#[cfg(any(windows, test))]
 async fn authenticate(
     pipe: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     key: &hmac::Key,
@@ -469,6 +519,7 @@ async fn authenticate(
     ))
 }
 
+#[cfg(any(windows, test))]
 async fn read_persistent(
     pipe: &mut (impl AsyncReadExt + Unpin),
     key: &hmac::Key,
@@ -494,7 +545,7 @@ async fn read_persistent(
     Ok(Some(serde_json::from_slice(&signed[40..])?))
 }
 
-#[cfg(feature = "bench")]
+#[cfg(all(windows, feature = "bench"))]
 pub async fn benchmark() -> Result<()> {
     use super::connection::Connection;
     if std::env::var_os("OPTIMAL_PROFILE").is_some() {
@@ -523,10 +574,58 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn offline_chat_without_workspace_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Connection::new("offline".into(), Some(dir.path().join("profile")), true);
+        let host = open().await.unwrap().0;
+        let config = json!({"type":"configure","session":"preview","configuration":{
+            "workspace":"","model":"optimal/demo","allow_write":false,
+            "allow_shell":false,"protected":[]
+        }});
+        #[cfg(unix)]
+        {
+            let mut unsupported = config.clone();
+            unsupported["configuration"]["workspace"] = json!(dir.path());
+            unsupported["configuration"]["allow_shell"] = json!(true);
+            assert!(host.execute(unsupported, None).await.is_err());
+        }
+        host.execute(config, None).await.unwrap();
+        let key = json!({"session":"preview","branch":"main"});
+        host.execute(
+            json!({"type":"start","key":key,
+            "input":{"mode":"prompt","text":"Check the service connection."}}),
+            None,
+        )
+        .await
+        .unwrap();
+        let status = host
+            .execute(json!({"type":"wait_run","key":key}), None)
+            .await
+            .unwrap();
+        assert_eq!(status["active"], false);
+        assert_eq!(status["pending"], json!([]));
+        let query = json!({"type":"replay","session":"preview"});
+        let events = host.execute(query.clone(), None).await.unwrap();
+        assert!(events.to_string().contains("The service is connected."));
+        drop(host);
+        let reopened = open().await.unwrap().0;
+        assert_eq!(reopened.execute(query, None).await.unwrap(), events);
+        let backup = dir.path().join("backup.sqlite");
+        reopened
+            .execute(json!({"type":"backup","destination":backup}), None)
+            .await
+            .unwrap();
+        let copy = optimal_runtime::storage::sqlite::Database::open_existing(&backup)
+            .await
+            .unwrap();
+        assert!(!copy.replay("preview", 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn authenticated_request_and_revocation() {
         let dir = tempfile::tempdir().unwrap();
         let name = format!("auth-{}", std::process::id());
-        let host = Connection::new(name.clone(), Some(dir.path().to_owned()), true)
+        let host = Connection::new(name.clone(), Some(dir.path().join("profile")), true)
             .await
             .unwrap()
             .0;
@@ -571,7 +670,7 @@ mod tests {
     async fn persistent_pipe_reuses_connection_and_rejects_replayed_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let name = format!("persist-{}", std::process::id());
-        let host = Connection::new(name.clone(), Some(dir.path().to_owned()), true)
+        let host = Connection::new(name.clone(), Some(dir.path().join("profile")), true)
             .await
             .unwrap()
             .0;
@@ -628,6 +727,7 @@ mod tests {
         host.automation.disable();
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn wait_run_observes_manual_approval_and_completion() {
         let dir = tempfile::tempdir().unwrap();
@@ -684,8 +784,18 @@ mod tests {
         let invalid = json!({"type":"replay","session":"wait","after":-1});
         let encoded = host.encoded_reply(invalid, "test").await.unwrap();
         assert!(serde_json::from_slice::<Value>(&encoded).unwrap()["error"].is_string());
+        for bad in [
+            json!({"type":"replay","session":"wait","after":"not-a-number"}),
+            json!({"type":"replay","session":"wait","after":1.5}),
+            json!({"type":"wait_run","key":key,"timeout_ms":"fast"}),
+            json!({"type":"wait_run","key":key,"timeout_ms":-5}),
+        ] {
+            let encoded = host.encoded_reply(bad, "test").await.unwrap();
+            assert!(serde_json::from_slice::<Value>(&encoded).unwrap()["error"].is_string());
+        }
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn scheduled_prompt_uses_existing_session_and_can_be_backed_up() {
         let dir = tempfile::tempdir().unwrap();

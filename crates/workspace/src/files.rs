@@ -13,9 +13,12 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 
-// Budget the serialized line entries, including JSON escaping and separators.
-pub(super) const READ_LINES_JSON_BYTES: usize = 64 * 1024;
-pub(super) const READ_MAX_LINES: usize = 2000;
+#[path = "page.rs"]
+mod page;
+use page::text;
+#[cfg(test)]
+pub(super) const READ_LINES_JSON_BYTES: usize = page::READ_LINES_JSON_BYTES;
+pub(super) const READ_MAX_LINES: usize = page::READ_MAX_LINES;
 const PATCH_OUTPUT: usize = 32 * 1024;
 
 struct Base {
@@ -85,45 +88,6 @@ impl Base {
     }
 }
 
-fn json_byte_len(byte: u8) -> usize {
-    match byte {
-        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-        0..=0x1f => 6,
-        _ => 1,
-    }
-}
-
-fn decimal_digits(mut value: usize) -> usize {
-    let mut digits = 1usize;
-    while value >= 10 {
-        value /= 10;
-        digits += 1;
-    }
-    digits
-}
-
-fn json_line_entry_len(number: usize, byte_offset: usize, text: &str) -> usize {
-    // Matches `serde_json::to_string(&json!({"number": number, "text": text, ...})).len() + 1`
-    // compact JSON format (`{"number":1,"text":"..."}` plus optional `,"byte_offset":N`).
-    let base = "{\"number\":,\"text\":\"\"}".len()
-        + decimal_digits(number)
-        + text.bytes().map(json_byte_len).sum::<usize>()
-        + 1;
-    if byte_offset > 0 {
-        base + ",\"byte_offset\":".len() + decimal_digits(byte_offset)
-    } else {
-        base
-    }
-}
-
-fn text(bytes: Vec<u8>) -> Result<String> {
-    let text = String::from_utf8(bytes).map_err(|_| Error::Text)?;
-    if text.contains('\0') {
-        return Err(Error::Text);
-    }
-    Ok(text)
-}
-
 pub(super) fn read(
     root: &Root,
     path: &Relative,
@@ -131,87 +95,16 @@ pub(super) fn read(
     count: usize,
     offset: usize,
 ) -> Result<Value> {
-    if start == 0 {
-        return Err(Error::InvalidStartLine);
-    }
-    if count == 0 {
-        return Err(Error::Invalid);
-    }
-    if count > READ_MAX_LINES {
-        return Err(Error::ReadLineLimit {
-            limit: READ_MAX_LINES,
-        });
-    }
-    let base = Base::read(root, path)?;
-    let text = base.text.strip_prefix('\u{feff}').unwrap_or(&base.text);
-    let mut lines = Vec::new();
-    let mut size = 0;
-    let mut next_line = None;
-    let mut next_byte_offset = None;
-    for (index, line) in text.lines().enumerate().skip(start - 1) {
-        let byte_offset = if index == start - 1 { offset } else { 0 };
-        let remaining = line.get(byte_offset..).ok_or(Error::InvalidByteOffset)?;
-        let entry = |text: &str| {
-            let mut value = json!({ "number": index + 1, "text": text });
-            if byte_offset > 0 {
-                value["byte_offset"] = json!(byte_offset);
-            }
-            value
-        };
-        if lines.len() == count {
-            next_line = Some(index + 1);
-            break;
-        }
-        if remaining.len() < READ_LINES_JSON_BYTES - size {
-            let bytes = json_line_entry_len(index + 1, byte_offset, remaining);
-            if size + bytes <= READ_LINES_JSON_BYTES {
-                size += bytes;
-                lines.push(entry(remaining));
-                continue;
-            }
-        }
-        next_line = Some(index + 1);
-        if lines.is_empty() {
-            let mut budget =
-                READ_LINES_JSON_BYTES - json_line_entry_len(index + 1, byte_offset, "");
-            let bytes = remaining
-                .bytes()
-                .take_while(|&byte| {
-                    let cost = json_byte_len(byte);
-                    if cost > budget {
-                        return false;
-                    }
-                    budget -= cost;
-                    true
-                })
-                .count();
-            let end = remaining.floor_char_boundary(bytes);
-            lines.push(entry(&remaining[..end]));
-            next_byte_offset = Some(byte_offset + end);
-        }
-        break;
-    }
-    if lines.is_empty() {
-        if start > 1 {
-            return Err(Error::StartLineOutOfRange(start));
-        }
-        if offset > 0 {
-            return Err(Error::InvalidByteOffset);
-        }
-    }
-    let mut result = json!({
-        "path": path.text(),
-        "revision": base.revision,
-        "bom": text.len() != base.text.len(),
-        "lines": lines,
-        "fully_read": start == 1 && offset == 0 && next_line.is_none(),
-        "truncated": next_line.is_some(),
-        "next_line": next_line,
-    });
-    if let Some(offset) = next_byte_offset {
-        result["next_byte_offset"] = json!(offset);
-    }
-    Ok(result)
+    page::read(
+        path.text(),
+        || {
+            let base = Base::read(root, path)?;
+            Ok((base.text, base.revision))
+        },
+        start,
+        count,
+        offset,
+    )
 }
 
 pub(super) fn file_revision(root: &Root, path: &Relative) -> Option<String> {
@@ -374,11 +267,9 @@ impl Drop for StagedFile {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Change<'a> {
-    Replace(&'a str),
-    Edit { old: &'a str, new: &'a str },
-}
+#[path = "changes.rs"]
+mod changes;
+pub(super) use changes::Change;
 
 pub(super) fn preview(
     root: &Root,
@@ -404,35 +295,7 @@ fn prepare(path: &Relative, revision: &str, change: Change<'_>, base: Base) -> R
     if base.revision != revision {
         return Err(Error::RevisionMismatch);
     }
-    let (bom, source) = match base.text.strip_prefix('\u{feff}') {
-        Some(source) => ("\u{feff}", source),
-        None => ("", base.text.as_str()),
-    };
-    let changed = match change {
-        Change::Replace(contents) => line_endings(
-            contents.strip_prefix('\u{feff}').unwrap_or(contents),
-            source,
-        ),
-        Change::Edit { old, new } => {
-            if old.is_empty() {
-                return Err(Error::Invalid);
-            }
-            let old = line_endings(old.strip_prefix('\u{feff}').unwrap_or(old), source);
-            if old.is_empty() {
-                return Err(Error::Invalid);
-            }
-            let start = source.find(&old).ok_or(Error::EditTextNotFound)?;
-            let after_first = start + old.chars().next().expect("old text is nonempty").len_utf8();
-            if source[after_first..].contains(&old) {
-                return Err(Error::AmbiguousEdit);
-            }
-            let end = start + old.len();
-            let style = if old.contains('\n') { &old } else { source };
-            let new = line_endings(new, style);
-            format!("{}{new}{}", &source[..start], &source[end..])
-        }
-    };
-    let changed = format!("{bom}{changed}");
+    let changed = changes::apply(&base.text, change)?;
     let diff = diff(path.text(), Some(&base.text), &changed)?;
     Ok(Proposal {
         path: path.clone(),
@@ -646,22 +509,45 @@ impl StagedEdit {
 }
 
 pub(super) fn apply_batched_writes(root: &Root, staged: Vec<StagedEdit>) -> Vec<Result<Value>> {
-    if staged.len() > 1 {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(staged.len());
-            for item in &staged {
-                handles.push(scope.spawn(move || item.backup_handle().sync_all()));
-            }
-            for handle in handles {
-                let _ = handle.join();
-            }
-        });
-    } else if let Some(first) = staged.first() {
-        let _ = first.backup_handle().sync_all();
-    }
-    if staged.len() > 1 {
+    let sync_results: Vec<Result<()>> = if staged.len() > 1 {
         std::thread::scope(|scope| {
             let handles: Vec<_> = staged
+                .iter()
+                .map(|item| scope.spawn(move || item.backup_handle().sync_all()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(Error::Io(error)),
+                    Err(_) => Err(Error::Conflict),
+                })
+                .collect()
+        })
+    } else {
+        staged
+            .iter()
+            .map(|item| item.backup_handle().sync_all().map_err(Error::Io))
+            .collect()
+    };
+    let mut ready = Vec::with_capacity(staged.len());
+    let mut ready_slots = Vec::with_capacity(staged.len());
+    let mut results: Vec<Option<Result<Value>>> =
+        std::iter::repeat_with(|| None).take(staged.len()).collect();
+    for (index, (item, sync)) in staged.into_iter().zip(sync_results).enumerate() {
+        match sync {
+            Ok(()) => {
+                ready_slots.push(index);
+                ready.push(item);
+            }
+            Err(error) => {
+                results[index] = Some(Err(error));
+            }
+        }
+    }
+    let committed: Vec<Result<Value>> = if ready.len() > 1 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ready
                 .into_iter()
                 .map(|item| scope.spawn(move || item.commit(root, write_contents)))
                 .collect();
@@ -671,11 +557,18 @@ pub(super) fn apply_batched_writes(root: &Root, staged: Vec<StagedEdit>) -> Vec<
                 .collect()
         })
     } else {
-        staged
+        ready
             .into_iter()
             .map(|item| item.commit(root, write_contents))
             .collect()
+    };
+    for (slot, outcome) in ready_slots.into_iter().zip(committed) {
+        results[slot] = Some(outcome);
     }
+    results
+        .into_iter()
+        .map(|item| item.expect("batch write result"))
+        .collect()
 }
 
 pub(super) fn restore_bytes(
@@ -762,23 +655,6 @@ pub(super) fn check_base(root: &Root, path: &Relative, revision: &str) -> Result
         Ok(())
     } else {
         Err(Error::RevisionMismatch)
-    }
-}
-
-fn line_endings(input: &str, style: &str) -> String {
-    let mut crlf = false;
-    let mut lf = false;
-    for (index, _) in style.match_indices('\n') {
-        if index > 0 && style.as_bytes()[index - 1] == b'\r' {
-            crlf = true;
-        } else {
-            lf = true;
-        }
-    }
-    match (crlf, lf) {
-        (true, false) => input.replace("\r\n", "\n").replace('\n', "\r\n"),
-        (false, true) => input.replace("\r\n", "\n"),
-        _ => input.to_owned(),
     }
 }
 

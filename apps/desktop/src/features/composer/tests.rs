@@ -105,4 +105,153 @@ mod reasoning_tests {
             ]
         );
     }
+
+    #[test]
+    fn footer_effort_segments_vary_by_catalog_capability_and_sort_ascending() {
+        use super::super::model_popover::{
+            active_effort_label, footer_reasoning_options, model_trigger_parts,
+        };
+        let aion = ReasoningCapabilities {
+            mandatory: false,
+            efforts: vec![
+                ReasoningEffort::Max,
+                ReasoningEffort::High,
+                ReasoningEffort::Low,
+            ],
+            default_effort: None,
+            default_enabled: None,
+        };
+        assert_eq!(
+            footer_reasoning_options(&aion),
+            [
+                ReasoningSetting::Effort(ReasoningEffort::Low),
+                ReasoningSetting::Effort(ReasoningEffort::High),
+                ReasoningSetting::Effort(ReasoningEffort::Max),
+            ]
+        );
+        let single_optional = ReasoningCapabilities {
+            mandatory: false,
+            efforts: vec![ReasoningEffort::High],
+            default_effort: None,
+            default_enabled: None,
+        };
+        assert_eq!(
+            footer_reasoning_options(&single_optional),
+            [
+                ReasoningSetting::Off,
+                ReasoningSetting::Effort(ReasoningEffort::High),
+            ]
+        );
+        let toggle_only = ReasoningCapabilities {
+            mandatory: false,
+            efforts: vec![],
+            default_effort: None,
+            default_enabled: None,
+        };
+        assert_eq!(
+            footer_reasoning_options(&toggle_only),
+            [ReasoningSetting::Off, ReasoningSetting::On]
+        );
+        let mandatory_on = ReasoningCapabilities {
+            mandatory: true,
+            efforts: vec![],
+            default_effort: None,
+            default_enabled: Some(true),
+        };
+        assert_eq!(
+            footer_reasoning_options(&mandatory_on),
+            [ReasoningSetting::On]
+        );
+        assert_eq!(
+            active_effort_label(Some(&aion), ReasoningSetting::Effort(ReasoningEffort::Low)),
+            Some("Low")
+        );
+        assert_eq!(
+            active_effort_label(Some(&aion), ReasoningSetting::Auto),
+            None
+        );
+        assert_eq!(
+            model_trigger_parts("DeepSeek V4.1 Flash 1214 Free", Some("Low")),
+            ("DeepSeek V4.1 Flash 1214 Free".to_owned(), Some("Low"))
+        );
+        assert_eq!(
+            model_trigger_parts("", Some("Low")),
+            ("Select model".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn recent_models_deduplicate_cap_clean_names_and_persist() {
+        use crate::app::model_picker::recent::{
+            MAX_RECENT_MODELS, RecentModel, clean_display_name, load_recent, record_recent,
+            refresh_recent_metadata, save_recent, update_recent_reasoning,
+        };
+        assert_eq!(
+            clean_display_name(
+                "deepseek/deepseek-v4.1-flash-1214:free",
+                Some("DeepSeek: DeepSeek V4.1 Flash 1214 (free)"),
+                true,
+            ),
+            "DeepSeek V4.1 Flash 1214"
+        );
+        assert_eq!(
+            clean_display_name(
+                "anthropic/claude-fable-5.2",
+                Some("Claude Fable 5.2"),
+                false
+            ),
+            "Claude Fable 5.2"
+        );
+        let mut items = Vec::new();
+        for i in 0..7 {
+            record_recent(
+                &mut items,
+                RecentModel {
+                    provider: "openrouter".into(),
+                    model: format!("m/{i}"),
+                    display_name: format!("Model {i}"),
+                    reasoning: ReasoningSetting::Auto,
+                    free: i % 2 == 0,
+                },
+            );
+        }
+        assert_eq!(items.len(), MAX_RECENT_MODELS);
+        assert_eq!(items[0].model, "m/6");
+        record_recent(
+            &mut items,
+            RecentModel {
+                provider: "openrouter".into(),
+                model: "m/3".into(),
+                display_name: "Model 3".into(),
+                reasoning: ReasoningSetting::Effort(ReasoningEffort::Max),
+                free: false,
+            },
+        );
+        assert_eq!(items.len(), MAX_RECENT_MODELS);
+        assert_eq!(items[0].model, "m/3");
+        assert!(update_recent_reasoning(
+            &mut items,
+            "openrouter",
+            "m/3",
+            ReasoningSetting::Effort(ReasoningEffort::Low),
+        ));
+        assert_eq!(
+            items[0].reasoning,
+            ReasoningSetting::Effort(ReasoningEffort::Low)
+        );
+        let meta = BTreeMap::from([(
+            "m/3".into(),
+            optimal_providers::ModelDisplayInfo {
+                name: "Vendor: Renamed Model (free)".into(),
+                free: true,
+            },
+        )]);
+        assert!(refresh_recent_metadata(&mut items, "openrouter", &meta));
+        assert_eq!(items[0].display_name, "Renamed Model");
+        assert!(items[0].free);
+
+        let dir = tempfile::tempdir().unwrap();
+        save_recent(dir.path(), &items);
+        assert_eq!(load_recent(dir.path()), items);
+    }
 }

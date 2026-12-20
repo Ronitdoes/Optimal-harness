@@ -24,16 +24,42 @@ pub(super) async fn execute(
 ) -> Result<Value> {
     let started = Instant::now();
     if let WaitTarget::Sleep { duration_ms } = params.target {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(Error::Cancelled),
-            () = tokio::time::sleep(Duration::from_millis(duration_ms)) => {}
+        let deadline = started + Duration::from_millis(duration_ms);
+        let poll = Duration::from_millis(params.poll_interval_ms.clamp(10, 250));
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if let Some(session_id) = &params.session_id
+                && let Some((code, tail)) = processes.snapshot_exit(session_id)?
+            {
+                return Err(Error::scope(
+                    None,
+                    format!(
+                        "background session '{session_id}' exited with code {code:?} before becoming ready. Tail:\n{tail}"
+                    ),
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(json!({
+                    "kind": "sleep",
+                    "waited": true,
+                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                }));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let step = if params.session_id.is_some() {
+                remaining.min(poll)
+            } else {
+                remaining
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(Error::Cancelled),
+                () = tokio::time::sleep(step) => {}
+            }
         }
-        return Ok(json!({
-            "kind": "sleep",
-            "waited": true,
-            "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        }));
     }
 
     let deadline = started + Duration::from_millis(params.timeout_ms);
@@ -137,5 +163,50 @@ pub(super) async fn execute(
             () = cancel.cancelled() => return Err(Error::Cancelled),
             () = tokio::time::sleep(sleep_for) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::ShellInvocation;
+
+    #[tokio::test]
+    async fn sleep_exits_early_when_watched_session_has_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProcessRegistry::new();
+        let started = registry
+            .start(
+                None,
+                dir.path(),
+                ".",
+                ShellInvocation::Cmd {
+                    command: "echo bye & exit /b 7",
+                    unicode: false,
+                },
+                false,
+            )
+            .unwrap();
+        let id = started["session_id"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.has_running() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!registry.has_running());
+        let before = Instant::now();
+        let err = execute(
+            &registry,
+            WaitParams {
+                target: WaitTarget::Sleep { duration_ms: 5000 },
+                timeout_ms: 5000,
+                poll_interval_ms: 25,
+                session_id: Some(id),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(before.elapsed() < Duration::from_millis(1000));
+        assert!(err.to_string().contains("exited"));
     }
 }

@@ -235,6 +235,9 @@ impl ToolDefinition {
                 return Err(ToolError::MissingField(diagnostic_name(name)));
             }
         }
+        if call.name == "execute_command" && shell_modes.is_some_and(|m| m.contains(&"sh")) {
+            validate_unix_command(&arguments)?;
+        }
         Ok(ValidatedCall {
             id: call.id.clone(),
             name: call.name.clone(),
@@ -243,7 +246,45 @@ impl ToolDefinition {
     }
 }
 
+#[cfg(not(unix))]
 pub const SHELL_MODES: &[&str] = &["cmd", "powershell", "pwsh", "argv"];
+#[cfg(unix)]
+pub const SHELL_MODES: &[&str] = &["sh", "argv"];
+
+fn validate_unix_command(args: &Map<String, Value>) -> Result<(), ToolError> {
+    let invalid = |message: &str| ToolError::InvalidArguments(message.into());
+    let direct = args
+        .get("shell")
+        .map_or_else(|| args.contains_key("program"), |m| m == "argv");
+    let required = if direct { "program" } else { "command" };
+    if args
+        .get(required)
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+        || (direct && args.contains_key("command"))
+        || (!direct && (args.contains_key("program") || args.contains_key("args")))
+    {
+        return Err(invalid(
+            "Use sh with command, or argv with program and optional literal args.",
+        ));
+    }
+    if args.values().any(|v| {
+        v.as_str().is_some_and(|s| s.contains('\0'))
+            || v.as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains('\0')))
+            })
+    }) {
+        return Err(invalid("Command fields cannot contain NUL bytes."));
+    }
+    if args
+        .get("timeout_seconds")
+        .is_some_and(|v| !matches!(v.as_u64(), Some(1..=600)))
+    {
+        return Err(invalid("Use timeout_seconds between 1 and 600."));
+    }
+    Ok(())
+}
 
 // Validation, durable proposals and replay checks must interpret the issued JSON
 // identically, including duplicate-key rejection and shell spelling aliases.
@@ -276,6 +317,12 @@ pub(crate) fn parse_arguments(
         });
         match canonical {
             Some(mode) => *shell = (*mode).to_owned(),
+            None if !modes.contains(&"cmd") => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "Unsupported shell. Use {}.",
+                    modes.join(", ")
+                )));
+            }
             None => {
                 return Err(ToolError::InvalidArguments(format!(
                     "Unsupported Windows shell. Use {}. For Windows PowerShell set `shell` to `powershell` with `command`. For another installed interpreter use `argv` with `program` and `args` and omit `command`.",

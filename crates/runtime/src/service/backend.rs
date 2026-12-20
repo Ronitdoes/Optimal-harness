@@ -43,6 +43,11 @@ pub(super) async fn validate(
         config.workspace.len() <= 4096,
         "workspace settings exceed their size limit"
     );
+    #[cfg(all(unix, not(feature = "workspace")))]
+    ensure!(
+        config.workspace.is_empty(),
+        "This build has no workspace support."
+    );
     if !config.workspace.is_empty() {
         let path = tokio::fs::canonicalize(&config.workspace)
             .await
@@ -52,6 +57,8 @@ pub(super) async fn validate(
             .into_os_string()
             .into_string()
             .map_err(|_| anyhow::anyhow!("the workspace directory must have a Unicode path"))?;
+        #[cfg(all(unix, feature = "workspace"))]
+        open_project(config, false).await?;
     }
     ensure!(
         !config.full_control || (config.allow_write && config.allow_shell),
@@ -67,15 +74,34 @@ pub(super) async fn validate(
     Ok(())
 }
 
+#[cfg(all(unix, feature = "workspace"))]
+async fn open_project(
+    config: &SessionConfig,
+    planning: bool,
+) -> Result<optimal_workspace::Workspace> {
+    ensure!(
+        !config.full_control
+            && (!config.allow_shell || (cfg!(target_os = "linux") && config.allow_write)),
+        "Full control is unavailable. Approved commands require an editable Linux project."
+    );
+    let path = config.workspace.clone();
+    let write = config.allow_write && !planning;
+    let shell = config.allow_shell && !planning;
+    tokio::task::spawn_blocking(move || {
+        optimal_workspace::Workspace::open_with_permissions(Path::new(&path), write, shell)
+    })
+    .await?
+}
+
 pub(super) async fn tools(config: &SessionConfig, database: &Path) -> Result<Box<dyn Tools>> {
     Ok(tools_with_tracker(config, database, None, false, None)
         .await?
         .0)
 }
 
-#[cfg(all(windows, feature = "workspace"))]
+#[cfg(feature = "workspace")]
 pub(super) type Tracker = optimal_workspace::RunEditTracker;
-#[cfg(not(all(windows, feature = "workspace")))]
+#[cfg(not(feature = "workspace"))]
 pub(super) type Tracker = ();
 
 #[cfg(all(windows, feature = "workspace"))]
@@ -147,10 +173,17 @@ pub(super) async fn tools_with_tracker(
         let tracker = run.tracker();
         Ok((Box::new(run), Some(tracker)))
     }
-    #[cfg(not(all(windows, feature = "workspace")))]
+    #[cfg(all(unix, feature = "workspace"))]
+    {
+        let _ = (database, recorder, processes);
+        let workspace = open_project(config, planning).await?;
+        let tracker = workspace.tracker();
+        Ok((Box::new(workspace), tracker))
+    }
+    #[cfg(not(all(any(windows, unix), feature = "workspace")))]
     {
         let _ = (database, recorder, planning, processes);
-        anyhow::bail!("workspace tools require the Windows workspace backend")
+        anyhow::bail!("This build has no workspace support.")
     }
 }
 
@@ -167,6 +200,38 @@ fn to_cascade_entries(
             snapshot_omitted: item.snapshot_omitted,
         })
         .collect()
+}
+
+#[cfg(all(unix, feature = "workspace"))]
+async fn unix_undo(
+    config: &SessionConfig,
+    items: &[crate::storage::sqlite::CascadeRestoreItem],
+    preview: bool,
+) -> Result<Vec<crate::protocol::desktop::UndoConflict>> {
+    ensure!(
+        config.allow_write,
+        "Enable Ask before edits to undo changes."
+    );
+    let workspace = open_project(config, false).await?;
+    let entries = items
+        .iter()
+        .map(|item| optimal_workspace::CascadeRestoreEntry {
+            path: item.path.clone(),
+            expected_current_sha256: item.expected_current_sha256.clone(),
+            target_baseline: item.target_baseline.clone(),
+            snapshot_omitted: item.snapshot_omitted,
+            root: item.unix_root.clone().unwrap_or_default(),
+            mode: item.unix_mode.unwrap_or(0),
+        })
+        .collect();
+    let conflicts = tokio::task::spawn_blocking(move || workspace.undo(entries, preview)).await??;
+    Ok(conflicts
+        .into_iter()
+        .map(|c| crate::protocol::desktop::UndoConflict {
+            path: c.path,
+            reason: c.reason,
+        })
+        .collect())
 }
 
 pub(super) async fn preview_undo_run(
@@ -196,10 +261,15 @@ pub(super) async fn preview_undo_run(
             })
             .collect())
     }
-    #[cfg(not(all(windows, feature = "workspace")))]
+    #[cfg(all(unix, feature = "workspace"))]
+    {
+        let _ = database;
+        unix_undo(config, items, true).await
+    }
+    #[cfg(not(feature = "workspace"))]
     {
         let _ = (database, items);
-        anyhow::bail!("workspace undo requires the Windows workspace backend")
+        anyhow::bail!("This build has no workspace undo support.")
     }
 }
 
@@ -219,10 +289,19 @@ pub(super) async fn undo_run(
         optimal_workspace::execute_cascade_undo(config.workspace.clone().into(), grant, entries)
             .await
     }
-    #[cfg(not(all(windows, feature = "workspace")))]
+    #[cfg(all(unix, feature = "workspace"))]
+    {
+        let _ = database;
+        let conflicts = unix_undo(config, items, false).await?;
+        if let Some(first) = conflicts.first() {
+            anyhow::bail!("Cannot undo '{}': {}", first.path, first.reason);
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "workspace"))]
     {
         let _ = (database, items);
-        anyhow::bail!("workspace undo requires the Windows workspace backend")
+        anyhow::bail!("This build has no workspace undo support.")
     }
 }
 
@@ -261,6 +340,11 @@ pub(super) async fn workspace_view(
             name: name.into(),
             arguments: arguments.to_string(),
         })?;
+    #[cfg(unix)]
+    ensure!(
+        !call.targets_dotenv(),
+        "Protected files require a separate chat approval."
+    );
     match tools.execute(&call, &CancellationToken::new()).await {
         ToolOutcome::Success { mut result } => {
             result["type"] = if start_line.is_some() {
@@ -276,19 +360,31 @@ pub(super) async fn workspace_view(
 }
 
 pub(super) async fn settings(demo: bool, load_models: bool, provider: &str) -> Result<Frame> {
-    let (saved_key, environment_key) = if demo {
-        (false, false)
+    let (saved_key, environment_key, store_unavailable) = if demo {
+        (false, false, false)
     } else {
-        optimal_providers::credential_status(provider)?
+        let status = optimal_providers::provider_credentials(provider).await?;
+        (status.saved, status.environment, status.unavailable)
     };
     let mut reasoning_models = BTreeMap::new();
     let mut context_windows = BTreeMap::new();
+    let mut model_info = BTreeMap::new();
     let models = if demo {
         if let Some(window) = Demo::new().0.context_tokens {
             context_windows.insert(DEMO_MODEL.into(), window);
         }
+        model_info.insert(
+            DEMO_MODEL.into(),
+            optimal_providers::ModelDisplayInfo {
+                name: "Demo".into(),
+                free: true,
+            },
+        );
         vec![DEMO_MODEL.into()]
     } else if load_models {
+        if let Ok(meta) = optimal_providers::chat_model_metadata(provider) {
+            model_info = meta;
+        }
         optimal_providers::models(provider)
             .await?
             .into_iter()
@@ -308,9 +404,11 @@ pub(super) async fn settings(demo: bool, load_models: bool, provider: &str) -> R
     Ok(Frame::Settings {
         saved_key,
         environment_key,
+        store_unavailable,
         models,
         reasoning_models,
         context_windows,
+        model_info,
     })
 }
 
@@ -526,6 +624,10 @@ impl ToolPolicy for MediaTools {
 }
 
 impl ToolRegistry for MediaTools {
+    fn awaits_cancellation(&self) -> bool {
+        self.existing.awaits_cancellation()
+    }
+
     fn definitions(&self) -> &[ToolDefinition] {
         &self.definitions
     }
@@ -672,7 +774,7 @@ impl ModelProvider for Demo {
                 }"#.into() })?;
                 return Ok(FinishReason::ToolCalls);
             }
-            #[cfg(all(test, windows, feature = "workspace"))]
+            #[cfg(all(test, any(windows, target_os = "linux"), feature = "workspace"))]
             if request
                 .tools
                 .iter()
@@ -690,11 +792,14 @@ impl ModelProvider for Demo {
                 })?;
                 emit(ModelEvent::ToolArgumentsDelta {
                     index: 0,
+                    #[cfg(windows)]
                     delta: r#"{"shell":" CMD.exe ","command":"echo once>>alias-test.txt"}"#.into(),
+                    #[cfg(target_os = "linux")]
+                    delta: r#"{"shell":" SH ","command":"echo once >> alias-test.txt"}"#.into(),
                 })?;
                 return Ok(FinishReason::ToolCalls);
             }
-            #[cfg(all(test, windows, feature = "workspace"))]
+            #[cfg(all(test, feature = "workspace"))]
             if request.tools.iter().any(|tool| tool.name == "write_file")
                 && request.messages.last().is_some_and(|message| {
                     message.role == Role::User

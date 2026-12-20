@@ -301,6 +301,34 @@ mod platform {
             let _ = fs::remove_file(&self.path);
         }
     }
+
+    #[tokio::test]
+    async fn private_socket_recovers_stale_endpoint_and_preserves_other_files() {
+        let endpoint = Endpoint::for_user(&format!("socket-test-{}", std::process::id())).unwrap();
+        let directory = fs::symlink_metadata(endpoint.0.parent().unwrap()).unwrap();
+        assert_eq!(directory.uid(), unsafe { libc::geteuid() });
+        assert_eq!(directory.mode() & 0o077, 0);
+        // Simulate a crashed listener leaving a socket inode behind.
+        drop(UnixListener::bind(&endpoint.0).unwrap());
+        let mut listener = endpoint.bind().unwrap();
+        let meta = fs::symlink_metadata(&endpoint.0).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(
+            endpoint.bind().err().unwrap().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        let (_client, _peer) = tokio::try_join!(endpoint.connect(), listener.accept()).unwrap();
+        drop(listener);
+        assert!(!endpoint.0.exists());
+        File::create_new(&endpoint.0).unwrap();
+        assert_eq!(
+            endpoint.bind().err().unwrap().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(endpoint.0.is_file());
+        fs::remove_file(&endpoint.0).unwrap();
+    }
 }
 
 #[cfg(windows)]

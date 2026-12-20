@@ -12,7 +12,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u16 = 1;
 // Keep the framing version stable so older services can still be shut down cleanly.
-pub const REVISION: u16 = 9;
+pub const REVISION: u16 = 10;
+pub const APPROVAL_CONTINUATION_STATUS: &str = "Waiting for approval or Continue";
 pub const QUESTION_CONTINUATION_STATUS: &str = "Waiting to resume questions";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_DETAIL_BYTES: usize = 2 * 1024 * 1024;
@@ -38,6 +39,10 @@ pub enum Request {
     ResumeQuestionRun {
         key: SessionKey,
         run_id: i64,
+    },
+    ResumeApprovalRun {
+        key: SessionKey,
+        approval_id: i64,
     },
     Handshake,
     List,
@@ -93,6 +98,11 @@ pub enum Request {
     },
     ProviderSettings {
         provider: String,
+    },
+    ConfiguredProviders,
+    Providers,
+    ResetCatalog {
+        provider: Option<String>,
     },
     RunProviderOperation {
         provider: String,
@@ -561,11 +571,26 @@ pub enum Frame {
     Settings {
         saved_key: bool,
         environment_key: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        store_unavailable: bool,
         models: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         reasoning_models: BTreeMap<String, ReasoningCapabilities>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         context_windows: BTreeMap<String, u64>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        model_info: BTreeMap<String, optimal_providers::ModelDisplayInfo>,
+    },
+    ConfiguredProviders {
+        providers: Vec<String>,
+    },
+    Providers {
+        providers: Vec<optimal_providers::ProviderInfo>,
+        version: u64,
+        has_overrides: bool,
+    },
+    CatalogUpdated {
+        version: u64,
     },
     Decision {
         id: i64,
@@ -1122,7 +1147,7 @@ impl Transcript {
                     if event.payload["questions"] == true {
                         QUESTION_CONTINUATION_STATUS
                     } else {
-                        "Waiting for approval or Continue"
+                        APPROVAL_CONTINUATION_STATUS
                     }
                     .into(),
                 );

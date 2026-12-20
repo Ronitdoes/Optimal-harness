@@ -1,4 +1,4 @@
-use crate::app::{code_view, history::RowMeasurement, theme::*};
+use crate::app::{code_view, history::RowMeasurement, scroll, theme::*};
 use ::markdown::{ParseOptions, mdast::Node, to_mdast};
 use gpui_kit::base::text::{CodeBlock, TextView, TextViewStyle};
 use gpui_kit::base::{Scrollbar, ScrollbarMode, SelectableText};
@@ -9,12 +9,18 @@ use gpui_kit::{
 };
 use std::{
     ops::Range,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const BLOCK_LIMIT: usize = 256;
 const TABLE_ROWS: usize = 40;
 const TABLE_COLUMNS: usize = 8;
+const TABLE_HEADER_H: f32 = 30.;
+const TABLE_ROW_MIN_H: f32 = 34.;
+const TABLE_BODY_RADIUS: f32 = 7.;
 
 type CodeHighlighter = dyn Fn(&CodeBlock) -> Vec<(Range<usize>, HighlightStyle)> + Send + Sync;
 
@@ -365,6 +371,7 @@ struct PreparedTable {
     scrollbar_id: SharedString,
     copy_id: SharedString,
     scroll: ScrollHandle,
+    overflow_x: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -628,6 +635,7 @@ impl PreparedTable {
             scrollbar_id: SharedString::from(format!("{scope}-{offset}-table-hscroll")),
             copy_id: SharedString::from(format!("{scope}-{offset}-copy-table")),
             scroll: ScrollHandle::new(),
+            overflow_x: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -677,115 +685,139 @@ fn numeric_cell(text: &str) -> bool {
 }
 
 fn render_table(prepared: &PreparedTable, style: &TextViewStyle) -> Div {
-    const HEADER_H: f32 = 38.;
-    const ROW_H: f32 = 40.;
-    let outer_bg = rgb(0x1f1f22);
-    let outer_border = rgba(0xffffff10);
+    let outer_bg = rgb(0x1e1e20);
+    let outer_border = rgba(0xffffff0e);
     let body_bg = rgb(0x131315);
-    let divider = rgba(0xffffff0f);
+    let divider = rgba(0xffffff0d);
     let table = &prepared.table;
+    let col_count = table.right.len().max(1);
     let row_count = table.rows.len();
     let has_body = row_count > 1;
-    let columns = table.right.iter().enumerate().map(move |(col, &right)| {
-        div()
-            .flex()
-            .flex_col()
-            .flex_grow(1.)
-            .flex_shrink_0()
-            .children(table.rows.iter().enumerate().map(move |(row, _)| {
-                let header = row == 0;
-                let is_last_body = row + 1 == row_count;
-                let cell = &prepared.rows[row][col];
-                let cell_style = style
-                    .clone()
-                    .with_foreground(rgb(if header { MUTED } else { TEXT }).into());
+    let overflows_x = prepared.overflow_x.load(Ordering::Relaxed);
+
+    let mut cells = Vec::with_capacity(row_count * col_count);
+    for row in 0..row_count {
+        let header = row == 0;
+        let is_last_body = row + 1 == row_count;
+        for (col, &right) in table.right.iter().enumerate() {
+            let cell = &prepared.rows[row][col];
+            let cell_style = style
+                .clone()
+                .with_foreground(rgb(if header { MUTED } else { TEXT }).into());
+            cells.push(
                 div()
-                    .when(header, |c| c.h(px(HEADER_H)))
-                    .when(!header, |c| c.min_h(px(ROW_H)).py(px(10.)))
                     .flex()
                     .items_center()
-                    .px(px(16.))
-                    .when(right, |cell| cell.justify_end())
-                    .when(!header && !is_last_body, |cell| {
-                        cell.border_b_1().border_color(divider)
+                    .whitespace_nowrap()
+                    .px(px(12.))
+                    .when(header, |c| c.h(px(TABLE_HEADER_H)))
+                    .when(!header, |c| c.min_h(px(TABLE_ROW_MIN_H)).py(px(7.)))
+                    .when(right, |c| c.justify_end())
+                    .when(!header && !is_last_body, |c| {
+                        c.border_b_1().border_color(divider)
                     })
                     .child(
                         markdown_text(cell.id.clone(), cell.source.clone(), cell_style)
-                            .text_size(px(if header { 15. } else { 13.5 }))
-                            .line_height(px(if header { 20. } else { 20. }))
+                            .whitespace_nowrap()
+                            .text_size(px(if header { 12.5 } else { 13. }))
+                            .line_height(px(if header { 17. } else { 19. }))
                             .font_weight(if header {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
-                            })
-                            .whitespace_nowrap(),
-                    )
-            }))
-    });
+                            }),
+                    ),
+            );
+        }
+    }
+
+    let table_viewport = div()
+        .relative()
+        .max_w_full()
+        .min_w_0()
+        .when(has_body, |container| {
+            // Paint the rounded dark body surface across the visible viewport
+            // so all four corners stay rounded at every horizontal scroll offset.
+            container.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(TABLE_HEADER_H))
+                    .bottom_0()
+                    .rounded(px(TABLE_BODY_RADIUS))
+                    .bg(body_bg)
+                    .border_1()
+                    .border_color(divider),
+            )
+        })
+        .child(
+            div()
+                .id(prepared.table_id.clone())
+                .track_scroll(&prepared.scroll)
+                .max_w_full()
+                .min_w_0()
+                .flex()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .child(
+                    div()
+                        .flex_none()
+                        .grid()
+                        .grid_cols_max_content(col_count as u16)
+                        .children(cells),
+                ),
+        );
+
+    let scroll_body = div()
+        .max_w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(table_viewport)
+        .when(overflows_x, |card| {
+            card.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .mt(px(2.))
+                    .h(Scrollbar::width())
+                    .child(
+                        Scrollbar::horizontal(&prepared.scroll)
+                            .id(prepared.scrollbar_id.clone())
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
+            )
+        });
+
     div()
         .min_w_0()
         .w_full()
         .flex()
         .flex_col()
+        .items_start()
         .gap_1()
         .child(
             div()
                 .relative()
-                .w_full()
+                .max_w_full()
                 .min_w_0()
-                .rounded(px(14.))
+                .rounded(px(10.))
                 .bg(outer_bg)
                 .border_1()
                 .border_color(outer_border)
-                .p(px(8.))
+                .px(px(3.))
+                .pt(px(1.))
+                .pb(px(3.))
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .min_w_0()
-                        .when(has_body, |wrap| {
-                            wrap.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .top(px(HEADER_H))
-                                    .bottom_0()
-                                    .rounded(px(10.))
-                                    .bg(body_bg)
-                                    .border_1()
-                                    .border_color(divider),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id(prepared.table_id.clone())
-                                .track_scroll(&prepared.scroll)
-                                .w_full()
-                                .min_w_0()
-                                .rounded_b(px(10.))
-                                .flex()
-                                .overflow_x_scroll()
-                                .restrict_scroll_to_axis()
-                                .child(div().flex().flex_none().min_w_full().children(columns)),
-                        ),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .min_w_0()
-                        .mt(px(4.))
-                        .h(Scrollbar::width())
-                        .child(
-                            Scrollbar::horizontal(&prepared.scroll)
-                                .id(prepared.scrollbar_id.clone())
-                                .mode(ScrollbarMode::Always)
-                                .viewport_from_layout(),
-                        ),
-                ),
+                .child(scroll::isolate_horizontal(
+                    prepared.scroll.clone(),
+                    Some(prepared.overflow_x.clone()),
+                    scroll_body,
+                )),
         )
         .when(table.overflow, |view| {
             let source = prepared.raw_source.clone();

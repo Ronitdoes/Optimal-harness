@@ -61,18 +61,22 @@ async fn attached_text_is_durable_and_images_require_a_vision_model() {
     assert_eq!(store.history().first(), Some(&expected));
 }
 
-#[cfg(all(windows, feature = "workspace"))]
+#[cfg(feature = "workspace")]
 #[tokio::test]
-async fn plan_mode_creates_read_only_tools_for_a_full_control_session() {
+async fn plan_mode_creates_read_only_tools_for_a_writable_session() {
     let scratch = crate::test_scratch();
     let workspace = scratch.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let db = scratch.path().join("plan.sqlite");
     let configuration = SessionConfig {
-        workspace: workspace.to_string_lossy().into_owned(),
+        workspace: workspace
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         allow_write: true,
-        allow_shell: true,
-        full_control: true,
+        allow_shell: cfg!(any(windows, target_os = "linux")),
+        full_control: cfg!(windows),
         ..config()
     };
     let (planning, _) = backend::tools_with_tracker(&configuration, &db, None, true, None)
@@ -101,7 +105,14 @@ async fn plan_mode_creates_read_only_tools_for_a_full_control_session() {
     );
     let normal = backend::tools(&configuration, &db).await.unwrap();
     assert_eq!(normal.approval_scope()["write"], true);
-    assert_eq!(normal.approval_scope()["shell"], true);
+    assert_eq!(normal.approval_scope()["shell"], configuration.allow_shell);
+    assert_eq!(
+        normal
+            .definitions()
+            .iter()
+            .any(|tool| tool.name == "execute_command"),
+        configuration.allow_shell
+    );
     let projected = backend::with_harness_tools(normal, true, None);
     let offered: Vec<_> = projected
         .definitions()
@@ -193,7 +204,7 @@ async fn plan_mode_creates_read_only_tools_for_a_full_control_session() {
     assert_eq!(inherited.scope["question_plan_mode"], true);
 }
 
-#[cfg(all(windows, feature = "workspace"))]
+#[cfg(feature = "workspace")]
 #[tokio::test]
 async fn run_slots_include_pending_approvals_and_shutdown_waits_for_idle() {
     let scratch = crate::test_scratch();
@@ -208,7 +219,11 @@ async fn run_slots_include_pending_approvals_and_shutdown_waits_for_idle() {
             Request::Configure {
                 session: session.clone(),
                 configuration: SessionConfig {
-                    workspace: workspace.to_string_lossy().into_owned(),
+                    workspace: workspace
+                        .canonicalize()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
                     allow_write: true,
                     ..config()
                 },

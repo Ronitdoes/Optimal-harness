@@ -226,10 +226,11 @@ impl Desktop {
                 optimal_providers::validate_bundled_chat_model(&self.provider, &self.model)
         {
             self.notice = Some(error.to_string());
-            self.use_catalog(self.provider.clone());
-            if !self.model_picker_open {
-                self.toggle_model_picker(window, cx);
-            }
+            self.model_picker_open = false;
+            self.composer_model_popover_open = true;
+            self.composer_model_highlight = 0;
+            self.send(Request::ConfiguredProviders, Reply::ConfiguredProviders);
+            self.ensure_picker_catalogs();
             cx.notify();
             return;
         }
@@ -347,16 +348,25 @@ impl Desktop {
         }
         self.auto_select_session = false;
         self.model_picker_open = false;
+        self.composer_model_popover_open = false;
         if self.right_pane == RightPane::Files {
             self.right_pane = RightPane::None;
         }
         self.switch_session(None, window, cx);
         if !self.submitting {
-            self.workspace = workspace;
+            self.set_draft_workspace(workspace);
             self.notice = None;
         }
         self.focus_prompt(window, cx);
         cx.notify();
+    }
+
+    pub(crate) fn set_draft_workspace(&mut self, workspace: String) {
+        #[cfg(unix)]
+        if self.workspace != workspace {
+            self.new_permissions = Permissions::ReadOnly;
+        }
+        self.workspace = workspace;
     }
 
     pub(crate) fn create_session(
@@ -377,6 +387,7 @@ impl Desktop {
         };
         self.submitting = true;
         self.model_picker_open = false;
+        self.composer_model_popover_open = false;
         let protected = self
             .selected_config()
             .filter(|config| config.workspace == workspace)

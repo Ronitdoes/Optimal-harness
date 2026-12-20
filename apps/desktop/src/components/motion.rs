@@ -4,6 +4,7 @@ use std::{
     cell::Cell,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
@@ -363,6 +364,13 @@ pub(crate) fn reduced_motion() -> bool {
     })
 }
 
+#[cfg(not(windows))]
+fn read_reduced_motion() -> bool {
+    // Avoid motion until the platform preference can be queried.
+    true
+}
+
+#[cfg(windows)]
 fn read_reduced_motion() -> bool {
     let mut enabled = 0;
     // SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to the supplied pointer.
@@ -502,8 +510,9 @@ mod tests {
         let edge = SESSIONS_WIDTH + Dock::Files.width() + SPLIT_WIDTH;
         assert!(!Layout::new(edge - 1., true, Some(Dock::Files), true).split);
         assert!(Layout::new(edge, true, Some(Dock::Files), true).split);
-        assert!(Layout::new(700., false, Some(Dock::Models), false).stacked);
-        assert!(!Layout::new(830., false, Some(Dock::Models), false).stacked);
+        let composer_edge = Dock::Models.width() + STACKED_COMPOSER_WIDTH;
+        assert!(Layout::new(composer_edge - 1., false, Some(Dock::Models), false).stacked);
+        assert!(!Layout::new(composer_edge, false, Some(Dock::Models), false).stacked);
         assert!(
             Layout::new(700., true, Some(Dock::Files), true)
                 .right

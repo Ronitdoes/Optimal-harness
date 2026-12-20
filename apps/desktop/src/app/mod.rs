@@ -13,6 +13,7 @@ pub(crate) use crate::features::composer;
 pub(crate) use crate::features::context_view;
 pub(crate) use crate::features::files;
 pub(crate) use crate::features::history;
+pub(crate) use crate::features::model_picker;
 pub(crate) use crate::features::planning;
 pub(crate) use crate::features::projects;
 pub(crate) use crate::features::questions;
@@ -68,7 +69,10 @@ const SMOKE_DRAFT: &str = "This draft was entered while the prompt was sending."
 
 impl Permissions {
     pub(crate) fn apply(self, config: &mut SessionConfig) {
-        let has_workspace = !config.workspace.is_empty();
+        let has_workspace = !config.workspace.is_empty()
+            && (cfg!(windows)
+                || self == Self::ShellOff
+                || (cfg!(target_os = "linux") && self == Self::ShellOn));
         config.allow_write = has_workspace;
         config.allow_shell = has_workspace && self != Self::ShellOff;
         config.full_control = has_workspace && self == Self::FullControl;
@@ -121,7 +125,7 @@ mod permission_tests {
     use super::*;
 
     #[test]
-    fn composer_modes_enable_writes_and_choose_shell_access() {
+    fn composer_modes_respect_platform_permissions() {
         let mut config = SessionConfig {
             tokens: Default::default(),
             reasoning: Default::default(),
@@ -139,14 +143,27 @@ mod permission_tests {
             (Permissions::FullControl, true, true),
         ] {
             mode.apply(&mut config);
-            assert!(config.allow_write);
-            assert_eq!(config.allow_shell, shell);
-            assert_eq!(config.full_control, full_control);
+            assert_eq!(
+                config.allow_write,
+                cfg!(windows)
+                    || mode == Permissions::ShellOff
+                    || (cfg!(target_os = "linux") && mode == Permissions::ShellOn)
+            );
+            assert_eq!(config.allow_shell, config.allow_write && shell);
+            assert_eq!(config.full_control, cfg!(windows) && full_control);
         }
         assert_eq!(config.protected, ["private.txt"]);
         Permissions::default().apply(&mut config);
-        assert!(config.allow_write && config.allow_shell && config.full_control);
-        assert!(Permissions::default() == Permissions::FullControl);
+        assert_eq!(
+            config.allow_write && config.allow_shell && config.full_control,
+            cfg!(windows)
+        );
+        assert_eq!(
+            Permissions::default() == Permissions::FullControl,
+            cfg!(windows)
+        );
+        #[cfg(unix)]
+        assert!(!config.allow_write && !config.allow_shell && !config.full_control);
         config.workspace.clear();
         Permissions::FullControl.apply(&mut config);
         assert!(!config.allow_write && !config.allow_shell && !config.full_control);

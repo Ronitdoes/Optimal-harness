@@ -53,6 +53,64 @@ pub(crate) fn chat_bytes(body: &Value, tools: &[ToolDefinition]) -> serde_json::
 }
 
 #[test]
+fn chat_usage_extracts_all_provider_cache_conventions() {
+    let deepseek = parse_chat_usage(&json!({
+        "prompt_tokens": 114440,
+        "completion_tokens": 571,
+        "total_tokens": 115011,
+        "prompt_cache_hit_tokens": 89000,
+        "prompt_cache_miss_tokens": 25440
+    }));
+    assert_eq!(deepseek.cached_input_tokens, Some(89000));
+    assert_eq!(deepseek.cache_creation_tokens, None);
+
+    let miss_only = parse_chat_usage(&json!({
+        "prompt_tokens": 10000,
+        "completion_tokens": 100,
+        "total_tokens": 10100,
+        "prompt_cache_miss_tokens": 2200
+    }));
+    assert_eq!(miss_only.cached_input_tokens, Some(7800));
+
+    let details = parse_chat_usage(&json!({
+        "prompt_tokens": 5000,
+        "completion_tokens": 200,
+        "prompt_tokens_details": { "cached_tokens": 3500, "cache_write_tokens": 400 }
+    }));
+    assert_eq!(details.total_tokens, 5200);
+    assert_eq!(details.cached_input_tokens, Some(3500));
+    assert_eq!(details.cache_creation_tokens, Some(400));
+
+    let gateway_nested = parse_chat_usage(&json!({
+        "prompt_tokens": 2000,
+        "completion_tokens": 50,
+        "cache": { "read": 1500, "write": 250 }
+    }));
+    assert_eq!(gateway_nested.cached_input_tokens, Some(1500));
+    assert_eq!(gateway_nested.cache_creation_tokens, Some(250));
+
+    let none_reported = parse_chat_usage(&json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 20,
+        "total_tokens": 1020
+    }));
+    assert_eq!(none_reported.cached_input_tokens, None);
+    assert_eq!(none_reported.cache_creation_tokens, None);
+
+    let anthropic_proxy = parse_chat_usage(&json!({
+        "input_tokens": 50,
+        "output_tokens": 30,
+        "cache_read_input_tokens": 10000,
+        "cache_creation_input_tokens": 500
+    }));
+    assert_eq!(anthropic_proxy.prompt_tokens, 10_550);
+    assert_eq!(anthropic_proxy.completion_tokens, 30);
+    assert_eq!(anthropic_proxy.total_tokens, 10_580);
+    assert_eq!(anthropic_proxy.cached_input_tokens, Some(10_000));
+    assert_eq!(anthropic_proxy.cache_creation_tokens, Some(500));
+}
+
+#[test]
 fn serialized_tools_track_name_schema_and_description() {
     let mut tool = ToolDefinition {
         name: "example".into(),
@@ -238,48 +296,111 @@ fn reassemble_reasoning(details: &Value) -> Result<Vec<Value>, ModelError> {
     Ok(blocks.into_iter().map(Value::Object).collect())
 }
 
-#[derive(Deserialize)]
-struct PromptTokensDetails {
-    cached_tokens: Option<u64>,
-    #[serde(alias = "cache_write_tokens")]
-    cache_creation_tokens: Option<u64>,
+fn usage_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
-#[derive(Deserialize)]
-struct RawUsage {
-    #[serde(default)]
+fn first_usage_u64(usage: &Value, pointers: &[&str]) -> Option<u64> {
+    pointers
+        .iter()
+        .find_map(|pointer| usage.pointer(pointer).and_then(usage_u64))
+}
+
+pub(crate) fn extract_cache_tokens(
+    usage: &Value,
     prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-    #[serde(default)]
-    total_tokens: u64,
-    #[serde(default)]
-    cost: Option<serde_json::Number>,
-    prompt_tokens_details: Option<PromptTokensDetails>,
-    cache_read_input_tokens: Option<u64>,
-    cache_creation_input_tokens: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let cached_input_tokens = first_usage_u64(
+        usage,
+        &[
+            "/prompt_tokens_details/cached_tokens",
+            "/prompt_tokens_details/cache_read_tokens",
+            "/prompt_tokens_details/cache_read_input_tokens",
+            "/prompt_tokens_details/cache_read",
+            "/input_tokens_details/cached_tokens",
+            "/input_tokens_details/cache_read_tokens",
+            "/input_tokens_details/cache_read_input_tokens",
+            "/input_tokens_details/cache_read",
+            "/prompt_cache_hit_tokens",
+            "/cached_tokens",
+            "/cached_prompt_tokens",
+            "/cachedContentTokenCount",
+            "/cached_content_token_count",
+            "/cache_read_input_tokens",
+            "/cacheReadInputTokens",
+            "/cache_read_tokens",
+            "/cache_read",
+            "/cache/read",
+            "/cache/read_tokens",
+            "/cache/hit",
+        ],
+    )
+    .or_else(|| {
+        first_usage_u64(usage, &["/prompt_cache_miss_tokens"])
+            .filter(|&miss| prompt_tokens > 0 && miss <= prompt_tokens)
+            .map(|miss| prompt_tokens - miss)
+    });
+    let cache_creation_tokens = first_usage_u64(
+        usage,
+        &[
+            "/prompt_tokens_details/cache_creation_tokens",
+            "/prompt_tokens_details/cache_write_tokens",
+            "/prompt_tokens_details/cache_creation_input_tokens",
+            "/prompt_tokens_details/cache_write",
+            "/input_tokens_details/cache_creation_tokens",
+            "/input_tokens_details/cache_write_tokens",
+            "/input_tokens_details/cache_creation_input_tokens",
+            "/input_tokens_details/cache_write",
+            "/cache_creation_input_tokens",
+            "/cacheWriteInputTokens",
+            "/cache_creation_tokens",
+            "/cache_write_tokens",
+            "/cache_write_input_tokens",
+            "/cache_write",
+            "/cache/write",
+            "/cache/write_tokens",
+            "/cache/creation",
+        ],
+    );
+    (cached_input_tokens, cache_creation_tokens)
 }
 
-impl From<RawUsage> for TokenUsage {
-    fn from(raw: RawUsage) -> Self {
-        let cached_input_tokens = raw
-            .prompt_tokens_details
-            .as_ref()
-            .and_then(|d| d.cached_tokens)
-            .or(raw.cache_read_input_tokens);
-        let cache_creation_tokens = raw
-            .prompt_tokens_details
-            .as_ref()
-            .and_then(|d| d.cache_creation_tokens)
-            .or(raw.cache_creation_input_tokens);
-        Self {
-            prompt_tokens: raw.prompt_tokens,
-            completion_tokens: raw.completion_tokens,
-            total_tokens: raw.total_tokens,
-            cached_input_tokens,
-            cache_creation_tokens,
-            cost: raw.cost,
-        }
+fn parse_chat_usage(usage: &Value) -> TokenUsage {
+    let explicit_prompt = first_usage_u64(usage, &["/prompt_tokens"]);
+    let raw_input = explicit_prompt
+        .or_else(|| first_usage_u64(usage, &["/input_tokens"]))
+        .unwrap_or(0);
+    let completion_tokens =
+        first_usage_u64(usage, &["/completion_tokens", "/output_tokens"]).unwrap_or(0);
+    let (cached_input_tokens, cache_creation_tokens) = extract_cache_tokens(usage, raw_input);
+    // If a proxy emitted Anthropic-style `input_tokens` (uncached base) without `prompt_tokens`,
+    // add cache read + creation so prompt_tokens reflects total input context like Anthropic/Bedrock.
+    let prompt_tokens = if explicit_prompt.is_none()
+        && let Some(cached_or_write) = cached_input_tokens
+            .unwrap_or(0)
+            .checked_add(cache_creation_tokens.unwrap_or(0))
+        && cached_or_write > 0
+        && (usage.get("cache_read_input_tokens").is_some()
+            || usage.get("cache_creation_input_tokens").is_some()
+            || cached_or_write > raw_input)
+    {
+        raw_input.saturating_add(cached_or_write)
+    } else {
+        raw_input
+    };
+    let total_tokens = first_usage_u64(usage, &["/total_tokens"])
+        .unwrap_or(0)
+        .max(prompt_tokens.saturating_add(completion_tokens));
+    let cost = usage.get("cost").and_then(|v| v.as_number().cloned());
+    TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_input_tokens,
+        cache_creation_tokens,
+        cost,
     }
 }
 
@@ -287,7 +408,7 @@ impl From<RawUsage> for TokenUsage {
 struct Chunk {
     id: Option<String>,
     choices: Option<Vec<Choice>>,
-    usage: Option<RawUsage>,
+    usage: Option<Value>,
     error: Option<ErrorBody>,
 }
 
@@ -478,15 +599,15 @@ impl StreamCodec {
             self.request_id = Some(id);
         }
 
-        let has_usage = chunk.usage.is_some();
+        let has_usage = chunk.usage.as_ref().is_some_and(|u| !u.is_null());
         if let Some(choice) = choices.into_iter().next() {
             self.push_choice(choice, has_usage, emit)?;
         }
-        if let Some(usage) = chunk.usage {
+        if let Some(usage) = chunk.usage.filter(|u| !u.is_null()) {
             if std::mem::replace(&mut self.usage_received, true) {
                 return Err(ModelError::Protocol("duplicate usage frame"));
             }
-            emit(ModelEvent::UsageUpdated(usage.into()))?;
+            emit(ModelEvent::UsageUpdated(parse_chat_usage(&usage)))?;
         }
         Ok(())
     }

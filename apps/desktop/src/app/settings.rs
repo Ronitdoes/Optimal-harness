@@ -37,13 +37,149 @@ impl Desktop {
         );
     }
 
+    pub(crate) fn provider_display_name(&self, id: &str) -> String {
+        self.providers
+            .iter()
+            .find(|provider| provider.id == id)
+            .map_or_else(|| id.to_owned(), |provider| provider.name.clone())
+    }
+
+    pub(crate) fn model_display_info(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<&optimal_providers::ModelDisplayInfo> {
+        self.provider_catalogs
+            .get(provider)
+            .and_then(|catalog| catalog.model_info.get(model))
+            .or_else(|| {
+                (provider == self.catalog_provider)
+                    .then(|| self.model_info.get(model))
+                    .flatten()
+            })
+    }
+
+    pub(crate) fn model_display_name(&self, provider: &str, model: &str) -> String {
+        if let Some(info) = self.model_display_info(provider, model) {
+            return model_picker::recent::clean_display_name(model, Some(&info.name), info.free);
+        }
+        if let Some(recent) = self
+            .recent_models
+            .iter()
+            .find(|entry| entry.provider == provider && entry.model == model)
+        {
+            return recent.display_name.clone();
+        }
+        model_picker::recent::clean_display_name(model, None, model.ends_with(":free"))
+    }
+
+    pub(crate) fn reasoning_capability(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<&ReasoningCapabilities> {
+        self.provider_catalogs
+            .get(provider)
+            .and_then(|catalog| catalog.reasoning_models.get(model))
+            .or_else(|| {
+                (provider == self.catalog_provider)
+                    .then(|| self.reasoning_models.get(model))
+                    .flatten()
+            })
+    }
+
+    pub(crate) fn persist_recent_models(&self) {
+        let directory = self.connection.0.directory.clone();
+        let items = self.recent_models.clone();
+        self.runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                model_picker::recent::save_recent(&directory, &items);
+            })
+            .await;
+        });
+    }
+
+    pub(crate) fn record_recent_model(
+        &mut self,
+        provider: &str,
+        model: &str,
+        reasoning: ReasoningSetting,
+    ) {
+        if model.is_empty() {
+            return;
+        }
+        let info = self.model_display_info(provider, model);
+        let free = info.map_or_else(|| model.ends_with(":free"), |info| info.free);
+        let display_name = model_picker::recent::clean_display_name(
+            model,
+            info.map(|info| info.name.as_str()),
+            free,
+        );
+        model_picker::recent::record_recent(
+            &mut self.recent_models,
+            model_picker::recent::RecentModel {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                display_name,
+                reasoning,
+                free,
+            },
+        );
+        self.persist_recent_models();
+    }
+
+    pub(crate) fn ensure_picker_catalogs(&mut self) {
+        let mut ids: Vec<String> = self.configured_providers.clone();
+        for extra in std::iter::once(self.provider.as_str())
+            .chain(std::iter::once(self.catalog_provider.as_str()))
+            .chain(
+                self.recent_models
+                    .iter()
+                    .map(|entry| entry.provider.as_str()),
+            )
+        {
+            if !extra.is_empty() && !ids.iter().any(|id| id == extra) {
+                ids.push(extra.to_owned());
+            }
+        }
+        for id in ids {
+            let entry = self.provider_catalogs.entry(id.clone()).or_default();
+            if !entry.loaded && !entry.loading {
+                entry.loading = true;
+                self.send(
+                    Request::ProviderSettings {
+                        provider: id.clone(),
+                    },
+                    Reply::PickerCatalog(id),
+                );
+            }
+        }
+    }
+
     pub(crate) fn choose_model(&mut self, model: String, cx: &mut Context<Self>) {
+        let provider = self.catalog_provider.clone();
+        self.choose_provider_model(provider, model, None, cx);
+    }
+
+    pub(crate) fn choose_provider_model(
+        &mut self,
+        provider: String,
+        model: String,
+        reasoning_override: Option<ReasoningSetting>,
+        cx: &mut Context<Self>,
+    ) {
         if self.submitting || self.transcript.activity.active {
             return;
         }
+        let target_reasoning = |current: ReasoningSetting, cap: Option<&ReasoningCapabilities>| {
+            reasoning_override
+                .filter(|&setting| cap.is_some_and(|c| c.allows(setting)) || setting.is_auto())
+                .unwrap_or(current)
+        };
+        let cap = self.reasoning_capability(&provider, &model).cloned();
         if let Some(mut configuration) = self.selected_config().cloned() {
-            if configuration.provider != self.catalog_provider {
-                configuration.provider.clone_from(&self.catalog_provider);
+            if configuration.provider != provider {
+                configuration.provider.clone_from(&provider);
                 configuration.tokens = TokenLimits::default();
                 configuration.reasoning = ReasoningSetting::Auto;
             }
@@ -51,12 +187,16 @@ impl Desktop {
                 &mut configuration.model,
                 &mut configuration.tokens,
                 &mut configuration.reasoning,
-                model,
+                model.clone(),
             );
+            configuration.reasoning = target_reasoning(configuration.reasoning, cap.as_ref());
+            let final_reasoning = configuration.reasoning;
             self.persist_configuration(configuration);
+            self.composer_model_popover_open = false;
+            self.record_recent_model(&provider, &model, final_reasoning);
         } else {
-            if self.provider != self.catalog_provider {
-                self.provider.clone_from(&self.catalog_provider);
+            if self.provider != provider {
+                self.provider.clone_from(&provider);
                 self.new_tokens = TokenLimits::default();
                 self.new_reasoning = ReasoningSetting::Auto;
             }
@@ -64,9 +204,24 @@ impl Desktop {
                 &mut self.model,
                 &mut self.new_tokens,
                 &mut self.new_reasoning,
-                model,
+                model.clone(),
             );
+            self.new_reasoning = target_reasoning(self.new_reasoning, cap.as_ref());
+            let final_reasoning = self.new_reasoning;
             self.model_picker_open = false;
+            self.composer_model_popover_open = false;
+            self.record_recent_model(&provider, &model, final_reasoning);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_composer_model_picker(&mut self, cx: &mut Context<Self>) {
+        self.composer_model_popover_open = !self.composer_model_popover_open;
+        if self.composer_model_popover_open {
+            self.model_picker_open = false;
+            self.composer_model_highlight = 0;
+            self.send(Request::ConfiguredProviders, Reply::ConfiguredProviders);
+            self.ensure_picker_catalogs();
         }
         cx.notify();
     }
@@ -88,17 +243,25 @@ impl Desktop {
             || self.model != model
             || self.reasoning() == setting
             || !self
-                .reasoning_models
-                .get(model)
+                .reasoning_capability(&self.provider, model)
                 .is_some_and(|capability| capability.allows(setting))
         {
             return;
         }
+        let provider = self.provider.clone();
         if let Some(mut configuration) = self.selected_config().cloned() {
             configuration.reasoning = setting;
             self.persist_configuration(configuration);
         } else if self.selected.is_none() {
             self.new_reasoning = setting;
+        }
+        if model_picker::recent::update_recent_reasoning(
+            &mut self.recent_models,
+            &provider,
+            model,
+            setting,
+        ) {
+            self.persist_recent_models();
         }
         cx.notify();
     }
@@ -106,6 +269,9 @@ impl Desktop {
     pub(crate) fn permissions(&self) -> Option<Permissions> {
         if let Some(config) = self.selected_config() {
             if !config.allow_write {
+                #[cfg(unix)]
+                return Some(Permissions::ReadOnly);
+                #[cfg(windows)]
                 return None;
             }
             return Some(if config.full_control {
@@ -136,6 +302,7 @@ impl Desktop {
     pub(crate) fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
+            self.composer_model_popover_open = false;
             self.populate_token_limits(window, cx);
             if !self.models_loading {
                 self.refresh_provider_catalog();
@@ -202,17 +369,43 @@ impl Desktop {
     }
 
     pub(crate) fn store_key(&mut self, cx: &mut Context<Self>) {
-        let key = zeroize::Zeroizing::new(self.fields.key.read(cx).text.clone());
-        match optimal_providers::credentials::store_provider(&self.catalog_provider, &key) {
-            Ok(()) => {
-                self.fields
-                    .key
-                    .update(cx, |field, cx| field.set(String::new(), cx));
-                self.notice = Some("API key saved in Windows Credential Manager.".into());
-                self.refresh_provider_catalog();
-            }
-            Err(error) => self.notice = Some(error.to_string()),
+        if self.key_pending {
+            return;
         }
+        let key = zeroize::Zeroizing::new(self.fields.key.read(cx).text.clone());
+        self.fields
+            .key
+            .update(cx, |field, cx| field.set(String::new(), cx));
+        self.change_key(Some(key), cx);
+    }
+
+    pub(crate) fn change_key(
+        &mut self,
+        key: Option<zeroize::Zeroizing<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_pending {
+            return;
+        }
+        self.key_pending = true;
+        let channel = self.channel.clone();
+        let provider = self.catalog_provider.clone();
+        self.runtime.spawn(async move {
+            let id = provider.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                use optimal_providers::credentials::{clear_provider, store_provider};
+                match key {
+                    Some(secret) => store_provider(&id, &secret).map(|()| true),
+                    None => clear_provider(&id).map(|()| false),
+                }
+            })
+            .await
+            .map_err(|_| "Credential operation interrupted.".to_owned())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+            let _ = channel
+                .send(Update::CredentialChanged { provider, result })
+                .await;
+        });
         cx.notify();
     }
 
@@ -223,7 +416,9 @@ impl Desktop {
             self.models.clear();
             self.reasoning_models.clear();
             self.context_windows.clear();
+            self.model_info.clear();
             self.credential.clear();
+            self.has_saved_key = false;
             self.refresh_provider_catalog();
         }
     }
@@ -239,6 +434,7 @@ impl Desktop {
         );
     }
 
+    #[cfg(windows)]
     pub(crate) fn connect_copilot(&mut self, cx: &mut Context<Self>) {
         if self.copilot_signing_in {
             return;

@@ -19,7 +19,24 @@ pub async fn backup_database(
         .map_err(|_| error("the database backup worker stopped"))?
 }
 
-fn snapshot(source: &Path, destination: &Path) -> Result<()> {
+#[cfg(unix)]
+pub(super) fn require_standalone(path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match Path::new(&name).symlink_metadata() {
+            Err(reason) if reason.kind() == io::ErrorKind::NotFound => (),
+            _ => {
+                return Err(error(
+                    "use a standalone snapshot path without SQLite sidecars",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn snapshot(source: &Path, destination: &Path) -> Result<()> {
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -30,6 +47,8 @@ fn snapshot(source: &Path, destination: &Path) -> Result<()> {
         Err(_) => return Err(error("could not inspect the backup destination")),
     }
 
+    #[cfg(unix)]
+    require_standalone(destination)?;
     let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let application =
         source.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?;

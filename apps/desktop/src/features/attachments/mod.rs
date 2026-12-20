@@ -1,7 +1,9 @@
 use crate::app::{Desktop, theme::*};
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gpui_kit::component::{Selectable, Sizable, WindowExt, button::Button, tooltip::Tooltip};
+use gpui_kit::component::{
+    Selectable, Sizable, WindowExt, button::Button, input::InlineToken, tooltip::Tooltip,
+};
 use gpui_kit::{
     App, ClipboardEntry, ClipboardItem, Context, Div, Focusable, Image, ImageFormat, ObjectFit,
     PathPromptOptions, Window, div, img, prelude::*, px, relative, rgba,
@@ -11,7 +13,7 @@ use optimal_runtime::protocol::desktop::{
     MAX_ATTACHMENTS, PromptAttachment, image_type,
 };
 use std::{
-    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
+    collections::{HashMap, hash_map::DefaultHasher},
     fs::File,
     hash::{Hash, Hasher},
     io::Read,
@@ -19,8 +21,76 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-const MAX_TAGGED_FILES: usize = 5_000;
 const MAX_TAG_RESULTS: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptSegment<'a> {
+    Text(&'a str),
+    FileChip(&'a str),
+}
+
+/// Splits `text` into text runs and inline file chips for exact standalone
+/// `@<name>` tokens present in `attachments`. Returns the segments and the set
+/// of attachment indices rendered inline so callers omit them from the bottom row.
+pub(crate) fn split_inline_attachments<'a>(
+    text: &'a str,
+    attachments: &[String],
+) -> (Vec<PromptSegment<'a>>, std::collections::HashSet<usize>) {
+    let mut inline_indices = std::collections::HashSet::new();
+    if text.is_empty() || attachments.is_empty() || !text.contains('@') {
+        return (vec![PromptSegment::Text(text)], inline_indices);
+    }
+    let mut candidates: Vec<(usize, &str)> = attachments
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(idx, name)| (idx, name.as_str()))
+        .collect();
+    // Match longer names first to avoid prefix collisions (e.g. a.md.bak vs a.md).
+    candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+    let mut plain_start = 0usize;
+    while let Some(rel_at) = text[cursor..].find('@') {
+        let at = cursor + rel_at;
+        let preceded_ok = at == 0
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        let after_at = at + 1;
+        let matched = if preceded_ok {
+            candidates.iter().find_map(|&(idx, name)| {
+                let rest = text.get(after_at..)?;
+                if !rest.starts_with(name) {
+                    return None;
+                }
+                let end = after_at + name.len();
+                let followed_ok = end == text.len()
+                    || text[end..].chars().next().is_some_and(char::is_whitespace);
+                followed_ok.then_some((idx, name, end))
+            })
+        } else {
+            None
+        };
+        if let Some((idx, _name, end)) = matched {
+            if plain_start < at {
+                segments.push(PromptSegment::Text(&text[plain_start..at]));
+            }
+            segments.push(PromptSegment::FileChip(&text[after_at..end]));
+            inline_indices.insert(idx);
+            cursor = end;
+            plain_start = end;
+        } else {
+            cursor = after_at;
+        }
+    }
+    if plain_start < text.len() {
+        segments.push(PromptSegment::Text(&text[plain_start..]));
+    }
+    (segments, inline_indices)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -38,7 +108,17 @@ pub(crate) fn at_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
     Some((start, query))
 }
 
+#[cfg(unix)]
 pub(crate) fn collect_workspace_files(root: &Path) -> Vec<String> {
+    optimal_workspace::Workspace::open(root)
+        .and_then(|workspace| workspace.attachment_paths())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub(crate) fn collect_workspace_files(root: &Path) -> Vec<String> {
+    use std::collections::VecDeque;
+    const MAX_TAGGED_FILES: usize = 5_000;
     if !root.is_dir() {
         return Vec::new();
     }
@@ -236,6 +316,41 @@ pub(crate) fn open_image_preview(name: String, url: String, window: &mut Window,
     });
 }
 
+fn decode_attachment(name: &str, kind: Kind, bytes: Vec<u8>) -> Result<PromptAttachment> {
+    let content = match kind {
+        Kind::File => {
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("{name} must be a UTF-8 text file."))?;
+            AttachmentContent::Text(text.trim_start_matches('\u{feff}').to_owned())
+        }
+        Kind::Image => {
+            let mime = image_type(&bytes)
+                .with_context(|| format!("{name} must be a PNG, JPEG, GIF or WebP image."))?;
+            AttachmentContent::Image(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+        }
+    };
+    Ok(PromptAttachment {
+        name: name.to_owned(),
+        content,
+    })
+}
+
+fn load_project(root: &Path, path: &str, kind: Kind) -> Result<Vec<PromptAttachment>> {
+    #[cfg(windows)]
+    {
+        load(vec![root.join(path)], kind)
+    }
+    #[cfg(unix)]
+    {
+        let limit = match kind {
+            Kind::File => MAX_ATTACHED_TEXT_BYTES,
+            Kind::Image => MAX_ATTACHED_IMAGE_BYTES,
+        };
+        let bytes = optimal_workspace::Workspace::open(root)?.attachment(path, limit)?;
+        Ok(vec![decode_attachment(path, kind, bytes)?])
+    }
+}
+
 fn load(paths: Vec<PathBuf>, kind: Kind) -> Result<Vec<PromptAttachment>> {
     ensure!(
         paths.len() <= MAX_ATTACHMENTS,
@@ -262,22 +377,7 @@ fn load(paths: Vec<PathBuf>, kind: Kind) -> Result<Vec<PromptAttachment>> {
             "The selected files exceed the attachment size limit."
         );
         remaining -= bytes.len();
-        let content = match kind {
-            Kind::File => {
-                let text = String::from_utf8(bytes)
-                    .with_context(|| format!("{name} must be a UTF-8 text file."))?;
-                AttachmentContent::Text(text.trim_start_matches('\u{feff}').to_owned())
-            }
-            Kind::Image => {
-                let mime = image_type(&bytes)
-                    .with_context(|| format!("{name} must be a PNG, JPEG, GIF or WebP image."))?;
-                AttachmentContent::Image(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
-            }
-        };
-        attachments.push(PromptAttachment {
-            name: name.to_owned(),
-            content,
-        });
+        attachments.push(decode_attachment(name, kind, bytes)?);
     }
     Ok(attachments)
 }
@@ -381,7 +481,8 @@ impl Desktop {
         if !self.workspace.is_empty() {
             let full_path = Path::new(&self.workspace).join(rel_path);
             let kind = kind_for_path(&full_path);
-            let mut next_attachment = match load(vec![full_path], kind) {
+            let mut next_attachment = match load_project(Path::new(&self.workspace), rel_path, kind)
+            {
                 Ok(items) => items,
                 Err(error) => {
                     self.notice = Some(error.to_string());
@@ -413,17 +514,36 @@ impl Desktop {
             }
         }
         if attached && let Some(start) = query_range {
-            let before = &text[..start];
-            let after = &text[cursor..];
-            let after = if before.ends_with(char::is_whitespace) && after.starts_with(' ') {
-                &after[1..]
-            } else {
-                after
-            };
-            let updated = format!("{before}{after}");
+            let needs_space = !text[cursor..].starts_with(char::is_whitespace);
+            let token = InlineToken::new(rel_path, format!("@{rel_path}")).with_label(rel_path);
+            let inserted = self.fields.prompt.update(cx, |input, cx| {
+                if input
+                    .replace_range_with_token(start..cursor, token, window, cx)
+                    .is_ok()
+                {
+                    if needs_space {
+                        input.insert(" ", window, cx);
+                    }
+                    Some(input.value().to_string())
+                } else {
+                    None
+                }
+            });
             self.attachment_menu_dismissed = true;
             self.at_selection = 0;
-            self.set_draft_with_cursor(updated, start, window, cx);
+            if let Some(updated_text) = inserted {
+                self.inline_file_tags.insert(rel_path.to_owned());
+                self.prompt_changed(&updated_text, cx);
+            } else {
+                let before = &text[..start];
+                let after = &text[cursor..];
+                let after = if before.ends_with(char::is_whitespace) && after.starts_with(' ') {
+                    &after[1..]
+                } else {
+                    after
+                };
+                self.set_draft_with_cursor(format!("{before}{after}"), start, window, cx);
+            }
         } else if let Some(start) = query_range {
             self.attachment_menu_dismissed = true;
             self.at_selection = 0;
@@ -703,6 +823,14 @@ impl Desktop {
         &self,
         cx: &mut Context<Self>,
     ) -> Vec<gpui_kit::AnyElement> {
+        let inline_tokens: std::collections::HashSet<String> = self
+            .fields
+            .prompt
+            .read(cx)
+            .tokens()
+            .iter()
+            .map(|span| span.token().id().to_string())
+            .collect();
         self.attachments
             .iter()
             .enumerate()
@@ -710,6 +838,9 @@ impl Desktop {
                 let AttachmentContent::Text(_) = &attachment.content else {
                     return None;
                 };
+                if inline_tokens.contains(&attachment.name) {
+                    return None;
+                }
                 Some(
                     div()
                         .flex_none()
@@ -865,5 +996,62 @@ mod tests {
         assert_eq!(decoded.format, ImageFormat::Png);
         assert!(!decoded.bytes.is_empty());
         assert!(cached_data_url_image("not-a-data-url").is_none());
+    }
+
+    #[test]
+    fn split_inline_attachments_replaces_exact_standalone_mentions_in_place() {
+        let attachments = vec![
+            "docs/harness-e2e-problems-2026-12-20.md".to_owned(),
+            "other.txt".to_owned(),
+        ];
+        let (segments, inline) = split_inline_attachments(
+            "check whether these problems are solved @docs/harness-e2e-problems-2026-12-20.md",
+            &attachments,
+        );
+        assert_eq!(
+            segments,
+            vec![
+                PromptSegment::Text("check whether these problems are solved "),
+                PromptSegment::FileChip("docs/harness-e2e-problems-2026-12-20.md"),
+            ]
+        );
+        assert!(inline.contains(&0));
+        assert!(!inline.contains(&1));
+
+        let mid = vec!["a.rs".to_owned(), "b.rs".to_owned()];
+        let (segments, inline) = split_inline_attachments("compare @a.rs and @b.rs please", &mid);
+        assert_eq!(
+            segments,
+            vec![
+                PromptSegment::Text("compare "),
+                PromptSegment::FileChip("a.rs"),
+                PromptSegment::Text(" and "),
+                PromptSegment::FileChip("b.rs"),
+                PromptSegment::Text(" please"),
+            ]
+        );
+        assert_eq!(inline.len(), 2);
+
+        // Non-boundary and unmatched mentions stay plain text.
+        let (segments, inline) =
+            split_inline_attachments("email@a.rs and @a.rs2 and @missing.rs", &mid);
+        assert_eq!(
+            segments,
+            vec![PromptSegment::Text("email@a.rs and @a.rs2 and @missing.rs")]
+        );
+        assert!(inline.is_empty());
+
+        // Longer attachment name wins prefix matching.
+        let prefixed = vec!["docs/a.md".to_owned(), "docs/a.md.bak".to_owned()];
+        let (segments, inline) = split_inline_attachments("check @docs/a.md.bak", &prefixed);
+        assert_eq!(
+            segments,
+            vec![
+                PromptSegment::Text("check "),
+                PromptSegment::FileChip("docs/a.md.bak"),
+            ]
+        );
+        assert!(inline.contains(&1));
+        assert!(!inline.contains(&0));
     }
 }

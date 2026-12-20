@@ -4,6 +4,54 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+#[cfg(all(target_os = "linux", feature = "workspace"))]
+#[tokio::test]
+async fn linux_denial_never_dispatches_an_approved_mode_command() {
+    let scratch = crate::test_scratch();
+    let workspace = scratch.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let server = Harness::start(&scratch.path().join("deny.sqlite"), &instance(&scratch)).await;
+    server
+        .configure(SessionConfig {
+            workspace: workspace.display().to_string(),
+            allow_write: true,
+            allow_shell: true,
+            ..config()
+        })
+        .await;
+    let mut transcript = Transcript::default();
+    let mut stream = subscribe(&server.endpoint, key(), 0).await.unwrap();
+    until(&mut stream, &mut transcript, Transcript::synced).await;
+    server.prompt("Exercise shell alias persistence").await;
+    until(&mut stream, &mut transcript, |v| !v.pending.is_empty()).await;
+    let (&id, pending) = transcript.pending.first_key_value().unwrap();
+    assert_eq!(pending.operation.name(), "execute_command");
+    assert_eq!(pending.operation.arguments()["shell"], "sh");
+    command(
+        &server.endpoint,
+        Request::Resolve {
+            id,
+            decision: Decision::Deny,
+        },
+    )
+    .await
+    .unwrap();
+    until(&mut stream, &mut transcript, committed).await;
+    assert_eq!(transcript.latest_decision, Some((id, Decision::Deny)));
+    assert!(!workspace.join("alias-test.txt").exists());
+    assert!(
+        !server
+            .database
+            .replay("fixture", 0)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "dispatch_claimed")
+    );
+    drop(stream);
+    server.shutdown().await;
+}
+
 #[cfg(all(windows, feature = "workspace"))]
 #[tokio::test]
 async fn desktop_executes_shell_alias_once_and_continues_to_final_answer() {
@@ -39,7 +87,7 @@ async fn desktop_executes_shell_alias_once_and_continues_to_final_answer() {
     server.shutdown().await;
 }
 
-#[cfg(all(windows, feature = "workspace"))]
+#[cfg(feature = "workspace")]
 #[tokio::test]
 async fn desktop_replaces_rejected_previews_and_completes_after_two_validation_errors() {
     let scratch = crate::test_scratch();
@@ -177,7 +225,210 @@ async fn desktop_reopens_an_incomplete_response_and_continues_the_same_prompt() 
     server.shutdown().await;
 }
 
-#[cfg(all(windows, feature = "workspace"))]
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn unix_cascade_undo_uses_published_snapshots_across_suspension() {
+    use optimal_core::{model::ToolCall, tools::ToolOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().canonicalize().unwrap().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let file = project.join("notes");
+    std::fs::write(&file, "start").unwrap();
+    let db = Database::open(dir.path().join("profile.sqlite"))
+        .await
+        .unwrap();
+    let service = Service::new(db.clone(), true).await.unwrap();
+    let configuration = SessionConfig {
+        workspace: project.display().to_string(),
+        allow_write: true,
+        ..config()
+    };
+    db.configure("fixture", configuration.clone())
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for replacement in ["one", "two"] {
+        let mut store = db.attach("fixture", "main").await.unwrap();
+        store
+            .begin(
+                RunSpec {
+                    provider: "offline".into(),
+                    model: backend::DEMO_MODEL.into(),
+                    scope: json!(null),
+                    reasoning: Default::default(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let id = store.last_run_id().unwrap();
+        ids.push(id);
+        let (tools, tracker) =
+            backend::tools_with_tracker(&configuration, db.path(), None, false, None)
+                .await
+                .unwrap();
+        let call = |name: &str, args: serde_json::Value| {
+            tools
+                .definitions()
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap()
+                .validate(&ToolCall {
+                    id: "test".into(),
+                    name: name.into(),
+                    arguments: args.to_string(),
+                })
+                .unwrap()
+        };
+        let token = CancellationToken::new();
+        let ToolOutcome::Success { result } = tools
+            .execute(&call("read_file", json!({"path":"notes"})), &token)
+            .await
+        else {
+            panic!()
+        };
+        let edit = call(
+            "write_file",
+            json!({"path":"notes","revision":result["revision"],"content":replacement}),
+        );
+        assert!(tools.requires_approval(&edit));
+        assert!(matches!(
+            tools.execute(&edit, &token).await,
+            ToolOutcome::Applied { .. }
+        ));
+        db.unix_edits(id, tracker.unwrap().take(), false)
+            .await
+            .unwrap();
+        if replacement == "two" {
+            std::fs::write(&file, "outside save").unwrap();
+        }
+        store
+            .finish(
+                RunStatus::Completed,
+                Some(Message::text(Role::Assistant, "Done")),
+            )
+            .await
+            .unwrap();
+        drop(store);
+        let records = db.unix_edits(id, Vec::new(), true).await.unwrap();
+        let (summary, diff) =
+            optimal_workspace::summarize(id, configuration.workspace.clone(), "completed", records)
+                .unwrap();
+        db.record_run_summary(id, summary, diff).await.unwrap();
+    }
+    let undo = || Request::UndoRun {
+        key: key(),
+        run_id: ids[0],
+    };
+    assert!(service.request(undo()).await.is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "outside save");
+    std::fs::write(&file, "two").unwrap();
+    let result = service.request(undo()).await.unwrap();
+    assert!(
+        matches!(result,Frame::RunUndone{reverted_run_ids,..} if reverted_run_ids==vec![ids[1],ids[0]])
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "start");
+}
+
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn approved_unix_creation_survives_restart_and_undo_refuses_outside_saves() {
+    let scratch = tempfile::tempdir().unwrap();
+    let repo = scratch.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let db = scratch.path().join("undo.sqlite");
+    let name = instance(&scratch);
+    let server = Harness::start(&db, &name).await;
+    server
+        .configure(SessionConfig {
+            workspace: repo.display().to_string(),
+            allow_write: true,
+            ..config()
+        })
+        .await;
+    let mut pipe = subscribe(&server.endpoint, key(), 0).await.unwrap();
+    let mut view = Transcript::default();
+    server.prompt("Write the demo file").await;
+    until(&mut pipe, &mut view, |v| !v.pending.is_empty()).await;
+    let path = repo.join("optimal-demo.txt");
+    assert!(!path.exists());
+    let id = *view.pending.first_key_value().unwrap().0;
+    command(
+        &server.endpoint,
+        Request::Resolve {
+            id,
+            decision: Decision::Allow,
+        },
+    )
+    .await
+    .unwrap();
+    until(&mut pipe, &mut view, committed).await;
+    drop(pipe);
+    server.shutdown().await;
+    let original = std::fs::read(&path).unwrap();
+    let server = Harness::start(&db, &name).await;
+    let (_, _, state) = server
+        .database
+        .history_snapshot(key(), None, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    let summary = state.latest_run_summary.unwrap();
+    assert_eq!(summary.files[0].path, "optimal-demo.txt");
+    let run_id = summary.run_id;
+    let undo = || Request::UndoRun { key: key(), run_id };
+    std::fs::write(&path, "external").unwrap();
+    assert!(command(&server.endpoint, undo()).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+    std::fs::write(&path, original).unwrap();
+    assert!(matches!(
+        command(&server.endpoint, undo()).await.unwrap(),
+        Frame::RunUndone { .. }
+    ));
+    assert!(!path.exists());
+    server.shutdown().await;
+}
+
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn unix_workspace_rechecks_saved_grants_when_opening_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("service.sqlite");
+    let mut configuration = SessionConfig {
+        workspace: dir.path().to_string_lossy().into_owned(),
+        ..config()
+    };
+    backend::validate(&mut configuration, true, &database)
+        .await
+        .unwrap();
+    let tools = backend::tools(&configuration, &database).await.unwrap();
+    assert_eq!(tools.definitions().len(), 5);
+    for (write, shell, full) in [
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        configuration.allow_write = write;
+        configuration.allow_shell = shell;
+        configuration.full_control = full;
+        if cfg!(target_os = "linux") && write && !full {
+            backend::validate(&mut configuration, true, &database)
+                .await
+                .unwrap();
+            let tools = backend::tools(&configuration, &database).await.unwrap();
+            assert_eq!(tools.approval_scope()["shell_execution"], "host");
+            continue;
+        }
+        assert!(
+            backend::validate(&mut configuration, true, &database)
+                .await
+                .is_err()
+        );
+        assert!(backend::tools(&configuration, &database).await.is_err());
+    }
+}
+
+#[cfg(feature = "workspace")]
 #[tokio::test]
 async fn workspace_browser_lists_live_files_and_pages_local_paths() {
     let dir = tempfile::tempdir().unwrap();
@@ -189,6 +440,8 @@ async fn workspace_browser_lists_live_files_and_pages_local_paths() {
     )
     .unwrap();
     std::fs::write(dir.path().join("notes.txt"), "protected").unwrap();
+    #[cfg(unix)]
+    std::fs::write(dir.path().join(".env"), "private").unwrap();
     service
         .configure(SessionConfig {
             tokens: Default::default(),
@@ -212,6 +465,8 @@ async fn workspace_browser_lists_live_files_and_pages_local_paths() {
     assert!(!truncated);
     assert!(entries.iter().any(|entry| entry.path == "example.rs"));
     assert!(entries.iter().any(|entry| entry.path == "notes.txt"));
+    #[cfg(unix)]
+    assert!(!entries.iter().any(|entry| entry.path == ".env"));
     let Frame::WorkspaceFile {
         lines,
         truncated: true,
@@ -232,7 +487,12 @@ async fn workspace_browser_lists_live_files_and_pages_local_paths() {
     assert_eq!(lines[0].number, 1);
     assert_eq!(lines[0].text, "pub fn example() {}");
     assert_eq!(next_line, 161);
-    for path in ["example.rs:stream", "missing-file.txt"] {
+    for path in [
+        "example.rs:stream",
+        "missing-file.txt",
+        #[cfg(unix)]
+        ".env",
+    ] {
         assert!(
             command(
                 &service.endpoint,
@@ -477,7 +737,7 @@ async fn a_commit_during_replay_handoff_arrives_once_with_the_exact_message_id()
     other.await.unwrap().unwrap();
 }
 
-#[cfg(all(windows, feature = "workspace"))]
+#[cfg(feature = "workspace")]
 #[tokio::test]
 async fn recreated_desktop_client_restores_pending_approval_and_both_clients_observe_the_winner() {
     let scratch = crate::test_scratch();
@@ -723,25 +983,113 @@ impl Drop for ChildGuard {
     }
 }
 
-#[tokio::test]
-async fn crashing_service_mid_stream_replay_clears_the_preview_and_marks_interrupted() {
-    let scratch = crate::test_scratch();
-    let path = scratch.path().join("crash.sqlite");
-    let name = instance(&scratch);
-    let endpoint = Endpoint::for_user(&name).unwrap();
+async fn start_crash_fixture(path: &Path, name: &str) -> (ChildGuard, Endpoint) {
+    let endpoint = Endpoint::for_user(name).unwrap();
     let child = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
             "service::tests::feed_and_edits::service_crash_fixture",
         ])
-        .env("OPTIMAL_PHASE4_DB", &path)
-        .env("OPTIMAL_PHASE4_INSTANCE", &name)
+        .env("OPTIMAL_PHASE4_DB", path)
+        .env("OPTIMAL_PHASE4_INSTANCE", name)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut child = ChildGuard(child);
+    let child = ChildGuard(child);
     wait_ready(&endpoint).await;
+    (child, endpoint)
+}
+
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn interrupted_approval_resumes_once_only_after_a_decision() {
+    for decision in [Decision::Allow, Decision::Deny] {
+        let scratch = crate::test_scratch();
+        let path = scratch.path().join("approval.sqlite");
+        let repo = scratch.path().join("Approval project");
+        std::fs::create_dir(&repo).unwrap();
+        let target = repo.join("optimal-demo.txt");
+        let name = instance(&scratch);
+        let (mut child, endpoint) = start_crash_fixture(&path, &name).await;
+        command(
+            &endpoint,
+            Request::Configure {
+                session: key().session,
+                configuration: SessionConfig {
+                    workspace: repo.canonicalize().unwrap().display().to_string(),
+                    allow_write: true,
+                    ..config()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let mut feed = subscribe(&endpoint, key(), 0).await.unwrap();
+        command(
+            &endpoint,
+            Request::Start {
+                key: key(),
+                input: Start::Prompt {
+                    text: "Write the demo file".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let mut view = Transcript::default();
+        until(&mut feed, &mut view, |v| !v.pending.is_empty()).await;
+        let id = *view.pending.keys().next().unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        drop(feed);
+        let server = Harness::start(&path, &name).await;
+        let resume = |approval_id| {
+            command(
+                &server.endpoint,
+                Request::ResumeApprovalRun {
+                    key: key(),
+                    approval_id,
+                },
+            )
+        };
+        assert!(resume(id).await.is_err());
+        command(&server.endpoint, Request::Resolve { id, decision })
+            .await
+            .unwrap();
+        assert!(resume(id + 1).await.is_err());
+        assert!(!target.exists());
+        let mut restored = subscribe(&server.endpoint, key(), 0).await.unwrap();
+        let mut view = Transcript::default();
+        until(&mut restored, &mut view, Transcript::synced).await;
+        assert_eq!(view.latest_decision, Some((id, decision)));
+        assert_eq!(
+            view.durable_status.as_deref(),
+            Some(wire::APPROVAL_CONTINUATION_STATUS)
+        );
+        let (a, b) = tokio::join!(resume(id), resume(id));
+        assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+        until(&mut restored, &mut view, committed).await;
+        assert!(resume(id).await.is_err());
+        assert_eq!(target.exists(), decision == Decision::Allow);
+        let events = server.database.replay("fixture", 0).await.unwrap();
+        let count = |kind: &str| events.iter().filter(|event| event.kind == kind).count();
+        assert_eq!(count("run_resumed"), 1);
+        assert_eq!(
+            count("dispatch_claimed"),
+            usize::from(decision == Decision::Allow)
+        );
+        drop(restored);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn crashing_service_mid_stream_replay_clears_the_preview_and_marks_interrupted() {
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("crash.sqlite");
+    let name = instance(&scratch);
+    let (mut child, endpoint) = start_crash_fixture(&path, &name).await;
     command(
         &endpoint,
         Request::Configure {

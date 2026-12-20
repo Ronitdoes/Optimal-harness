@@ -1,6 +1,6 @@
 use super::{
     CatalogModel, ChatPolicy, Provider, Route, authenticate, base_url, checked, client, codec,
-    endpoint, local_base, provider, saved_or_environment, sse, transport,
+    endpoint, local_base, provider, provider_key, sse, transport,
 };
 use anyhow::{Context, Result, ensure};
 use optimal_core::model::{
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 mod bedrock;
 mod cloud;
-mod discovery;
+pub(crate) mod discovery;
 mod gemini;
 mod requests;
 mod sigv4;
@@ -260,13 +260,24 @@ pub(super) struct Chat {
 
 impl Chat {
     pub(super) async fn connect(id: &str, key: &str) -> Result<Self> {
-        Self::connect_with_credential(id, key, saved_or_environment).await
+        #[cfg(all(unix, feature = "keychain"))]
+        {
+            // A retired model in restored history must be replaceable even
+            // when the native credential store is locked or unavailable.
+            if local_base(id).is_none() {
+                super::validate_bundled_chat_model(id, key)?;
+            }
+            let secret = provider_key(id).await?;
+            Self::connect_with_credential(id, key, |_| Ok(secret)).await
+        }
+        #[cfg(not(all(unix, feature = "keychain")))]
+        Self::connect_with_credential(id, key, super::saved_or_environment).await
     }
 
     async fn connect_with_credential(
         id: &str,
         key: &str,
-        credential: impl Fn(&str) -> Result<Option<String>>,
+        credential: impl FnOnce(&str) -> Result<Option<String>>,
     ) -> Result<Self> {
         let definition = provider(id)?;
         Self::connect_model(id, key, &definition, credential, None).await
@@ -276,7 +287,7 @@ impl Chat {
         id: &str,
         key: &str,
         definition: &Provider,
-        credential: impl Fn(&str) -> Result<Option<String>>,
+        credential: impl FnOnce(&str) -> Result<Option<String>>,
         gateway: Option<transport::GatewayClient>,
     ) -> Result<Self> {
         let configured_model = definition.models.find(key);

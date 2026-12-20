@@ -1,6 +1,48 @@
 use super::*;
 use std::{env, fs, process::Command};
 
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn restoring_a_snapshot_retires_open_approvals_without_changing_the_original() {
+    use crate::storage::sqlite::{backup_database, restore_profile};
+
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("live.sqlite");
+    let (db, mut store) = setup(&path).await;
+    store.begin(spec(), false).await.unwrap();
+    let batch = store
+        .propose(assistant_call(), vec![bound("exact.txt")])
+        .await
+        .unwrap();
+    let id = batch.calls[0].approval_id.unwrap();
+    let pending = scratch.path().join("pending.sqlite");
+    backup_database(&path, &pending).await.unwrap();
+    assert_eq!(db.pending().await.unwrap()[0].id, id);
+    drop(store);
+    db.recover().await.unwrap();
+    db.resolve(id, Decision::Allow).await.unwrap();
+    let approved = scratch.path().join("approved.sqlite");
+    backup_database(&path, &approved).await.unwrap();
+    for backup in [pending, approved] {
+        let copy = backup.with_extension("restored");
+        restore_profile(&backup, &copy).unwrap();
+        let restored = Database::open_existing(copy.join("sessions.sqlite"))
+            .await
+            .unwrap();
+        restored.recover().await.unwrap();
+        assert!(restored.pending().await.unwrap().is_empty());
+        assert!(restored.resolve(id, Decision::Allow).await.is_err());
+        let events = restored.replay(SESSION, 0).await.unwrap();
+        assert_eq!(events.last().unwrap().payload, "interrupted");
+        assert!(events.iter().any(|e| e.kind == "approval_invalidated"));
+        assert!(!events.iter().any(|e| e.kind == "dispatch_claimed"));
+    }
+    assert_eq!(
+        db.replay(SESSION, 0).await.unwrap().last().unwrap().kind,
+        "approval_resolved"
+    );
+}
+
 #[tokio::test]
 async fn shell_aliases_survive_batch_validation_and_reopen_without_relaxing_command_checks() {
     let scratch = crate::test_scratch();

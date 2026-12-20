@@ -1,6 +1,6 @@
 # OPTIMAL architecture
 
-OPTIMAL is a local-first coding agent. A Rust engine runs inside the Windows GPUI desktop. Use the [development phases](phases.md) for the roadmap, build commands, and verification.
+OPTIMAL is a local-first coding agent. A Rust engine runs inside the GPUI desktop on Windows and the [macOS and Linux preview](macos-linux-release.md). Use the [development phases](phases.md) for the roadmap, build commands, and verification.
 
 ## Components and data flow
 
@@ -8,9 +8,9 @@ OPTIMAL is a local-first coding agent. A Rust engine runs inside the Windows GPU
 |---|---|
 | [optimal-core](../crates/core/src/) | Agent loop, model and tool contracts, planning, questions, memory sessions and presentation data. |
 | [optimal-providers](../crates/providers/src/) | Provider catalog, credentials, request routing, streaming and operations. |
-| [optimal-workspace](../crates/workspace/src/) | Windows filesystem grants, execution, inspection, changes and recovery. |
+| [optimal-workspace](../crates/workspace/src/) | File and Git inspection, editing, recovery and undo across platforms, plus Windows command execution. |
 | [optimal-runtime](../crates/runtime/src/) | SQLite persistence, IPC protocol, service lifecycle and coordination. |
-| [optimal-desktop](../apps/desktop/src/) | Windows GPUI application, features, layout and rendering. |
+| [optimal-desktop](../apps/desktop/src/) | GPUI application, features, layout and rendering. |
 
 Core is independent of the other packages. Providers and workspace depend only on core. Runtime coordinates these libraries and owns the shared database and protocol types. The desktop uses the libraries directly. Keep application dependencies out of libraries. Use the [integration tests](../tests/integration/) for scenarios crossing these boundaries.
 
@@ -35,6 +35,12 @@ The active model writes notes about the newly archived turns and folds the prece
 The session journal retains originals and earlier checkpoints on each branch. A checkpoint stores its message boundary, up to 64 KiB of summary text and optional versioned rules, status and open items. Legacy checkpoints remain readable. When tools are enabled and there is space, `search_compacted_history` ranks matches for a `query` and `read_compacted_record` reads an `id` in 2 KiB pages using `offset` and `next_offset`. M identifiers address turns, T identifiers address tool calls with results and L identifiers address previous summaries. Provider reasoning and replay metadata are excluded from retrieved turns.
 
 ## Workspace and command boundaries
+
+The [macOS and Linux preview](macos-linux-release.md#3-port-workspace-access-in-two-steps) starts with read-only access to an explicitly selected project. **Ask before edits** adds individually approved changes outside plan mode. File tools resolve relative paths from a pinned directory. Protected dotenv files require explicit approval for reads and cannot be edited. The desktop browser and project attachment picker omit them.
+
+The [Unix writer](../crates/workspace/src/unix/publish.rs) takes an advisory project lock, stages a complete file, saves the original, and installs the replacement only if the destination is free. Concurrent saves can interrupt publication. See [recovery and concurrency](macos-linux-release.md#recovery-and-concurrency) before working on a shared directory. Undo checks the project identity and the hash of each published result against the current file.
+
+The following table describes the Windows backend.
 
 | Surface | Access model |
 |---|---|

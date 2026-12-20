@@ -2,11 +2,45 @@ use super::*;
 impl Desktop {
     pub(crate) fn handle(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
+            Update::CredentialChanged { provider, result } => {
+                self.key_pending = false;
+                self.notice = Some(match result {
+                    Ok(saved) => {
+                        if self.catalog_provider == provider {
+                            self.has_saved_key = saved;
+                            self.refresh_provider_catalog();
+                        }
+                        if saved {
+                            let entry = self.provider_catalogs.entry(provider.clone()).or_default();
+                            entry.loaded = false;
+                            entry.loading = true;
+                            self.send(
+                                Request::ProviderSettings {
+                                    provider: provider.clone(),
+                                },
+                                Reply::PickerCatalog(provider.clone()),
+                            );
+                        } else {
+                            self.provider_catalogs.remove(&provider);
+                        }
+                        self.send(Request::ConfiguredProviders, Reply::ConfiguredProviders);
+                        let action = if saved { "saved in" } else { "removed from" };
+                        format!(
+                            "{provider} API key {action} {}.",
+                            optimal_providers::credentials::STORE_NAME
+                        )
+                    }
+                    Err(error) => error,
+                });
+                cx.notify();
+            }
             Update::Automation(result) => self.automation_result = result,
+            #[cfg(windows)]
             Update::CopilotCode(url, code) => {
                 self.copilot_code = Some((url, code));
                 cx.notify();
             }
+            #[cfg(windows)]
             Update::CopilotConnected(result) => {
                 self.copilot_signing_in = false;
                 self.copilot_code = None;
@@ -93,6 +127,9 @@ impl Desktop {
                     });
                     self.connected = false;
                     self.feed.cancel();
+                }
+                Frame::CatalogUpdated { .. } => {
+                    self.apply_catalog_updated(cx);
                 }
                 frame => {
                     let rows_before = self.conversation_rows.len();
@@ -189,6 +226,42 @@ impl Desktop {
             }
             Update::Reply(reply, result) => {
                 let result = *result;
+                if let Reply::PickerCatalog(provider) = &reply {
+                    if let Ok(Frame::Settings {
+                        models,
+                        reasoning_models,
+                        context_windows,
+                        model_info,
+                        ..
+                    }) = result
+                    {
+                        self.context_windows.extend(context_windows.clone());
+                        if model_picker::recent::refresh_recent_metadata(
+                            &mut self.recent_models,
+                            provider,
+                            &model_info,
+                        ) {
+                            self.persist_recent_models();
+                        }
+                        self.provider_catalogs.insert(
+                            provider.clone(),
+                            model_picker::recent::ProviderCatalog {
+                                models,
+                                reasoning_models,
+                                context_windows,
+                                model_info,
+                                loading: false,
+                                loaded: true,
+                            },
+                        );
+                    } else {
+                        let catalog = self.provider_catalogs.entry(provider.clone()).or_default();
+                        catalog.loading = false;
+                        catalog.loaded = true;
+                    }
+                    cx.notify();
+                    return;
+                }
                 if matches!(&reply, Reply::Settings(id) if id != &self.catalog_provider)
                     || matches!(&reply, Reply::Catalog if self.catalog_provider != "openrouter")
                 {
@@ -246,7 +319,7 @@ impl Desktop {
                         frame
                     }
                     Err(error) => {
-                        if matches!(reply, Reply::Catalog) {
+                        if matches!(reply, Reply::Catalog | Reply::ConfiguredProviders) {
                             return;
                         }
                         if error.unavailable {
@@ -280,6 +353,16 @@ impl Desktop {
                         self.sync_background_activity(&entries);
                         self.sessions = entries;
                         self.projects.reindex(&self.sessions);
+                        if self.recent_models.is_empty() {
+                            model_picker::recent::seed_recent_from_sessions(
+                                &mut self.recent_models,
+                                &self.sessions,
+                            );
+                            if !self.recent_models.is_empty() {
+                                self.persist_recent_models();
+                                self.ensure_picker_catalogs();
+                            }
+                        }
                         if self.any_background_session_active() {
                             self.ensure_session_poll(cx);
                         }
@@ -326,7 +409,8 @@ impl Desktop {
                     }
                     (Reply::Configure(key, configuration, send_draft), Frame::Accepted) => {
                         self.model_picker_open = false;
-                        self.new_permissions = Permissions::FullControl;
+                        self.composer_model_popover_open = false;
+                        self.new_permissions = Permissions::default();
                         self.projects.reveal(&configuration.workspace);
                         self.prepared_draft = Some((key.clone(), configuration));
                         if let Some(tab) =
@@ -344,10 +428,23 @@ impl Desktop {
                             self.send_prompt_with_plan(key, prompt, plan_mode, cx);
                         }
                     }
+                    (Reply::ConfiguredProviders, Frame::ConfiguredProviders { providers }) => {
+                        self.configured_providers = providers;
+                        self.ensure_picker_catalogs();
+                    }
+                    (Reply::CatalogReset, Frame::CatalogUpdated { .. }) => {
+                        self.apply_catalog_updated(cx);
+                        self.notice = Some("Catalog overrides reset.".into());
+                    }
                     (Reply::Configuration(key, configuration), Frame::Accepted) => {
+                        let model_changed = self.model != configuration.model
+                            || self.provider != configuration.provider;
                         self.model.clone_from(&configuration.model);
                         self.provider.clone_from(&configuration.provider);
                         self.model_picker_open = false;
+                        if model_changed {
+                            self.composer_model_popover_open = false;
+                        }
                         if let Some((draft, saved)) = &mut self.prepared_draft
                             && draft.session == key.session
                         {
@@ -376,28 +473,69 @@ impl Desktop {
                         Frame::Settings {
                             saved_key,
                             environment_key,
+                            store_unavailable,
                             models,
                             reasoning_models,
                             context_windows,
+                            model_info,
                         },
                     ) => {
+                        self.has_saved_key = saved_key;
                         self.credential = if saved_key {
-                            "Windows Credential Manager"
+                            optimal_providers::credentials::STORE_NAME.into()
                         } else if environment_key {
-                            "Service environment"
+                            "Service environment".into()
+                        } else if store_unavailable {
+                            optimal_providers::credentials::CredentialError::Unavailable.to_string()
                         } else {
-                            "API key setup"
+                            "API key setup".into()
+                        };
+                        let provider_id = self.catalog_provider.clone();
+                        self.models = models.clone();
+                        self.reasoning_models = reasoning_models.clone();
+                        self.context_windows.extend(context_windows.clone());
+                        self.model_info = model_info.clone();
+                        if model_picker::recent::refresh_recent_metadata(
+                            &mut self.recent_models,
+                            &provider_id,
+                            &model_info,
+                        ) {
+                            self.persist_recent_models();
                         }
-                        .into();
-                        self.models = models;
-                        self.reasoning_models = reasoning_models;
-                        self.context_windows.extend(context_windows);
+                        self.provider_catalogs.insert(
+                            provider_id,
+                            model_picker::recent::ProviderCatalog {
+                                models,
+                                reasoning_models,
+                                context_windows,
+                                model_info,
+                                loading: false,
+                                loaded: true,
+                            },
+                        );
                     }
                     _ => (),
                 }
             }
             _ => (),
         }
+    }
+
+    pub(crate) fn apply_catalog_updated(&mut self, cx: &mut Context<Self>) {
+        self.providers = optimal_providers::list();
+        let valid_ids: std::collections::HashSet<&str> =
+            self.providers.iter().map(|p| p.id.as_str()).collect();
+        if !valid_ids.contains(self.catalog_provider.as_str()) {
+            self.catalog_provider = optimal_providers::default_provider();
+        }
+        self.provider_catalogs
+            .retain(|id, _| valid_ids.contains(id.as_str()));
+        for catalog in self.provider_catalogs.values_mut() {
+            catalog.loaded = false;
+        }
+        self.send(Request::ConfiguredProviders, Reply::ConfiguredProviders);
+        self.refresh_provider_catalog();
+        cx.notify();
     }
 
     pub(crate) fn sync_session_active(&mut self, key: &SessionKey, active: bool) {

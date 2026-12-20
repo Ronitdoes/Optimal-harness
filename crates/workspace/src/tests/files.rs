@@ -807,3 +807,30 @@ async fn parallel_writes_to_new_nested_directories_succeed() {
         "gamma"
     );
 }
+
+#[tokio::test]
+async fn batch_noop_edit_reports_unchanged_and_success_outcome() {
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::write(root.join("note.txt"), "same\n").unwrap();
+    let run = workspace(root).start_run();
+    let read = result(tool(&run, "read_file", json!({"path": "note.txt"})).await);
+    let rev = read["revision"].as_str().unwrap();
+    let outcome = tool(
+        &run,
+        "batch_file_ops",
+        json!({
+            "operations": [
+                {"action": "edit", "path": "note.txt", "revision": rev, "old_text": "same", "new_text": "same"}
+            ]
+        }),
+    )
+    .await;
+    match outcome {
+        ToolOutcome::Success { result } => {
+            assert_eq!(result["results"][0]["edit"], "unchanged");
+            assert_eq!(result["results"][0]["status"], "unchanged");
+        }
+        other => panic!("expected Success for no-op batch edit, got {other:?}"),
+    }
+}

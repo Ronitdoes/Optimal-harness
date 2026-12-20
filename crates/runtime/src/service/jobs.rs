@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) enum Resume {
+    Question(i64),
+    Approval(i64),
+}
+
 impl Service {
     pub(super) async fn start(&self, key: SessionKey, input: Start) -> Result<()> {
         self.start_job(key, input, None).await
@@ -9,17 +14,16 @@ impl Service {
         &self,
         key: SessionKey,
         input: Start,
-        expected_question_run: Option<i64>,
+        expected: Option<Resume>,
     ) -> Result<()> {
-        self.start_with_revision(key, input, expected_question_run, None)
-            .await
+        self.start_with_revision(key, input, expected, None).await
     }
 
     pub(super) async fn start_with_revision(
         &self,
         key: SessionKey,
         mut input: Start,
-        expected_question_run: Option<i64>,
+        expected: Option<Resume>,
         mut revision: Option<String>,
     ) -> Result<()> {
         match &mut input {
@@ -69,7 +73,15 @@ impl Service {
         let configuration = self.database.configuration(&key).await?;
         let lease = self.database.share_execution(&mut change).await?;
         let waiting = self.database.waiting_question_run(&key).await?;
-        if let Some(run_id) = expected_question_run {
+        // Check the saved request under the same lease and lifecycle lock
+        // used to reserve the branch, including when two windows resume it.
+        if let Some(Resume::Approval(id)) = expected {
+            ensure!(
+                waiting.is_none() && self.database.can_resume_approval(&key, id).await?,
+                "This approval is no longer waiting to resume."
+            );
+        }
+        if let Some(Resume::Question(run_id)) = expected {
             ensure!(
                 waiting
                     .as_ref()

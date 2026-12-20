@@ -1,6 +1,63 @@
 use super::*;
 
-#[cfg(feature = "service")]
+#[cfg(all(unix, feature = "workspace", feature = "service"))]
+pub(in crate::storage::sqlite) fn unix_edits(
+    db: &mut Connection,
+    run_id: i64,
+    edits: Vec<optimal_workspace::EditRecord>,
+    terminal: bool,
+) -> Result<Vec<optimal_workspace::EditRecord>> {
+    let tx = immediate(db)?;
+    for edit in edits {
+        let prior: Option<(String, Option<Vec<u8>>)> = tx
+            .prepare_cached(
+                "SELECT unix_root,unix_after FROM run_baselines WHERE run_id=?1 AND path=?2",
+            )?
+            .query_row(params![run_id, edit.path], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        if let Some((root, after)) = prior {
+            let conflict = root != edit.root || after != edit.before;
+            tx.execute("UPDATE run_baselines SET unix_after=?3,unix_conflict=unix_conflict OR ?4 WHERE run_id=?1 AND path=?2",
+                params![run_id,edit.path,edit.after,conflict])?;
+        } else {
+            let digest = edit
+                .before
+                .as_deref()
+                .map(|bytes| artifact(&tx, bytes))
+                .transpose()?;
+            tx.execute("INSERT INTO run_baselines(run_id,path,existed,digest,unix_root,unix_mode,unix_after)
+                VALUES (?1,?2,?3,?4,?5,?6,?7)", params![run_id,edit.path,digest.is_some(),digest,edit.root,edit.mode,edit.after])?;
+        }
+    }
+    let mut result = Vec::new();
+    if terminal {
+        let mut statement = tx.prepare_cached(
+            "SELECT path,unix_root,unix_mode,existed,a.bytes,unix_after
+             FROM run_baselines rb LEFT JOIN artifacts a ON rb.digest=a.digest
+             WHERE run_id=?1 AND unix_root IS NOT NULL ORDER BY path",
+        )?;
+        let mut rows = statement.query([run_id])?;
+        while let Some(row) = rows.next()? {
+            result.push(optimal_workspace::EditRecord {
+                path: row.get(0)?,
+                root: row.get(1)?,
+                mode: row.get(2)?,
+                before: if row.get::<_, bool>(3)? {
+                    Some(row.get(4)?)
+                } else {
+                    None
+                },
+                after: row.get(5)?,
+            });
+        }
+    }
+    tx.commit()?;
+    Ok(result)
+}
+
+#[cfg(all(any(windows, test), feature = "service"))]
 pub(in crate::storage::sqlite) fn record_run_baseline(
     db: &mut Connection,
     run_id: i64,
@@ -18,7 +75,7 @@ pub(in crate::storage::sqlite) fn record_run_baseline(
     Ok(())
 }
 
-#[cfg(feature = "service")]
+#[cfg(all(windows, feature = "service"))]
 pub(in crate::storage::sqlite) fn record_run_baselines_batch(
     db: &mut Connection,
     run_id: i64,
@@ -43,7 +100,7 @@ pub(in crate::storage::sqlite) fn record_run_baselines_batch(
     Ok(())
 }
 
-#[cfg(feature = "service")]
+#[cfg(all(windows, feature = "service"))]
 pub(in crate::storage::sqlite) fn load_run_baselines(
     db: &Connection,
     run_id: i64,
@@ -139,6 +196,11 @@ pub(in crate::storage::sqlite) fn record_run_summary(
         undone,
         seq,
     ])?;
+    #[cfg(unix)]
+    tx.execute(
+        "UPDATE run_baselines SET unix_after=NULL WHERE run_id=?1",
+        [run_id],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -208,20 +270,36 @@ pub(in crate::storage::sqlite) fn load_run_undo_plan(
     drop(stmt);
 
     let chain_ids: Vec<i64> = chain.iter().map(|(cid, _)| *cid).collect();
+    #[cfg(unix)]
+    let mut unix_metadata = HashMap::new();
     let mut baselines_by_run: HashMap<i64, HashMap<String, Option<Vec<u8>>>> =
         HashMap::with_capacity(chain_ids.len());
     if !chain_ids.is_empty() {
         let chain_ids_json = serde_json::to_string(&chain_ids)?;
-        let mut base_stmt = db.prepare_cached(
-            "SELECT rb.run_id, rb.path, rb.existed, a.bytes
+        let fields = if cfg!(unix) {
+            ", rb.unix_root, rb.unix_mode, rb.unix_conflict"
+        } else {
+            ""
+        };
+        let mut base_stmt = db.prepare_cached(&format!(
+            "SELECT rb.run_id, rb.path, rb.existed, a.bytes{fields}
              FROM run_baselines rb
              LEFT JOIN artifacts a ON a.digest = rb.digest
              WHERE rb.run_id IN (SELECT value FROM json_each(?1))",
-        )?;
+        ))?;
         let mut base_rows = base_stmt.query([&chain_ids_json])?;
         while let Some(row) = base_rows.next()? {
             let cid: i64 = row.get(0)?;
             let path: String = row.get(1)?;
+            #[cfg(unix)]
+            unix_metadata.insert(
+                (cid, path.clone()),
+                (
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<u32>>(5)?,
+                    row.get::<_, bool>(6)?,
+                ),
+            );
             let existed: i64 = row.get(2)?;
             let bytes: Option<Vec<u8>> = if existed != 0 {
                 Some(
@@ -250,6 +328,8 @@ pub(in crate::storage::sqlite) fn load_run_undo_plan(
     let mut reverted_run_ids = Vec::with_capacity(chain.len());
     let mut tracks: BTreeMap<String, PathTrack> = BTreeMap::new();
     let mut chain_conflicts: Vec<UndoConflict> = Vec::new();
+    #[cfg(unix)]
+    let mut restore_metadata = HashMap::new();
 
     for (cid, summary) in chain {
         reverted_run_ids.push(cid);
@@ -263,6 +343,21 @@ pub(in crate::storage::sqlite) fn load_run_undo_plan(
         let baselines = baselines_by_run.remove(&cid).unwrap_or_default();
 
         for file in &summary.files {
+            #[cfg(unix)]
+            {
+                let (root, mode, conflict) = unix_metadata
+                    .remove(&(cid, file.path.clone()))
+                    .unwrap_or_default();
+                let newer = restore_metadata.insert(file.path.clone(), (root.clone(), mode));
+                if conflict
+                    || root.is_none()
+                    || mode.is_none()
+                    || newer.is_some_and(|(last, _)| last != root)
+                    || summary.workspace.as_ref() != Some(&config.workspace)
+                {
+                    chain_conflicts.push(UndoConflict{path:file.path.clone(),reason:"The project or file changed between edits, or the Unix backup is incomplete.".into()});
+                }
+            }
             if file.status == RunFileStatus::Renamed
                 && let Some(old_path) = &file.old_path
             {
@@ -381,7 +476,13 @@ pub(in crate::storage::sqlite) fn load_run_undo_plan(
                 (true, _) => "restore",
             }
             .to_owned();
+            #[cfg(unix)]
+            let (unix_root, unix_mode) = restore_metadata.remove(&path).unwrap_or_default();
             CascadeRestoreItem {
+                #[cfg(unix)]
+                unix_root,
+                #[cfg(unix)]
+                unix_mode,
                 path,
                 old_path: track.old_path,
                 action,

@@ -108,6 +108,7 @@ impl Desktop {
         self.flush_transcript_list();
         self.auto_select_session = false;
         self.history.deactivate();
+        self.inline_file_tags.clear();
         let bookmark = self.scroll_bookmark();
         let outgoing = SessionView {
             draft: self.fields.prompt.read(cx).value().to_string(),
@@ -128,7 +129,7 @@ impl Desktop {
             prepared: self.prepared_draft.take(),
             workspace: self.workspace.clone(),
             model: self.model.clone(),
-            permissions: mem::replace(&mut self.new_permissions, Permissions::FullControl),
+            permissions: mem::take(&mut self.new_permissions),
             tokens: mem::take(&mut self.new_tokens),
             reasoning: mem::take(&mut self.new_reasoning),
             detail: self.detail.take(),
@@ -182,6 +183,7 @@ impl Desktop {
         self.copied_prompt = None;
         self.motion.cancel_prompt();
         self.model_picker_open = false;
+        self.composer_model_popover_open = false;
         let mut draft = String::new();
         if let Some(saved) = self
             .open_sessions
@@ -373,7 +375,7 @@ impl Desktop {
             (Reply::Configure(key, config, send_draft), Ok(Frame::Accepted)) => {
                 tab.key = Some(key.clone());
                 saved.prepared = Some((key.clone(), config.clone()));
-                saved.permissions = Permissions::FullControl;
+                saved.permissions = Permissions::default();
                 self.projects.reveal(&config.workspace);
                 if *send_draft && let Some((_, prompt, plan_mode)) = saved.pending_prompt.clone() {
                     saved.submitting = true;

@@ -8,6 +8,10 @@ use gpui_kit::{
 use std::{
     cell::RefCell,
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -15,20 +19,57 @@ thread_local! {
     static NESTED_SCROLL_STACK: RefCell<Vec<Vec<NestedScroll>>> = const { RefCell::new(Vec::new()) };
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedAxis {
+    Vertical,
+    Horizontal,
+}
+
 #[derive(Clone)]
 struct NestedScroll {
     hitbox: Hitbox,
     handle: Option<ScrollHandle>,
+    axis: NestedAxis,
 }
 
 impl NestedScroll {
-    fn should_handle(&self, delta_y: Pixels, window: &Window) -> bool {
-        self.hitbox.should_handle_scroll(window)
-            && self
+    fn should_handle(&self, delta: Point<Pixels>, shift: bool, window: &Window) -> bool {
+        if !self.hitbox.should_handle_scroll(window) {
+            return false;
+        }
+        match self.axis {
+            NestedAxis::Vertical => self
                 .handle
                 .as_ref()
-                .is_none_or(|handle| handle_can_scroll_y(handle, delta_y))
+                .is_none_or(|handle| handle_can_scroll_y(handle, delta.y)),
+            NestedAxis::Horizontal => self.handle.as_ref().is_some_and(|handle| {
+                handle.max_offset().x > px(0.5) && horizontal_scroll_delta(delta, shift).is_some()
+            }),
+        }
     }
+}
+
+pub(crate) fn horizontal_scroll_delta(delta: Point<Pixels>, shift: bool) -> Option<Pixels> {
+    let dx = if shift && delta.x == px(0.) {
+        delta.y
+    } else {
+        delta.x
+    };
+    if dx == px(0.) {
+        return None;
+    }
+    if shift || dx.abs() >= delta.y.abs() {
+        Some(dx)
+    } else {
+        None
+    }
+}
+
+fn clamp_horizontal_offset(offset_x: Pixels, dx: Pixels, max_x: Pixels) -> Pixels {
+    if max_x <= px(0.5) {
+        return px(0.);
+    }
+    (offset_x + dx).clamp(-max_x, px(0.))
 }
 
 fn handle_can_scroll_y(handle: &ScrollHandle, delta_y: Pixels) -> bool {
@@ -60,6 +101,118 @@ pub(crate) fn isolate_scrollable(handle: ScrollHandle, child: impl IntoElement) 
         handle: Some(handle),
     }
     .into_any_element()
+}
+
+pub(crate) fn isolate_horizontal(
+    handle: ScrollHandle,
+    overflow_flag: Option<Arc<AtomicBool>>,
+    child: impl IntoElement,
+) -> AnyElement {
+    HorizontalScrollElement {
+        child: child.into_any_element(),
+        handle,
+        overflow_flag,
+    }
+    .into_any_element()
+}
+
+struct HorizontalScrollElement {
+    child: AnyElement,
+    handle: ScrollHandle,
+    overflow_flag: Option<Arc<AtomicBool>>,
+}
+
+impl Element for HorizontalScrollElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        NESTED_SCROLL_STACK.with(|stack| {
+            if let Some(frame) = stack.borrow_mut().last_mut() {
+                frame.push(NestedScroll {
+                    hitbox: hitbox.clone(),
+                    handle: Some(self.handle.clone()),
+                    axis: NestedAxis::Horizontal,
+                });
+            }
+        });
+        self.child.prepaint(window, cx);
+        if let Some(flag) = &self.overflow_flag {
+            let overflows = self.handle.max_offset().x > px(0.5);
+            if flag.swap(overflows, Ordering::Relaxed) != overflows {
+                let view = window.current_view();
+                window.defer(cx, move |_, app| app.notify(view));
+            }
+        }
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        let id = hitbox.id;
+        let handle = self.handle.clone();
+        let line_height = window.line_height();
+        let view = window.current_view();
+        // Registered after child.paint so Bubble (LIFO) reaches this before
+        // div's native scroll listener, preventing double-scrolling and
+        // supporting Shift+wheel as well as two-finger horizontal gestures.
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !id.should_handle_scroll(window) {
+                return;
+            }
+            let max_x = handle.max_offset().x;
+            if max_x <= px(0.5) {
+                return;
+            }
+            let delta = event.delta.pixel_delta(line_height);
+            let Some(dx) = horizontal_scroll_delta(delta, event.modifiers.shift) else {
+                return;
+            };
+            let offset = handle.offset();
+            let next_x = clamp_horizontal_offset(offset.x, dx, max_x);
+            if next_x != offset.x {
+                handle.set_offset(point(next_x, offset.y));
+                cx.notify(view);
+            }
+            cx.stop_propagation();
+        });
+    }
 }
 
 struct IsolateScrollElement {
@@ -104,6 +257,7 @@ impl Element for IsolateScrollElement {
                 frame.push(NestedScroll {
                     hitbox: hitbox.clone(),
                     handle: self.handle.clone(),
+                    axis: NestedAxis::Vertical,
                 });
             }
         });
@@ -675,6 +829,44 @@ mod tests {
         assert!(!handle_can_scroll_y(&handle, px(20.)));
         assert!(!handle_can_scroll_y(&handle, px(0.)));
     }
+
+    #[test]
+    fn horizontal_scroll_delta_routes_gestures_and_shift_wheel() {
+        assert_eq!(
+            horizontal_scroll_delta(point(px(-24.), px(0.)), false),
+            Some(px(-24.))
+        );
+        assert_eq!(
+            horizontal_scroll_delta(point(px(-24.), px(8.)), false),
+            Some(px(-24.))
+        );
+        assert_eq!(
+            horizontal_scroll_delta(point(px(4.), px(-24.)), false),
+            None
+        );
+        assert_eq!(
+            horizontal_scroll_delta(point(px(0.), px(-24.)), false),
+            None
+        );
+        assert_eq!(
+            horizontal_scroll_delta(point(px(0.), px(-24.)), true),
+            Some(px(-24.))
+        );
+        assert_eq!(
+            horizontal_scroll_delta(point(px(18.), px(-24.)), true),
+            Some(px(18.))
+        );
+        assert_eq!(
+            clamp_horizontal_offset(px(0.), px(-40.), px(200.)),
+            px(-40.)
+        );
+        assert_eq!(
+            clamp_horizontal_offset(px(-190.), px(-40.), px(200.)),
+            px(-200.)
+        );
+        assert_eq!(clamp_horizontal_offset(px(-10.), px(40.), px(200.)), px(0.));
+        assert_eq!(clamp_horizontal_offset(px(0.), px(-40.), px(0.)), px(0.));
+    }
 }
 
 struct ScrollElement {
@@ -788,12 +980,12 @@ impl Element for ScrollElement {
         let view = window.current_view();
         let line_height = window.line_height();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            let nested_delta_y = event.delta.pixel_delta(line_height).y;
+            let nested_delta = event.delta.pixel_delta(line_height);
             if phase != DispatchPhase::Bubble
                 || !id.should_handle_scroll(window)
                 || nested_hitboxes
                     .iter()
-                    .any(|nested| nested.should_handle(nested_delta_y, window))
+                    .any(|nested| nested.should_handle(nested_delta, event.modifiers.shift, window))
             {
                 return;
             }

@@ -1,6 +1,6 @@
 use super::{
     CatalogModel, Route, authenticate, base_url, checked, client, endpoint, local_base, provider,
-    read_bytes, read_json, saved_or_environment,
+    provider_key, read_bytes, read_json,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -221,7 +221,7 @@ pub async fn run_operation(
         Operation::Realtime => unreachable!("realtime uses a provider-specific route"),
     };
     let base = base_url(id, &base)?;
-    let key = saved_or_environment(id)?;
+    let key = provider_key(id).await?;
     ensure!(
         key.is_some() || local_base(id).is_some() || provider(id)?.env.is_empty(),
         "connect {id} with an API key"
@@ -346,7 +346,9 @@ async fn extract(
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
         "invalid Cloudflare account ID"
     );
-    let key = saved_or_environment(id)?.context("connect Cloudflare Workers AI with an API key")?;
+    let key = provider_key(id)
+        .await?
+        .context("connect Cloudflare Workers AI with an API key")?;
     let base = base_url(id, "https://api.cloudflare.com/client/v4")?;
     let url = endpoint(
         &base,
@@ -394,7 +396,7 @@ async fn decode_image(response: reqwest::Response) -> Result<Vec<u8>> {
 pub async fn generate_image(id: &str, model: &str, prompt: &str) -> Result<Vec<u8>> {
     let (base, model) = media_base(id, model, Operation::Image)?;
     let base = base_url(id, &base)?;
-    let key = saved_or_environment(id)?;
+    let key = provider_key(id).await?;
     ensure!(
         key.is_some() || provider(id)?.env.is_empty(),
         "connect {id} with an API key"

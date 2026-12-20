@@ -82,6 +82,10 @@ impl NativeStream {
                 let usage = &event["message"]["usage"];
                 self.prompt_tokens = anthropic_input_tokens(usage).unwrap_or(0);
                 let (cached, created) = anthropic_cache_tokens(usage);
+                let (cached, created) = (
+                    cached.or_else(|| codec::extract_cache_tokens(usage, self.prompt_tokens).0),
+                    created.or_else(|| codec::extract_cache_tokens(usage, self.prompt_tokens).1),
+                );
                 if cached.is_some() {
                     self.cached_input_tokens = cached;
                 }
@@ -129,12 +133,16 @@ impl NativeStream {
                     FinishReason::Stop
                 });
                 let usage = &event["response"]["usage"];
-                self.prompt_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
-                if let Some(cached) = usage["input_tokens_details"]["cached_tokens"].as_u64() {
-                    self.cached_input_tokens = Some(cached);
+                self.prompt_tokens = usage["input_tokens"]
+                    .as_u64()
+                    .or_else(|| usage["prompt_tokens"].as_u64())
+                    .unwrap_or(0);
+                let (cached, created) = codec::extract_cache_tokens(usage, self.prompt_tokens);
+                if cached.is_some() {
+                    self.cached_input_tokens = cached;
                 }
-                if let Some(created) = usage["cache_creation_input_tokens"].as_u64() {
-                    self.cache_creation_tokens = Some(created);
+                if created.is_some() {
+                    self.cache_creation_tokens = created;
                 }
                 if !usage.is_null() {
                     self.usage(usage, emit)?;
@@ -234,11 +242,13 @@ impl NativeStream {
                     self.prompt_tokens = input;
                 }
                 let (cached, created) = anthropic_cache_tokens(&event["usage"]);
-                if cached.is_some() {
-                    self.cached_input_tokens = cached;
+                let (fallback_cached, fallback_created) =
+                    codec::extract_cache_tokens(&event["usage"], self.prompt_tokens);
+                if cached.or(fallback_cached).is_some() {
+                    self.cached_input_tokens = cached.or(fallback_cached);
                 }
-                if created.is_some() {
-                    self.cache_creation_tokens = created;
+                if created.or(fallback_created).is_some() {
+                    self.cache_creation_tokens = created.or(fallback_created);
                 }
                 self.usage(&event["usage"], emit)?;
             }
@@ -281,7 +291,10 @@ impl NativeStream {
     }
 
     fn usage(&self, usage: &Value, emit: &mut ModelSink<'_>) -> Result<(), ModelError> {
-        let completion_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+        let completion_tokens = usage["output_tokens"]
+            .as_u64()
+            .or_else(|| usage["completion_tokens"].as_u64())
+            .unwrap_or(0);
         emit(ModelEvent::UsageUpdated(TokenUsage {
             prompt_tokens: self.prompt_tokens,
             completion_tokens,

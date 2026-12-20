@@ -1,6 +1,6 @@
 use super::*;
 use crate::{protocol::desktop::Transcript, storage::sqlite::Event};
-#[cfg(all(windows, feature = "workspace"))]
+#[cfg(feature = "workspace")]
 use optimal_core::tools::Decision;
 use optimal_core::{
     model::{Content, Message, MessageMetadata},

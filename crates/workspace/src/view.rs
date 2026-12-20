@@ -9,7 +9,7 @@ use super::{
 };
 pub(super) use git::git;
 #[cfg(test)]
-pub(crate) use search::external_search_for_test;
+pub(super) use search::external_search_for_test;
 pub(super) use search::{DEFAULT_MAX_MATCHES, IgnoreRules, MAX_SEARCH_MATCHES, SearchOptions};
 use serde_json::{Value, json};
 use std::{

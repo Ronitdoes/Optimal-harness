@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["keychain"]
-keychain = ["dep:windows-sys", "dep:zeroize"]
+keychain = ["dep:windows-sys", "dep:zeroize", "dep:security-framework", "dep:security-framework-sys", "dep:oo7", "dep:futures-lite"]
 service = []
 desktop = []
 test-support = []
@@ -27,10 +27,19 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features=["fs"] }
 tokio-util.workspace = true
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true }
-zeroize = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7", optional = true }
+security-framework-sys = { version = "2.17", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Match the async runtime selected by GPUI's Linux backend.
+oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"], optional = true }
+futures-lite = { version = "2", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,5 +1,6 @@
 use crate::layout::*;
 mod automation;
+pub(crate) mod recent;
 pub(crate) fn token_field(
     name: &'static str,
     state: &Entity<gpui_kit::component::input::InputState>,
@@ -115,15 +116,70 @@ impl Desktop {
                             .child(div().flex_1().min_w_0().child(self.fields.key.clone()))
                             .child(
                                 button("save-key", "Save key")
+                                    .disabled(self.key_pending)
                                     .on_click(cx.listener(|this, _, _, cx| this.store_key(cx))),
-                            ),
+                            )
                     )
-                    .when(self.catalog_provider == "github-copilot", |section| {
-                        section.child(button("copilot-connect", if self.copilot_signing_in { "Waiting for GitHub…" } else { "Sign in with GitHub" })
-                            .on_click(cx.listener(|this, _, _, cx| this.connect_copilot(cx))))
-                            .when_some(self.copilot_code.as_ref(), |section, (url, code)| {
-                                section.child(muted(format!("Open {url} and enter {code}.")))
-                            })
+                    .when(self.has_saved_key, |section| {
+                        section.child(button("remove-key", "Remove saved key")
+                            .disabled(self.key_pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.change_key(None, cx))))
+                    })
+                    .when(optimal_providers::has_user_overrides(), |section| {
+                        let provider_overridden =
+                            optimal_providers::is_provider_overridden(&self.catalog_provider);
+                        section.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .when(provider_overridden, |row| {
+                                    row.child(
+                                        button("reset-provider-catalog", "Reset provider")
+                                            .ghost()
+                                            .small()
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.send(
+                                                    Request::ResetCatalog {
+                                                        provider: Some(
+                                                            this.catalog_provider.clone(),
+                                                        ),
+                                                    },
+                                                    Reply::CatalogReset,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    button("reset-all-catalog", "Reset catalog overrides")
+                                        .ghost()
+                                        .small()
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.send(
+                                                Request::ResetCatalog { provider: None },
+                                                Reply::CatalogReset,
+                                            );
+                                        })),
+                                ),
+                        )
+                    })
+                    .map(|section| {
+                        #[cfg(unix)]
+                        {
+                            match current_provider.filter(|p| !p.local && !p.env.is_empty()) {
+                                Some(provider) => section.child(muted(format!("Environment: {}", provider.env.join(", ")))),
+                                None => section,
+                            }
+                        }
+                        #[cfg(windows)]
+                        section.when(self.catalog_provider == "github-copilot", |section| {
+                            section.child(button("copilot-connect", if self.copilot_signing_in { "Waiting for GitHub…" } else { "Sign in with GitHub" })
+                                .on_click(cx.listener(|this, _, _, cx| this.connect_copilot(cx))))
+                                .when_some(self.copilot_code.as_ref(), |section, (url, code)| {
+                                    section.child(muted(format!("Open {url} and enter {code}.")))
+                                })
+                        })
                     })
                     .child(
                         Input::new(&self.fields.model_search)

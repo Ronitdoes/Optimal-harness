@@ -1,4 +1,6 @@
 use super::*;
+use serde::Serialize;
+use std::time::Duration;
 
 #[derive(Deserialize)]
 struct LocalModels {
@@ -11,9 +13,104 @@ struct LocalModel {
     max_model_len: Option<u64>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Fetches an OpenAI-compatible `GET {base_url}/models` listing for a provider
+/// (or an explicit HTTPS/loopback `base_url`) without modifying the catalog.
+pub async fn fetch_live_models(
+    provider_id: &str,
+    base_url_override: Option<&str>,
+) -> Result<Vec<DiscoveredModel>> {
+    let resolved_base = match base_url_override {
+        Some(url) => url.to_owned(),
+        None => {
+            if let Some(local) = local_base(provider_id) {
+                local.to_owned()
+            } else {
+                let definition = provider(provider_id)?;
+                definition
+                    .models
+                    .values()
+                    .find_map(|model| {
+                        route(provider_id, definition.chat_policy, model)
+                            .and_then(|route| route.base_url.clone())
+                    })
+                    .with_context(|| {
+                        format!("provider {provider_id} has no configured base URL; pass base_url")
+                    })?
+            }
+        }
+    };
+    let base = base_url(provider_id, &resolved_base)?;
+    let key = provider_key(provider_id).await.ok().flatten();
+    let request = client(&base)?
+        .get(endpoint(&base, &["models"])?)
+        .timeout(Duration::from_secs(15));
+    let response = authenticate(request, "authorization", key.as_deref())?
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("could not reach {provider_id} models endpoint"))?;
+    let body: Value = crate::read_json(checked(response).await?).await?;
+    let items = body["data"]
+        .as_array()
+        .or_else(|| body["models"].as_array())
+        .or_else(|| body.as_array())
+        .context("unexpected models response shape (expected data array)")?;
+    Ok(items
+        .iter()
+        .filter_map(|entry| {
+            let id = entry["id"]
+                .as_str()
+                .or_else(|| entry["name"].as_str())?
+                .trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = entry["name"]
+                .as_str()
+                .or_else(|| entry["display_name"].as_str())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s != id);
+            let context_tokens = entry["context_length"]
+                .as_u64()
+                .or_else(|| entry["max_model_len"].as_u64())
+                .or_else(|| entry["inputTokenLimit"].as_u64())
+                .or_else(|| entry["top_provider"]["context_length"].as_u64())
+                .filter(|&n| n > 0);
+            let max_output_tokens = entry["top_provider"]["max_completion_tokens"]
+                .as_u64()
+                .or_else(|| entry["outputTokenLimit"].as_u64())
+                .or_else(|| entry["max_output_tokens"].as_u64())
+                .filter(|&n| n > 0);
+            let description = entry["description"]
+                .as_str()
+                .map(|s| s.chars().take(180).collect::<String>())
+                .filter(|s| !s.is_empty());
+            Some(DiscoveredModel {
+                id: id.to_owned(),
+                name,
+                context_tokens,
+                max_output_tokens,
+                description,
+            })
+        })
+        .collect())
+}
+
 pub(crate) async fn discover(id: &str, base: &str) -> Result<Vec<ModelCapabilities>> {
     let base = base_url(id, base)?;
-    let key = saved_or_environment(id)?;
+    let key = provider_key(id).await?;
     if id == "ollama" {
         return discover_ollama(&base, key.as_deref()).await;
     }

@@ -382,7 +382,7 @@ async fn v10_to_v11_migration_preserves_history_trigger_classifications() {
 
     db.work(|db| {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, 11);
+        assert_eq!(version, super::super::super::SCHEMA_VERSION);
         let dispatch_rows: i64 = db.query_row(
             "SELECT COUNT(*) FROM desktop_history_events WHERE kind='tool_dispatch'",
             [],

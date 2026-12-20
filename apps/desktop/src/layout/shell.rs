@@ -264,8 +264,17 @@ impl Desktop {
                 }
                 SmokeMode::Vote { index, race } => {
                     let mut race = race.borrow_mut();
+                    #[cfg(unix)]
+                    if let Some(id) = self.smoke_approval() {
+                        race.pending[*index] = Some(id);
+                    }
+                    #[cfg(windows)]
                     if let Some(id) = self.transcript.pending.keys().next() {
                         race.pending[*index] = Some(*id);
+                    }
+                    #[cfg(unix)]
+                    if !self.smoke_edit_committed() {
+                        return;
                     }
                     if let Some(decision) = self.transcript.latest_decision {
                         race.decisions[*index] = Some(decision);

@@ -94,7 +94,16 @@ impl Service {
             }
             Request::Start { key, input } => self.start(key, input).await?,
             Request::ResumeQuestionRun { key, run_id } => {
-                self.start_job(key, Start::Continue, Some(run_id)).await?;
+                self.start_job(key, Start::Continue, Some(jobs::Resume::Question(run_id)))
+                    .await?;
+            }
+            Request::ResumeApprovalRun { key, approval_id } => {
+                self.start_job(
+                    key,
+                    Start::Continue,
+                    Some(jobs::Resume::Approval(approval_id)),
+                )
+                .await?;
             }
             Request::Stop { key } => {
                 let cancellation = self
@@ -160,7 +169,11 @@ impl Service {
                 drop(change);
                 let resume_error = if dormant {
                     match self
-                        .start_job(key.clone(), Start::Continue, Some(card.run_id))
+                        .start_job(
+                            key.clone(),
+                            Start::Continue,
+                            Some(jobs::Resume::Question(card.run_id)),
+                        )
                         .await
                     {
                         Ok(()) => None,
@@ -225,6 +238,44 @@ impl Service {
             }
             Request::ProviderSettings { provider } => {
                 return backend::settings(self.demo, true, &provider).await;
+            }
+            Request::ConfiguredProviders => {
+                let providers = if self.demo {
+                    vec![optimal_providers::DEFAULT_PROVIDER.into()]
+                } else {
+                    optimal_providers::configured_providers().await?
+                };
+                return Ok(Frame::ConfiguredProviders { providers });
+            }
+            Request::Providers => {
+                let providers = optimal_providers::list();
+                let version = optimal_providers::catalog_version();
+                let has_overrides = optimal_providers::has_user_overrides();
+                return Ok(Frame::Providers {
+                    providers,
+                    version,
+                    has_overrides,
+                });
+            }
+            Request::ResetCatalog { provider } => {
+                ensure!(
+                    !self.demo,
+                    "catalog updates are unavailable in offline mode"
+                );
+                let mutation = match provider {
+                    Some(provider_id) => {
+                        optimal_providers::CatalogMutation::ResetProvider { provider_id }
+                    }
+                    None => optimal_providers::CatalogMutation::ResetAll,
+                };
+                let summary = tokio::task::spawn_blocking(move || {
+                    optimal_providers::mutate_user_catalog(mutation)
+                })
+                .await??;
+                let _ = self.changes.send(());
+                return Ok(Frame::CatalogUpdated {
+                    version: summary.version,
+                });
             }
             Request::RunProviderOperation {
                 provider,

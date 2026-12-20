@@ -774,7 +774,7 @@ fn state(db: &Connection, branch: i64) -> Result<HistoryState> {
                         if serde_json::from_str::<Value>(&payload)?["questions"] == true {
                             crate::protocol::desktop::QUESTION_CONTINUATION_STATUS
                         } else {
-                            "Waiting for approval or Continue"
+                            crate::protocol::desktop::APPROVAL_CONTINUATION_STATUS
                         }
                         .into(),
                     ),

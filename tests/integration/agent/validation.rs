@@ -438,7 +438,7 @@ async fn resumed_shell_alias_replays_are_withheld_without_ending_the_conversatio
     issued.content = vec![Content::ToolCall(optimal_core::model::ToolCall {
         id: "original".into(),
         name: "execute_command".into(),
-        arguments: json!({"shell":" CMD.EXE ", "command":"echo original"}).to_string(),
+        arguments: json!({"shell":if cfg!(unix) { " SH " } else { " CMD.EXE " }, "command":"echo original"}).to_string(),
     })];
     let mut outcome = Message::text(Role::Tool, "");
     outcome.content = vec![Content::ToolResult {
@@ -473,7 +473,14 @@ async fn resumed_shell_alias_replays_are_withheld_without_ending_the_conversatio
             .map(|_| {
                 Turn::calls_named(
                     "execute_command",
-                    &[("repeat", r#"{"shell":"cmd","command":"echo original"}"#)],
+                    &[(
+                        "repeat",
+                        if cfg!(unix) {
+                            r#"{"shell":"sh","command":"echo original"}"#
+                        } else {
+                            r#"{"shell":"cmd","command":"echo original"}"#
+                        },
+                    )],
                 )
             })
             .chain([Turn::stop("The earlier outcome is uncertain.")]),

@@ -89,7 +89,7 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
 
     let exe = std::env::current_exe().unwrap();
     let cmd = format!(
-        "set OPTIMAL_BG_PORT_FILE={}&& \"{}\" --exact tests::processes::bg_http_fixture --nocapture",
+        "set OPTIMAL_BG_PORT_FILE={}&& \"{}\" --exact windows::tests::processes::bg_http_fixture --nocapture",
         port_file.display(),
         exe.display()
     );
@@ -282,7 +282,7 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
     // wait_for exits early if watched session dies
     let exe = std::env::current_exe().unwrap();
     let die_cmd = format!(
-        "set OPTIMAL_BG_EXIT_MARKER=yes&& \"{}\" --exact tests::processes::bg_exit_fixture --nocapture",
+        "set OPTIMAL_BG_EXIT_MARKER=yes&& \"{}\" --exact windows::tests::processes::bg_exit_fixture --nocapture",
         exe.display()
     );
     let dying = result(

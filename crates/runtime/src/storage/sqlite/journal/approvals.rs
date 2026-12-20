@@ -1,5 +1,28 @@
 use super::*;
 
+#[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn can_resume_approval(
+    db: &Connection,
+    session: &str,
+    branch: &str,
+    id: i64,
+) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(
+            SELECT 1 FROM tool_calls c JOIN batches a ON a.id=c.batch_id
+            JOIN runs r ON r.id=a.run_id JOIN branches b ON b.id=r.branch_id
+            JOIN sessions s ON s.id=b.session_id JOIN permissions p ON p.approval_id=c.id
+            WHERE s.name=?1 AND b.name=?2 AND c.id=?3 AND c.manual=1
+              AND c.state IN ('approved','denied') AND a.closed=0 AND r.status='waiting'
+              AND r.id=(SELECT MAX(id) FROM runs WHERE branch_id=b.id)
+              AND NOT EXISTS (SELECT 1 FROM tool_calls other WHERE other.batch_id=a.id
+                              AND other.manual=1 AND other.state='pending')
+         )",
+        )?
+        .query_row(params![session, branch, id], |row| row.get(0))?)
+}
+
 pub(in crate::storage::sqlite) fn pending(db: &mut Connection) -> Result<Vec<PendingApproval>> {
     let mut select = db.prepare_cached(
         "SELECT c.id,s.name,b.name,r.id,r.spec,c.binding

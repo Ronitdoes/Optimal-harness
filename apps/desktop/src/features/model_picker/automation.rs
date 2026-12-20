@@ -1,4 +1,6 @@
-use crate::{app::Update, layout::*, services::automation::Workflow};
+#[cfg(windows)]
+use crate::services::automation::Workflow;
+use crate::{app::Update, layout::*};
 use serde_json::{Value, json};
 
 impl Desktop {
@@ -16,11 +18,16 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn automation_panel(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    #[cfg(windows)]
+    fn workflow_controls(
+        &self,
+        section: gpui_kit::Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<Div> {
         let automation = &self.connection.0.automation;
         let enabled = automation.enabled();
         let jobs = automation.workflows();
-        let section=div().id("automation-scroll").flex_1().min_h_0().overflow_y_scroll().p_3().flex().flex_col().gap_2()
+        section
             .child(muted("Workflows"))
             .child(muted("Save a prompt for the current conversation. It uses that workspace’s permissions. A matching name replaces the saved workflow."))
             .child(Input::new(&self.fields.workflow_name).small())
@@ -72,22 +79,66 @@ impl Desktop {
                 }
                 cx.notify();
             })))
+    }
+
+    pub(super) fn automation_panel(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let section = div()
+            .id("automation-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2();
+        #[cfg(windows)]
+        let section = self.workflow_controls(section, cx);
+        let section = section
             .child(muted("Session tools"))
-            .child(button("backup-db","Back up conversations").on_click(cx.listener(|this,_,_,cx|{
-                let path=this.connection.0.directory.join(format!("backup-{}.sqlite",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()));
-                this.dispatch_automation(json!({"type":"backup","destination":path}),cx);
-            })))
-            .child(button("recover-db","Recover interrupted sessions").on_click(cx.listener(|this,_,_,cx|this.dispatch_automation(json!({"type":"recover"}),cx))))
-            .child(button("run-demo","Run offline demo").on_click(cx.listener(|this,_,_,cx|this.dispatch_automation(json!({"type":"demo"}),cx))))
-            .child(button("run-diagnostics","Run diagnostics").on_click(cx.listener(|this,_,_,cx|this.dispatch_automation(json!({"type":"diagnostics"}),cx))))
+            .child(
+                button("backup-db", "Back up conversations").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let path = this.connection.0.directory.join(format!(
+                            "backup-{}.sqlite",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs()
+                        ));
+                        this.dispatch_automation(json!({"type":"backup","destination":path}), cx);
+                    },
+                )),
+            )
+            .child(
+                button("recover-db", "Recover interrupted sessions").on_click(cx.listener(
+                    |this, _, _, cx| this.dispatch_automation(json!({"type":"recover"}), cx),
+                )),
+            )
+            .child(button("run-demo", "Run offline demo").on_click(
+                cx.listener(|this, _, _, cx| this.dispatch_automation(json!({"type":"demo"}), cx)),
+            ))
+            .child(
+                button("run-diagnostics", "Run diagnostics").on_click(cx.listener(
+                    |this, _, _, cx| this.dispatch_automation(json!({"type":"diagnostics"}), cx),
+                )),
+            );
+        #[cfg(windows)]
+        let section = section
             .child(muted("Advanced request · JSON"))
             .child(Input::new(&self.fields.operation).small())
-            .child(button("execute-advanced","Run request").on_click(cx.listener(|this,_,_,cx|{
-                match serde_json::from_str(&this.fields.operation.read(cx).value()){
-                    Ok(body)=>this.dispatch_automation(body,cx),
-                    Err(e)=>{this.automation_result=e.to_string();cx.notify();}
-                }
-            })));
+            .child(
+                button("execute-advanced", "Run request").on_click(cx.listener(
+                    |this, _, _, cx| match serde_json::from_str(
+                        &this.fields.operation.read(cx).value(),
+                    ) {
+                        Ok(body) => this.dispatch_automation(body, cx),
+                        Err(e) => {
+                            this.automation_result = e.to_string();
+                            cx.notify();
+                        }
+                    },
+                )),
+            );
         panel(width)
             .child(
                 panel_header("Automation").child(button("automation-back", "Back").on_click(

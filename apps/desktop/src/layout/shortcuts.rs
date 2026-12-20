@@ -27,10 +27,10 @@ impl Desktop {
             }
             ("f", true) => self.open_sidebar_search(window, cx),
             ("l", true) => self.reveal_prompt(window, cx),
-            ("k", true) => self.toggle_model_picker(window, cx),
+            ("k", true) => self.toggle_composer_model_picker(cx),
             ("n", true) => self.new_session(window, cx),
             ("b", true) => self.toggle_sessions(window, cx),
-            ("`" | "quoteleft", true) => self.toggle_terminal(window, cx),
+            ("`" | "quoteleft", true) if cfg!(windows) => self.toggle_terminal(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -72,6 +72,7 @@ impl Desktop {
         let layout = self.layout_for(window);
         if layout.compact && layout.right.is_some() {
             self.model_picker_open = false;
+            self.composer_model_popover_open = false;
             self.right_pane = RightPane::None;
             self.sessions_open = true;
         } else {

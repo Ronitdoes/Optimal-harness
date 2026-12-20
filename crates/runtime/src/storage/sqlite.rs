@@ -9,8 +9,12 @@ mod feed;
 mod history;
 mod journal;
 pub use backup::backup_database;
+#[cfg(all(unix, feature = "service"))]
+mod restore;
 #[cfg(feature = "service")]
 pub use feed::{FeedHead, SessionConfig, SessionEntry, SessionKey};
+#[cfg(all(unix, feature = "service"))]
+pub use restore::restore_profile;
 
 use optimal_core::{
     model::{BoxFuture, Message, ModelAttempt},
@@ -38,11 +42,15 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 #[cfg(feature = "service")]
 use std::sync::Weak;
 
-#[cfg(feature = "service")]
+#[cfg(all(windows, feature = "service"))]
 pub(crate) type RunBaselines = Vec<(String, Option<Vec<u8>>)>;
 
 #[cfg(feature = "service")]
 pub(crate) struct CascadeRestoreItem {
+    #[cfg(unix)]
+    pub unix_root: Option<String>,
+    #[cfg(unix)]
+    pub unix_mode: Option<u32>,
     pub path: String,
     pub old_path: Option<String>,
     pub action: String,
@@ -76,7 +84,9 @@ fn store_future<'a, T: Send + 'a>(
 }
 
 const APPLICATION_ID: i64 = 0x4f50_544d;
-const SCHEMA_VERSION: i64 = 11;
+// Keep existing Windows profiles usable with the supported desktop during
+// the Unix preview. Only Unix checkpoints require the extra mode and identity.
+const SCHEMA_VERSION: i64 = if cfg!(unix) { 12 } else { 11 };
 const READ_WORKERS: usize = 4;
 const STATEMENT_CACHE_CAPACITY: usize = 128;
 
@@ -650,6 +660,13 @@ impl Database {
     }
 
     #[cfg(feature = "service")]
+    pub(crate) async fn can_resume_approval(&self, key: &SessionKey, id: i64) -> Result<bool> {
+        let key = key.clone();
+        self.read_work(move |db| journal::can_resume_approval(db, &key.session, &key.branch, id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
     pub(crate) async fn waiting_question_run(
         &self,
         key: &SessionKey,
@@ -728,7 +745,7 @@ impl Database {
         })
         .await
     }
-    #[cfg(feature = "service")]
+    #[cfg(all(any(windows, test), feature = "service"))]
     pub(crate) async fn record_run_baseline(
         &self,
         run_id: i64,
@@ -739,7 +756,7 @@ impl Database {
             .await
     }
 
-    #[cfg(feature = "service")]
+    #[cfg(all(windows, feature = "service"))]
     pub(crate) async fn record_run_baselines_batch(
         &self,
         run_id: i64,
@@ -749,9 +766,20 @@ impl Database {
             .await
     }
 
-    #[cfg(feature = "service")]
+    #[cfg(all(windows, feature = "service"))]
     pub(crate) async fn load_run_baselines(&self, run_id: i64) -> Result<RunBaselines> {
         self.read_work(move |db| journal::load_run_baselines(db, run_id))
+            .await
+    }
+
+    #[cfg(all(unix, feature = "service", feature = "workspace"))]
+    pub(crate) async fn unix_edits(
+        &self,
+        run_id: i64,
+        edits: Vec<optimal_workspace::EditRecord>,
+        terminal: bool,
+    ) -> Result<Vec<optimal_workspace::EditRecord>> {
+        self.work(move |db| journal::unix_edits(db, run_id, edits, terminal))
             .await
     }
 
@@ -1355,6 +1383,8 @@ fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
 
 fn create_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("sqlite/migrations/schema_v11.sql"))?;
+    #[cfg(unix)]
+    tx.execute_batch(include_str!("sqlite/migrations/unix_edits.sql"))?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -1541,6 +1571,11 @@ fn migrate_from_version(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<
         tx.execute_batch(include_str!("sqlite/migrations/opt_v11.sql"))?;
         tx.pragma_update(None, "user_version", 11)?;
     }
+    #[cfg(unix)]
+    if version < 12 {
+        tx.execute_batch(include_str!("sqlite/migrations/unix_edits.sql"))?;
+        tx.pragma_update(None, "user_version", 12)?;
+    }
     Ok(())
 }
 
@@ -1694,7 +1729,7 @@ mod schema_tests {
     }
 
     #[test]
-    fn consolidated_schema_v11_matches_sequential_migrations() {
+    fn consolidated_schema_matches_sequential_migrations() {
         let dir = tempfile::tempdir().unwrap();
         let seq_path = dir.path().join("seq.sqlite");
         let seq = Connection::open(&seq_path).unwrap();

@@ -82,6 +82,8 @@ impl Service {
             backend::with_media_tools(tools, config, self.database.clone(), self.demo)?
         };
         let tools = backend::with_harness_tools(tools, planning, revision.clone());
+        let tools =
+            catalog_tools::with_catalog_tools(tools, planning, self.changes.clone(), self.demo);
         let mut store = self
             .database
             .attach_service(&key.session, &key.branch, Arc::clone(lease))
@@ -146,14 +148,26 @@ impl Service {
                 "or use the available listing and reading tools. For edits, use revision-checked tools. ",
                 "Stop on file_in_use or recovery_required and report the blocker. ",
                 "Never delete and recreate a file to apply an edit. Reuse earlier ",
-                "results and answer once you have enough evidence."
+                "results and answer once you have enough evidence. ",
+                "When writing Markdown tables, keep headers and cells concise so tables fit without horizontal scrolling; put longer prose, verification logs, or wide code snippets in bullets or paragraphs below the table."
             )
         };
         let mut instructions = vec![
             Message::text(Role::System, guidance),
+            #[cfg(all(windows, feature = "workspace"))]
             Message::text(
                 Role::System,
                 "Local paths may be workspace-relative, parent-relative or absolute on fixed NTFS drives. Never access .env or .env.* files unless the user explicitly requests each filename. Only .env.example is exempt. Each access requires separate approval, even in Full Control. Never use commands or indirect methods to bypass this. File tools can access sensitive files. Stay within the user's requested scope and avoid disclosing secrets.",
+            ),
+            #[cfg(all(unix, feature = "workspace"))]
+            Message::text(
+                Role::System,
+                "Use exact project-relative paths for file tools and working directories. Links and parent paths are unavailable. Only edit when write tools are offered. Every mutation requires approval. Use the current revision and existing parent directories. Stop on recovery_required and tell the user the record location. Never edit protected dotenv files. Never access .env or .env.* unless the user explicitly requests each filename. Only .env.example is exempt. Use read_file with a separate approval for each access. Never bypass this through commands or indirect methods. Avoid disclosing secrets.",
+            ),
+            #[cfg(not(all(any(windows, unix), feature = "workspace")))]
+            Message::text(
+                Role::System,
+                "Workspace files, Git and shell commands are unavailable in this build. Use the conversation and explicit attachments for project context.",
             ),
         ];
         instructions.push(Message::text(Role::System, concat!(
@@ -163,6 +177,14 @@ impl Service {
             "Do not ask for information the user already supplied or that inspection can reveal. ",
             "Questions do not replace permission checks or implementation plan approval."
         )));
+        if !self.demo {
+            instructions.push(Message::text(Role::System, concat!(
+                "To inspect or update Optimal's provider/model catalog live without restarting: ",
+                "use inspect_catalog first, optionally fetch_provider_models for live OpenAI-compatible GET /models listings, ",
+                "then update_catalog (always requires explicit user approval). Never put API keys or secret headers in catalog updates; ",
+                "users store credentials via /connect. Prefer upsert_models over replace_models unless asked to replace the whole list."
+            )));
+        }
         if let Some(id) = revision {
             let previous = self.database.load_plan(key.clone(), id.clone()).await?;
             let objective = self.database.plan_objective(previous.run_id).await?;
@@ -193,7 +215,9 @@ impl Service {
                     .definitions()
                     .iter()
                     .any(|tool| tool.name == "execute_command");
-            let shell_guidance = if shell {
+            let shell_guidance = if shell && cfg!(unix) {
+                "Each foreground command needs approval. Use sh with command for /bin/sh or argv with program and literal args. Commands run as the user, can access files outside the project and cannot be undone by Optimal. Stay within the requested scope. Never start daemons or background jobs. Stop and alert the user if cleanup is unconfirmed."
+            } else if shell {
                 "Commands run as the Windows user on live files. Proposals are diffs only. Verify actual changes after applying them."
             } else {
                 "Shell commands and tests are unavailable. Continue with the available tools and report any checks you could not run."
@@ -325,7 +349,7 @@ impl Service {
                 }
             })
             .await;
-        #[cfg(all(windows, feature = "workspace"))]
+        #[cfg(feature = "workspace")]
         if !planning && let (Some(tracker), Some(run_id)) = (tracker, store.last_run_id()) {
             let execution_status = match &result.result {
                 Ok(()) => "completed",
@@ -336,10 +360,41 @@ impl Service {
                 Err(_) => "failed",
             };
             let terminal = (result.state != RunState::WaitingForUser).then_some(execution_status);
+            #[cfg(windows)]
             self.finalize_edits(&tracker, config, run_id, terminal, may_have_prior_baselines)
                 .await;
+            #[cfg(unix)]
+            {
+                let records = tracker.take();
+                if !records.is_empty() || may_have_prior_baselines {
+                    let edits = self
+                        .database
+                        .unix_edits(run_id, records, terminal.is_some())
+                        .await
+                        .context(
+                            "Could not save project changes for undo. Keep the recovery records.",
+                        )?;
+                    if let Some(status) = terminal
+                        && !edits.is_empty()
+                    {
+                        let workspace = config.workspace.clone();
+                        let (summary, patch) = tokio::task::spawn_blocking(move || {
+                            optimal_workspace::summarize(run_id, workspace, status, edits)
+                        })
+                        .await??;
+                        if !summary.files.is_empty() {
+                            self.database
+                                .record_run_summary(run_id, summary, patch)
+                                .await
+                                .context(
+                                    "Could not save the edit summary. Keep the recovery records.",
+                                )?;
+                        }
+                    }
+                }
+            }
         }
-        #[cfg(not(all(windows, feature = "workspace")))]
+        #[cfg(not(feature = "workspace"))]
         let _ = (tracker, store.last_run_id(), may_have_prior_baselines);
         *terminal_state = Some(result.state);
         if result.state == RunState::WaitingForUser {

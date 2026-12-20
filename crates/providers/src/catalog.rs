@@ -1,8 +1,14 @@
 use super::{CatalogModel, ChatPolicy, Provider, credential_name, overrides};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
-    sync::{Arc, LazyLock, OnceLock},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, LazyLock, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 mod generated {
@@ -95,13 +101,387 @@ fn model_definitions_are_lazy_and_every_bundle_decodes() {
     assert!(count > 0);
 }
 
+#[cfg(test)]
+#[test]
+fn mutate_catalog_at_validates_persists_backs_up_and_protects_new_env_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.json");
+
+    // Invalid mutation must fail without writing providers.json.
+    assert!(
+        mutate_catalog_at(
+            &path,
+            overrides::CatalogMutation::UpsertProvider {
+                provider_id: "openrouter".into(),
+                name: None,
+                canonical: None,
+                base_url: Some("https://bad.invalid/v1".into()),
+                protocol: None,
+                env: None,
+                models: vec![],
+            },
+        )
+        .is_err()
+    );
+    assert!(!path.exists());
+
+    let (catalog, summary) = mutate_catalog_at(
+        &path,
+        overrides::CatalogMutation::UpsertProvider {
+            provider_id: "my-custom".into(),
+            name: Some("My Custom".into()),
+            canonical: None,
+            base_url: Some("https://example.invalid/v1".into()),
+            protocol: Some("chat-completions".into()),
+            env: Some(vec!["MY_CUSTOM_TOKEN".into()]),
+            models: vec![overrides::ModelPatch {
+                id: "fast-1".into(),
+                name: Some("Fast 1".into()),
+                context_tokens: Some(64_000),
+                free: Some(true),
+                reasoning_efforts: Some(vec!["low".into(), "max".into()]),
+                ..Default::default()
+            }],
+        },
+    )
+    .unwrap();
+    assert!(path.exists());
+    assert!(catalog.has_user_overrides);
+    assert!(catalog.providers.contains_key("my-custom"));
+    assert!(catalog.credential_names.contains("MY_CUSTOM_TOKEN"));
+    assert_eq!(summary.total_models, 1);
+
+    // Second update creates a .bak file.
+    let (catalog, _) = mutate_catalog_at(
+        &path,
+        overrides::CatalogMutation::UpsertModels {
+            provider_id: "my-custom".into(),
+            models: vec![overrides::ModelPatch {
+                id: "fast-2".into(),
+                name: Some("Fast 2".into()),
+                ..Default::default()
+            }],
+        },
+    )
+    .unwrap();
+    assert!(dir.path().join("providers.json.bak").exists());
+    assert_eq!(catalog.providers["my-custom"].models.len(), 2);
+
+    // Reset all removes providers.json cleanly.
+    let (catalog, _) = mutate_catalog_at(&path, overrides::CatalogMutation::ResetAll).unwrap();
+    assert!(!path.exists());
+    assert!(!catalog.has_user_overrides);
+}
+
 pub(super) struct Catalog {
     pub providers: BTreeMap<String, Arc<Provider>>,
     pub credential_names: HashSet<String>,
     pub configuration_error: Option<String>,
+    pub user_provider_ids: HashSet<String>,
+    pub bundled_provider_ids: HashSet<String>,
+    pub has_user_overrides: bool,
+    pub has_any_overrides: bool,
 }
 
-pub(super) static CATALOG: LazyLock<Catalog> = LazyLock::new(|| Catalog::new(bundled()));
+struct CatalogState {
+    catalog: Arc<Catalog>,
+    user_overlay_path: Option<PathBuf>,
+    version: u64,
+}
+
+static STATE: LazyLock<RwLock<CatalogState>> = LazyLock::new(|| {
+    let catalog = Arc::new(Catalog::build(None));
+    HAS_OVERRIDES.store(catalog.has_any_overrides, Ordering::Release);
+    RwLock::new(CatalogState {
+        catalog,
+        user_overlay_path: None,
+        version: 1,
+    })
+});
+static HAS_OVERRIDES: AtomicBool = AtomicBool::new(false);
+static CATALOG_VERSION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn has_overrides() -> bool {
+    // Ensure STATE is initialized before trusting HAS_OVERRIDES (e.g. if OPTIMAL_PROVIDERS_FILE is set).
+    let _ = &*STATE;
+    HAS_OVERRIDES.load(Ordering::Acquire)
+}
+
+pub(super) fn current() -> Arc<Catalog> {
+    STATE.read().expect("catalog state").catalog.clone()
+}
+
+pub fn catalog_version() -> u64 {
+    let _ = &*STATE;
+    CATALOG_VERSION.load(Ordering::Acquire)
+}
+
+pub fn has_user_overrides() -> bool {
+    current().has_user_overrides
+}
+
+pub fn is_provider_overridden(id: &str) -> bool {
+    current().user_provider_ids.contains(id)
+}
+
+pub fn set_user_catalog_path(path: PathBuf) -> Result<()> {
+    let mut state = STATE.write().expect("catalog state");
+    let catalog = Arc::new(Catalog::build(Some(&path)));
+    HAS_OVERRIDES.store(catalog.has_any_overrides, Ordering::Release);
+    let version = state.version + 1;
+    CATALOG_VERSION.store(version, Ordering::Release);
+    state.user_overlay_path = Some(path);
+    state.catalog = catalog;
+    state.version = version;
+    Ok(())
+}
+
+pub fn mutate_user_catalog(
+    mutation: overrides::CatalogMutation,
+) -> Result<overrides::MutationSummary> {
+    let path = STATE
+        .read()
+        .expect("catalog state")
+        .user_overlay_path
+        .clone()
+        .context("user catalog storage path is not configured")?;
+    let mut state = STATE.write().expect("catalog state");
+    let (catalog, summary) = build_after_mutation(&path, mutation, state.version + 1)?;
+    HAS_OVERRIDES.store(catalog.has_any_overrides, Ordering::Release);
+    CATALOG_VERSION.store(summary.version, Ordering::Release);
+    state.catalog = Arc::new(catalog);
+    state.version = summary.version;
+    Ok(summary)
+}
+
+#[cfg(test)]
+pub(super) fn mutate_catalog_at(
+    path: &Path,
+    mutation: overrides::CatalogMutation,
+) -> Result<(Catalog, overrides::MutationSummary)> {
+    build_after_mutation(path, mutation, 2)
+}
+
+fn build_after_mutation(
+    path: &Path,
+    mutation: overrides::CatalogMutation,
+    next_version: u64,
+) -> Result<(Catalog, overrides::MutationSummary)> {
+    let mut document = if path.exists() {
+        overrides::load_document(path)?
+    } else {
+        overrides::Document::default()
+    };
+    let bundled_ids: HashSet<String> = bundled().into_keys().collect();
+    let (action, provider_id, models_added, models_updated, models_removed) =
+        overrides::apply_mutation(&mut document, mutation, |id| bundled_ids.contains(id))?;
+
+    // Build and validate the merged catalog in memory before touching disk.
+    let mut providers = base_providers();
+    let mut protected = base_protected(&providers);
+    let user_provider_ids: HashSet<String> = document.providers.keys().cloned().collect();
+    let has_user_overrides = !document.providers.is_empty();
+    overrides::apply_inner(&mut providers, document.clone(), true)?;
+    let has_env_override = std::env::var_os("OPTIMAL_PROVIDERS_FILE").is_some();
+    overrides::load(&mut providers)?;
+    protected.extend(credential_names(&providers));
+
+    let total_models = provider_id
+        .as_deref()
+        .and_then(|id| providers.get(id))
+        .map_or(0, |provider| provider.models.len());
+
+    // Atomic write with a single .bak backup for safety.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if document.providers.is_empty() {
+        if path.exists() {
+            let backup = path.with_extension("json.bak");
+            let _ = std::fs::copy(path, backup);
+            std::fs::remove_file(path)?;
+        }
+    } else {
+        let json = serde_json::to_vec_pretty(&document)?;
+        ensure!(
+            json.len() <= 1024 * 1024,
+            "the provider configuration exceeds the size limit"
+        );
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, json)?;
+        if path.exists() {
+            let backup = path.with_extension("json.bak");
+            let _ = std::fs::copy(path, backup);
+        }
+        std::fs::rename(&temp, path)?;
+    }
+
+    let catalog = Catalog {
+        providers: providers
+            .into_iter()
+            .map(|(id, provider)| (id, Arc::new(provider)))
+            .collect(),
+        credential_names: protected,
+        configuration_error: None,
+        user_provider_ids,
+        bundled_provider_ids: bundled_ids,
+        has_user_overrides,
+        has_any_overrides: has_user_overrides || has_env_override,
+    };
+    let summary = overrides::MutationSummary {
+        action,
+        provider: provider_id,
+        models_added,
+        models_updated,
+        models_removed,
+        total_models,
+        version: next_version,
+    };
+    Ok((catalog, summary))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogSnapshot {
+    pub version: u64,
+    pub has_user_overrides: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration_error: Option<String>,
+    pub providers: Vec<CatalogProviderSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogProviderSnapshot {
+    pub id: String,
+    pub name: String,
+    pub origin: &'static str,
+    pub env: Vec<String>,
+    pub local: bool,
+    pub chat: bool,
+    pub model_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<CatalogModelSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogModelSnapshot {
+    pub id: String,
+    pub wire_id: String,
+    pub name: String,
+    pub free: bool,
+    pub tools: bool,
+    pub context_tokens: Option<u64>,
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
+    pub reasoning_supported: bool,
+    pub reasoning_required: bool,
+    pub reasoning_efforts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
+pub fn inspect_catalog(provider_id: Option<&str>, query: Option<&str>) -> CatalogSnapshot {
+    let state = STATE.read().expect("catalog state");
+    let catalog = state.catalog.clone();
+    let version = state.version;
+    drop(state);
+
+    let filter = query
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty());
+    let mut providers = Vec::new();
+    for (id, provider) in &catalog.providers {
+        if matches!(id.as_str(), "openai-codex" | "openai-chatgpt") {
+            continue;
+        }
+        if let Some(target) = provider_id
+            && id != target
+        {
+            continue;
+        }
+        let origin = if catalog.user_provider_ids.contains(id) {
+            if catalog.bundled_provider_ids.contains(id) {
+                "user_overridden"
+            } else {
+                "user_added"
+            }
+        } else {
+            "bundled"
+        };
+        let provider_matches = filter.as_ref().is_none_or(|q| {
+            id.to_ascii_lowercase().contains(q) || provider.name.to_ascii_lowercase().contains(q)
+        });
+        let include_models = provider_id.is_some() || filter.is_some();
+        let mut models = Vec::new();
+        if include_models {
+            for (key, model) in provider.models.iter() {
+                if model.kind != "chat" {
+                    continue;
+                }
+                if !provider_matches
+                    && let Some(q) = &filter
+                    && !key.to_ascii_lowercase().contains(q)
+                    && !model.name.to_ascii_lowercase().contains(q)
+                {
+                    continue;
+                }
+                let route = super::chat::route(id, provider.chat_policy, model);
+                let (base_url, protocol) = route.map_or((None, None), |route| {
+                    (route.base_url.clone(), Some(route.protocol.clone()))
+                });
+                models.push(CatalogModelSnapshot {
+                    id: key.clone(),
+                    wire_id: model.id.clone(),
+                    name: model.name.clone(),
+                    free: model.free,
+                    tools: model.tools,
+                    context_tokens: model.limit.context,
+                    max_input_tokens: model.limit.input,
+                    max_output_tokens: model.limit.output,
+                    input_modalities: model.modalities.input.clone(),
+                    output_modalities: model.modalities.output.clone(),
+                    reasoning_supported: model.reasoning.supported,
+                    reasoning_required: model.reasoning.required,
+                    reasoning_efforts: model.reasoning.effort.clone(),
+                    base_url,
+                    protocol,
+                });
+            }
+            if provider_id.is_none() && !provider_matches && models.is_empty() {
+                continue;
+            }
+            if provider_id.is_none() && models.len() > 25 {
+                models.truncate(25);
+            }
+        } else if !provider_matches {
+            continue;
+        }
+        let chat = super::local_base(id).is_some()
+            || provider
+                .models
+                .values()
+                .any(|model| super::chat::route(id, provider.chat_policy, model).is_some());
+        providers.push(CatalogProviderSnapshot {
+            id: id.clone(),
+            name: provider.name.clone(),
+            origin,
+            env: provider.env.clone(),
+            local: super::local_base(id).is_some(),
+            chat,
+            model_count: provider.models.len(),
+            models,
+        });
+    }
+    CatalogSnapshot {
+        version,
+        has_user_overrides: catalog.has_user_overrides,
+        configuration_error: catalog.configuration_error.clone(),
+        providers,
+    }
+}
 
 fn provider_from_index(entry: IndexedProvider) -> Provider {
     Provider {
@@ -171,36 +551,66 @@ fn credential_names(providers: &Providers) -> impl Iterator<Item = String> + '_ 
     })
 }
 
+fn base_providers() -> Providers {
+    let mut providers = bundled();
+    for (id, name) in [
+        ("ollama", "Ollama"),
+        ("lmstudio", "LM Studio"),
+        ("vllm", "vLLM"),
+        ("claude-agent", "Claude Agent"),
+    ] {
+        providers.entry(id.into()).or_insert_with(|| Provider {
+            name: name.into(),
+            ..Provider::default()
+        });
+    }
+    providers
+}
+
+fn base_protected(providers: &Providers) -> HashSet<String> {
+    // Continue protecting built-in credentials when a local override changes the env list.
+    credential_names(providers)
+        .chain(
+            [
+                "AZURE_OPENAI_API_KEY",
+                "AWS_SESSION_TOKEN",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+                "CLOUDFLARE_WORKERS_AI_TOKEN",
+                "CF_AIG_TOKEN",
+            ]
+            .map(str::to_owned),
+        )
+        .collect()
+}
+
 impl Catalog {
-    fn new(mut providers: Providers) -> Self {
-        for (id, name) in [
-            ("ollama", "Ollama"),
-            ("lmstudio", "LM Studio"),
-            ("vllm", "vLLM"),
-            ("claude-agent", "Claude Agent"),
-        ] {
-            providers.entry(id.into()).or_insert_with(|| Provider {
-                name: name.into(),
-                ..Provider::default()
-            });
+    fn build(user_overlay_path: Option<&Path>) -> Self {
+        let mut providers = base_providers();
+        let bundled_provider_ids: HashSet<String> = providers.keys().cloned().collect();
+        let mut protected = base_protected(&providers);
+        let mut user_provider_ids = HashSet::new();
+        let mut has_user_overrides = false;
+        let mut errors = Vec::new();
+        if let Some(path) = user_overlay_path
+            && path.exists()
+        {
+            match overrides::load_document(path) {
+                Ok(doc) => {
+                    user_provider_ids = doc.providers.keys().cloned().collect();
+                    has_user_overrides = !doc.providers.is_empty();
+                    if let Err(error) = overrides::apply_inner(&mut providers, doc, true) {
+                        errors.push(error.to_string());
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
         }
-        // Continue protecting built-in credentials when a local override changes the env list.
-        let mut protected: HashSet<_> = credential_names(&providers)
-            .chain(
-                [
-                    "AZURE_OPENAI_API_KEY",
-                    "AWS_SESSION_TOKEN",
-                    "GOOGLE_OAUTH_ACCESS_TOKEN",
-                    "CLOUDFLARE_WORKERS_AI_TOKEN",
-                    "CF_AIG_TOKEN",
-                ]
-                .map(str::to_owned),
-            )
-            .collect();
-        let configuration_error = overrides::load(&mut providers)
-            .err()
-            .map(|error| error.to_string());
+        let has_env_override = std::env::var_os("OPTIMAL_PROVIDERS_FILE").is_some();
+        if let Err(error) = overrides::load(&mut providers) {
+            errors.push(error.to_string());
+        }
         protected.extend(credential_names(&providers));
+        let configuration_error = (!errors.is_empty()).then(|| errors.join("; "));
         Self {
             providers: providers
                 .into_iter()
@@ -208,6 +618,10 @@ impl Catalog {
                 .collect(),
             credential_names: protected,
             configuration_error,
+            user_provider_ids,
+            bundled_provider_ids,
+            has_user_overrides,
+            has_any_overrides: has_user_overrides || has_env_override,
         }
     }
 }

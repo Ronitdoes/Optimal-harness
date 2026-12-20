@@ -94,7 +94,21 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
     let mut resp_headers = Map::new();
     for (name, value) in response.headers() {
         if let Ok(text) = value.to_str() {
-            resp_headers.insert(name.as_str().to_owned(), Value::String(text.to_owned()));
+            let entry = resp_headers.entry(name.as_str().to_owned());
+            match entry {
+                serde_json::map::Entry::Vacant(slot) => {
+                    slot.insert(Value::String(text.to_owned()));
+                }
+                serde_json::map::Entry::Occupied(mut slot) => {
+                    let prev = std::mem::replace(slot.get_mut(), Value::Null);
+                    let mut values = match prev {
+                        Value::Array(items) => items,
+                        other => vec![other],
+                    };
+                    values.push(Value::String(text.to_owned()));
+                    *slot.get_mut() = Value::Array(values);
+                }
+            }
         }
     }
 
@@ -127,4 +141,43 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
         "truncated": truncated,
         "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn preserves_repeated_response_headers_and_single_string_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nConnection: close\r\n\r\nok",
+                )
+                .unwrap();
+        });
+        let value = execute(
+            HttpRequest {
+                method: Method::GET,
+                url: Url::parse(&format!("http://{addr}/")).unwrap(),
+                headers: HeaderMap::new(),
+                body: None,
+                timeout: Duration::from_secs(5),
+                max_bytes: 1024,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(value["headers"]["content-length"], "2");
+        assert_eq!(value["headers"]["set-cookie"], json!(["a=1", "b=2"]));
+    }
 }
