@@ -1,5 +1,19 @@
 use super::*;
 
+const MAX_TRANSIENT_STREAM_RETRIES: usize = 3;
+
+fn is_transient_stream_error(error: &ModelError) -> bool {
+    matches!(error, ModelError::Provider { code: None })
+}
+
+fn transient_retry_delay(retry_index: usize) -> Duration {
+    match retry_index {
+        0 => Duration::from_secs(2),
+        1 => Duration::from_secs(5),
+        _ => Duration::from_secs(8),
+    }
+}
+
 impl Agent<'_> {
     pub(super) async fn run_turns(
         &self,
@@ -114,6 +128,7 @@ impl Agent<'_> {
         let mut empty_stop_retries_used = 0usize;
         let mut tool_correction: Option<String> = None;
         let mut consecutive_rejections = 0usize;
+        let mut consecutive_transient_retries = 0usize;
         loop {
             let wall_time_reached = match run.fence.check() {
                 Ok(()) => false,
@@ -180,7 +195,10 @@ impl Agent<'_> {
                 .request_turn(self.provider, store, &prompt, budget, run.fence.deadline)
                 .await
             {
-                Ok(turn) => turn,
+                Ok(turn) => {
+                    consecutive_transient_retries = 0;
+                    turn
+                }
                 Err(RunError::Model(ModelError::InvalidToolCall(detail))) => {
                     if run.fence.expired() || !queue.steering.is_empty() {
                         continue;
@@ -194,6 +212,27 @@ impl Agent<'_> {
                     tool_correction = Some(format!(
                         "Invalid tool call ({consecutive_rejections} consecutive rejected batches): {detail}. No calls from this response ran. Send a fresh complete batch with unique IDs, offered names and JSON object arguments, or answer with text. Do not repeat completed actions."
                     ));
+                    continue;
+                }
+                Err(RunError::Model(ref model_error))
+                    if is_transient_stream_error(model_error)
+                        && !run.fence.expired()
+                        && consecutive_transient_retries < MAX_TRANSIENT_STREAM_RETRIES =>
+                {
+                    if !queue.steering.is_empty() {
+                        consecutive_transient_retries += 1;
+                        continue;
+                    }
+                    let delay = transient_retry_delay(consecutive_transient_retries);
+                    let delay = run.fence.deadline.map_or(delay, |deadline| {
+                        delay.min(deadline.saturating_duration_since(Instant::now()))
+                    });
+                    consecutive_transient_retries += 1;
+                    tokio::select! {
+                        biased;
+                        () = run.fence.cancellation.cancelled() => return Err(RunError::Cancelled),
+                        () = tokio::time::sleep(delay) => {}
+                    }
                     continue;
                 }
                 Err(RunError::Limit(WALL_TIME)) => continue,
@@ -713,5 +752,236 @@ pub(super) fn attempt_outcome(error: Option<&RunError>) -> ModelAttemptOutcome {
         Some(RunError::Cancelled | RunError::Model(ModelError::Cancelled)) => Cancelled,
         Some(RunError::Limit(WALL_TIME)) => Deadline,
         _ => Interrupted,
+    }
+}
+
+#[cfg(test)]
+mod transient_retry_tests {
+    use super::*;
+    use crate::model::{
+        BoxFuture, ModelCapabilities, ModelEvent, ModelProvider, ModelRequest, ModelSink,
+    };
+    use crate::session::MemorySessionStore;
+    use crate::tools::{
+        Decision, ToolDefinition, ToolOutcome, ToolPolicy, ToolRegistry, ValidatedCall,
+    };
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct NoTools;
+    impl ToolRegistry for NoTools {
+        fn definitions(&self) -> &[ToolDefinition] {
+            &[]
+        }
+        fn execute<'a>(
+            &'a self,
+            _call: &'a ValidatedCall,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, ToolOutcome> {
+            Box::pin(async { ToolOutcome::Denied })
+        }
+    }
+
+    struct DenyAll;
+    impl ToolPolicy for DenyAll {
+        fn authorize<'a>(&'a self, _call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+            Box::pin(async { Decision::Deny })
+        }
+    }
+
+    enum Scripted {
+        StreamErrorAfterDelta(ModelError, &'static str),
+        Reply(&'static str),
+    }
+
+    struct ScriptedProvider {
+        caps: ModelCapabilities,
+        steps: Mutex<VecDeque<Scripted>>,
+        calls: Mutex<usize>,
+    }
+
+    impl ScriptedProvider {
+        fn new(steps: Vec<Scripted>) -> Self {
+            Self {
+                caps: ModelCapabilities {
+                    id: "test-model".into(),
+                    supports_tools: false,
+                    supports_reasoning: false,
+                    reasoning: None,
+                    input_modalities: vec!["text".into()],
+                    output_modalities: vec!["text".into()],
+                    context_tokens: Some(32_768),
+                    max_input_tokens: Some(32_768),
+                    max_output_tokens: Some(4_096),
+                },
+                steps: Mutex::new(steps.into()),
+                calls: Mutex::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    impl ModelProvider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn capabilities(&self, _model: &str) -> Option<&ModelCapabilities> {
+            Some(&self.caps)
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: ModelRequest<'a>,
+            emit: &'a mut ModelSink<'_>,
+        ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+            Box::pin(async move {
+                *self.calls.lock().unwrap() += 1;
+                let step = self.steps.lock().unwrap().pop_front().unwrap();
+                match step {
+                    Scripted::StreamErrorAfterDelta(err, partial) => {
+                        emit(ModelEvent::Started { request_id: None })?;
+                        emit(ModelEvent::TextDelta(partial.into()))?;
+                        Err(err)
+                    }
+                    Scripted::Reply(text) => {
+                        emit(ModelEvent::Started { request_id: None })?;
+                        emit(ModelEvent::TextDelta(text.into()))?;
+                        Ok(FinishReason::Stop)
+                    }
+                }
+            })
+        }
+    }
+
+    fn make_agent<'a>(
+        provider: &'a dyn ModelProvider,
+        tools: &'a dyn ToolRegistry,
+        policy: &'a dyn ToolPolicy,
+    ) -> Agent<'a> {
+        Agent {
+            provider,
+            tools,
+            policy,
+            model: "test-model",
+            instructions: &[],
+            limits: RunLimits::default(),
+        }
+    }
+
+    #[test]
+    fn transient_retry_delays_are_2s_5s_8s_and_error_message_is_clear() {
+        let err = ModelError::Provider { code: None };
+        assert!(is_transient_stream_error(&err));
+        assert_eq!(transient_retry_delay(0), Duration::from_secs(2));
+        assert_eq!(transient_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(transient_retry_delay(2), Duration::from_secs(8));
+        assert_eq!(
+            err.to_string(),
+            "provider reported a stream error without an error code"
+        );
+        assert!(!is_transient_stream_error(&ModelError::Provider {
+            code: Some(400),
+        }));
+        assert!(!is_transient_stream_error(&ModelError::ContextOverflow));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_mid_stream_provider_error_without_committing_partial_text() {
+        let provider = ScriptedProvider::new(vec![
+            Scripted::StreamErrorAfterDelta(ModelError::Provider { code: None }, "partial "),
+            Scripted::Reply("recovered answer"),
+        ]);
+        let tools = NoTools;
+        let policy = DenyAll;
+        let agent = make_agent(&provider, &tools, &policy);
+        let mut store = MemorySessionStore::default();
+        let (_, mut queue) = RunQueue::new();
+        let cancel = CancellationToken::new();
+        let report = agent
+            .run(
+                &mut store,
+                &mut queue,
+                Some("hello".into()),
+                &cancel,
+                |_| {},
+            )
+            .await;
+        assert_eq!(report.state, RunState::Completed);
+        assert_eq!(provider.call_count(), 2);
+        let assistant_texts: Vec<&str> = store
+            .history()
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| m.content.iter())
+            .filter_map(|p| match p {
+                Content::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant_texts, vec!["recovered answer"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_after_max_consecutive_transient_stream_retries() {
+        let provider = ScriptedProvider::new(vec![
+            Scripted::StreamErrorAfterDelta(ModelError::Provider { code: None }, "p1"),
+            Scripted::StreamErrorAfterDelta(ModelError::Provider { code: None }, "p2"),
+            Scripted::StreamErrorAfterDelta(ModelError::Provider { code: None }, "p3"),
+            Scripted::StreamErrorAfterDelta(ModelError::Provider { code: None }, "p4"),
+        ]);
+        let tools = NoTools;
+        let policy = DenyAll;
+        let agent = make_agent(&provider, &tools, &policy);
+        let mut store = MemorySessionStore::default();
+        let (_, mut queue) = RunQueue::new();
+        let cancel = CancellationToken::new();
+        let report = agent
+            .run(
+                &mut store,
+                &mut queue,
+                Some("hello".into()),
+                &cancel,
+                |_| {},
+            )
+            .await;
+        assert_eq!(provider.call_count(), MAX_TRANSIENT_STREAM_RETRIES + 1);
+        assert!(matches!(
+            report.result,
+            Err(RunError::Model(ModelError::Provider { code: None }))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancels_promptly_during_transient_retry_backoff() {
+        let provider = ScriptedProvider::new(vec![Scripted::StreamErrorAfterDelta(
+            ModelError::Provider { code: None },
+            "partial",
+        )]);
+        let tools = NoTools;
+        let policy = DenyAll;
+        let agent = make_agent(&provider, &tools, &policy);
+        let mut store = MemorySessionStore::default();
+        let (_, mut queue) = RunQueue::new();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+        let report = agent
+            .run(
+                &mut store,
+                &mut queue,
+                Some("hello".into()),
+                &cancel,
+                |_| {},
+            )
+            .await;
+        assert_eq!(report.state, RunState::Cancelled);
+        assert_eq!(provider.call_count(), 1);
     }
 }

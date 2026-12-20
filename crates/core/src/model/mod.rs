@@ -349,10 +349,11 @@ fn http_error(status: u16, kind: AccessError, retry_after: Option<Duration>) -> 
 }
 
 fn stream_error(code: Option<u16>) -> String {
-    if code == Some(429) {
-        return rate_limit(None);
+    match code {
+        Some(429) => rate_limit(None),
+        Some(code) => format!("provider reported a stream error (code {code})"),
+        None => "provider reported a stream error without an error code".into(),
     }
-    format!("provider reported a stream error (code {code:?})")
 }
 
 fn rate_limit(retry_after: Option<Duration>) -> String {
