@@ -86,7 +86,7 @@ fn store_future<'a, T: Send + 'a>(
 const APPLICATION_ID: i64 = 0x4f50_544d;
 // Keep existing Windows profiles usable with the supported desktop during
 // the Unix preview. Only Unix checkpoints require the extra mode and identity.
-const SCHEMA_VERSION: i64 = if cfg!(unix) { 12 } else { 11 };
+const SCHEMA_VERSION: i64 = 12;
 const READ_WORKERS: usize = 4;
 const STATEMENT_CACHE_CAPACITY: usize = 128;
 
@@ -1383,7 +1383,6 @@ fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
 
 fn create_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("sqlite/migrations/schema_v11.sql"))?;
-    #[cfg(unix)]
     tx.execute_batch(include_str!("sqlite/migrations/unix_edits.sql"))?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1571,9 +1570,13 @@ fn migrate_from_version(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<
         tx.execute_batch(include_str!("sqlite/migrations/opt_v11.sql"))?;
         tx.pragma_update(None, "user_version", 11)?;
     }
-    #[cfg(unix)]
     if version < 12 {
-        tx.execute_batch(include_str!("sqlite/migrations/unix_edits.sql"))?;
+        let has_unix_root: bool = tx
+            .prepare("SELECT 1 FROM pragma_table_info('run_baselines') WHERE name = 'unix_root'")?
+            .exists([])?;
+        if !has_unix_root {
+            tx.execute_batch(include_str!("sqlite/migrations/unix_edits.sql"))?;
+        }
         tx.pragma_update(None, "user_version", 12)?;
     }
     Ok(())
@@ -1756,10 +1759,13 @@ mod schema_tests {
                      ORDER BY type, name",
                 )
                 .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
+            stmt.query_map([], |r| {
+                let sql: String = r.get(2)?;
+                Ok((r.get(0)?, r.get(1)?, sql.replace("\r\n", "\n")))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
         };
         assert_eq!(dump(&fast), dump(&seq));
         let v_fast: i64 = fast
