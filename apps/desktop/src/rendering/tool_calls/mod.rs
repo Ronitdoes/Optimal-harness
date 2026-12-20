@@ -793,12 +793,14 @@ pub(crate) fn tool_call_row_interactive(
     entity: &Entity<Desktop>,
     item: &TranscriptItem,
 ) -> impl IntoElement {
-    tool_call_row_inner(call, failed)
-        .id(SharedString::from(format!("tool-row-{}", call.id)))
-        .cursor_pointer()
-        .rounded(px(6.))
-        .hover(|style| style.bg(rgba(NAV_HOVER)))
-        .on_click(open_tool_detail(entity, item))
+    div().w_full().min_w_0().flex().items_center().child(
+        tool_call_row_inner(call, failed)
+            .id(SharedString::from(format!("tool-row-{}", call.id)))
+            .cursor_pointer()
+            .rounded(px(6.))
+            .hover(|style| style.bg(rgba(NAV_HOVER)))
+            .on_click(open_tool_detail(entity, item)),
+    )
 }
 
 #[allow(dead_code)]
@@ -829,8 +831,9 @@ fn tool_call_row_inner(call: &ToolCall, failed: bool) -> Div {
         .flex()
         .items_center()
         .gap_2()
-        .px_2()
-        .py_1()
+        .min_h(px(26.))
+        .px(px(6.))
+        .py(px(3.))
         .min_w_0()
         .max_w_full()
         .text_color(rgb(if failed { DANGER } else { DIM }))
