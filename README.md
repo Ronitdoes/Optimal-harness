@@ -4,8 +4,6 @@ Optimal is a Windows coding agent. One desktop executable hosts the interface, a
 
 See [Desktop automation](docs/automation.md) for workflows, script migration and tray behavior.
 
-Experimental [macOS and Linux builds](docs/macos-linux-release.md#run-the-development-preview) support chat, project browsing, search, Git inspection and approved text edits with undo. Projects start read-only. Linux also offers individually approved foreground commands that run with your user access and can change files outside the project. See [internal packages](docs/macos-linux-release.md#internal-packages) for DMG and Debian build instructions. [Back up and restore conversations](docs/macos-linux-release.md#back-up-and-restore-conversations) before testing an upgrade. Windows remains the supported release.
-
 ## Install on Windows
 
 1. Download **optimal-0.1.7-windows-x64-setup.exe** and its `.sha256` sidecar from [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases/latest).
@@ -21,7 +19,7 @@ Requires Windows 11 x64 build 26100 or later. Local qualification installers are
 
 ## Benchmarks vs. Other Harnesses
 
-Measured on Windows 11 x64 using [scripts/perf](scripts/perf/) against **fx 0.0.20 (WSL2/Linux)**, **Pi 1.6.0**, **OMP 19.1.1**, and **OpenCode 2.4.1** with a local scripted model (see [docs/benchmarks-desktop-2026-12-19.md](docs/benchmarks-desktop-2026-12-19.md)). Optimal desktop numbers reflect the latest `0.1.7` (`a6d586d2…`) Optimal-only paired verification run (`target/perf/plan-verify/`).
+Measured on Windows 11 x64 using [scripts/perf](scripts/perf/) against **Pi 1.6.0**, **OMP 19.1.1**, and **OpenCode 2.4.1** with a local scripted model. Optimal desktop numbers reflect the latest `0.1.7` (`a6d586d2…`) Optimal-only paired verification run (`target/perf/plan-verify/`).
 
 ### Overall Geometric Mean (6 Shared Tasks)
 
@@ -29,7 +27,6 @@ Shared tasks: `explore`, `fix`, `git`, `history`, `parallel`, `refactor`.
 
 | Harness | Geometric Mean (ms) | Relative to Optimal |
 |---|---:|---:|
-| fx 0.0.20 (WSL2/Linux) | 56.74 | 0.49x (2.02x faster) |
 | **Optimal desktop 0.1.7** | **114.86** | **1.00x** |
 | Pi 1.6.0 | 584.67 | 5.09x slower |
 | OMP 19.1.1 | 1,391.76 | 12.12x slower |
@@ -39,18 +36,18 @@ Optimal uses **19.6%** of the fastest native Windows competitor's geometric-mean
 
 ### Per-Task Comparison (Median Total Time, ms)
 
-| Task | Optimal 0.1.7 | fx 0.0.20 (WSL2/Linux) | Pi 1.6.0 | OMP 19.1.1 | OpenCode 2.4.1 |
-|---|---:|---:|---:|---:|---:|
-| **Parallel reads** | 76.30 | **40.75** | 487.36 | 1,332.36 | 4,222.09 |
-| **Bug fix** | 88.25 | **46.29** | 572.64 | 1,352.19 | 4,338.66 |
-| **Ten-file refactor** | 141.29 | **101.79** | 371.61 | 720.23 | 2,101.52 |
-| **Git inspection** | 107.10 | **61.81** | 829.88 | 1,687.58 | 5,475.79 |
-| **History** | 124.39 | **58.54** | 638.51 | 1,563.15 | 4,894.27 |
-| **Cancel (`cancel_ms`)** | 18.30 | **10.50** | 77.70 | 113.33 | 2,504.38 |
-| **Exploration** | 181.20 | **48.03** | 726.86 | 2,123.24 | 4,573.48 |
-| **Large search (50k files)** | 2,033.00 | **215.85** | 3,265.75 | incomplete | 9,582.99 |
+| Task | Optimal 0.1.7 | Pi 1.6.0 | OMP 19.1.1 | OpenCode 2.4.1 |
+|---|---:|---:|---:|---:|
+| **Parallel reads** | **76.30** | 487.36 | 1,332.36 | 4,222.09 |
+| **Bug fix** | **88.25** | 572.64 | 1,352.19 | 4,338.66 |
+| **Ten-file refactor** | **141.29** | 371.61 | 720.23 | 2,101.52 |
+| **Git inspection** | **107.10** | 829.88 | 1,687.58 | 5,475.79 |
+| **History** | **124.39** | 638.51 | 1,563.15 | 4,894.27 |
+| **Cancel (`cancel_ms`)** | **18.30** | 77.70 | 113.33 | 2,504.38 |
+| **Exploration** | **181.20** | 726.86 | 2,123.24 | 4,573.48 |
+| **Large search (50k files)** | **2,033.00** | 3,265.75 | incomplete | 9,582.99 |
 
-- **Cold startup**: Optimal starts in **46.6–75.4 ms** across shared tasks vs. **33.2–38.4 ms** (fx WSL2), **282.0–562.7 ms** (Pi), **562.3–1,500.6 ms** (OMP), and **873.0–2,369.1 ms** (OpenCode).
+- **Cold startup**: Optimal starts in **46.6–75.4 ms** across shared tasks vs. **282.0–562.7 ms** (Pi), **562.3–1,500.6 ms** (OMP), and **873.0–2,369.1 ms** (OpenCode).
 - **Peak memory**: Optimal uses **20.5–26.0 MiB** working set vs. **91.6–118.0 MiB** (Pi), **252.4–287.8 MiB** (OMP), and **88.4–90.7 MiB** (OpenCode).
 
 ## Memory Footprint: Native Rust/GPUI vs. Electron
