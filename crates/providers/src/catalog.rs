@@ -25,9 +25,6 @@ struct BundledModels {
     entries: &'static [IndexedModel],
 }
 
-// Only bundled definitions and test fixtures deserialize Provider. User overrides
-// are validated separately and mutate the selected provider's private copy.
-// Keep provider credential names eager even when no model has been requested.
 #[derive(Clone, Default)]
 pub(super) struct Models {
     raw: Option<Box<serde_json::value::RawValue>>,
@@ -107,7 +104,6 @@ fn mutate_catalog_at_validates_persists_backs_up_and_protects_new_env_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("providers.json");
 
-    // Invalid mutation must fail without writing providers.json.
     assert!(
         mutate_catalog_at(
             &path,
@@ -151,7 +147,6 @@ fn mutate_catalog_at_validates_persists_backs_up_and_protects_new_env_keys() {
     assert!(catalog.credential_names.contains("MY_CUSTOM_TOKEN"));
     assert_eq!(summary.total_models, 1);
 
-    // Second update creates a .bak file.
     let (catalog, _) = mutate_catalog_at(
         &path,
         overrides::CatalogMutation::UpsertModels {
@@ -180,7 +175,6 @@ fn mutate_catalog_at_validates_persists_backs_up_and_protects_new_env_keys() {
         0
     );
 
-    // Reset all removes providers.json cleanly.
     let (catalog, _) = mutate_catalog_at(&path, overrides::CatalogMutation::ResetAll).unwrap();
     assert!(!path.exists());
     assert!(!catalog.has_user_overrides);
@@ -215,7 +209,6 @@ static HAS_OVERRIDES: AtomicBool = AtomicBool::new(false);
 static CATALOG_VERSION: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn has_overrides() -> bool {
-    // Ensure STATE is initialized before trusting HAS_OVERRIDES (e.g. if OPTIMAL_PROVIDERS_FILE is set).
     let _ = &*STATE;
     HAS_OVERRIDES.load(Ordering::Acquire)
 }
@@ -290,7 +283,6 @@ fn build_after_mutation(
         overrides::apply_mutation(&mut document, mutation, &bundled)?;
     let bundled_ids = bundled.into_keys().collect();
 
-    // Build and validate the merged catalog in memory before touching disk.
     let mut providers = base_providers();
     let mut protected = base_protected(&providers);
     let user_provider_ids: HashSet<String> = document.providers.keys().cloned().collect();
@@ -305,7 +297,6 @@ fn build_after_mutation(
         .and_then(|id| providers.get(id))
         .map_or(0, |provider| provider.models.len());
 
-    // Atomic write with a single .bak backup for safety.
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -582,7 +573,6 @@ fn base_providers() -> Providers {
 }
 
 fn base_protected(providers: &Providers) -> HashSet<String> {
-    // Continue protecting built-in credentials when a local override changes the env list.
     credential_names(providers)
         .chain(
             [

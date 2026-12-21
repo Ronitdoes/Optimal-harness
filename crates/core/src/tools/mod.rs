@@ -7,7 +7,6 @@ use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, fmt};
 use tokio_util::sync::CancellationToken;
 
-/// Tool schemas describe closed objects with scalar, enum, and array fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldType {
     String,
@@ -289,8 +288,6 @@ fn validate_unix_command(args: &Map<String, Value>) -> Result<(), ToolError> {
     Ok(())
 }
 
-// Validation, durable proposals and replay checks must interpret the issued JSON
-// identically, including duplicate-key rejection and shell spelling aliases.
 pub(crate) fn parse_arguments(
     call: &ToolCall,
     shell_modes: Option<&[&str]>,
@@ -306,8 +303,6 @@ pub(crate) fn parse_arguments(
                 None => format!("line {} column {}", error.line(), error.column()),
             },
         })?;
-    // Normalize only known shell selectors before policy and approval.
-    // Never interpret paths, executable arguments or foreign shell syntax as cmd.
     if matches!(call.name.as_str(), "execute_command" | "bg_process")
         && let Some(modes) = shell_modes
         && let Some(Value::String(shell)) = arguments.get_mut("shell")
@@ -429,12 +424,10 @@ pub fn protected_dotenv(name: &str) -> bool {
 }
 
 impl ValidatedCall {
-    /// Compare with the original model call without rewriting the transcript.
     pub fn matches_issued(&self, issued: &ToolCall) -> bool {
         if self.id != issued.id || self.name != issued.name {
             return false;
         }
-        // The only acceptable shell is the one already bound for approval.
         let shell = self.arguments.get("shell").and_then(Value::as_str);
         parse_arguments(issued, shell.as_ref().map(std::slice::from_ref))
             .is_ok_and(|arguments| arguments == self.arguments)
@@ -593,7 +586,6 @@ pub trait ToolPolicy: Send + Sync {
     }
     fn authorize<'a>(&'a self, call: &'a ValidatedCall) -> BoxFuture<'a, Decision>;
 
-    /// Decide a manual approval when the session has no approval journal.
     fn approve_ephemeral<'a>(&'a self, _call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
         Box::pin(async { Decision::Deny })
     }
@@ -610,14 +602,10 @@ pub trait ToolPolicy: Send + Sync {
 pub trait ToolRegistry: Send + Sync {
     fn definitions(&self) -> &[ToolDefinition];
 
-    /// Mark a validated call as independent of other read-only calls in the batch.
     fn supports_parallel(&self, _call: &ValidatedCall) -> bool {
         false
     }
 
-    /// Optional canonical resource key for mutating tools that may execute in parallel
-    /// when targeting disjoint paths. Calls returning `Some(key)` serialize with any
-    /// other call returning the same key.
     fn exclusive_path_key(&self, _call: &ValidatedCall) -> Option<String> {
         None
     }
@@ -637,8 +625,6 @@ pub trait ToolRegistry: Send + Sync {
         self.execute(call, cancellation)
     }
 
-    /// Optional fast path for parallel disjoint edits sharing a single backup
-    /// sync barrier and baseline transaction before any target write begins.
     fn execute_batch_edits<'a>(
         &'a self,
         _calls: &'a [ValidatedCall],
@@ -647,12 +633,10 @@ pub trait ToolRegistry: Send + Sync {
         None
     }
 
-    /// Release run-scoped resources after the terminal state has been published.
     fn finish_run(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 
-    /// A cooperative registry can return effects that committed just as a run stopped.
     fn awaits_cancellation(&self) -> bool {
         false
     }

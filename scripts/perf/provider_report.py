@@ -1,4 +1,3 @@
-"""Aggregate explicitly captured real-provider stderr logs without copying their contents."""
 import argparse
 import json
 from pathlib import Path

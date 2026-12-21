@@ -6,7 +6,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Logical context buckets mapped to OPTIMAL's real tools and message content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextCategory {
@@ -55,7 +54,6 @@ impl ContextCategory {
     }
 }
 
-/// Maps an OPTIMAL tool name to its session context category.
 pub fn classify_tool(name: &str) -> ContextCategory {
     match name {
         "execute_command" | "read_command_output" | "bg_process" | "wait_for" => {
@@ -72,14 +70,12 @@ pub fn classify_tool(name: &str) -> ContextCategory {
     }
 }
 
-/// Per-item token estimate inside Setup & rules (tool schema or instruction block).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextSetupItem {
     pub name: String,
     pub tokens: u64,
 }
 
-/// Lightweight, secret-free setup breakdown recorded on a `model_attempt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextSetupSnapshot {
     #[serde(default)]
@@ -166,7 +162,6 @@ fn instruction_label(index: usize, message: &Message) -> String {
     }
 }
 
-/// Estimates the fixed request prefix (`16` base + offered tool schemas + instructions).
 pub fn estimate_setup(instructions: &[Message], tools: &[ToolDefinition]) -> ContextSetupSnapshot {
     let tool_items: Vec<ContextSetupItem> = tools
         .iter()
@@ -227,7 +222,6 @@ pub fn estimate_setup(instructions: &[Message], tools: &[ToolDefinition]) -> Con
     }
 }
 
-/// Computes the compaction trigger threshold matching `context::Budget` and `compactor::due()`.
 pub fn compaction_threshold_tokens(
     window_tokens: u64,
     input_limit_tokens: Option<u64>,
@@ -250,12 +244,10 @@ pub fn compaction_threshold_tokens(
     Some(fixed_tokens.saturating_add((usable_delta as u128 * 80 / 100) as u64))
 }
 
-/// Per-part accounting entry emitted by [`estimate_message_parts`].
 #[derive(Debug, Clone)]
 pub struct MessagePartTokens {
     pub category: ContextCategory,
     pub tokens: u64,
-    /// `true` for tool call requests or user-supplied inputs; `false` for tool results/outputs.
     pub is_input: bool,
     pub call_id: Option<String>,
     pub detail_label: Option<String>,
@@ -263,7 +255,6 @@ pub struct MessagePartTokens {
     pub is_tool_result: bool,
 }
 
-/// Result of classifying a single message into OPTIMAL context categories.
 #[derive(Debug, Clone, Default)]
 pub struct MessageTokens {
     pub parts: Vec<MessagePartTokens>,
@@ -300,8 +291,6 @@ fn short_tool_detail(name: &str, args_raw: &str) -> String {
     name.to_owned()
 }
 
-/// Classifies a single message using the exact same rules as `context::cost()`.
-/// `tool_names` maps `call_id -> tool_name` so `ToolResult` blocks inherit their call's category.
 pub fn estimate_message_parts(
     message: &Message,
     provider: Option<&str>,

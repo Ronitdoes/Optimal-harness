@@ -839,9 +839,9 @@ mod tests {
         let long: Vec<_> = (1..=189)
             .map(|i| {
                 let mut deltas = [0; 7];
-                deltas[1] = 200; // Files
+                deltas[1] = 200;
                 if i == 50 {
-                    deltas[5] = 144_000; // Messages outlier spike
+                    deltas[5] = 144_000;
                 }
                 pt(i, deltas.iter().sum(), i as u64 * 200, deltas)
             })

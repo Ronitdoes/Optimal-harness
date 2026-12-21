@@ -1,5 +1,3 @@
-//! Shared chat retry policy and HTTP error handling.
-
 use super::codec;
 use optimal_core::model::{AccessError, ModelError};
 use reqwest::{

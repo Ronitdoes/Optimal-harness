@@ -406,7 +406,6 @@ pub(super) fn apply_mutation(
                 provider_id != super::OPENROUTER_ID,
                 "OpenRouter cannot be removed"
             );
-            // Count visible models, including bundled models and user changes.
             let mut current = bundled.clone();
             apply_inner(&mut current, document.clone(), true)?;
             let removed = current.get(&provider_id).map_or(0, |p| p.models.len());
@@ -817,7 +816,6 @@ mod tests {
         );
         assert!(merged["demo"].models["m1"].reasoning.supported);
 
-        // Removing a bundled provider hides it via disabled=true; reset restores it.
         apply_mutation(
             &mut doc,
             CatalogMutation::RemoveProvider {
@@ -840,7 +838,6 @@ mod tests {
         apply_inner(&mut providers, doc, true).unwrap();
         assert_eq!(providers["demo"].models.len(), 2);
 
-        // Secret headers are rejected on user-managed catalog overlays.
         let bad_doc: Document = serde_json::from_str(
             r#"{"providers":{"bad":{
                 "package":"@opencode/ai/providers/openai-compatible",

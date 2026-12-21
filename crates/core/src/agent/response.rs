@@ -128,8 +128,6 @@ impl Response {
                 "response completed before message start",
             ));
         }
-        // A finish signal cannot authorize an incomplete or inconsistent batch.
-        // Discard the draft and ask for a fresh response with the tools still available.
         match reason {
             FinishReason::ToolCalls if self.calls.is_empty() => {
                 return Err(ModelError::InvalidToolCall(

@@ -1,5 +1,3 @@
-//! Bounded local diagnostics for service startup.
-
 use crate::protocol::desktop::VERSION;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,7 +42,6 @@ impl StartupLog {
     pub fn open(directory: &Path) -> io::Result<Self> {
         let lock = log_lock(directory)?;
         lock.try_lock().map_err(io::Error::from)?;
-        // Replace legacy stderr logs before appending shareable diagnostic records.
         for name in [FILE_NAME, PREVIOUS] {
             let path = directory.join(name);
             discard_legacy(&path)?;

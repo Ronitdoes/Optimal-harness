@@ -1,4 +1,3 @@
-# PowerShell 7 on Windows. Each run owns only the process tree it launches.
 param(
     [string]$Optimal = "$env:LOCALAPPDATA\Programs\Optimal\optimal-desktop.exe",
     [string]$ElectronApp = "$env:LOCALAPPDATA\Programs\Antigravity IDE\Antigravity IDE.exe",

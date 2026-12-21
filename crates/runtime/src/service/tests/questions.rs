@@ -358,7 +358,7 @@ async fn protected_file_after_answer_stops_without_replaying_or_saving_the_previ
     let events = db.replay(&key.session, 0).await.unwrap();
     let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
     assert_eq!(count("model_attempt"), 3);
-    assert_eq!(count("tool_recorded"), 2); // ask_user and its task-list sibling only
+    assert_eq!(count("tool_recorded"), 2);
     let corrections: Vec<_> = events
         .iter()
         .filter(|e| e.kind == "tool_correction")

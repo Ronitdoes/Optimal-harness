@@ -24,7 +24,6 @@ pub async fn run() -> Result<()> {
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nfirst\n\r\n")
             .await?;
-        // Withhold the rest of the body until the client has consumed the first part.
         wait_for_first.await?;
         socket.write_all(b"7\r\nsecond\n\r\n0\r\n\r\n").await?;
         Ok(())

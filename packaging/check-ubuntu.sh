@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run only inside the disposable Ubuntu container in workspace.yml.
 set -euo pipefail
 [[ -e /.dockerenv && -f /wayland-smoke.sh ]]
 export DEBIAN_FRONTEND=noninteractive
@@ -12,7 +11,6 @@ optimal-desktop --version
 desktop=/usr/share/applications/io.github.ronitdoes.Optimal.desktop
 test -s "$desktop"
 test -s /usr/share/icons/hicolor/scalable/apps/io.github.ronitdoes.Optimal.svg
-# Check dynamic linking before installing the test compositor and software driver.
 if ldd /usr/bin/optimal-desktop | grep 'not found'; then exit 1; fi
 apt-get install -y --no-install-recommends dbus-daemon weston xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri
 useradd -m optimal-test

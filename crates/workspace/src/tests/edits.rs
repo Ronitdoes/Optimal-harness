@@ -42,7 +42,6 @@ async fn qa_ledger_detects_the_withdrawal_defect_and_passes_after_applying_the_e
         defective
     );
     result(tool(&run,"edit_file",json!({"path":"ledger.cmd","revision":source["revision"],"old_text":DEFECT,"new_text":CORRECT})).await);
-    // Both invocations use the live fixture. Reset its generated state.
     fs::remove_file(path.join("ledger.tsv")).unwrap();
     let green = result(
         tool(
@@ -293,7 +292,6 @@ async fn run_edit_tracker_summarizes_net_changes_and_undo_rejects_external_edits
     let run = workspace(root).start_run();
     let tracker = run.tracker();
 
-    // Modify modify.txt twice (two -> three -> three\nfour)
     let read_mod = result(tool(&run, "read_file", json!({"path":"modify.txt"})).await);
     let rev_mod = read_mod["revision"].as_str().unwrap().to_owned();
     result(
@@ -315,7 +313,6 @@ async fn run_edit_tracker_summarizes_net_changes_and_undo_rejects_external_edits
         .await,
     );
 
-    // Edit revert.txt and edit it back -> net 0 changes
     let rev_rev = result(tool(&run, "read_file", json!({"path":"revert.txt"})).await)["revision"]
         .as_str()
         .unwrap()
@@ -341,7 +338,6 @@ async fn run_edit_tracker_summarizes_net_changes_and_undo_rejects_external_edits
         .await,
     );
 
-    // Create a new file and delete an existing file
     result(
         tool(
             &run,
@@ -381,7 +377,6 @@ async fn run_edit_tracker_summarizes_net_changes_and_undo_rejects_external_edits
     assert_eq!((edits.files[2].added, edits.files[2].removed), (0, 2));
     assert_eq!((edits.total_added, edits.total_removed), (4, 3));
 
-    // Conflict check: modifying a touched file externally blocks Undo
     fs::write(root.join("modify.txt"), "external change\n").unwrap();
     let entries: Vec<_> = edits
         .files
@@ -409,7 +404,6 @@ async fn run_edit_tracker_summarizes_net_changes_and_undo_rejects_external_edits
         "external change\n"
     );
 
-    // Restore post-run state and verify Undo succeeds cleanly
     fs::write(root.join("modify.txt"), "one\nthree\nfour\n").unwrap();
     let entries: Vec<_> = edits
         .files

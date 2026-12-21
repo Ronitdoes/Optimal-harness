@@ -26,8 +26,6 @@ pub struct DiscoveredModel {
     pub description: Option<String>,
 }
 
-/// Fetches an OpenAI-compatible `GET {base_url}/models` listing for a provider
-/// (or an explicit HTTPS/loopback `base_url`) without modifying the catalog.
 pub async fn fetch_live_models(
     provider_id: &str,
     base_url_override: Option<&str>,

@@ -212,8 +212,6 @@ async fn clean_tool_calls_finish_with_truncated_arguments_characterizes_parse_bo
     let truncated_sse = format!("{truncated_args}\n{}{DONE}", finish("tool_calls"));
     let valid_sse = with_arguments(&format!("{}{DONE}", finish("tool_calls")));
 
-    // 1. At the provider layer, clean SSE termination yields FinishReason::ToolCalls
-    //    with the accumulated truncated argument string.
     let (base, _server) = server(vec![Reply::sse(truncated_sse.clone())]).await;
     let provider = fixture_router(base, 1);
     let capabilities = provider.capabilities(TOOL_MODEL).unwrap();
@@ -242,8 +240,6 @@ async fn clean_tool_calls_finish_with_truncated_arguments_characterizes_parse_bo
     assert_eq!(finish_reason, FinishReason::ToolCalls);
     assert_eq!(accumulated, "{\"name\":\"sample\"");
 
-    // 2. At the agent layer, clean finish + malformed arguments enters parse correction
-    //    and dispatches once the model re-emits valid JSON.
     let (base, server) = server(vec![
         Reply::sse(truncated_sse),
         Reply::sse(valid_sse),

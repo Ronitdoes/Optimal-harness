@@ -1,4 +1,3 @@
-"""Rotate reader pools on fresh trees. Each process repeats the same live search."""
 import argparse
 import tempfile
 from pathlib import Path

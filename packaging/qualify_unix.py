@@ -25,8 +25,6 @@ def require(ok, message):
 
 
 def launch(binary, profile, mode):
-    # A file avoids pipe backpressure during the long-history test. wait4
-    # records individual process peaks without including previous launches.
     started = time.monotonic()
     with tempfile.TemporaryFile() as log, subprocess.Popen(
         [binary, "--data-dir", profile, mode], stdout=log, stderr=subprocess.STDOUT,
@@ -84,7 +82,6 @@ def restore_history(binary, root, history):
     restore = [binary, "--restore-conversations", snapshot, "--data-dir", restored]
     with read_only(history) as source, closing(sqlite3.connect(original / "sessions.sqlite")) as db:
         source.backup(db)
-        # Make the last committed change visible only in the WAL during backup.
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA wal_autocheckpoint=0")
         db.execute("UPDATE desktop_sessions SET config=json_set(config,'$.allow_write',json('true'))")
@@ -137,8 +134,6 @@ def approvals(binary, root):
 def command_cancel(binary, root):
     import fcntl
 
-    # Use the same socket contract as the desktop. The detached process
-    # redirects all three streams, so closing pipes alone cannot stop it.
     work = root / "command with spaces"
     work.mkdir()
     lease = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
@@ -154,7 +149,6 @@ def command_cancel(binary, root):
             peer.close()
             try:
                 parent.settimeout(8)
-                # macOS has no setsid command. Use the same fixture on both systems.
                 fixture = ("import os,time; os.setsid(); "
                            "open('pid','w').write(str(os.getpid())); time.sleep(15)")
                 script = ('printf "%s" "${OPTIMAL_TEST_SECRET-filtered}"; '

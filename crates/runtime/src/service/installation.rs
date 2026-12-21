@@ -1,5 +1,3 @@
-//! Keep the installed executables out of setup while they are running.
-
 use std::{
     ffi::OsStr,
     io,
@@ -12,7 +10,6 @@ use windows_sys::Win32::{
     System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
 };
 
-// Keep these names in sync with packaging/optimal.iss.
 const APP_MUTEX: &str = r"Local\Optimal.InstalledApp.B4A38F42";
 const SETUP_MUTEX: &str = r"Local\Optimal.Installer.B4A38F42";
 
@@ -27,8 +24,6 @@ pub fn protect_running_app() -> io::Result<Option<OwnedHandle>> {
     }
     let guard = unsafe { OwnedHandle::from_raw_handle(guard) };
 
-    // Publish our presence before checking setup. Setup creates its marker
-    // before checking for running processes, so the two cannot pass each other.
     let name: Vec<u16> = SETUP_MUTEX.encode_utf16().chain([0]).collect();
     let setup = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
     if !setup.is_null() {
@@ -45,7 +40,6 @@ pub fn protect_running_app() -> io::Result<Option<OwnedHandle>> {
 }
 
 fn in_release_directory(executable: &Path) -> bool {
-    // Setup puts each desktop build under {app}\releases\<release>.
     executable
         .parent()
         .and_then(Path::parent)

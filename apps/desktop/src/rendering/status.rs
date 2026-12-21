@@ -87,7 +87,6 @@ pub(crate) struct ShimmerCache {
     shaped: ShapedLine,
 }
 
-/// Renders muted grey status text with a seamless left-to-right white glyph shimmer while active.
 pub(crate) struct ShimmerText {
     text: SharedString,
     active: bool,
@@ -151,7 +150,6 @@ impl ShimmerText {
         self.sync_split(text, active, None);
     }
 
-    /// Shimmers a two-run line, such as a UI action label followed by a monospace command.
     pub(crate) fn sync_two_runs(&mut self, text: &str, active: bool, split: usize) {
         self.sync_split(text, active, Some(split.min(text.len())));
     }

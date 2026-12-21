@@ -63,8 +63,6 @@ pub(crate) fn code_highlighter(
 
 pub(crate) fn vivid_syntax_color(mut color: gpui_kit::Hsla) -> gpui_kit::Hsla {
     if color.s < 0.16 {
-        // Lift monochrome foreground tokens to crisp white-silver while keeping
-        // comments slightly dimmer for clear visual separation.
         if color.l >= 0.58 {
             color.h = 0.59;
             color.s = 0.14;
@@ -247,8 +245,6 @@ impl Files {
                         let fonts = cx.text_system().clone();
                         let prepare = cx.background_executor().spawn(async move {
                             let lines = highlight_source(&path, lines);
-                            // Measure with the same font and highlight runs used to paint
-                            // the preview, including Unicode fallback fonts.
                             let text_system = WindowTextSystem::new(fonts);
                             let font = typography::role_font(TypographyRole::CodeBlock);
                             let widest_line = lines
@@ -262,7 +258,6 @@ impl Files {
                                         underline: None,
                                         strikethrough: None,
                                     };
-                                    // Highlight runs can affect shaping boundaries.
                                     let runs = line
                                         .highlights
                                         .iter()

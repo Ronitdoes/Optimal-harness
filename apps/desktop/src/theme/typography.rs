@@ -3,16 +3,11 @@ use gpui_kit::{
 };
 use std::sync::{Arc, LazyLock, OnceLock};
 
-/// IBM Plex Sans for navigation, controls, sidebar and composer text.
 pub const UI_FONT: &str = "IBM Plex Sans";
-/// Editorial IBM Plex Serif for application identity, conversation prose and headings.
 pub const SERIF_FONT: &str = "IBM Plex Serif";
-/// IBM Plex Mono for code, tools and technical output.
 pub const MONO_FONT: &str = "IBM Plex Mono";
 
-/// Existing root UI size in logical pixels.
 pub const UI_FONT_SIZE: f32 = 14.0;
-/// Existing root line height in logical pixels.
 pub const UI_LINE_HEIGHT: f32 = 22.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +17,6 @@ pub enum TypographyRole {
     ConversationBody,
     UserMessage,
     ConversationHeading(u8),
-    /// Genuine bold/italic Markdown runs inside conversation prose.
     ConversationEmphasis,
     ThinkingLabel,
     SidebarTitle,
@@ -228,7 +222,6 @@ const ALL_ROLES: [TypographyRole; ROLE_COUNT] = [
 static ROLE_FONTS: LazyLock<[Font; ROLE_COUNT]> =
     LazyLock::new(|| std::array::from_fn(|index| ALL_ROLES[index].font().build()));
 
-/// Returns a cached font descriptor for an element that shapes text imperatively.
 pub fn role_font(role: TypographyRole) -> Font {
     ROLE_FONTS[role.index()].clone()
 }
@@ -251,14 +244,11 @@ pub fn ui_font(weight: FontWeight) -> Font {
     build_font(UI_FONT, weight, FontStyle::Normal, false)
 }
 
-/// Registers every bundled font with GPUI's native text system. Called once
-/// during application initialization, before any window shapes text.
 pub fn register_fonts(app: &App) -> anyhow::Result<()> {
     app.text_system()
         .add_fonts(crate::theme::assets::embedded_fonts())
 }
 
-/// Cached Unicode, symbol and emoji fallback chain for UI and serif text.
 pub fn ui_fallbacks() -> FontFallbacks {
     static FALLBACKS: OnceLock<FontFallbacks> = OnceLock::new();
     FALLBACKS
@@ -275,7 +265,6 @@ pub fn ui_fallbacks() -> FontFallbacks {
         .clone()
 }
 
-/// Cached Unicode and emoji fallback chain for monospace text.
 pub fn mono_fallbacks() -> FontFallbacks {
     static FALLBACKS: OnceLock<FontFallbacks> = OnceLock::new();
     FALLBACKS
@@ -291,9 +280,7 @@ pub fn mono_fallbacks() -> FontFallbacks {
         .clone()
 }
 
-/// Thin adapter over GPUI's existing `Styled` refinement system.
 pub trait TypographyExt: Styled + Sized {
-    /// Applies a semantic typography role without touching colors or layout.
     fn typography(mut self, role: TypographyRole) -> Self {
         let spec = role.spec();
         let (family, fallbacks) = family_resources(spec.family);
@@ -307,7 +294,6 @@ pub trait TypographyExt: Styled + Sized {
         self
     }
 
-    /// Applies only the font family and fallback chain for mixed-size content.
     fn with_typography_family(mut self, family: FontFamily) -> Self {
         let (family, fallbacks) = family_resources(family);
         let text = &mut self.style().text;

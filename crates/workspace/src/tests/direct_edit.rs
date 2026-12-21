@@ -181,7 +181,7 @@ fn posix_replace(source: &Path, target: &Path) -> io::Result<()> {
     let mut buffer = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     let result = unsafe {
-        (*info).Anonymous.Flags = 3; // Replace if exists and use POSIX semantics.
+        (*info).Anonymous.Flags = 3;
         (*info).FileNameLength = name_bytes as u32;
         std::ptr::copy_nonoverlapping(
             name.as_ptr(),
@@ -348,7 +348,6 @@ async fn batched_backup_flush_and_disjoint_parallel_edits_keep_valid_revisions()
             let returned_rev = item["revision"].as_str().unwrap();
             let read = result(tool(&run, "read_file", json!({"path": format!("f{i}.txt")})).await);
             assert_eq!(read["revision"].as_str().unwrap(), returned_rev);
-            // Reset back to "old" via parallel-capable disjoint edit_file calls using returned_rev.
             let c = call(
                 &run,
                 "edit_file",

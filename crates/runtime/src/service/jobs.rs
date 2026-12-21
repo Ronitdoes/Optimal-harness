@@ -73,8 +73,6 @@ impl Service {
         let configuration = self.database.configuration(&key).await?;
         let lease = self.database.share_execution(&mut change).await?;
         let waiting = self.database.waiting_question_run(&key).await?;
-        // Check the saved request under the same lease and lifecycle lock
-        // used to reserve the branch, including when two windows resume it.
         if let Some(Resume::Approval(id)) = expected {
             ensure!(
                 waiting.is_none() && self.database.can_resume_approval(&key, id).await?,

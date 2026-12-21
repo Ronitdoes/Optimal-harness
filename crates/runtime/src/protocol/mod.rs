@@ -48,7 +48,6 @@ pub enum EventKind {
     Rejected { supported_version: u16 },
 }
 
-/// An in-process client connection with one command and a bounded event queue.
 pub fn connect(
     runtime: &tokio::runtime::Handle,
 ) -> (oneshot::Sender<Command>, mpsc::Receiver<Event>) {

@@ -1,4 +1,3 @@
-//! Subclass the existing GPUI window so closing it can leave work in the tray.
 use super::connection::Connection;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::{
@@ -54,7 +53,6 @@ pub fn install(window: &gpui_kit::Window, connection: Connection, runtime: tokio
         pending: Arc::default(),
         polling: Arc::default(),
     }));
-    // The subclass owns this allocation until WM_NCDESTROY on the UI thread.
     unsafe {
         if SetWindowSubclass(hwnd, Some(callback), CHECK, state as usize) == 0 {
             drop(Box::from_raw(state));

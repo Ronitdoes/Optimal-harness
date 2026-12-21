@@ -2,7 +2,7 @@
 
 [All phases](phases.md) · [Architecture](architecture.md)
 
-The Windows desktop runs the GPUI-independent protocol library on a Tokio worker. Each demonstration emits a start event, five progress events and a completion event over a bounded channel with sequences 1 through 7.
+The Windows desktop runs the GPUI-independent protocol library on a Tokio worker. The isolated `--smoke` demonstration emits a start event, five progress events and a completion event over a bounded channel with sequences 1 through 7.
 
 ## Reproduce on Windows x64
 
@@ -16,11 +16,9 @@ The desktop uses [Zed GPUI 0.3.0](https://github.com/zed-industries/gpui/tree/fe
 rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
 $env:RUSTUP_TOOLCHAIN = '1.100.0-x86_64-pc-windows-gnu'
 
-# Select the runtime libraries shipped with Rust for the GNU linker.
 $env:RUSTFLAGS = '-C link-self-contained=yes'
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 
-# w64devkit 2.11.0 omits the import library for this Windows system DLL.
 if ((gcc.exe -print-file-name=libktmw32.a) -eq 'libktmw32.a') {
     $imports = New-Item -ItemType Directory -Force -Path target/phase0-imports
     Push-Location $imports.FullName
@@ -65,15 +63,3 @@ Revision-checked deletion uses a handle with read and delete access that shares 
 ## Windows process management
 
 The command runner launches live Windows processes with a curated environment. Job Objects provide timeouts and descendant cleanup. See [Workspace tools](phase-2.md).
-
-
-## Verification record
-
-Ran on November 22, 2026 on Windows x64, build 26300, with a local NTFS scratch directory. The locked debug build, formatting check, and Clippy with `-D warnings` passed under Rust 1.100.0. Cargo reported a future-compatibility warning in the transitive `proc-macro-error2` dependency.
-
-| Check | Observed result |
-|---|---|
-| CLI and GPUI | CLI emitted sequences 1–7 in order. The native window rendered multiple times before consuming the completion event. |
-| Streaming HTTP | The client consumed the first body part while the server held the second. |
-| SQLite | Reopening the database reproduced all seven events. SQLite rejected a duplicate sequence. |
-| NTFS create and replace | Exactly one hard link published. A write and a same-bytes rename before the guard were both detected. While guarded, both competing saves and the proposed replacement were blocked. The original bytes were preserved and the patch was printed as unapplied. |

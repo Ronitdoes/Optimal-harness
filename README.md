@@ -30,7 +30,7 @@ Measured on Windows 11 x64 (`scripts/perf`, scripted local model, 6 shared tasks
 **It stays out of your way until you need control.**
 Review changes before approving them. File tools check the expected file
 revision through pinned handles, write a synced recovery record before touching disk, and keep
-turn-level undo separate from shell side effects. `.env` files stay locked down even in Full control.
+turn-level undo separate from shell side effects. Protected `.env` files require explicit approval for reads even in Full control.
 
 **It doesn't hide what it's sending to the model.**
 Open the Context panel to see where every token went (Files, Shell, Thinking, Messages, Setup),
@@ -75,10 +75,15 @@ Before installing, verify your download from its directory. Substitute the actua
 Get-FileHash -LiteralPath '.\optimal-<version>-windows-x64-setup.exe' -Algorithm SHA256
 ```
 
+On macOS, run the following from the download directory.
+
 ```sh
-# macOS
 shasum -a 256 -c 'optimal-<version>-macos-arm64.dmg.sha256'
-# Ubuntu
+```
+
+On Ubuntu, run the following from the download directory.
+
+```sh
 sha256sum -c 'optimal-<version>-linux-amd64.deb.sha256'
 ```
 
@@ -149,6 +154,8 @@ python3 -B packaging/build_unix.py
 ```
 
 ## Verify a build
+
+See [architecture](docs/architecture.md), [engineering guides](docs/phases.md) and [contributor rules](AGENTS.md) for the embedded service, platform boundaries and strict local checks.
 
 Run `cargo run --locked -p optimal-desktop -- --parity-smoke` to check permissions, file access, commands, terminal input, scheduling, local API startup and restore in a temporary profile. This uses an offline model.
 

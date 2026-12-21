@@ -1,5 +1,3 @@
-//! One provider namespace across native user credential stores.
-
 #[cfg(windows)]
 use std::{io, ptr::null_mut};
 #[cfg(windows)]
@@ -82,7 +80,6 @@ pub fn clear_provider(id: &str) -> Result<(), CredentialError> {
     clear(&provider_target(id)?)
 }
 
-/// Returns provider IDs with saved credentials without reading secret blobs.
 #[cfg(windows)]
 pub fn list_saved_providers() -> Vec<String> {
     let filter = target("Optimal/*");

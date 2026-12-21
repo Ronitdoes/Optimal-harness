@@ -264,7 +264,6 @@ impl Desktop {
             self.run_slash_command(command, window, cx);
             return true;
         }
-        // Only Plan is offered inline. Keep the prompt and consume the selected token.
         if self.prompt_locked() || self.transcript.activity.active {
             self.notice = Some("Finish or stop the active run before changing Plan mode.".into());
             cx.notify();

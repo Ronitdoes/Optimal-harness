@@ -18,7 +18,6 @@ try {
         Write-Output "No repeatable regressions. Keeping the previous baseline."
         $global:LASTEXITCODE = 0
     } elseif ($firstExit -in 0, 3) {
-        # The regression baseline uses only complete, verified Optimal trials.
         Copy-Item -LiteralPath target/perf/latest/results.json -Destination $Baseline
     } else {
         throw "Incomplete Optimal results. Review target/perf/latest/results.json"

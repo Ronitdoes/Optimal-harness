@@ -1,5 +1,3 @@
-//! A projection of committed session messages. The transcript remains the only
-//! durable source of truth, including after restart, compaction and fork.
 use super::*;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -11,8 +9,6 @@ enum Effect {
     Uncertain,
 }
 
-/// A transcript link plus outcome metadata, never tool arguments or full outputs.
-/// A successful transport status alone does not establish command success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEvidence {
     pub message_index: usize,
@@ -40,7 +36,6 @@ fn failed_items(data: &Value) -> usize {
 #[derive(Default)]
 pub(super) struct Ledger {
     pub(super) records: Vec<ToolEvidence>,
-    // Fingerprints avoid retaining command strings, file contents or credentials.
     replay: BTreeMap<[u8; 32], Effect>,
     unresolved_checks: BTreeMap<[u8; 32], &'static str>,
     command: Option<&'static str>,
@@ -226,7 +221,6 @@ impl Ledger {
         self.edit.or(self.command)
     }
 
-    // Compare JSON values, not model call IDs or raw argument formatting.
     pub(super) fn replay_warning(&self, calls: &[BoundCall]) -> Option<&'static str> {
         if self.replay.is_empty() {
             return None;
@@ -250,8 +244,6 @@ impl Ledger {
         self.command.is_some() || self.edit.is_some() || self.partial_search
     }
 
-    // Only dispute explicit, unqualified assertions. Never infer success
-    // from an exit code, or rewrite quoted text, code or a negative report.
     pub(super) fn conflict(&self, text: &str) -> Option<&'static str> {
         if !self.needs_review() {
             return None;
@@ -302,8 +294,6 @@ impl Ledger {
     }
 }
 
-// Render only observed fields, with status and source preceding optional
-// excerpts. No assistant-authored recap can supply a tool outcome.
 pub(super) fn receipt(index: usize, call_id: &str, result: &Value) -> String {
     use std::fmt::Write;
     let data = result.get("result").unwrap_or(result);

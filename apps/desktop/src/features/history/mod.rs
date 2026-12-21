@@ -53,7 +53,6 @@ impl WindowState {
     pub(super) fn observe_commit(&mut self, last_loaded: Option<i64>, sequence: i64) -> bool {
         let contiguous = self.newest <= last_loaded;
         self.newest = self.newest.max(Some(sequence));
-        // A history page and the live feed can deliver the same message in either order.
         contiguous && last_loaded < Some(sequence)
     }
 

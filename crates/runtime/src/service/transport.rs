@@ -33,8 +33,6 @@ mod platform {
     };
 
     struct SecurityDescriptor(HANDLE);
-    // Windows security descriptors returned by ConvertStringSecurityDescriptorToSecurityDescriptorW
-    // are immutable after creation and only read by CreateNamedPipeW.
     unsafe impl Send for SecurityDescriptor {}
     unsafe impl Sync for SecurityDescriptor {}
     impl Drop for SecurityDescriptor {
@@ -114,7 +112,6 @@ mod platform {
                 lpSecurityDescriptor: self.descriptor.0.cast(),
                 bInheritHandle: 0,
             };
-            // CreateNamedPipe copies the descriptor during this call.
             unsafe {
                 ServerOptions::new()
                     .first_pipe_instance(first)
@@ -312,7 +309,6 @@ mod platform {
         let directory = fs::symlink_metadata(endpoint.0.parent().unwrap()).unwrap();
         assert_eq!(directory.uid(), unsafe { libc::geteuid() });
         assert_eq!(directory.mode() & 0o077, 0);
-        // Simulate a crashed listener leaving a socket inode behind.
         drop(UnixListener::bind(&endpoint.0).unwrap());
         let mut listener = endpoint.bind().unwrap();
         let meta = fs::symlink_metadata(&endpoint.0).unwrap();

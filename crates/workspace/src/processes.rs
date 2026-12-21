@@ -108,7 +108,6 @@ impl StreamBuffer {
         if self.bytes.len() > MAX_LOG_BYTES {
             let mut excess = self.bytes.len() - MAX_LOG_BYTES;
             let cut = if self.unicode {
-                // Keep UTF-16LE code units intact when trimming past the cap.
                 if excess % 2 == 1 {
                     excess += 1;
                 }

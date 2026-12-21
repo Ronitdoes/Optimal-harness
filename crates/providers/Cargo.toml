@@ -37,7 +37,6 @@ security-framework = { version = "3.7", optional = true }
 security-framework-sys = { version = "2.17", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Match the async runtime selected by GPUI's Linux backend.
 oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"], optional = true }
 futures-lite = { version = "2", optional = true }
 

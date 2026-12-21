@@ -1,4 +1,3 @@
-"""Local competitive benchmarks. See docs/benchmarks-desktop-2026-12-19.md."""
 import argparse
 from contextlib import contextmanager, nullcontext
 import ctypes
@@ -139,7 +138,6 @@ def peak_rss(proc):
 
 
 class TrialJob:
-    """Keep background helpers from retaining a trial's files and stdout."""
     def __init__(self):
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         self.kernel.CreateJobObjectW.restype = ctypes.c_void_p
@@ -159,7 +157,6 @@ class TrialJob:
 
 
 def interrupt(proc):
-    # This helper joins only the new hidden console allocated for this trial.
     subprocess.run([sys.executable, "-c", """
 import ctypes, sys
 kernel = ctypes.windll.kernel32
@@ -186,14 +183,10 @@ def trial(agent, case, binary, home, temp, large, timeout, stream_tail_ms=0, *, 
     with (nullcontext(service.peer) if service else Peer(agent, case, stream_tail_ms)) as peer:
         if service:
             peer.reset(agent, case, stream_tail_ms)
-            # A fresh 50k-file fixture plus the other host's turn can exceed
-            # the 60 s pipe idle timeout. Reconnect on the next request rather
-            # than retrying an operation whose delivery is uncertain.
             if time.perf_counter() - getattr(service, "last_trial_end", float("inf")) > 50:
                 service.api.close()
         peer.large = large
         args = configure(agent, env, home, db, f"http://127.0.0.1:{peer.server_port}/v1", case)
-        # A failed snapshot must not leave a listener running on the shared peer.
         prior = service.api.call(type="profile") if profile and service else {}
         server = threading.Thread(target=peer.serve_forever, args=(0.02,), daemon=True)
         server.start()
@@ -344,8 +337,6 @@ def main():
                 raise ValueError("Build changed during metadata collection")
         data.update(config={k: getattr(args, k) for k in ("agents", "cases", "warmups", "runs", "large", "timeout", "stream_tail_ms")},
                     samples=records)
-        # Long comparisons may span hours. Clear stale rankings and publish
-        # only fully verified scenarios as the sweep progresses.
         dump(args.out / "results.json", data)
         report(data, args.out, None)
         failed = set()
@@ -357,7 +348,6 @@ def main():
                         continue
                     row = dict(agent=agent, case=case, iteration=n)
                     try:
-                        # TemporaryDirectory also clears the read-only flag on Windows Git objects.
                         with tempfile.TemporaryDirectory(dir=base) as temp:
                             row.update(trial(agent, case, args.binary, base / agent, Path(temp),
                                              args.large, args.timeout, args.stream_tail_ms))
@@ -370,11 +360,9 @@ def main():
             if case != args.cases[-1]:
                 report(data, args.out, None)
     alerts = report(data, args.out, args.baseline)
-    # Cancellation is a separate diagnostic for references with incompatible shutdown semantics.
     if any(agent == "optimal" for _, agent in failed):
         return 1
     if any(case != "cancel" for case, _ in failed):
-        # Keep weekly regression checks working when a reference times out.
         return 4 if alerts else 3
     return 2 if alerts else 0
 

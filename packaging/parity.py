@@ -1,4 +1,3 @@
-"""Verify the feature contract of the compiled desktop and compare native reports."""
 
 import argparse
 import hashlib

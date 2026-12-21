@@ -169,7 +169,6 @@ pub(in crate::storage::sqlite) fn propose_and_prepare(
     }
     let mut pre_decisions = None;
     let mut pre_claimed = false;
-    // Never auto-decide or pre-claim manual calls or user questions in SQLite.
     if let Some(decisions) = auto_decisions
         && decisions.len() == bound_calls.len()
         && bound_calls

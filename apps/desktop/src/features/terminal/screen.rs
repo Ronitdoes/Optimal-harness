@@ -220,7 +220,6 @@ impl TerminalScreen {
                     self.state = ParserState::Ground;
                 }
                 b'(' | b')' | b'*' | b'+' => {
-                    // Charset designation; ignore following designator cleanly in Ground if single byte.
                     self.state = ParserState::Ground;
                 }
                 _ => self.state = ParserState::Ground,
@@ -393,15 +392,12 @@ impl TerminalScreen {
                 self.cursor_col = self.saved_cursor.1.min(self.cols - 1);
             }
             b'm' => self.apply_sgr(&nums),
-            b'h' | b'l' if s.starts_with('?') => {
-                // Switch to/from alternate buffer resets visible screen cleanly.
-                if nums.contains(&1049) || nums.contains(&47) {
-                    for line in &mut self.grid {
-                        line.fill(TerminalCell::blank());
-                    }
-                    self.cursor_row = 0;
-                    self.cursor_col = 0;
+            b'h' | b'l' if s.starts_with('?') && (nums.contains(&1049) || nums.contains(&47)) => {
+                for line in &mut self.grid {
+                    line.fill(TerminalCell::blank());
                 }
+                self.cursor_row = 0;
+                self.cursor_col = 0;
             }
             _ => {}
         }

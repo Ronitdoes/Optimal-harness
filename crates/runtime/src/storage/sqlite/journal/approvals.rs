@@ -306,9 +306,6 @@ pub(in crate::storage::sqlite) fn update(
     bound: BoundCall,
     update: CallUpdate,
 ) -> Result<CallState> {
-    // A single SELECT observes the run, batch and binding in the same snapshot.
-    // A changed binding must still be rechecked and invalidated under the writer
-    // lock below. No claim or decision is ever performed by this read path.
     if matches!(update, CallUpdate::Inspect)
         && let Some(state) = try_inspect_read_only(db, run_id, id, &bound)?
     {
@@ -419,8 +416,6 @@ pub(in crate::storage::sqlite) fn claim_and_start_batch(
             tx.commit()?;
             return Err(err);
         }
-        // Claim validated the binding and moved this call to Claimed under
-        // the same immediate transaction. No other writer can interleave.
         if let Err(err) = change_in_batch(&tx, &mut events, id, "started", "dispatch_started") {
             events.finish(&tx)?;
             tx.commit()?;

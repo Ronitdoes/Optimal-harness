@@ -24,8 +24,6 @@ pub(crate) const DEFAULT_MAX_MATCHES: usize = 100;
 pub(crate) const MAX_SEARCH_MATCHES: usize = 1000;
 const MAX_SEARCH_ENTRIES: usize = 65_536;
 const MAX_SEARCH_BYTES: u64 = 256 * 1024 * 1024;
-// Early batches stay small to truncate immediately; steady-state batches use
-// 32 files to cut channel and allocation overhead on large directory trees.
 const BATCH_SIZE: usize = 32;
 const DEFAULT_IN_FLIGHT_FILES: usize = 2048;
 const MAX_IN_FLIGHT_FILES: usize = 4096;
@@ -202,8 +200,6 @@ pub(super) fn internal(
     let max_depth =
         setting("OPTIMAL_SEARCH_DEPTH", MAX_IN_FLIGHT_FILES).unwrap_or(DEFAULT_IN_FLIGHT_FILES);
     let batch_size = max_depth.min(BATCH_SIZE);
-    // Cap pending hit buffers as well as the number of files. A single
-    // batch may hold up to max_matches + 1 lines while waiting its turn.
     let max_in_flight_batches = (max_depth / batch_size).clamp(1, MAX_IN_FLIGHT_BATCHES);
     let mut search = Search::new(
         workspace.root.clone(),
@@ -265,7 +261,6 @@ pub(super) fn internal(
                 }
             }
         }
-        // An explicit file is searched even if it matches an ignore rule, as in rg.
         Err(Error::NotADirectory) => {
             let (_parent, file, size) = workspace.root.file_with_size(path)?;
             if filenames {
@@ -327,7 +322,6 @@ fn finish_search_json(
     }
     let skipped_excluded = excluded_skipped > 0 && !options.include_excluded;
     let skipped_lockfiles = lockfiles_skipped > 0 && !options.include_lockfiles;
-    // Describe the effective search coverage.
     result["coverage_complete"] =
         json!(reason.is_none() && !skipped_excluded && !skipped_lockfiles);
     if skipped_excluded {
@@ -602,7 +596,6 @@ fn try_external_search(
         if is_literal {
             args.push(OsString::from("--fixed-strings"));
         }
-        // Negative-only globs keep `.env*` secrets closed without overriding `.gitignore`.
         args.push(OsString::from("--iglob=!.env"));
         args.push(OsString::from("--iglob=!.env.*"));
         for dir in [
@@ -651,7 +644,6 @@ fn try_external_search(
         if let Some(parent) = work.parent()
             && let Some(parent_str) = parent.to_str()
         {
-            // Keep git grep from inheriting .gitignore files above the workspace root.
             extra_storage.push(("GIT_CEILING_DIRECTORIES", parent_str.to_owned()));
         }
         let git = workspace.programs.git.as_deref().expect("checked git");
@@ -1041,7 +1033,6 @@ fn scan_batch(
                         line_no: line_idx + 1,
                         line: line.to_owned(),
                     });
-                    // One extra hit proves truncation even if this batch is first.
                     if outcome.hits.len() > max_matches {
                         return;
                     }
@@ -1078,9 +1069,7 @@ struct Search<'a> {
 
 impl Drop for Search<'_> {
     fn drop(&mut self) {
-        // No reads can outlive the tool, including on a walk error or cancellation.
         self.stop.store(true, Ordering::Relaxed);
-        // Drop our sender clone first so recv() unblocks if a worker panicked.
         self.tx.take();
         while self.outstanding_workers > 0 {
             if self.rx.recv().is_err() {
@@ -1140,7 +1129,6 @@ impl<'a> Search<'a> {
                 .ok()
         });
         let safety_floor = (self.max_in_flight_batches * self.batch_size) as u64 * SMALL_FILE;
-        // Never schedule more bytes than could be charged cleanly in strict order.
         if size > SMALL_FILE || self.remaining < safety_floor || pool.is_none() {
             self.flush()?;
             if !self.hit_match_limit {
@@ -1560,7 +1548,6 @@ fn parse_rules_file(
     };
     if let Ok(text) = std::str::from_utf8(&bytes) {
         use sha2::{Digest, Sha256};
-        // Reopen and validate the live ignore file before consulting its digest.
         static RULES: optimal_core::cache::Cache<([u8; 24], [u8; 32]), Vec<Rule>> =
             optimal_core::cache::Cache::new(25);
         let key = (

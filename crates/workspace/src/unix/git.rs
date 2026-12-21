@@ -1,5 +1,3 @@
-//! Inspect ordinary SHA-1 working trees in process. No hooks, filters, external
-//! object directories, repository-provided commands or Git executable.
 use super::{Error, MAX_FILE, Result, Root, fs, scan};
 use optimal_core::presentation::diff::{
     RunFileStatus, consolidated_unified_diff, format_git_patch_section,
@@ -48,7 +46,7 @@ fn head(root: &Root) -> Result<Option<[u8; 20]>> {
             }
         }
     }
-    Ok(None) // Unborn branch.
+    Ok(None)
 }
 
 fn blob(objects: &mut ObjectStore, id: Option<[u8; 20]>) -> Result<Option<String>> {

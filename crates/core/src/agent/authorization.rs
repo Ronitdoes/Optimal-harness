@@ -102,8 +102,6 @@ impl Run<'_> {
         }
         flush_decides(store, &mut pending_decides, &mut decisions).await?;
         if !pending_manual.is_empty() {
-            // Emit every manual approval request up front so clients can observe
-            // and resolve disjoint parallel edits without serial round-trips.
             for &(_, id, bound) in &pending_manual {
                 (self.emit)(RunEvent::ApprovalRequested {
                     id,
@@ -194,8 +192,6 @@ pub(super) async fn wait_for_decision(
     if let Some(state) = store.resolve_decision_direct(id, bound).await? {
         return Ok(state);
     }
-    // A decision may already be in flight when the approval event is delivered.
-    // Keep the existing steady-state polling rate for interactive decisions.
     let mut updates = store.approval_updates();
     store.request_decision(id).await?;
     let mut delay = Duration::from_millis(8);
@@ -205,7 +201,6 @@ pub(super) async fn wait_for_decision(
             return Ok(state);
         }
         if let Some(rx) = updates.as_mut() {
-            // Separate CLI processes can still decide through the same database.
             if matches!(tokio::time::timeout(delay, rx.changed()).await, Ok(Err(_))) {
                 updates = None;
             }

@@ -43,7 +43,6 @@ pub(super) fn boundary(
         }
         end = start;
     }
-    // Prefer a complete turn. Within a long open turn only split between batches.
     let latest = records::starts(history)
         .rev()
         .find(|&i| i <= keep && i > previous);
@@ -248,7 +247,6 @@ impl Draft {
             }
             body.push_str(&self.local);
         }
-        // Find a common byte cap without changing the chronological order.
         let room = self.bytes.saturating_sub(body.len().min(self.bytes / 2));
         let mut lengths: Vec<_> = self
             .excerpts

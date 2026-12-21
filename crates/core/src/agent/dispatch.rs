@@ -13,7 +13,6 @@ impl Run<'_> {
         suspend: &CancellationToken,
     ) -> Result<(), RunError> {
         let mut waiting_since = None;
-        // Questions are a barrier for the entire batch, including calls listed before them.
         for entry in proposal
             .calls
             .iter()
@@ -71,9 +70,6 @@ impl Run<'_> {
         let mut calls = proposal.calls.iter().zip(decisions).enumerate().peekable();
         while let Some((position, (entry, existing))) = calls.next() {
             let mut group = vec![(position, entry, existing)];
-            // Authorization has finished for the whole batch. Keep reads separate
-            // from mutations, and require an explicit disjoint resource key for
-            // every manually approved call that overlaps another call.
             let first = &entry.bound.call;
             let parallel = failure.is_none()
                 && group[0].2.is_none()

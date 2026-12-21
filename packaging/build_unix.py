@@ -90,7 +90,6 @@ def notices(folder):
 
 
 def icon_svg():
-    # Keep the glyph in sync with the desktop and use Optimal's workspace and gold colors.
     source = (ROOT / "apps/desktop/assets/theta.svg").read_text(encoding="utf-8")
     require('viewBox="0 0 512 512"' in source and "currentColor" in source,
             "Update the icon framing for the new theta asset")
@@ -104,7 +103,6 @@ def dependency_list(output):
     values = [line.partition("=")[2].strip() for line in output.splitlines()
               if line.startswith("shlibs:Depends=")]
     require(len(values) == 1 and values[0], "dpkg-shlibdeps returned no runtime dependencies")
-    # Vulkan and Wayland can be loaded at runtime instead of appearing in DT_NEEDED.
     deps = values[0].split(", ")
     for lib in ("lsof", "libvulkan1", "libegl1", "libwayland-client0", "libwayland-cursor0",
                 "libwayland-egl1", "libxkbcommon0", "libfontconfig1"):
@@ -139,7 +137,6 @@ def build_deb(work, binary, version, artifact):
     root = work / "debian" / BIN
     desktop = stage_deb(root, binary)
     run("desktop-file-validate", desktop)
-    # dpkg-shlibdeps expects a Debian source tree, even for a single executable.
     source = work / "debian/control"
     source.write_text(f"Source: {BIN}\n\nPackage: {BIN}\nArchitecture: amd64\n", encoding="ascii")
     control = root / "DEBIAN/control"

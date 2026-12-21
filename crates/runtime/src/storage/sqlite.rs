@@ -1,5 +1,3 @@
-//! SQLite storage on a bounded, dedicated blocking worker.
-
 mod backup;
 #[cfg(feature = "service")]
 mod context;
@@ -84,8 +82,6 @@ fn store_future<'a, T: Send + 'a>(
 }
 
 const APPLICATION_ID: i64 = 0x4f50_544d;
-// Keep existing Windows profiles usable with the supported desktop during
-// the Unix preview. Only Unix checkpoints require the extra mode and identity.
 const SCHEMA_VERSION: i64 = 12;
 const READ_WORKERS: usize = 4;
 const STATEMENT_CACHE_CAPACITY: usize = 128;
@@ -98,7 +94,6 @@ fn next_preview_id() -> i64 {
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        // Stay positive, disjoint from SQLite AUTOINCREMENT rowids, and within JS safe ints.
         let seed = (1_i64 << 50) + ((ms & 0x0003_FFFF_FFFF) << 10);
         AtomicI64::new(seed)
     });
@@ -121,8 +116,6 @@ struct Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // Closing the channel drains queued jobs and closes the WAL connection
-        // before the final client releases the database file.
         drop(self.jobs.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -163,8 +156,6 @@ impl Default for ReadPool {
 }
 
 impl ReadPool {
-    // Scale to concurrent demand. Serial reads reuse a connection and its
-    // prepared statements instead of warming four independent caches.
     fn ensure_capacity(&self, path: &Path) -> Result<()> {
         let mut threads = self.threads.lock().expect("SQLite reader list");
         let demand = MAX_READ_JOBS - self.permits.available_permits();
@@ -466,8 +457,6 @@ impl Database {
             .map_err(|_| error("could not acquire the database run lock"))?
     }
 
-    /// This lease serializes live execution and crash reconciliation across processes.
-    /// Approval replies and replay use their own connections without the execution lease.
     pub async fn attach(&self, session: &str, branch: &str) -> Result<SqliteSessionStore> {
         validate_name(session)?;
         validate_name(branch)?;
@@ -529,8 +518,6 @@ impl Database {
     }
 
     async fn recover_with_lease(&self) -> Result<Arc<File>> {
-        // The worker already runs off the async executor. Acquire the
-        // nonblocking lock there so recovery needs only one queue round trip.
         let path = self.path.clone();
         self.work(move |db| {
             let lease = Arc::new(Self::take_owner_sync(&path)?);
@@ -544,8 +531,6 @@ impl Database {
         self.replay_as(session, after).await
     }
 
-    /// Validate JSON without building a full tree when the caller only
-    /// needs to forward the journal to another JSON consumer.
     #[cfg(feature = "desktop")]
     pub async fn replay_raw(
         &self,
@@ -825,7 +810,6 @@ impl Database {
     pub(crate) async fn plan_objective(&self, run_id: i64) -> Result<String> {
         self.read_work(move |db| {
             let mut current = run_id;
-            // A revision points back to an earlier run on the same branch.
             loop {
                 let prior: Option<i64> = db.query_row(
                     "SELECT p.run_id FROM runs r LEFT JOIN implementation_plans p
@@ -1029,8 +1013,6 @@ impl SessionStore for SqliteSessionStore {
             if !self.previews {
                 return Ok(None);
             }
-            // Reserve a unique JS-safe positive ID without a SQLite write tx
-            // before knowing whether the model turn will stream text or tools.
             Ok(Some(next_preview_id()))
         })
     }
@@ -1388,10 +1370,6 @@ fn create_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-// Build a complete, standalone database before publishing its name. This
-// avoids syncing a rollback journal just to switch an empty file to WAL.
-// The scratch connection never contains user data. Only the final, closed
-// image needs to be flushed, and the live connection uses normal WAL settings.
 fn stage_new_database(path: &Path) -> Result<()> {
     let parent = path
         .parent()
@@ -1405,8 +1383,6 @@ fn stage_new_database(path: &Path) -> Result<()> {
     let tx = db.transaction()?;
     create_schema(&tx)?;
     tx.commit()?;
-    // Switch only after the last write. No committed pages may be left in
-    // a sidecar when the main file is renamed.
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     if mode != "wal" {
         return Err(error("SQLite could not enable WAL"));
@@ -1418,7 +1394,6 @@ fn stage_new_database(path: &Path) -> Result<()> {
         .map_err(|_| error("could not flush the new database"))?;
     match staged.persist_noclobber(path) {
         Ok(_) => Ok(()),
-        // Another creator won. Open and validate their file as usual.
         Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(_) => Err(error("could not publish the new database")),
     }
@@ -1435,8 +1410,6 @@ fn attach_session_on_worker(
         journal::recover(db)?;
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Standalone callers create sessions here. Service starts have already
-    // resolved a configured branch and must not recreate a missing session.
     if recover_all {
         tx.prepare_cached("INSERT OR IGNORE INTO sessions(name) VALUES (?)")?
             .execute([session])?;
@@ -1448,7 +1421,6 @@ fn attach_session_on_worker(
     }
     let branch = branch_id(&tx, session, name)?;
     if !was_fresh && !recover_all {
-        // The service has reserved this branch. Other branches may be running.
         journal::recover_branch(&tx, Some(branch))?;
     }
     let projection = if was_fresh {
@@ -1486,8 +1458,6 @@ fn connect_with_freshness(path: &Path, create: bool) -> Result<(Connection, bool
     if mode != "wal" {
         return Err(error("SQLite could not enable WAL"));
     }
-    // Allow short bursts of journal writes to coalesce before a passive
-    // checkpoint (8 MiB at 4 KiB/page). The last close still checkpoints.
     db.execute_batch(
         "PRAGMA foreign_keys=ON;
          PRAGMA synchronous=NORMAL;
@@ -1619,7 +1589,6 @@ fn error(message: &str) -> StorageError {
 
 impl From<rusqlite::Error> for StorageError {
     fn from(value: rusqlite::Error) -> Self {
-        // Diagnostic details can contain SQL parameters or local paths.
         let code = value.sqlite_error_code();
         Self(format!("SQLite operation failed ({code:?})"))
     }

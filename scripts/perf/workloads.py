@@ -1,4 +1,3 @@
-"""Deterministic Windows workspaces and a scripted chat-completions peer."""
 import json
 import re
 import subprocess
@@ -6,9 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# Publish shorter scenarios before constructing the large, disk-heavy fixtures.
 CASES = ("parallel", "fix", "refactor", "git", "history", "cancel", "explore", "search")
-# Optimal-only pairs, kept out of the cross-CLI ranking.
 SEARCH_PAIRS = ("search-filename", "search-content")
 PROMPT = "Complete the local fixture task. Only use the requested workspace operations."
 FINAL = "BENCHMARK_COMPLETE"
@@ -67,7 +64,6 @@ def verify(root, case):
         if actual != expected:
             raise ValueError(f"wrong final contents of {path(i)}")
         if i < count:
-            # Execute only the exact source validated above, outside the timer.
             scope = {}
             exec(actual, scope)
             if scope[f"increment_{i:02d}"](41) != 42:
@@ -276,8 +272,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.recv(1)
                 return
             if calls and peer.stream_tail_ms:
-                # Complete arguments arrive before the terminal frame. Any allowed
-                # preparation can overlap this pause, but no tool may commit early.
                 self.wfile.write(body.encode())
                 time.sleep(peer.stream_tail_ms / 1000)
                 body = ""

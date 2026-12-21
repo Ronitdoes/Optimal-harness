@@ -130,7 +130,6 @@ mod windows {
 
     fn observe(mut file: &File) -> Result<Base> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // The borrowed file keeps the handle valid for the call.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -174,8 +173,6 @@ mod windows {
         fs::write(&staged, b"proposed edit\n")?;
         let base = observe(&File::open(&target)?)?;
 
-        // Positive controls. If the writer goes first, a fresh guarded read must
-        // detect a stale base, even if a save-by-rename retains the same bytes.
         fs::write(&target, b"editor in-place save\n")?;
         ensure!(
             observe(&guard(&target)?)? != base,

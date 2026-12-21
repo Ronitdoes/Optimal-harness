@@ -1,4 +1,3 @@
-//! Process-local, opt-in diagnostics. Only fixed counters are emitted, never request content.
 use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::Instant,

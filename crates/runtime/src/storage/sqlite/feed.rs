@@ -212,7 +212,6 @@ impl Database {
                 .query_map([id], |row| row.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(candidate_stmt);
-            // A session's events, branch heads and runs can reference each other.
             tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
             for statement in [
                 "DELETE FROM desktop_history_events WHERE branch_id IN (SELECT id FROM branches WHERE session_id=?1)",
@@ -241,7 +240,6 @@ impl Database {
             ] {
                 tx.execute(statement, [id])?;
             }
-            // Relax immutability only inside this transaction and restore the original guard.
             let guard: String = tx.query_row(
                 "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='immutable_event_delete'",
                 [],
@@ -374,7 +372,6 @@ impl Database {
         .await
     }
 
-    /// A fixed branch ancestor and journal high-water mark from one SQLite read.
     pub async fn feed_head(&self, key: &SessionKey) -> Result<FeedHead> {
         self.find_feed_head(key)
             .await?

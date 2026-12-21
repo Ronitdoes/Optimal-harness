@@ -1,5 +1,3 @@
-//! A fresh process supervises each command. Subreaping in the desktop itself
-//! could inadvertently collect a different project's processes.
 use super::{Root, ToolFailureCode as Code, ToolOutcome, ValidatedCall, publish};
 use serde_json::{Value, json};
 use std::{
@@ -100,8 +98,6 @@ fn finish(mut worker: Child, lease: File, response: io::Result<ToolOutcome>) -> 
     {
         return outcome;
     }
-    // A missing acknowledgement may mean a live command. Keep this flock even
-    // across workspace reopens, edits and undo until the desktop shuts down.
     std::mem::forget(lease);
     failure(
         Code::CleanupUnconfirmed,
@@ -132,14 +128,11 @@ pub(super) fn start_with(
         "--nocapture",
     ])
     .env("OPTIMAL_TEST_WORKER", "1");
-    // The socket detects desktop exit. The helper holds a duplicate of the
-    // project lock on descriptor 2 until its children have been reaped.
     cmd.process_group(0)
         .stdin(OwnedFd::from(peer))
         .stdout(output)
         .stderr(errors);
     let fd = dir.as_raw_fd();
-    // SAFETY: dir lives through spawn. fchdir is async-signal-safe.
     unsafe {
         cmd.pre_exec(move || {
             if libc::fchdir(fd) != 0 {
@@ -184,8 +177,6 @@ fn exchange(
     Err(io::Error::other("missing supervisor response"))
 }
 
-/// Private desktop entry point. Only the inherited local socket carries data.
-/// The actual command receives none of the supervisor's standard descriptors.
 pub fn run_command_supervisor() -> io::Result<()> {
     let mut socket = UnixStream::from(rustix::io::fcntl_dupfd_cloexec(io::stdin(), 3)?);
     socket.peer_addr()?;
@@ -250,7 +241,6 @@ struct Capture {
 }
 
 impl Capture {
-    // Bound work per iteration even if a writer never stops.
     fn drain(&mut self, pipe: &mut impl Read) -> io::Result<bool> {
         let mut buf = [0; 8192];
         for _ in 0..32 {
@@ -271,7 +261,6 @@ impl Capture {
 }
 
 fn exited(pid: u32) -> io::Result<bool> {
-    // Leave the leader waitable until after killpg so its ID cannot be reused.
     unsafe {
         let mut info = std::mem::zeroed();
         if libc::waitid(
@@ -302,7 +291,6 @@ fn children() -> io::Result<Vec<i32>> {
 fn cleanup(child: &mut Child) -> io::Result<ExitStatus> {
     let end = Instant::now() + Duration::from_secs(2);
     let group = -(child.id() as i32);
-    // No other thread waits on these children in the dedicated supervisor.
     unsafe {
         libc::kill(group, libc::SIGKILL);
     }
@@ -329,8 +317,6 @@ fn cleanup(child: &mut Child) -> io::Result<ExitStatus> {
             if rc > 0 {
                 continue;
             }
-            // Reparented descendants can have their own sessions and closed
-            // streams. Only target direct children, never a global PID scan.
             for id in children()? {
                 if id > 1 {
                     unsafe {
@@ -352,15 +338,10 @@ fn cleanup(child: &mut Child) -> io::Result<ExitStatus> {
     }
 }
 
-// A process can leave the group and redirect all standard streams while
-// retaining other inherited descriptors. This is evidence of a survivor,
-// never proof that a process which closed every descriptor is gone.
 #[cfg(any(target_os = "macos", test))]
 fn watch_descendants(cmd: &mut Command) -> io::Result<UnixStream> {
     let (watch, marker) = UnixStream::pair()?;
     watch.set_nonblocking(true)?;
-    // SAFETY: clear close-on-exec only in the forked child. The closure owns
-    // the marker and fcntl is async-signal-safe. Drop cmd after spawning.
     unsafe {
         cmd.pre_exec(move || {
             if libc::fcntl(marker.as_raw_fd(), libc::F_SETFD, 0) < 0 {
@@ -400,7 +381,6 @@ fn supervise(mut socket: &UnixStream, args: &Value) -> io::Result<ToolOutcome> {
     let background = args["action"] == "start";
     let mut cmd = invocation(args);
     if background {
-        // The control socket is independent of the bidirectional terminal.
         let data = rustix::io::fcntl_dupfd_cloexec(io::stdout(), 3)?;
         cmd.stdin(data)
             .stdout(Stdio::inherit())

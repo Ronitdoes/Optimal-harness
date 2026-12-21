@@ -24,7 +24,7 @@ The destination directory must already exist. The backup includes committed data
 
 Run the newer Setup over the existing install. First startup can take longer when SQLite builds the history index.
 
-To inspect a snapshot, copy it to a fresh scratch directory as `sessions.sqlite`. Launch `optimal-desktop.exe --instance restore-check --data-dir <scratch-directory>`. The isolated instance can migrate the inspection copy when it opens. To restore a verified backup, exit Optimal, including its tray icon. Move its current `sessions.sqlite`, `sessions.sqlite-wal`, `sessions.sqlite-shm`, and `sessions.sqlite.runner.lock`, where present, to a separate recovery directory. Copy the verified snapshot into the state directory as `sessions.sqlite` and start the desktop. Keep the original snapshot and the preserved database files until you verify the restored history.
+Use the [restore command](../README.md#back-up-and-restore-conversations) with a fresh profile. Verify the conversation history and review permissions before resuming work. Preserve the original profile and backup until verification is complete.
 
 After a crash, check Activity and replay before repeating a write or shell command. A pending approval can be restored. An `outcome_unknown` entry means the workspace needs inspection because the tool may already have run. If an edit reports `recovery_required`, preserve both the target and its recovery record. [Session recovery](phase-3.md#recover-resume-and-replay) · [Manual edit recovery](phase-2.md#manual-recovery)
 
@@ -32,7 +32,7 @@ After a crash, check Activity and replay before repeating a write or shell comma
 
 Startup diagnostics are stored in `%LOCALAPPDATA%\Optimal\service.log` or the selected test directory. The desktop owns the runtime until exit.
 
-The service allows four active runs, including runs awaiting approval. A fifth submission can be retried when a run finishes. Commands use a 32-process Windows Job Object with descendant cleanup. Host commands have a four-minute deadline. The runner captures up to 1 MiB of output and returns up to 48 KiB in the initial response. Desktop IPC frames are capped at 8 MiB. [Workspace limits](phase-2.md) · [Desktop history](phase-4.md#replay-and-recovery)
+The service allows four active runs, including runs awaiting approval. A fifth submission can be retried when a run finishes. Commands use a 32-process Windows Job Object with descendant cleanup. The default command timeout is 240 seconds. Requests can select 1 to 600 seconds. The runner captures up to 1 MiB of output and returns up to 48 KiB in the initial response. Desktop IPC frames are capped at 8 MiB. [Workspace limits](phase-2.md) · [Desktop history](phase-4.md#replay-and-recovery)
 
 | Desktop permission | Behavior |
 | --- | --- |
@@ -45,7 +45,7 @@ File tools can access sensitive files anywhere on fixed local NTFS drives, inclu
 
 ## Release qualification
 
-Run both [locked offline native suites](phases.md#native-verification) and the [desktop service and approval smoke tests](phase-4.md#offline-verification) on local NTFS. Check deadline and output handling, mixed permissions, approval restarts, version 2 history migration, and backup and restore. Use a fresh standard-user profile for setup checks and a separate scratch workspace for fixtures.
+Run the [native checks](phases.md#native-verification) and the [desktop service and approval smoke tests](phase-4.md#offline-verification) on local NTFS. Check deadline and output handling, mixed permissions, approval restarts, migration of older histories, and backup and restore. Use a fresh standard-user profile for setup checks and a separate scratch workspace for fixtures.
 
 Open the directory containing the installed executables in PowerShell. Optimal Desktop launches as a GUI app without opening a terminal. Use redirected output and wait for the desktop process when running release checks.
 
@@ -70,7 +70,7 @@ Invoke-DesktopCheck "--instance $instance --data-dir `"$scratch`" --service-smok
 | Check | Expected result |
 |---|---|
 | Clean install | Setup completes without a UAC prompt. The Start menu opens the installed desktop without a terminal and the runtime starts in the same process. |
-| Upgrade | Setup blocks while a desktop or service is running. After shutdown, Setup updates the shortcut to the verified desktop executable. Existing history opens from the same state directory. |
+| Upgrade | Setup blocks while the installed desktop is running. After shutdown, Setup updates the shortcut to the verified desktop executable. Existing history opens from the same state directory. |
 | Failed upgrade | An injected payload verification failure leaves the previous Start menu target intact and launchable. |
 | Uninstall and reinstall | Uninstall removes the release files and shortcut. Reinstall opens the preserved database and can still use the saved credential. |
 
@@ -78,14 +78,8 @@ To exercise the failed-upgrade path on a disposable profile, compile a fixture w
 
 Record each run's exact Windows build, installer SHA-256, and observed outcomes. Qualify the release only after the supported Windows configurations have passing records.
 
-On December 2, 2026, Windows 11 26H2 x64 build 26300.9974 passed 136 service tests and 173 desktop tests with zero failures (prior to splitting `optimal-workspace` and `optimal-core` into separate crates; see [phases.md](phases.md#native-verification) for current per-crate counts). Each suite reported three ignored tests. The runs covered the fifth-run rejection, approval restoration through the history window feed, SQLite backup and schema migration, and recovery after an interrupted tool claim.
+## Cross-platform release
 
-The desktop library and binary rerun passed 156 tests after the final process-launch changes. Native installer tests with a non-elevated account passed clean installation, an upgrade blocked by a running installed service, rejection of a bad payload before registration, migration of version 2 history, two-window approval recovery, and preservation of history across uninstall and reinstall. The piped desktop smoke returned while its managed service kept running, using a scratch data path with spaces and Unicode characters. The tested installer SHA-256 was `29ed72f36e162d11ea5694c3149336ce02f08f13f4038cae5153a53190f58ce0`.
+The [workspace workflow](../.github/workflows/workspace.yml) runs tests for pushes to main and pull requests. Manually dispatch it on the tested revision to build the Ubuntu amd64 Debian package and Apple silicon disk image. The macOS job also smoke-tests the mounted app. Both jobs check SHA-256 files before uploading artifacts. A version tag alone does not start packaging.
 
-The desktop console fix was verified on the same Windows build. Debug and release desktop binaries used the Windows GUI subsystem, and the release CLI used the Windows console subsystem. A same-version scratch upgrade preserved history and launched the desktop from its Start menu shortcut. Redirected version output, error output, and the offline smoke all returned the expected exit codes. The rebuilt installer SHA-256 was `8cd45c7f45549fd98229d077333dc06f659d2feb969531bacb4e4f89d3f0af98`.
-
-| Windows configuration | Status |
-| --- | --- |
-| Windows 11 24H2 x64 (26100) | Pending native qualification. |
-| Windows 11 25H2 x64 (26200) | Pending native qualification. |
-| Windows 11 26H2 x64 (26300.9974) | Native suites and installer lifecycle passed December 2, 2026. |
+Build the Windows x64 installer locally from the same revision. Check the two Unix `.commit` files against the tested SHA, confirm all three versions and verify the checksums. Attach each installer and its matching `.sha256` file to the release. Confirm the release tag resolves to the tested commit. Publication, signing and full native upgrade checks are separate from CI.

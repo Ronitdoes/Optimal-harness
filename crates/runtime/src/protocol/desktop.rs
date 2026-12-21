@@ -11,7 +11,6 @@ use std::{collections::BTreeMap, io, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u16 = 1;
-// Keep the framing version stable so older services can still be shut down cleanly.
 pub const REVISION: u16 = 10;
 pub const APPROVAL_CONTINUATION_STATUS: &str = "Waiting for approval or Continue";
 pub const QUESTION_CONTINUATION_STATUS: &str = "Waiting to resume questions";
@@ -158,7 +157,6 @@ pub struct UndoFileAction {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_path: Option<String>,
-    /// Verb describing what undo will do: `"delete"`, `"restore"`, `"rename_back"`.
     pub action: String,
     pub added: usize,
     pub removed: usize,
@@ -191,8 +189,6 @@ pub struct PromptDirectives {
     pub text: String,
 }
 
-/// Detect standalone or inline `/plan` directives anywhere in `text` (start, middle, or end).
-/// Only matches when `/plan` is bounded by start/end or whitespace so paths and URLs are ignored.
 pub fn parse_prompt_directives(text: &str) -> PromptDirectives {
     let mut plan = false;
     let mut cleaned = String::with_capacity(text.len());
@@ -531,8 +527,6 @@ fn run_summary_ids<'de, D: Deserializer<'de>>(
 fn approval_ids<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<i64, Approval>, D::Error> {
-    // Internally tagged frames buffer JSON object keys as strings before
-    // deserializing their contents. Preserve the numeric IDs in the projection.
     BTreeMap::<String, Approval>::deserialize(deserializer)?
         .into_iter()
         .map(|(key, approval)| {
@@ -804,7 +798,6 @@ pub struct ContextSetupRow {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextTurnPoint {
-    /// 1-based model request index (`#1..#N`).
     pub index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<i64>,
@@ -813,9 +806,7 @@ pub struct ContextTurnPoint {
     pub model: Option<String>,
     pub total_tokens: u64,
     pub added_tokens: u64,
-    /// Per-category delta tokens aligned to `ContextCategory::ALL`.
     pub category_deltas: [u64; 7],
-    /// Cumulative per-category tokens aligned to `ContextCategory::ALL`.
     pub category_totals: [u64; 7],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
@@ -837,7 +828,6 @@ pub struct ContextSnapshot {
     pub provider: Option<String>,
     pub used_tokens: u64,
     pub local_estimated_tokens: u64,
-    /// `used_tokens as i64 - local_estimated_tokens as i64` when provider usage is present.
     #[serde(default)]
     pub calibration_delta: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -878,7 +868,6 @@ pub struct ContextSnapshot {
     pub attempt_count: usize,
 }
 
-/// One branch's desktop projection, retained across pipe reconnects.
 #[derive(Debug, Default)]
 pub struct Transcript {
     pub questions: Vec<optimal_core::questions::QuestionCard>,
@@ -1100,7 +1089,6 @@ impl Transcript {
                 if let Some(id) = message.metadata.stream_id {
                     self.retire(id);
                 }
-                // Provider continuations belong in the journal and model context.
                 message.metadata.continuation = None;
                 let id = message.metadata.stream_id.unwrap_or(event.id);
                 self.add_item(id, event.id, event.sequence, event.run_id, message);

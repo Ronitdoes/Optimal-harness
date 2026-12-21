@@ -635,7 +635,6 @@ fn plans_and_task_lists_interleave_chronologically_and_hide_internal_tool_clutte
         ]
     ));
 
-    // Even when Turn 1 is collapsed under TurnSummary, PlanCard and TaskListCard remain visible outside it.
     let runs = BTreeMap::from([(
         1,
         RunCompletion {

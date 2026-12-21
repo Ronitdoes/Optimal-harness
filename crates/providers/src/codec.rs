@@ -27,8 +27,6 @@ fn chat_tools(tools: &[ToolDefinition]) -> Value {
     )
 }
 
-/// Only the immutable, public tool descriptors are reusable. Store no
-/// messages, authentication, per-request options or provider overrides.
 pub(crate) fn chat_bytes(body: &Value, tools: &[ToolDefinition]) -> serde_json::Result<Vec<u8>> {
     static ENCODED: optimal_core::cache::Cache<Vec<ToolDefinition>, Box<RawValue>> =
         optimal_core::cache::Cache::new(5);
@@ -375,8 +373,6 @@ fn parse_chat_usage(usage: &Value) -> TokenUsage {
     let completion_tokens =
         first_usage_u64(usage, &["/completion_tokens", "/output_tokens"]).unwrap_or(0);
     let (cached_input_tokens, cache_creation_tokens) = extract_cache_tokens(usage, raw_input);
-    // If a proxy emitted Anthropic-style `input_tokens` (uncached base) without `prompt_tokens`,
-    // add cache read + creation so prompt_tokens reflects total input context like Anthropic/Bedrock.
     let prompt_tokens = if explicit_prompt.is_none()
         && let Some(cached_or_write) = cached_input_tokens
             .unwrap_or(0)
@@ -561,7 +557,6 @@ impl StreamCodec {
             return Ok(());
         }
         let chunk: Chunk = serde_json::from_str(data).map_err(|_| {
-            // Only a valid envelope with a malformed tool payload is correctable.
             if let Ok(value) = serde_json::from_str::<Value>(data)
                 && let Some(calls) = value.pointer("/choices/0/delta/tool_calls")
                 && !calls.is_null()
@@ -645,8 +640,6 @@ impl StreamCodec {
             None => None,
         };
         if let Some(finish) = &self.finish {
-            // OpenRouter and compatible gateways may send a content-free trailing usage chunk
-            // with either a repeated finish reason or a null finish reason.
             if has_usage
                 && !choice.delta.has_payload()
                 && (reason.is_none() || reason.as_ref() == Some(finish))

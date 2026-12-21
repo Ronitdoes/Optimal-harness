@@ -366,15 +366,12 @@ pub(crate) fn reduced_motion() -> bool {
 
 #[cfg(not(windows))]
 fn read_reduced_motion() -> bool {
-    // gpui_kit::init already supplies the App preference from AppKit or the
-    // desktop portal. Do not unconditionally override it on Unix.
     false
 }
 
 #[cfg(windows)]
 fn read_reduced_motion() -> bool {
     let mut enabled = 0;
-    // SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to the supplied pointer.
     let success = unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,

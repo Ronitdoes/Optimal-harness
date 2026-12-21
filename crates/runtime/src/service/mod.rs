@@ -1,5 +1,3 @@
-//! Agent runtime hosted inside the desktop application.
-
 mod backend;
 mod catalog_tools;
 #[cfg(windows)]
@@ -41,7 +39,6 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub use transport::{Client, Endpoint};
 
-// Give the desktop and its bundled service a shared endpoint that supports session deletion.
 pub const DEFAULT_INSTANCE: &str = "desktop-v2";
 const MAX_ACTIVE_RUNS: usize = 4;
 
@@ -51,7 +48,6 @@ pub struct Service {
     demo: bool,
     live: Arc<Mutex<Live>>,
     changes: tokio::sync::watch::Sender<()>,
-    // The lifecycle lock also lets overlapping branches share the process lease.
     session_changes: Arc<tokio::sync::Mutex<Weak<File>>>,
     runs: TaskTracker,
     run_slots: Arc<Semaphore>,

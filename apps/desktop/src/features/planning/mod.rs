@@ -35,7 +35,6 @@ impl Default for TaskSpinner {
 }
 
 fn spinner_dot_alphas(phase: f32) -> [u32; 4] {
-    // Clockwise order: top-left (0), top-right (1), bottom-right (2), bottom-left (3).
     let active = phase * 2.2 * TAU;
     let offsets = [0.0_f32, TAU * 0.25, TAU * 0.5, TAU * 0.75];
     let mut alphas = [0_u32; 4];

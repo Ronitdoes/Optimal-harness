@@ -94,7 +94,6 @@ pub(super) fn is_harness_tool(name: &str) -> bool {
     )
 }
 
-// Only user text can establish intent. A tool result or a prior turn cannot grant access.
 fn dotenv_requested(history: &[Message], name: &str) -> bool {
     let Some(user) = history.iter().rev().find(|m| m.role == Role::User) else {
         return false;

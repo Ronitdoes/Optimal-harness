@@ -44,7 +44,6 @@ fn mount(file: &File) -> Result<u64> {
 #[cfg(target_os = "macos")]
 fn mount(file: &File) -> Result<u64> {
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the descriptor is borrowed and fstatfs initializes the struct on success.
     if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -62,8 +61,6 @@ fn mount(file: &File) -> Result<u64> {
     Ok(file.metadata()?.dev())
 }
 
-// Check the spelling returned for the opened object, including on case-folding volumes.
-// A normalized alias must never bypass protected-name checks.
 fn exact_name(file: &File, name: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
@@ -71,7 +68,6 @@ fn exact_name(file: &File, name: &str) -> Result<()> {
     let path = {
         use std::os::unix::ffi::OsStrExt;
         let mut buf = [0u8; libc::PATH_MAX as usize];
-        // SAFETY: F_GETPATH takes a writable PATH_MAX buffer and does not retain it.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -115,8 +111,6 @@ pub(super) fn visible(path: &str) -> bool {
 }
 
 impl Root {
-    // The runtime canonicalizes a newly selected directory once. Reopening a stored
-    // path walks from / without following replacement links in any component.
     pub(super) fn pin(path: &Path) -> Result<Self> {
         if !path.is_absolute() {
             return Err(Error::Denied);
@@ -146,8 +140,6 @@ impl Root {
         Ok(())
     }
 
-    // Resolve leading parent components before opening anything. Never normalize
-    // through an untrusted link or let a caller walk out of a pinned directory.
     pub(super) fn target(&self, path: &str) -> Result<(Self, String)> {
         if !external(path) {
             return Ok((self.clone(), path.to_owned()));
@@ -204,7 +196,6 @@ impl Root {
         Ok((Self::pin(parent)?, name.to_owned()))
     }
 
-    // Repository metadata and working files must come from the same pinned tree.
     pub(super) fn directory_root(&self, path: &str) -> Result<Self> {
         let (base, local) = self.target(path)?;
         if local == "." {
@@ -252,7 +243,6 @@ impl Root {
             if (!metadata_root && !safe_name(name)) || ((git || dir) && protected_dotenv(name)) {
                 return Err(Error::Denied);
             }
-            // Check before opening so ordinary scans don't open devices or FIFOs.
             let before = fs::statat(&file, name, AtFlags::SYMLINK_NOFOLLOW)?;
             let kind = FileType::from_raw_mode(before.st_mode);
             if (dir && kind != FileType::Directory)

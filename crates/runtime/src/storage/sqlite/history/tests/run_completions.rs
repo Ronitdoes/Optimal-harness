@@ -16,7 +16,6 @@ async fn run_completion_computes_active_duration_excluding_approval_wait_and_det
             tx.execute("INSERT INTO branches(session_id,name) VALUES (?1,'main')", [session])?;
             let branch = tx.last_insert_rowid();
 
-            // Run 1: 5s active -> 60s waiting -> 10s active = 15s active_ms, with intermediate tool call.
             tx.execute(
                 "INSERT INTO runs(branch_id,spec,status) VALUES (?1,'{\"model\":\"m\"}','completed')",
                 [branch],
@@ -45,7 +44,6 @@ async fn run_completion_computes_active_duration_excluding_approval_wait_and_det
                 |r| r.get(0),
             )?;
 
-            // Run 2: direct 2s reply with no intermediate work.
             tx.execute(
                 "INSERT INTO runs(branch_id,spec,status) VALUES (?1,'{\"model\":\"m\"}','completed')",
                 [branch],
@@ -111,7 +109,6 @@ async fn run_completions_handles_unicode_whitespace_reasoning_and_concurrent_rea
             tx.execute("INSERT INTO branches(session_id,name) VALUES (?1,'main')", [session])?;
             let branch = tx.last_insert_rowid();
 
-            // Run 1: Unicode NBSP-only reasoning should NOT count as intermediate work.
             tx.execute("INSERT INTO runs(branch_id,spec,status) VALUES (?1,'{\"model\":\"m\"}','completed')", [branch])?;
             let run1 = tx.last_insert_rowid();
             let mut blank_msg = Message::text(Role::Assistant, "Direct");
@@ -128,7 +125,6 @@ async fn run_completions_handles_unicode_whitespace_reasoning_and_concurrent_rea
                 ],
             )?;
 
-            // Run 2: Non-empty reasoning SHOULD count as intermediate work.
             tx.execute("INSERT INTO runs(branch_id,spec,status) VALUES (?1,'{\"model\":\"m\"}','completed')", [branch])?;
             let run2 = tx.last_insert_rowid();
             let mut real_msg = Message::text(Role::Assistant, "Thoughtful");
@@ -154,7 +150,6 @@ async fn run_completions_handles_unicode_whitespace_reasoning_and_concurrent_rea
         .await
         .unwrap();
 
-    // Exercise concurrent reads across the multi-reader pool simultaneously.
     let (r1, r2, r3, r4) = tokio::join!(
         db.history(session_key.clone(), HistoryCursor::Latest, 30),
         db.history_snapshot(session_key.clone(), None, 30),

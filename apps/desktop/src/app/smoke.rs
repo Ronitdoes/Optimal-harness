@@ -6,7 +6,6 @@ const PROJECT: &str = "Approval project";
 #[cfg(unix)]
 pub(super) fn create_test_project(profile: &std::path::Path) -> Result<String> {
     use std::os::unix::fs::DirBuilderExt;
-    // A prepare run must never attach to an existing user profile.
     std::fs::DirBuilder::new().mode(0o700).create(profile)?;
     let project = profile.canonicalize()?.join(PROJECT);
     std::fs::DirBuilder::new().mode(0o700).create(&project)?;

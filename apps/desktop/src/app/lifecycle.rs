@@ -22,7 +22,6 @@ impl Desktop {
             .map(|path| path.canonicalize().unwrap_or(path))
             .filter(|path| executable_directory.as_ref() != Some(path))
             .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
-        // Unix users explicitly select a project before granting read access.
         #[cfg(unix)]
         let current = String::new();
         let fields = Fields {
@@ -349,7 +348,6 @@ async fn open_window(
         } else {
             WindowBackgroundAppearance::Opaque
         },
-        // Keep on-demand transitions responsive when power or focus changes.
         inactive_frame_interval: Some(Duration::from_millis(16)),
         low_power_frame_interval: None,
         ..Default::default()
@@ -420,8 +418,6 @@ async fn open_window(
             if !matches!(result, Ok(Ok(()))) {
                 break;
             }
-            // Occluded windows may stop receiving display callbacks. Keep
-            // processing their service events without stacking frame callbacks.
             if let Some(frame) = &mut next_frame {
                 tokio::select! {
                     ready = frame => {
@@ -584,8 +580,6 @@ pub fn run() -> Result<()> {
                                 && !race.submitted
                             {
                                 race.submitted = true;
-                                // Unix verifies one published edit even when both
-                                // windows approve the same restored request.
                                 let other = if cfg!(unix) {
                                     Decision::Allow
                                 } else {
@@ -605,8 +599,6 @@ pub fn run() -> Result<()> {
                                 );
                                 break;
                             }
-                            // Windows can suspend presentation for a covered window.
-                            // Give each voter a visible frame for both phases of the smoke.
                             let missing = if race.submitted {
                                 race.decisions.iter().position(Option::is_none)
                             } else {
@@ -636,7 +628,6 @@ pub fn run() -> Result<()> {
                         );
                     }
                     if result.get() {
-                        // macOS terminate() inside cx.quit() exits before run() returns.
                         println!("PASS: {check_message}");
                         let _ = std::io::Write::flush(&mut std::io::stdout());
                         pass_printed.set(true);

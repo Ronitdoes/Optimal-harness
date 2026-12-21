@@ -16,8 +16,6 @@ impl Desktop {
             .as_ref()
             .is_some_and(|smoke| matches!(smoke.mode, SmokeMode::Conversation { long: true }));
         let entering_prompt = motion.prompt.filter(|_| !cx.reduce_motion());
-        // GPUI excludes list padding from scrollbar distances. Measure the
-        // gutters with the rows so wheel input can reach the actual end.
         let count = self.list.item_count();
         let bottom = if self.visible_run_state().is_some() {
             px(44.)
@@ -242,7 +240,6 @@ impl Desktop {
                         }))
                 }
             };
-            // Keep the list's scroll surface wide while centering its content.
             div()
                 .w_full()
                 .flex()

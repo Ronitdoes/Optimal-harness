@@ -25,7 +25,6 @@ const TABLE_BODY_RADIUS: f32 = 7.;
 
 type CodeHighlighter = dyn Fn(&CodeBlock) -> Vec<(Range<usize>, HighlightStyle)> + Send + Sync;
 
-// TextView treats a different highlighter allocation as a layout change and preserves the old selection.
 static CODE_HIGHLIGHTER: LazyLock<Arc<CodeHighlighter>> =
     LazyLock::new(|| Arc::new(|code| code_view::highlights(code.lang().as_deref(), &code.code())));
 
@@ -105,15 +104,10 @@ impl Display {
             || self.synced_visible != Some(self.desired_visible())
     }
 
-    /// Updates the cached top-level document on an append-only stream. Completed
-    /// blocks and their prepared segment sources are kept when unchanged.
     fn sync(&mut self, source: &SharedString, scope: &str) {
         let source_changed = !self.initialized || self.source != *source;
         if source_changed {
             let old_source = self.source.clone();
-            // The Markdown parser assigns trailing CR offsets differently to a
-            // standalone tail than to a full CRLF document, so CRLF sources take
-            // the exact full-parse path.
             let append = self.initialized
                 && !old_source.is_empty()
                 && source.len() > old_source.len()
@@ -279,8 +273,6 @@ impl Document {
         Some(document)
     }
 
-    /// Reparses only the last top-level block together with appended source.
-    /// Returns whether the collected reference definitions changed.
     fn update_append(&mut self, source: &SharedString) -> Option<bool> {
         let tail_start = self.blocks.last().map_or(0, |block| block.range.start);
         let tail = source.get(tail_start..)?;
@@ -737,8 +729,6 @@ fn render_table(prepared: &PreparedTable, style: &TextViewStyle) -> Div {
         .max_w_full()
         .min_w_0()
         .when(has_body, |container| {
-            // Paint the rounded dark body surface across the visible viewport
-            // so all four corners stay rounded at every horizontal scroll offset.
             container.child(
                 div()
                     .absolute()
@@ -904,7 +894,6 @@ fn build_markdown_style() -> TextViewStyle {
                 .border_color(rgba(LINE))
                 .text_color(rgb(MUTED)),
         ))
-        // GPUI applies this refinement to the marker, not the item body.
         .with_list_style(refinement(div().text_color(rgb(MUTED))))
 }
 

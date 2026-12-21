@@ -192,8 +192,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn desktop_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    // SQLite, file reads and blocking tasks have their own workers. Keep
-    // async scheduling proportional to the service's four concurrent runs.
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(4));
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)

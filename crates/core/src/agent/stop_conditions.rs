@@ -78,7 +78,6 @@ impl Agent<'_> {
                         code: Some(400 | 404 | 422),
                     },
                 )) if !offered_tools.is_empty() => {
-                    // A provider may reject tool_choice=none even though it accepts tools.
                     offered_tools = &[];
                     run.transition(RunState::PreparingContext)?;
                     continue;

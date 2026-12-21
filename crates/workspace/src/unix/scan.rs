@@ -66,8 +66,6 @@ pub(super) fn list(
     Ok(json!({"entries":entries,"truncated":truncated}))
 }
 
-// Build ignore rules from pinned files only. WalkDir and GitignoreBuilder::add
-// would resolve user-controlled path components again by name.
 pub(super) fn walk(
     root: &Root,
     start: &str,

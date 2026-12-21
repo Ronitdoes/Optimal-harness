@@ -84,7 +84,6 @@ impl Workspace {
         })))
     }
 
-    /// Use one handle for each agent run, including its terminal cleanup.
     pub fn start_run(&self) -> WorkspaceRun {
         WorkspaceRun {
             workspace: self.0.clone(),

@@ -17,7 +17,6 @@ from PIL import Image, ImageGrab
 
 def window_bounds(hwnd):
     bounds = wintypes.RECT()
-    # Extended frame bounds exclude the invisible resize border.
     result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
         hwnd, 9, ctypes.byref(bounds), ctypes.sizeof(bounds)
     )
@@ -64,7 +63,6 @@ def main():
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.seconds:
-        # A shared palette reduces flicker and keeps the original pixel dimensions.
         samples = [frames[n] for n in range(0, len(frames), max(1, len(frames) // 12))]
         strip = Image.new("RGB", (frames[0].width, frames[0].height * len(samples)))
         for index, frame in enumerate(samples):

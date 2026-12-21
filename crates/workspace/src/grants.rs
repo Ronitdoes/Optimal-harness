@@ -1,17 +1,14 @@
 use super::*;
 
-/// The client establishes this grant independently of model-supplied arguments.
 #[derive(Default, Clone)]
 pub struct WorkspaceGrant {
     pub allow_write: bool,
     pub allow_shell: bool,
     pub full_control: bool,
     pub batched_backup_flush: bool,
-    /// Legacy configuration only. File tools no longer enforce exclusions.
     pub protected_paths: Vec<String>,
 }
 
-/// Host-selected installed programs and portable shell runtime files.
 #[derive(Default, Clone)]
 pub struct WorkspacePrograms {
     pub credential_filter: Option<fn(&OsStr) -> bool>,
@@ -25,9 +22,6 @@ impl WorkspacePrograms {
         Self::in_process(credential_filter)
     }
 
-    /// Content search may use an audited, post-validated `rg.exe` fast path
-    /// (falling back to in-process search when unavailable or unsupported).
-    /// Durable approval bindings include the discovered path.
     pub fn in_process(credential_filter: fn(&OsStr) -> bool) -> Self {
         use std::env;
         let find_on_path = |name: &str| {

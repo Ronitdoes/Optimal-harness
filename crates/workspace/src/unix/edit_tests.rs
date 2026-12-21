@@ -320,7 +320,6 @@ async fn undo_checks_all_paths_before_publishing_and_restores_mode() {
     assert!(ws.undo(entries(), true).unwrap().is_empty());
     let readonly = Workspace::open(&dir.path().canonicalize().unwrap()).unwrap();
     assert!(readonly.undo(entries(), false).is_err());
-    // A pending operation on the second file must not leave the first reverted.
     let pending = dir.path().join(format!(".optimal-stage-{}", hash(b"new")));
     disk::create_dir(&pending).unwrap();
     assert!(ws.undo(entries(), false).is_err());

@@ -9,8 +9,6 @@ pub struct RunStatus {
 }
 
 impl Service {
-    /// Wait on the live branch without repeatedly loading the session list.
-    /// Subscribe before inspecting it so a fast completion cannot be missed.
     #[cfg(feature = "desktop")]
     pub async fn wait_run(&self, key: &SessionKey, timeout: Duration) -> Result<RunStatus> {
         let mut changes = self.changes.subscribe();
@@ -40,7 +38,6 @@ impl Service {
                     pending,
                 });
             }
-            // Take a final snapshot on timeout as well.
             let _ = time::timeout_at(deadline, changes.changed()).await;
         }
     }
@@ -59,7 +56,6 @@ impl Service {
         })
     }
 
-    /// The desktop talks to its private service without publishing an IPC endpoint.
     #[cfg(feature = "desktop")]
     pub fn local_client(&self) -> tokio::io::DuplexStream {
         let (client, peer) = tokio::io::duplex(64 * 1024);

@@ -295,11 +295,7 @@ fn collect_internal_call_ids(items: &[TranscriptItem]) -> HashSet<String> {
 }
 
 struct ToolPairing {
-    /// Non-internal `ToolCall` IDs whose `ToolResult` does not render as an inline diff card,
-    /// so their paired `Role::Tool` row is suppressed in favor of one combined row.
     paired_non_diff_calls: HashSet<String>,
-    /// `ToolCall` IDs whose `ToolResult` renders as an inline diff card, so the `ToolCall` side
-    /// does not duplicate the edit row.
     diff_card_calls: HashSet<String>,
 }
 
@@ -492,7 +488,6 @@ pub(super) fn build_conversation_rows(
             continue;
         };
 
-        // Never hide Role::User messages (including mid-run Steer messages).
         let first_intermediate = (index..final_idx)
             .rfind(|&i| items[i].message.role == Role::User)
             .map_or(index, |user_ix| user_ix + 1);

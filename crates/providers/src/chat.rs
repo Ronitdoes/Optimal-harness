@@ -262,8 +262,6 @@ impl Chat {
     pub(super) async fn connect(id: &str, key: &str) -> Result<Self> {
         #[cfg(all(unix, feature = "keychain"))]
         {
-            // A retired model in restored history must be replaceable even
-            // when the native credential store is locked or unavailable.
             if local_base(id).is_none() {
                 super::validate_bundled_chat_model(id, key)?;
             }
@@ -481,7 +479,6 @@ impl ModelProvider for Chat {
     }
 
     fn supports_trailing_feedback(&self) -> bool {
-        // Other adapters may hoist instructions or require a fixed role order.
         matches!(self.format, Format::Responses)
             || (matches!(self.format, Format::Chat)
                 && matches!(self.id.as_str(), "tokenrouter" | "openrouter" | "deepseek"))

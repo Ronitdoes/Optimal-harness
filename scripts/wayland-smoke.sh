@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Run inside a disposable Wayland session, including on hosts without a display.
 set -euo pipefail
 binary=${1:?Pass the path to optimal-desktop}
-# Weston's headless backend has no wl_seat. Give Weston virtual input devices
-# on an isolated X server, then expose only its Wayland socket to Optimal.
 if [[ ${OPTIMAL_VIRTUAL_DISPLAY:-} != 1 ]]; then
   export OPTIMAL_VIRTUAL_DISPLAY=1
   exec xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' bash "$0" "$@"

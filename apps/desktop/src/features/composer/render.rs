@@ -56,7 +56,6 @@ pub(super) fn context_ring(ratio: f32) -> impl IntoElement {
             };
             stroke(1., 0x444444);
             if ratio > 0. {
-                // Keep the first bit of usage visible on the small ring.
                 stroke(ratio.max(0.025), MUTED);
             }
         },

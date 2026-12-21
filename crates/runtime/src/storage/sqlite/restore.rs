@@ -8,9 +8,6 @@ use std::{
 };
 use std::{io, path::Path};
 
-/// Restore a trusted, standalone Optimal snapshot into a new private profile.
-/// This is a blocking operation for the offline desktop maintenance command.
-/// Neither the original profile nor an existing destination is opened for writing.
 pub fn restore_profile(source: &Path, destination: &Path) -> Result<()> {
     let name = destination
         .file_name()
@@ -53,7 +50,6 @@ pub fn restore_profile(source: &Path, destination: &Path) -> Result<()> {
             .open(&path)
             .and_then(|file| file.sync_all())
             .map_err(|_| error("could not flush restored database"))?;
-        // MoveFileW fails atomically if the destination already exists.
         use std::os::windows::ffi::OsStrExt;
         let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
         let src = wide(staged.path());
@@ -77,7 +73,6 @@ pub fn restore_profile(source: &Path, destination: &Path) -> Result<()> {
             .and_then(|_| File::open(staged.path())?.sync_all())
             .map_err(|_| error("could not flush the restored profile"))?;
 
-        // The earlier existence check alone cannot protect a concurrent creator.
         renameat_with(
             &directory,
             staged.path().file_name().unwrap(),
@@ -94,7 +89,6 @@ pub fn restore_profile(source: &Path, destination: &Path) -> Result<()> {
 }
 
 fn prepare_copy(path: &Path) -> Result<()> {
-    // Migrate only the copy using the same schema path as desktop startup.
     let mut db = connect(path, false)?;
     let tx = db.transaction()?;
     journal::interrupt_restored_runs(&tx)?;
@@ -113,7 +107,6 @@ fn prepare_copy(path: &Path) -> Result<()> {
             )?;
         }
     }
-    // Check the history relationships before publication.
     tx.prepare(
         "SELECT s.name,b.head,e.sequence,r.run_id
          FROM sessions s JOIN branches b ON b.session_id=s.id

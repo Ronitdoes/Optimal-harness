@@ -134,8 +134,6 @@ pub(super) fn reconcile_planning_on_end(
     for list_id in list_ids {
         let (_, seq) = branch_session_and_next_sequence(db, run.branch)?;
         let (next_status, reason) = match status {
-            // A run that reached a final answer closes out its own declared steps
-            // instead of rewinding them to `pending`, which renders as "not started".
             RunStatus::Completed => (TaskStatus::Completed, None),
             RunStatus::Cancelled => (TaskStatus::Failed, Some("Execution cancelled")),
             RunStatus::Interrupted => (TaskStatus::Failed, Some("Execution interrupted")),
@@ -251,7 +249,6 @@ pub(in crate::storage::sqlite) fn resolve_plan(
         ));
     }
 
-    // Ensure the event references a run whose branch_id matches `branch` (important for forked branches).
     let local_run_id: i64 = tx
         .prepare_cached("SELECT id FROM runs WHERE branch_id = ?1 ORDER BY id DESC LIMIT 1")?
         .query_row([branch], |row| row.get(0))

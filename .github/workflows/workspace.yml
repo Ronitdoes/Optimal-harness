@@ -38,8 +38,6 @@ jobs:
       - run: cargo test --locked -p optimal-core -p optimal-providers
       - run: cargo test --locked -p optimal-workspace -p optimal-runtime -p optimal-desktop --all-targets -- --test-threads=1
 
-  # Run manually on the tested revision. Build Windows with packaging/build-windows.ps1
-  # on a machine with the pinned Inno Setup compiler.
   package:
     if: github.event_name == 'workflow_dispatch'
     strategy:

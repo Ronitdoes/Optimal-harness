@@ -29,9 +29,6 @@ pub(crate) enum PromptSegment<'a> {
     FileChip(&'a str),
 }
 
-/// Splits `text` into text runs and inline file chips for exact standalone
-/// `@<name>` tokens present in `attachments`. Returns the segments and the set
-/// of attachment indices rendered inline so callers omit them from the bottom row.
 pub(crate) fn split_inline_attachments<'a>(
     text: &'a str,
     attachments: &[String],
@@ -46,7 +43,6 @@ pub(crate) fn split_inline_attachments<'a>(
         .filter(|(_, name)| !name.is_empty())
         .map(|(idx, name)| (idx, name.as_str()))
         .collect();
-    // Match longer names first to avoid prefix collisions (e.g. a.md.bak vs a.md).
     candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 
     let mut segments = Vec::new();
@@ -1032,7 +1028,6 @@ mod tests {
         );
         assert_eq!(inline.len(), 2);
 
-        // Non-boundary and unmatched mentions stay plain text.
         let (segments, inline) =
             split_inline_attachments("email@a.rs and @a.rs2 and @missing.rs", &mid);
         assert_eq!(
@@ -1041,7 +1036,6 @@ mod tests {
         );
         assert!(inline.is_empty());
 
-        // Longer attachment name wins prefix matching.
         let prefixed = vec!["docs/a.md".to_owned(), "docs/a.md.bak".to_owned()];
         let (segments, inline) = split_inline_attachments("check @docs/a.md.bak", &prefixed);
         assert_eq!(

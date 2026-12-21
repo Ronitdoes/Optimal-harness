@@ -1,4 +1,3 @@
-"""Paired Optimal-only comparisons with independent cold and service reports."""
 import argparse
 import hashlib
 import json
@@ -127,8 +126,6 @@ def main():
             services = {}
             if persistent:
                 for build, exe in builds.items():
-                    # Each build keeps its own database, provider peer and host
-                    # across trials. Alternate the order within each pair.
                     directory = tmp / build
                     directory.mkdir()
                     services[build] = stack.enter_context(

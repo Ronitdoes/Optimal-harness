@@ -1,7 +1,5 @@
 use super::*;
 
-// Prototype only. Compare deleted paths from a v2 SHA-1 index with native
-// git ls-files --deleted. Production always delegates to native Git.
 #[test]
 fn prototype_deleted_paths_matches_git_for_simple_index() {
     fn deleted(index: &[u8], root: &std::path::Path) -> Option<Vec<String>> {
@@ -649,14 +647,12 @@ async fn search_caps_matches_skips_lockfiles_and_supports_case_insensitive_and_e
 
     let run = workspace(root).start_run();
 
-    // Default cap = 100, skips Cargo.lock and vendor/
     let capped = result(tool(&run, "search", json!({"pattern": "HIT_TOKEN"})).await);
     assert_eq!(capped["matches"].as_array().unwrap().len(), 100);
     assert_eq!(capped["truncated"], true);
     assert_eq!(capped["truncation_reason"], "match_limit");
     assert_eq!(capped["max_matches"], 100);
 
-    // Custom max_matches & case_sensitive: false
     let ci = result(
         tool(
             &run,
@@ -668,7 +664,6 @@ async fn search_caps_matches_skips_lockfiles_and_supports_case_insensitive_and_e
     assert_eq!(ci["matches"].as_array().unwrap().len(), 5);
     assert_eq!(ci["truncation_reason"], "match_limit");
 
-    // Lockfile skipped by default (with scope_note), searched with include_lockfiles: true
     let no_lock = result(tool(&run, "search", json!({"pattern": "lockfile_entry"})).await);
     assert_eq!(no_lock["matches"], json!([]));
     assert_eq!(no_lock["lockfiles_skipped"], 1);
@@ -686,7 +681,6 @@ async fn search_caps_matches_skips_lockfiles_and_supports_case_insensitive_and_e
         json!(["Cargo.lock:1:HIT_TOKEN lockfile_entry"])
     );
 
-    // Ignored vendor/ skipped by default (with scope_note), searched with include_excluded: true
     let no_vendor = result(
         tool(
             &run,
@@ -726,8 +720,6 @@ async fn git_status_skips_gitignored_large_dirs_and_reparse_points() {
     git(&root, &["add", ".gitignore", "src/lib.rs"]);
     git(&root, &["commit", "-qm", "baseline"]);
 
-    // Exceed MAX_ENTRIES (8192) inside a .gitignore'd directory without its own .git,
-    // and place a junction inside src/ — git_status must still succeed cleanly.
     for index in 0..=8192 {
         fs::File::create(root.join(format!("dist/{index:05}.js"))).unwrap();
     }
@@ -785,7 +777,6 @@ async fn native_git_handles_packed_objects_and_autocrlf() {
     git(root, &["config", "core.autocrlf", "false"]);
     git(root, &["add", "src"]);
     git(root, &["commit", "-qm", "initial"]);
-    // Repack loose objects into packfiles + packed-refs to exercise native pack + delta decoding.
     git(root, &["gc", "--aggressive", "-q"]);
 
     fs::write(root.join("staged.txt"), "STAGED_MARK\n").unwrap();
@@ -831,7 +822,6 @@ async fn external_search_fast_path_preserves_security_ignore_and_truncation_inva
         case_sensitive: true,
     };
 
-    // Exercise git.exe grep fast path (no .ignore file yet).
     if base_ws.0.programs.git.is_some() {
         let mut git_only = WorkspaceInner {
             root: base_ws.0.root.clone(),
@@ -852,41 +842,34 @@ async fn external_search_fast_path_preserves_security_ignore_and_truncation_inva
             found["matches"],
             json!(["a.txt:1:λ needle", "b.txt:1:needle"])
         );
-        // Hardlink must still be denied by post-validation.
         fs::hard_link(root.join("a.txt"), root.join("alias.txt")).unwrap();
         let denied = crate::view::external_search_for_test(&git_only, &root_rel, "needle", opts);
         assert!(matches!(denied, Err(Error::Denied)), "{denied:?}");
         fs::remove_file(root.join("alias.txt")).unwrap();
-        // Adding .ignore forces fallback (returns None) for git grep.
         fs::write(root.join(".ignore"), "b.txt\n").unwrap();
         assert!(
             crate::view::external_search_for_test(&git_only, &root_rel, "needle", opts)
                 .unwrap()
                 .is_none()
         );
-        // Reset git_only ref cleanly.
         let _ = &mut git_only;
     }
 
-    // Exercise rg.exe fast path when configured via OPTIMAL_RG or PATH.
     if base_ws.0.programs.ripgrep.is_some() {
         fs::write(root.join(".ignore"), "b.txt\n").unwrap();
         let found = crate::view::external_search_for_test(&base_ws.0, &root_rel, "needle", opts)
             .unwrap()
             .expect("rg fast path should run");
         assert_eq!(found["matches"], json!(["a.txt:1:λ needle"]));
-        // Live .ignore invalidation.
         fs::write(root.join(".ignore"), "a.txt\n").unwrap();
         let found2 = crate::view::external_search_for_test(&base_ws.0, &root_rel, "needle", opts)
             .unwrap()
             .expect("rg fast path should reread .ignore");
         assert_eq!(found2["matches"], json!(["b.txt:1:needle"]));
-        // Hardlink denial.
         fs::hard_link(root.join("b.txt"), root.join("alias.txt")).unwrap();
         let denied = crate::view::external_search_for_test(&base_ws.0, &root_rel, "needle", opts);
         assert!(matches!(denied, Err(Error::Denied)), "{denied:?}");
         fs::remove_file(root.join("alias.txt")).unwrap();
-        // Excess matches (> max_matches) fall back cleanly for deterministic walk order.
         fs::remove_file(root.join(".ignore")).unwrap();
         let limited = crate::view::SearchOptions {
             max_matches: 1,
@@ -918,14 +901,12 @@ async fn git_file_argument_symmetry_and_search_regex_validation_order() {
 
     let run = workspace(root).start_run();
 
-    // git_status accepts file just like git_diff.
     let status = result(tool(&run, "git_status", json!({"file": "tracked.txt"})).await);
     assert_eq!(
         status["porcelain"].as_str().unwrap().trim(),
         "M tracked.txt"
     );
 
-    // Deleted tracked file still works for both git_status and git_diff.
     let del_status = result(tool(&run, "git_status", json!({"file": "deleted.txt"})).await);
     assert_eq!(
         del_status["porcelain"].as_str().unwrap().trim(),
@@ -939,7 +920,6 @@ async fn git_file_argument_symmetry_and_search_regex_validation_order() {
             .contains("deleted.txt")
     );
 
-    // Genuinely missing file reports NotFound for both git_status and git_diff.
     for tool_name in ["git_status", "git_diff"] {
         let missing = tool(&run, tool_name, json!({"file": "does-not-exist.txt"})).await;
         assert!(
@@ -954,7 +934,6 @@ async fn git_file_argument_symmetry_and_search_regex_validation_order() {
         );
     }
 
-    // Invalid regex against an excluded directory reports InvalidArgument, not path_excluded.
     let bad_regex = tool(&run, "search", json!({"path": "target", "pattern": "["})).await;
     assert!(
         matches!(
@@ -967,7 +946,6 @@ async fn git_file_argument_symmetry_and_search_regex_validation_order() {
         "expected InvalidArgument for invalid regex in excluded path, got {bad_regex:?}"
     );
 
-    // Gitignored root directory returns path_excluded with coverage_complete: false.
     fs::write(root.join(".gitignore"), "ignored_dir/\n").unwrap();
     fs::create_dir(root.join("ignored_dir")).unwrap();
     fs::write(root.join("ignored_dir/secret.txt"), "needle\n").unwrap();

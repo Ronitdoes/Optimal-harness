@@ -49,7 +49,6 @@ fn closing_the_runner_job_terminates_processes_without_normal_cleanup() {
         Threading::{GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE},
     };
 
-    // The Windows job list has a variable-length array. Jobs can hold at most 32 processes.
     #[repr(C)]
     #[derive(Default)]
     struct ProcessList {
@@ -179,7 +178,6 @@ impl<'a> ShellInvocation<'a> {
             }
             Self::PowerShell { script, pwsh } => Ok((
                 if *pwsh {
-                    // Never search the working directory for a shell.
                     path_env
                         .into_iter()
                         .flat_map(env::split_paths)
@@ -333,10 +331,6 @@ pub(super) fn host_argv_with_env(
     .run_until(program, Arguments::Argv(args), deadline, limit, None)
 }
 
-/// Runs an audited search subprocess (`rg.exe` or `git.exe grep --no-index`),
-/// aborting cleanly and returning `Ok(None)` if stderr receives output, the
-/// candidate count exceeds `max_candidates`, stdout exceeds `limit`, or the
-/// process exits with a status other than 0 or 1.
 pub(super) fn host_argv_search(
     work: &Path,
     program: &Path,
@@ -700,7 +694,6 @@ impl Process<'_> {
         captured.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         captured.timeout_seconds = deadline.timeout.as_secs();
         if captured.stop.is_some() {
-            // The job has stopped writing. Keep the bytes already waiting in the pipes.
             let remaining = limit - captured.stdout.len() - captured.stderr.len();
             let read = drain(&stdout, &mut captured.stdout, remaining)?;
             drain(&stderr, &mut captured.stderr, remaining - read)?;
@@ -722,7 +715,6 @@ impl Process<'_> {
             stderr.as_raw_handle(),
         ];
         let mut attributes = Attributes::new(2)?;
-        // The values and their handles outlive the attribute list and process creation.
         unsafe {
             attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
             attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?;
@@ -778,7 +770,6 @@ pub(super) fn command_line(program: &Path, arguments: Arguments<'_>) -> Result<V
                 quote(arg, &mut line);
             }
         }
-        // /S strips the single outer pair. Leave the command tail to cmd's parser.
         Arguments::Cmd(command, unicode) => {
             let flags = if unicode {
                 " /D /S /U /C \""
@@ -856,7 +847,6 @@ fn decode_utf8_or_oem(bytes: &[u8], truncated: bool) -> String {
         }
         Err(_) => (),
     }
-    // The runner bounds the byte count. OEM conversion cannot produce more UTF-16 units than bytes.
     let mut units = vec![0; bytes.len()];
     let count = unsafe {
         MultiByteToWideChar(
@@ -897,7 +887,6 @@ fn utf16le_segment_len(rest: &[u8], unicode: bool) -> Option<usize> {
     if looks_like_utf16le(seg) {
         return Some(end);
     }
-    // Recognize CJK/non-ASCII UTF-16LE lines ending in `\r\0\n\0` (or `\n\0`) even when few bytes are NUL.
     let has_utf16_eol = seg.ends_with(&[b'\r', 0, b'\n', 0])
         || (unicode && seg.len() >= 2 && seg.ends_with(&[b'\n', 0]));
     if has_utf16_eol && seg.len().is_multiple_of(2) && odd_nulls_dominate(seg) {
@@ -916,7 +905,6 @@ fn utf8_segment_len(rest: &[u8]) -> usize {
             return pos + 1;
         }
     }
-    // Stop before a UTF-16LE BOM or the start of a NUL-interleaved UTF-16LE span.
     for idx in 1..rest.len() {
         if rest[idx..].starts_with(&[0xff, 0xfe]) {
             return idx;
@@ -1041,7 +1029,6 @@ fn capture(
         }
         let remaining = limit - captured.stdout.len() - captured.stderr.len();
         let progress = if remaining == 0 {
-            // Keep both pipes flowing until exit, even after retention stops.
             overflow.clear();
             let discarded = drain(stdout, &mut overflow, usize::MAX)?
                 + drain(stderr, &mut overflow, usize::MAX)?;
@@ -1318,6 +1305,5 @@ pub(super) fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
-    // The callers pass newly created handles and transfer ownership once.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }

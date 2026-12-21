@@ -122,8 +122,6 @@ pub(super) struct Rejected {
     pub(super) prefix: [u8; 32],
 }
 
-// Only this run owns the projection. A changed prefix, schema or model forces
-// reconstruction. Compacted and incomplete transcripts use the full estimator.
 pub(super) struct Projection {
     messages: Arc<Vec<Message>>,
     provider: String,
@@ -255,8 +253,6 @@ pub(super) async fn prepare_cached<'a>(
     feedback: Option<&Message>,
     writer: Option<Writer<'_>>,
 ) -> Result<Prepared<'a>, RunError> {
-    // Reserve space before projecting or compacting. The suffix belongs only to
-    // the outgoing request, never to a checkpoint or the reusable projection.
     let extra = feedback.map_or(0, |message| pad(cost(message, prompt)));
     let limit = budget.input_limit().saturating_sub(extra);
     if limit == 0 || budget.desired_output == 0 {
@@ -381,7 +377,6 @@ pub(super) async fn prepare_cached<'a>(
     let prompt = original_prompt;
 
     if let Some(saved) = checkpoint.as_mut() {
-        // The suffix can contain projected tool previews. Reuse it verbatim.
         let ceiling = limit
             .min(before.saturating_sub(1))
             .min(if let Some(r) = rejected {
@@ -802,8 +797,6 @@ fn cost(message: &Message, prompt: &Prompt<'_>) -> u64 {
     16 + images + estimate_tokens(bytes)
 }
 
-// Persist the identity of the request prefix alongside its usage. Include the assistant
-// output too so a locally rewritten response cannot reuse a measurement of its old form.
 pub(super) fn usage_prefix(
     provider: &str,
     request: &ModelRequest<'_>,
@@ -886,8 +879,6 @@ fn hash_json(digest: &mut Sha256, value: &impl serde::Serialize) {
 }
 
 fn estimate(messages: &[Message], prompt: &Prompt<'_>, allow_anchor: bool) -> u64 {
-    // Only the newest transcript message with a successful usage report can anchor.
-    // After a projection change its digest will differ and there is no eligible suffix.
     if allow_anchor
         && let Some((index, message, usage)) =
             messages.iter().enumerate().rev().find_map(|(i, m)| {
@@ -925,7 +916,6 @@ fn estimate(messages: &[Message], prompt: &Prompt<'_>, allow_anchor: bool) -> u6
 }
 
 fn summary_message(saved: &Checkpoint) -> Option<Message> {
-    // Keep previous transcript data at user-level trust rather than strengthening it.
     (!saved.summary.is_empty()).then(|| {
         Message::text(
             Role::User,
@@ -950,8 +940,6 @@ fn summary_context(
 fn summarize(history: &[Message], task_start: usize, budget_tokens: u64) -> String {
     let mut snippets = Vec::new();
     let mut remaining_tokens = budget_tokens;
-    // Reserve space for the latest nearby observation even when a long
-    // assistant recap follows it. Bound the lookback on very long sessions.
     let mut reserve = if history.iter().rev().take(64).any(|m| m.role == Role::Tool) {
         (budget_tokens / 2).min(96)
     } else {

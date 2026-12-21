@@ -52,7 +52,6 @@ struct SessionView {
 
 impl Desktop {
     pub(crate) fn conversation_list() -> ListState {
-        // Measure past the pagination threshold so unseen rows cannot look like an edge.
         let list = ListState::new(0, ListAlignment::Top, px(360.));
         list.set_follow_mode(FollowMode::Tail);
         list

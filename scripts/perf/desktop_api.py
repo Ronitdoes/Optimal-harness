@@ -1,4 +1,3 @@
-"""Current-user Optimal desktop automation client and isolated benchmark host."""
 import hashlib
 import hmac
 import json
@@ -141,8 +140,6 @@ def exercise(api, peer, root, case, prompt, final, deadline, *, polling=False):
         if peer.cancel_at and not cancelled:
             cancelled = time.perf_counter()
             api.call(type="stop", key=key)
-        # Older desktop builds only support polling. During cancellation the
-        # signal comes from the peer, so never block on the held stream.
         waiting = api.wait_run and not polling and (case != "cancel" or cancelled is not None)
         if waiting:
             status = api.call(type="wait_run", key=key, timeout_ms=500)

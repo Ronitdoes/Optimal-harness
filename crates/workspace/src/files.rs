@@ -51,8 +51,6 @@ fn identity_and_stamp(
 impl Base {
     fn read(root: &Root, path: &Relative) -> Result<Self> {
         let (_parent, target) = root.read_target(path)?;
-        // The validated handle denies writes and deletion. Use its original
-        // metadata for both the read and the revision, without another stat.
         let (file, info) =
             paths::open_file_with_access(&target, windows_sys::Win32::Foundation::GENERIC_READ)?;
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
@@ -241,7 +239,6 @@ impl StagedFile {
         parent: &Path,
         content: &[u8],
     ) -> Result<Self> {
-        // Use the builder for unique names, and use only the held directory handle for I/O.
         let stage = tempfile::Builder::new()
             .prefix(".optimal-stage-")
             .disable_cleanup(true)
@@ -424,8 +421,6 @@ impl StagedEdit {
         });
         let mut backup = root.create_recovery(&name)?;
         let prepare_write = (|| -> Result<()> {
-            // JSON emits many small fragments, especially for escaped source text.
-            // Write one complete record before the existing durability barrier.
             backup.write_all(&serde_json::to_vec(&record).map_err(io::Error::other)?)?;
             if sync_backup {
                 backup.sync_all()?;
@@ -468,7 +463,6 @@ impl StagedEdit {
         root: &Root,
         mut write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
     ) -> Result<Value> {
-        // Once the first write begins, finish the commit or rollback even if cancelled.
         if let Err(error) = write(&mut self.target, self.edit.content.as_bytes()) {
             if write(&mut self.target, self.edit.base.text.as_bytes()).is_err()
                 || root
@@ -699,7 +693,6 @@ pub(super) fn diff_optional(
     let old: Vec<_> = base.unwrap_or_default().split_inclusive('\n').collect();
     let new: Vec<_> = proposed.unwrap_or_default().split_inclusive('\n').collect();
     if base.is_none() && old.is_empty() && new.is_empty() {
-        // Git represents empty-file creation with an index entry and no hunk.
         return Ok(format!(
             "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..e69de29\n"
         ));
@@ -780,7 +773,6 @@ fn changed_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Option<Vec<(char, &'a 
     if cells > 1024 * 1024 {
         return None;
     }
-    // Keep shared interior lines as context as well as the shared prefix and suffix.
     let mut common = vec![0_u16; cells];
     for (row, &left) in old.iter().enumerate().rev() {
         for (column, &right) in new.iter().enumerate().rev() {

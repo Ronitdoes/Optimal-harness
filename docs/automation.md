@@ -10,11 +10,11 @@ Schedules run while Optimal is running, including when minimized. After a restar
 
 Closing a busy window sends Optimal to the Windows tray or minimizes it on macOS and Linux. Reopen it from the tray, Dock or desktop task switcher to review approvals. In Automation, use **Stop background processes** to stop managed jobs, **Disable API and revoke key** to disconnect scripts or **Quit Optimal** to exit. Finish active work first.
 
-## Moving from the CLI
+## Desktop actions and advanced requests
 
-The old command line no longer exists. Scripts must use the new client. Open **Automation** for backups, recovery, diagnostics, the demo and advanced JSON requests. Backups are new SQLite snapshots in the profile directory. They contain private conversation data and exclude project files.
+Use the embedded service through the desktop or the authenticated API. The standalone chat CLI has been retired. The desktop executable still supports [backup and restore](../README.md#back-up-and-restore-conversations). Open **Automation** for backups, recovery, diagnostics, the demo and advanced JSON requests. Backups are new SQLite snapshots in the profile directory. They contain private conversation data and exclude project files.
 
-| Former task | Desktop action |
+| Task | Desktop action |
 | --- | --- |
 | Start or stop the service | Launch or close Optimal. Disable the API and remove schedules first if you want to exit. |
 | Provider login, import, model selection | Open Models and providers. Use the key field or Copilot sign-in. |
@@ -50,7 +50,6 @@ api = DesktopAPI(input("Endpoint: "), getpass("API key: "))
 sessions = api.call(type="list")["entries"]
 for entry in sessions:
     print(entry["key"])
-# Choose an existing session after checking its workspace and permissions.
 key = {"session": "example", "branch": "main"}
 api.call(type="start", key=key, input={"mode": "prompt", "text": "Summarize the project"})
 while True:
@@ -68,5 +67,4 @@ The client connects through a current-user named pipe on Windows or a private Un
 
 ## Developer verification
 
-Build the isolated benchmark host with `cargo build --locked -p optimal-desktop --features bench`. The regular installer excludes that feature. Benchmark hosts use a temporary database and issue a short-lived key to the test client. Historical CLI performance numbers are not directly comparable with desktop API timings.
-
+Build the isolated benchmark host with `cargo build --locked --release -p optimal-desktop --features bench`. The regular installer excludes that feature. Benchmark hosts use a temporary database and issue a short-lived key to the test client. Historical CLI performance numbers are not directly comparable with desktop API timings.

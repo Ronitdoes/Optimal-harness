@@ -2,6 +2,8 @@
 
 End-to-end testing of the Optimal agent harness and workspace tools on Windows 11 x64. Findings were first collected against commit `9af2efe` on 2026-12-21 and re-checked after commit `2520e16` ("resolve QA findings, bound tool-rejection loops, and polish Context UI"), which addressed most of them.
 
+For current behavior see [architecture](architecture.md) and [workspace tools](phase-2.md). The results below are historical Windows observations through 0.1.11.
+
 ## Status of reported problems
 
 | # | Problem | Status | Current evidence |
@@ -24,7 +26,7 @@ End-to-end testing of the Optimal agent harness and workspace tools on Windows 1
 ## Verification snapshot
 
 - Earlier independent run on `9af2efe`: `optimal-core` 48, `optimal-providers` 56, `optimal-workspace` 84 passed + 2 ignored, `optimal-runtime` 79 passed + 1 ignored, `optimal-desktop` 91 passed + 1 ignored (plus `command_supervisor`), `optimal-integration` 47 passed; `cargo fmt --check`, packaging (11 tests), perf (20 tests), boundary checks, and `optimal-desktop --parity-smoke` all passed.
-- Latest repository record in `docs/phases.md` for `2520e16`: 417 passing tests, 0 failures, 4 ignored.
+- Historical Windows record for `2520e16`: 417 passing tests, 0 failures, 4 ignored.
 - For 0.1.11, the provider regression test and `cargo clippy --workspace --locked --offline --all-targets --all-features -- -D warnings` passed on Windows GNU.
 
 ## Additional tool checks

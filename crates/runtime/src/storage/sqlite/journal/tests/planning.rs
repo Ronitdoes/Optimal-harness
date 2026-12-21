@@ -12,7 +12,6 @@ async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_dele
     let db = Database::open(&path).await.unwrap();
     let mut main = db.attach(SESSION, "main").await.unwrap();
 
-    // Turn 1: create investigation task list + submit awaiting_approval plan.
     main.begin(spec(), false).await.unwrap();
     main.append(vec![Message::text(Role::User, "/plan design feature")])
         .await
@@ -49,7 +48,6 @@ async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_dele
         "/plan design feature"
     );
 
-    // Fork into `forked` before approving on `main` -> verify isolated approval & content loading.
     let sk = |branch: &str| SessionKey {
         session: SESSION.into(),
         branch: branch.into(),
@@ -84,7 +82,6 @@ async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_dele
         Some("Not needed on fork")
     );
 
-    // Turn 2 on main: creating a new task list stays isolated from list1.
     let mut main = db.attach(SESSION, "main").await.unwrap();
     let mut exec_spec = spec();
     exec_spec.scope = json!({"workspace": 1});
@@ -110,7 +107,6 @@ async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_dele
     drop(main);
     drop(db);
 
-    // Reopen database and confirm full plan content & isolated lists survived restart.
     let reopened = Database::open(&path).await.unwrap();
     let main_plan = reopened
         .load_plan(sk("main"), plan1.id.clone())
@@ -124,7 +120,6 @@ async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_dele
         .unwrap();
     assert_eq!(fork_plan.status, PlanStatus::Rejected);
 
-    // Deleting session cleans up plans and task tables cleanly.
     reopened.delete_session(SESSION).await.unwrap();
     assert!(
         reopened
@@ -143,7 +138,6 @@ async fn interrupted_and_cancelled_runs_reconcile_active_tasks_and_draft_plans()
     let path = dir.path().join("reconcile.db");
     let db = Database::open(&path).await.unwrap();
 
-    // Cancelled run marks `in_progress` tasks as `failed` and discards unfinished `drafting` plan.
     let mut branch = db.attach(SESSION, "main").await.unwrap();
     branch.begin(spec(), false).await.unwrap();
     branch
@@ -207,7 +201,6 @@ async fn interrupted_and_cancelled_runs_reconcile_active_tasks_and_draft_plans()
     let saved_draft = page.plans.iter().find(|p| p.id == draft.id).unwrap();
     assert_eq!(saved_draft.status, PlanStatus::Rejected);
 
-    // Crash recovery (`attach` running `journal::recover`) must reconcile any dangling `in_progress` tasks.
     let mut crashed = db.attach("crash-session", "main").await.unwrap();
     crashed.begin(spec(), false).await.unwrap();
     crashed
@@ -311,7 +304,6 @@ async fn completed_run_closes_its_own_in_progress_tasks() {
         .iter()
         .find(|l| l.id == list.id)
         .expect("task list preserved");
-    // A completed run must not rewind its own finished step to `pending` ("not started").
     assert_eq!(saved.tasks[0].status, TaskStatus::Completed);
     assert_eq!(saved.tasks[1].status, TaskStatus::Completed);
     assert!(saved.tasks[1].failure_reason.is_none());
@@ -419,7 +411,6 @@ async fn task_reorder_persists_requested_order_across_completed_and_pending_item
     let actual: Vec<String> = reordered.tasks.iter().map(|t| t.id.clone()).collect();
     assert_eq!(actual, reversed);
 
-    // Interleaved [pending, completed, completed] also moves completed items out of original slots.
     let interleaved = vec![
         created.tasks[2].id.clone(),
         created.tasks[0].id.clone(),
@@ -619,7 +610,6 @@ async fn cross_run_open_tasks_fallback_non_masking_and_gate_events_in_sqlite() {
         .await
         .unwrap();
 
-    // Run 2 starts without its own list: it must see Run 1's still-open tasks (including InProgress).
     store.begin(spec(), false).await.unwrap();
     let summary = store.current_run_open_tasks().await.unwrap().unwrap();
     assert!(summary.from_prior_run);
@@ -628,7 +618,6 @@ async fn cross_run_open_tasks_fallback_non_masking_and_gate_events_in_sqlite() {
     assert_eq!(summary.pending, 1);
     assert_eq!(summary.examples[0].id, list.tasks[0].id);
 
-    // Updating without specifying `list_id` falls back to Run 1's finished list.
     store
         .apply_task_command(TaskCommand::Update {
             list_id: None,

@@ -91,7 +91,6 @@ impl Agent<'_> {
             }
             let calls = match self.bind_calls(store.history(), &batch.assistant, &resume_tools) {
                 validation::Binding::Ready(calls) => calls,
-                // Never rewrite a previously approved or partially executed batch.
                 validation::Binding::Rejected(errors) => {
                     return Err(errors.into_iter().next().unwrap().1);
                 }
@@ -164,8 +163,6 @@ impl Agent<'_> {
                 Err(RunError::Limit(WALL_TIME)) => true,
                 Err(error) => return Err(error),
             };
-            // A deadline reached during context preparation can re-enter this
-            // loop to request a final answer with tools disabled.
             if run.state != RunState::PreparingContext {
                 run.transition(RunState::PreparingContext)?;
             }
@@ -205,8 +202,6 @@ impl Agent<'_> {
             };
             let offered_tools = if recovering_length { &[] } else { tools };
             let correction = tool_correction.take();
-            // Keep the stable prefix for adapters that preserve trailing system messages.
-            // Never present harness-generated feedback as fresh user input.
             let tail = correction
                 .as_deref()
                 .filter(|_| recovery.consecutive > 0 && self.provider.supports_trailing_feedback())
@@ -272,7 +267,6 @@ impl Agent<'_> {
                         consecutive_transient_retries += 1;
                         continue;
                     }
-                    // Retry the interrupted request with its correction still attached.
                     tool_correction = correction;
                     let delay = transient_retry_delay(consecutive_transient_retries);
                     let delay = run.fence.deadline.map_or(delay, |deadline| {
@@ -367,7 +361,6 @@ impl Agent<'_> {
                     }
                     continue;
                 }
-                // Steering received while streaming can supersede a proposed batch before approval.
                 FinishReason::ToolCalls if !queue.steering.is_empty() => {
                     if let Some(attempt) = defer_attempt.take() {
                         store.record_model_attempt(attempt).await?;
@@ -696,7 +689,6 @@ impl Run<'_> {
         let mut response = Response::new(provider.name(), request.model);
         let mut requests = 0_u32;
         let mut state_error = None;
-        // Hold speculative text only when a contradictory final answer is possible.
         let review = self.evidence.needs_review();
         let mut sink = |event| {
             if matches!(event, ModelEvent::RequestAttempted) {
@@ -749,8 +741,6 @@ impl Run<'_> {
                     }
                 }
             }
-            // Transient feedback is absent on subsequent turns. Do not replace
-            // the last trusted usage measurement with one that includes it.
             if reusable_prefix
                 && matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)
                 && message

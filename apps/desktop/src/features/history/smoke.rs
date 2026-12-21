@@ -53,8 +53,6 @@ impl Desktop {
 
     pub(crate) fn advance_history_smoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::components::scroll::{show_jump_button, smoke_scroll_step};
-        // Run each movement after layout so the next probe sees the same
-        // measured rows and follow state as a real wheel gesture.
         if let Some(step) = self.history.smoke_wheel_step.take() {
             let remaining = self.list.max_offset_for_scrollbar().y
                 + self.list.scroll_px_offset_for_scrollbar().y;
@@ -120,7 +118,6 @@ impl Desktop {
             cx.quit();
             return;
         }
-        // Exercise the same selection as "Open tool output" before switching tabs.
         let Some(tool) = self
             .transcript
             .items
@@ -189,9 +186,6 @@ impl Desktop {
         }
         let offset = -self.list.scroll_px_offset_for_scrollbar().y;
         let end = self.list.max_offset_for_scrollbar().y;
-        // GPUI resumes tail following when layout reaches the bottom.
-        // The scrollbar estimate alone cannot establish that the last row
-        // is visible, especially while a history page is being measured.
         if self.history.loading.is_some()
             || self
                 .history

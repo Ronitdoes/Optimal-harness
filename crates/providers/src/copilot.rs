@@ -1,5 +1,3 @@
-//! GitHub device authorization using OPTIMAL's GitHub OAuth application.
-
 use super::{checked, client, endpoint, read_json};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url};

@@ -179,7 +179,6 @@ mod pty_windows {
                 return Err(err);
             }
 
-            // Close ConPTY's pipe ends held by parent so EOF flows cleanly on child exit.
             drop(in_read);
             drop(out_write);
 
@@ -313,11 +312,8 @@ mod pty_unix {
             if res != 0 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: openpty returned two distinct owned descriptors.
             let writer = unsafe { File::from_raw_fd(master_fd) };
             let slave = unsafe { File::from_raw_fd(slave_fd) };
-            // openpty lacks an O_CLOEXEC argument. Command will duplicate
-            // the slave onto stdio. Neither original belongs in the shell.
             for fd in [master_fd, slave_fd] {
                 if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
                     return Err(io::Error::last_os_error());
@@ -372,7 +368,6 @@ mod pty_unix {
                             revents: 0,
                         };
                         while !stop.load(Ordering::Acquire) {
-                            // A detached job may keep the slave open after exit.
                             let ready = unsafe { libc::poll(&mut poll, 1, 50) };
                             if ready == 0 {
                                 continue;
@@ -436,8 +431,6 @@ mod pty_unix {
     impl Drop for UnixPty {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
-            // The shell owns a new session. Job control may have moved the
-            // foreground command to a separate group on this terminal.
             let foreground = unsafe { libc::tcgetpgrp(self.writer.as_raw_fd()) };
             if foreground > 1 && unsafe { libc::getsid(foreground) } == self.child.id() as i32 {
                 unsafe {

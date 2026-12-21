@@ -110,13 +110,10 @@ mod prompt_preview_tests {
     #[test]
     fn shimmer_loops_seamlessly_with_soft_bell_falloff() {
         let width = 120.0;
-        // Both start (t = 0) and end (t -> 1) are outside the sweep band across the entire text
-        // so looping produces zero jump.
         for x in [0.0, 30.0, 60.0, 90.0, 120.0] {
             assert_eq!(shimmer_intensity(x, width, 0.0), 0.0);
             assert!(shimmer_intensity(x, width, 0.9999) < 1e-4);
         }
-        // At t = 0.5, the sweep center is at width / 2 and peaks cleanly at 1.0 with symmetric wings.
         let center = shimmer_intensity(60.0, width, 0.5);
         assert!((center - 1.0).abs() < 1e-5);
         let left = shimmer_intensity(40.0, width, 0.5);

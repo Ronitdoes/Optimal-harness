@@ -284,7 +284,6 @@ pub enum FinishReason {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
-    /// Emitted immediately before a provider HTTP request, including retries.
     RequestAttempted,
     Started {
         request_id: Option<String>,
@@ -332,7 +331,6 @@ pub enum ModelError {
     Interrupted,
     #[error("model stream was cancelled")]
     Cancelled,
-    /// A malformed tool proposal, detected before any operation can run.
     #[error("invalid tool call: {0}")]
     InvalidToolCall(&'static str),
     #[error("invalid provider protocol: {0}")]
@@ -381,13 +379,10 @@ pub trait ModelProvider: Send + Sync {
         false
     }
 
-    /// Opt in only when the wire format preserves system feedback after history.
     fn supports_trailing_feedback(&self) -> bool {
         false
     }
 
-    /// Emit only nonterminal events. Return a finish only after verifying stream termination.
-    /// Dropping the future must stop reading the provider response.
     fn stream<'a>(
         &'a self,
         request: ModelRequest<'a>,

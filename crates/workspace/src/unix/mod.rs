@@ -1,4 +1,3 @@
-//! Descriptor-relative project access and separately approved host commands.
 mod command;
 mod processes;
 pub use processes::ProcessRegistry;

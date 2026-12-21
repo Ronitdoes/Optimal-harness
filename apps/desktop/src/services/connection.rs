@@ -59,7 +59,6 @@ fn prepare_profile(path: &std::path::Path) -> Result<()> {
 fn check_profile(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path)?;
-    // SAFETY: geteuid takes no arguments and has no preconditions.
     let uid = unsafe { libc::geteuid() };
     anyhow::ensure!(
         meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
@@ -137,8 +136,6 @@ impl Connection {
         let log = StartupLog::open(&directory)
             .context("Optimal is already running or the data directory is unavailable.")?;
         let _ = log.record(Event::OpeningDatabase);
-        // Load any managed user catalog overlay and optional OPTIMAL_PROVIDERS_FILE
-        // off the UI thread alongside database startup.
         let user_catalog = (!demo).then_some(directory.join("providers.json"));
         let catalog = (!demo).then(|| {
             let path = user_catalog.expect("checked !demo");
@@ -159,7 +156,6 @@ impl Connection {
                 let _ = log.record(Event::SessionRecoveryFailed);
             })?;
         if let Some(catalog) = catalog {
-            // Invalid configuration remains visible through provider settings.
             let _ = catalog.await?;
         }
         let automation = Automation::load(&directory)?;

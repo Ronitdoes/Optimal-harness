@@ -6,16 +6,16 @@ For the per-user Windows installer, upgrades, and troubleshooting, see [Phase 5]
 
 ## Start the desktop
 
-Build the Windows GPUI app with the [Windows build setup](phase-0.md).
+The GPUI desktop embeds the runtime on all three platforms. See [macOS and Ubuntu builds](../README.md#macos-and-ubuntu) or follow the [Windows build setup](phase-0.md) and run the following in PowerShell.
 
 ~~~powershell
 cargo build --locked -p optimal-desktop
 .\target\debug\optimal-desktop.exe
 ~~~
 
-The desktop opens `%LOCALAPPDATA%\Optimal\sessions.sqlite` and hosts the service in the same process. Use `--data-dir` for a separate profile. Open the [automation dashboard](automation.md) to manage scripts and schedules.
+On Windows the desktop opens `%LOCALAPPDATA%\Optimal\sessions.sqlite` and hosts the service in the same process. Use `--data-dir` for a separate profile. Open the [automation dashboard](automation.md) to manage scripts and schedules.
 
-Choose **New** to set a workspace directory, session name and model. Use **Models and providers** to select a provider and save its key to Windows Credential Manager. Enable the workspace write or shell grant when the session needs it. Approve individual operations in the Activity pane. Click **Inspect output** on a tool result to view captured output, exit status and diffs. [Provider setup](phase-1.md#connect-a-model-provider)
+Choose **New** to set a workspace directory, session name and model. Use **Models and providers** to select a provider and configure its credentials. Choose the [permission mode](../README.md#session-permissions) for this conversation. Approve individual operations in the Activity pane. Click **Inspect output** on a tool result to view captured output, exit status and diffs. [Provider setup](phase-1.md#connect-a-model-provider)
 
 Tool results with captured file changes put collapsed diff cards in the conversation. Open a file to see old and new line numbers and highlighted changes. **Copy file patch** copies that file’s captured patch. Proposed edits and staged and unstaged Git changes have separate labels. **Show more files** loads the next group of cards. The Activity pane uses the same diff viewer and also shows Git status and command output.
 
@@ -32,6 +32,12 @@ The composer shows **Reasoning** when the selected model advertises reasoning co
 | Ctrl+K | Open or close settings |
 | Ctrl+N | Set up a new session |
 
+## Terminal and context
+
+Open the terminal from the toolbar or with Ctrl + backtick. The interactive shell uses ConPTY on Windows and a PTY on Unix. It runs independently of the agent tool policy. Switching shells starts a new terminal session.
+
+The Context panel projects token usage, cache activity and tool definitions from runtime data. Schema details are loaded on demand. See [typography and streaming](typography.md#rendering-and-streaming) for the incremental Markdown path.
+
 ## Replay and recovery
 
 The desktop opens a conversation with up to 30 recent messages and the current run state. Set `OPTIMAL_HISTORY_PAGE_SIZE` to an integer from 10 to 100 to change the batch size. Scrolling up within 300 px of the top fetches older messages and preserves the visible anchor. The desktop virtualizes variable-height rows, including expanded tool activity, and keeps a bounded message window. Scrolling down reloads evicted newer pages. **Scroll to bottom** opens the latest messages directly when needed.
@@ -40,32 +46,32 @@ The service uses the journal sequence as the history cursor and an index that fo
 
 Archived patch results keep the first 32 file headers in the history page. Expanding a card or choosing **Show more files** retrieves the captured patch for that event on demand.
 
-On first open the service builds the desktop history index alongside the existing journal in a version 3 SQLite migration. Very large histories can extend that first startup. A page can contain fewer messages when it reaches the transport budget. Individual records exceeding the desktop IPC limit receive a display notice and stay in the journal.
+The service migrates older profiles to [schema version 12](phase-3.md) and builds missing history indexes. Very large histories can extend that first startup. A page can contain fewer messages when it reaches the transport budget. Individual records exceeding the desktop IPC limit receive a display notice and stay in the journal.
 
 ## Offline verification
 
 Run tests with the desktop feature enabled.
 
 ~~~powershell
-cargo test -p optimal-runtime --locked --features desktop --all-targets
+cargo test -p optimal-runtime --locked --features desktop --all-targets -- --test-threads=1
 ~~~
 
 Run the desktop with `--data-dir <empty-directory> --service-smoke`. For the long history check, set `OPTIMAL_PHASE4_NATIVE_HISTORY` to a new `sessions.sqlite` in a scratch directory, run `cargo test -p optimal-runtime --locked --features desktop native_history_fixture`, then run the desktop with `--data-dir <scratch-directory> --stress-smoke`. Never point smoke tests at a real user profile.
 
 Run the history benchmark with `cargo test -p optimal-runtime --locked --features desktop --lib benchmark_desktop_history_open -- --ignored --nocapture`. It compares the legacy recursive replay and the indexed snapshot on the same databases and reports opening time, query time, and encoded payload sizes.
 
-The integration tests and native desktop smoke checks passed on Windows x64.
+Use the following cases to verify the embedded service and desktop together.
 
 | Check | Evidence |
 |---|---|
-| Windows IPC | Clients reconnect mid-response and after a committed answer whose delivery was interrupted. Restored text, message IDs and order match an uninterrupted client. |
+| Desktop feed | Clients reconnect mid-response and after a committed answer whose delivery was interrupted. Restored text, message IDs and order match an uninterrupted client. |
 | Replay handoff | A commit while the initial replay is backpressured arrives in the next journal range. Duplicate durable events and overlapping preview bytes are discarded. |
-| Process recovery | Killing the service during an active preview leaves an interrupted run and no partial committed response. |
-| Approval | Reopened clients recover pending approval IDs. Two competing replies produce one durable decision, and both native windows display it. |
+| Process recovery | Interrupting the desktop process during an active preview leaves an interrupted run and no partial committed response. |
+| Approval | Reopened clients recover pending approval IDs. Two competing replies produce one durable decision, and subscribers see the same result. |
 | Session and run controls | Tests verify schema migration, branch history, steering, cancellation and retry through the service. |
 | Large history | The new history tests traverse sessions of 10, 100, 1,000, and 10,000 messages in both directions. They verify index use, fork ancestry, migration, archived tool detail, and the full model history. |
 
-## History benchmark results
+## Historical Windows benchmark results
 
 The SQLite benchmark uses identical in-memory fixtures with text, Markdown, fenced code, reasoning, and tool receipts. Five runs compare recursive replay in 16-event chunks with a 30-message indexed seek. Opening includes the queries and JSON decoding. Peak memory is the Python heap during decoding.
 
@@ -89,7 +95,7 @@ Both benchmarks measure the history-loading path. Model generation can still loa
 
 In the native Windows smoke with 10,000 seeded messages, the desktop opened the first 30 in 590 ms. After prepending a page, GPUI constructed 12 rows from the 60 loaded messages and measured 0 px of anchor drift. The scroll to the stable page took 243 ms, and a warm tab switch restored the anchor in 2.32 ms. The desktop process peaked at 130.20 MiB of sampled working set while the smoke paged and streamed a response.
 
-### Implementation files
+## Implementation files
 
 - SQLite migration, keyset queries, and branch lifecycle. [SQLite store](../crates/runtime/src/storage/sqlite.rs), [history index](../crates/runtime/src/storage/sqlite/migrations/history.sql), [history queries](../crates/runtime/src/storage/sqlite/history.rs), [session feed](../crates/runtime/src/storage/sqlite/feed.rs)
 - Initial snapshots, history requests, and live delivery. [Service](../crates/runtime/src/service/mod.rs), [desktop protocol](../crates/runtime/src/protocol/desktop.rs)

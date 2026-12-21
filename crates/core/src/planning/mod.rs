@@ -124,7 +124,6 @@ pub struct TaskList {
     pub tasks: Vec<TaskItem>,
 }
 
-/// One open (`pending` or `in_progress`) task in the active planning scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenTask {
     pub id: String,
@@ -132,7 +131,6 @@ pub struct OpenTask {
     pub description: String,
 }
 
-/// Summary of open tasks in the active branch planning scope, used to gate premature `Stop` turns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenTaskSummary {
     pub list_id: Option<String>,
@@ -524,7 +522,6 @@ pub fn compact_plan_result(plan: &ImplementationPlan) -> Value {
     })
 }
 
-/// Apply a `TaskCommand` in memory (used by `MemorySessionStore` and unit tests).
 pub fn apply_task_command_in_memory(
     lists: &mut Vec<TaskList>,
     run_id: i64,
@@ -660,9 +657,6 @@ fn target_list_mut<'a>(
                 .iter_mut()
                 .find(|l| l.id == id)
                 .ok_or_else(|| format!("task list `{id}` was not found"))?;
-            // An earlier turn's list is a historical record the model may still need to
-            // correct. The memory store serves one run at a time, so a smaller `run_id`
-            // always means that run has ended; only a later turn's list is out of reach.
             if list.run_id > run_id {
                 return Err(format!(
                     "task list `{id}` belongs to a later turn and cannot be modified"
@@ -684,7 +678,6 @@ fn target_list_mut<'a>(
     }
 }
 
-/// Extract a partial JSON string `"title"` field from streaming `submit_plan` tool arguments.
 pub fn extract_streaming_plan_title(arguments: &str) -> Option<String> {
     let key_idx = arguments.find("\"title\"")?;
     let after_key = &arguments[key_idx + "\"title\"".len()..];
@@ -911,8 +904,6 @@ mod tests {
         assert_eq!(reordered.tasks[0].id, "t-10-1-3");
         assert_eq!(reordered.tasks[0].position, 0);
 
-        // Cross-turn isolation: a later turn cannot mutate run 10's list, but a
-        // finished earlier turn's list may still be corrected afterwards.
         let later_turn = apply_task_command_in_memory(
             &mut lists,
             9,

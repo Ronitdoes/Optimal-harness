@@ -21,7 +21,6 @@ async fn unconfirmed_cleanup_holds_locks_past_finish_run_until_child_exits() {
         "#,
     )
     .unwrap();
-    // Windows will reject TerminateJobObject but still allow accounting queries.
     run.mutation.lock().unwrap().query_only_cleanup = true;
     let failure = ToolOutcome::Failed {
         code: Some(ToolFailureCode::CleanupUnconfirmed),

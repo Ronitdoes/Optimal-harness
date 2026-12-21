@@ -59,10 +59,6 @@ pub(super) fn trim(
             viewport.following || items[first].sequence < low || viewport.visible.is_none();
         let can_trim_back =
             !viewport.following && (items[end - 1].sequence > high || viewport.visible.is_none());
-        // Never discard the newly fetched prefix to keep a collapsed page at
-        // the tail. Otherwise the next upward request repeats the same cursor.
-        // A reader may have reversed direction while the page was in flight.
-        // Stop evicting the suffix once it reaches their visible messages.
         if (older && viewport.following) || (can_trim_back && (older || !can_trim_front)) {
             end -= 1;
             *bytes -= items[end].bytes;
@@ -82,7 +78,6 @@ pub(super) fn trim(
     first > 0
 }
 
-// A page changes the ends of the window. Keep the longest shared run measured.
 pub(super) fn patch_list(list: &ListState, old: &[RowKey], new: &[RowKey]) {
     let before = list.item_count();
     let old_positions: HashMap<_, _> = old

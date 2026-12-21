@@ -199,7 +199,6 @@ async fn history_pagination_preserves_plans_and_task_lists_with_final_states() {
         reasoning: Default::default(),
     };
 
-    // Run 1: user message, task list, plan.
     store.begin(run_spec(), false).await.unwrap();
     store
         .append(vec![Message::text(Role::User, "/plan architecture")])
@@ -244,7 +243,6 @@ async fn history_pagination_preserves_plans_and_task_lists_with_final_states() {
         .await
         .unwrap();
 
-    // Run 2: later turn with a second task list so older page pagination can be tested.
     store.begin(run_spec(), false).await.unwrap();
     store
         .append(vec![Message::text(Role::User, "Follow-up")])
@@ -294,7 +292,6 @@ async fn history_pagination_preserves_plans_and_task_lists_with_final_states() {
         TaskStatus::Skipped
     );
 
-    // Lazy older-page load anchored right before Run 2 must still return Run 1's plan & task list.
     let split_seq = latest_page
         .items
         .iter()

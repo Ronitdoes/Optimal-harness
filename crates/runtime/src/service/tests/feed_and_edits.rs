@@ -590,8 +590,6 @@ async fn named_endpoint_restores_partial_preview_and_replays_a_lost_final_delive
     assert_eq!(preview.reasoning, "Thinking…");
     assert_eq!(preview.text, restored.text);
     until(&mut uninterrupted, &mut original, committed).await;
-    // The disconnected client has applied only the partial preview even
-    // though the journal has committed the terminal message.
     assert_eq!(assistant_count(&resumed), 0);
     drop(second);
     resumed.disconnected();
@@ -1750,7 +1748,6 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
         }
     };
 
-    // Turn 1: edits main.rs (v0 -> v1) and config.rs (c0 -> c1)
     std::fs::write(workspace.join("main.rs"), "v1\n").unwrap();
     std::fs::write(workspace.join("config.rs"), "c1\n").unwrap();
     let run1 = record_turn(
@@ -1785,7 +1782,6 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
     )
     .await;
 
-    // Turn 2: edits main.rs (v1 -> v2) and creates tools.rs
     std::fs::write(workspace.join("main.rs"), "v2\n").unwrap();
     std::fs::write(workspace.join("tools.rs"), "t1\n").unwrap();
     let run2 = record_turn(
@@ -1820,7 +1816,6 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
     )
     .await;
 
-    // Turn 3 (cancelled mid-flight after creating memory.rs)
     std::fs::write(workspace.join("memory.rs"), "m1\n").unwrap();
     let run3 = record_turn(
         "turn 3",
@@ -1841,7 +1836,6 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
     )
     .await;
 
-    // History page exposes all three checkpoints cleanly.
     let (_, page, _) = db.history_snapshot(key(), None, 30).await.unwrap().unwrap();
     assert_eq!(page.run_summaries.len(), 3);
     assert_eq!(
@@ -1849,7 +1843,6 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
         Some("cancelled")
     );
 
-    // UndoPreview on Turn 2 lists Turn 3 and Turn 2 and detects external modifications.
     std::fs::write(workspace.join("main.rs"), "user manual change\n").unwrap();
     let preview_reply = service
         .request(Request::UndoPreview {
@@ -1865,7 +1858,6 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
     assert_eq!(preview.conflicts.len(), 1);
     assert_eq!(preview.conflicts[0].path, "main.rs");
 
-    // Restoring matching disk state allows clean cascade undo of Turn 2 (+ Turn 3).
     std::fs::write(workspace.join("main.rs"), "v2\n").unwrap();
     let undone = service
         .request(Request::UndoRun {

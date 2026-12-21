@@ -29,8 +29,6 @@ gpui_kit::assets::icon_assets!(
     ]
 );
 
-/// IBM Plex faces embedded in the executable. Borrowed slices let
-/// DirectWrite's in-memory font loader reference the image without copying.
 pub(crate) const BUNDLED_FONTS: &[(&str, &[u8])] = &[
     (
         "fonts/IBMPlexSans-Regular.ttf",

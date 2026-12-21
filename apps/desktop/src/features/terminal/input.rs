@@ -5,7 +5,6 @@ pub(crate) fn encode_key(event: &KeyDownEvent) -> Option<Vec<u8>> {
     let ctrl = mods.control;
     let key = event.keystroke.key.as_str();
 
-    // Let Ctrl+` bubble up so the app-wide terminal toggle shortcut handles it.
     if ctrl && matches!(key, "`" | "quoteleft") && !mods.shift && !mods.alt && !mods.platform {
         return None;
     }

@@ -427,7 +427,6 @@ async fn coalesced_propose_and_close_never_auto_approve_manual_calls_and_keep_se
     let (db, mut store) = setup(&path).await;
     store.begin(spec(), false).await.unwrap();
 
-    // Manual call must remain pending even when auto_decisions = Allow and claim_and_start = true.
     let prepared_manual = store
         .propose_and_prepare(
             assistant_call(),
@@ -457,7 +456,6 @@ async fn coalesced_propose_and_close_never_auto_approve_manual_calls_and_keep_se
     let pending = db.pending().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].call.arguments()["path"], "exact.txt");
-    // Approve and close manually.
     let manual_id = pending[0].id;
     db.resolve(manual_id, Decision::Allow).await.unwrap();
     store
@@ -482,7 +480,6 @@ async fn coalesced_propose_and_close_never_auto_approve_manual_calls_and_keep_se
         .await
         .unwrap();
 
-    // Non-manual call is authorized, claimed, started, and recorded+closed in two transactions.
     let mut auto_bound = bound("exact.txt");
     auto_bound.manual = false;
     let prepared_auto = store

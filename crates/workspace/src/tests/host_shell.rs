@@ -238,7 +238,6 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
     let root = scratch.path();
     let run = workspace(root).start_run();
 
-    // M3: elapsed_ms + configurable timeout_seconds
     let fast = result(
         tool(
             &run,
@@ -293,7 +292,6 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
     assert!(exec_def.description.contains("240"));
     assert!(exec_def.description.contains("non-ASCII"));
 
-    // M6 + M7: PowerShell mode preserves inline JSON and writes UTF-8 via Out-File
     let ps = result(
         tool(
             &run,
@@ -326,7 +324,6 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
         "{ps_text}"
     );
 
-    // M6: argv mode passes literal quotes and $ without shell interpretation
     fs::write(
         root.join("echo_args.ps1"),
         "param([string]$a)\r\nWrite-Output \"ARG=$a\"\r\n",
@@ -352,7 +349,6 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
             .contains(r#"ARG={"k":"$v","space":"a b"}"#)
     );
 
-    // M7: UTF-16LE auto-detection (with BOM and NUL-interleaved without BOM)
     let bom_utf16: Vec<u8> = std::iter::once(0xfeff_u16)
         .chain("hello-bom 🧪".encode_utf16())
         .flat_map(u16::to_le_bytes)
@@ -370,7 +366,6 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
         "hello-raw\r\n"
     );
 
-    // M7: regex search inside read_command_output
     let big = result(
         tool(
             &run,
@@ -402,13 +397,11 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
             .contains("LINE-1999-")
     );
 
-    // M7 regression: unicode_output: true must not garble UTF-8/ASCII or PowerShell output,
-    // and must handle mixed UTF-8 + cmd /U UTF-16LE streams.
     assert_eq!(
         runner::decode_shell_output(b"Python 3.13.5 (tags/v3.13.5)\r\n", true, false),
         "Python 3.13.5 (tags/v3.13.5)\r\n"
     );
-    let mut mixed_odd = b"Python 3.13.5\r\n".to_vec(); // 15 bytes (odd offset)
+    let mut mixed_odd = b"Python 3.13.5\r\n".to_vec();
     mixed_odd.extend("DONE\r\n".encode_utf16().flat_map(u16::to_le_bytes));
     assert_eq!(
         runner::decode_shell_output(&mixed_odd, true, false),

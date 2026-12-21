@@ -1,5 +1,3 @@
-//! Display categories shared by the desktop and terminal.
-
 pub mod diff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

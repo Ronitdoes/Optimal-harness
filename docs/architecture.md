@@ -8,19 +8,19 @@ OPTIMAL is a local-first coding agent. A Rust engine runs inside the GPUI deskto
 |---|---|
 | [optimal-core](../crates/core/src/) | Agent loop, model and tool contracts, planning, questions, memory sessions and presentation data. |
 | [optimal-providers](../crates/providers/src/) | Provider catalog, credentials, request routing, streaming and operations. |
-| [optimal-workspace](../crates/workspace/src/) | File and Git inspection, editing, recovery and undo across platforms, plus Windows command execution. |
+| [optimal-workspace](../crates/workspace/src/) | File and Git inspection, editing, recovery and undo across platforms, and native command execution on Windows, macOS and Linux. |
 | [optimal-runtime](../crates/runtime/src/) | SQLite persistence, IPC protocol, service lifecycle and coordination. |
 | [optimal-desktop](../apps/desktop/src/) | GPUI application, features, layout and rendering. |
 
 Core is independent of the other packages. Providers and workspace depend only on core. Runtime coordinates these libraries and owns the shared database and protocol types. The desktop uses the libraries directly. Keep application dependencies out of libraries. Use the [integration tests](../tests/integration/) for scenarios crossing these boundaries.
 
-The desktop runs one service in its Tokio runtime. Requests and subscriptions use private in-memory streams. The optional [automation API](automation.md) uses a separate authenticated Windows named pipe. The desktop owns the database and service lifetime.
+The desktop runs one service in its Tokio runtime. Requests and subscriptions use private in-memory streams. The optional [automation API](automation.md) uses an authenticated current-user named pipe on Windows or a private Unix socket on macOS and Linux. The desktop owns the database and service lifetime. Saved workflows and authorized scripts submit work to that same runtime. The integrated terminal runs an interactive shell separately from agent command approvals.
 
 ## Agent and provider
 
-The engine assembles a request from the task, steering, session history, model capabilities, and tool schemas. Provider transports select the route and translate streamed responses into model events. The engine checks the finish reason and validates the complete tool-call batch before authorization. Windows builds can use Credential Manager or environment credentials. [Provider setup](phase-1.md#connect-a-model-provider)
+The engine assembles a request from the task, steering, session history, model capabilities, and tool schemas. Provider transports select the route and translate streamed responses into model events. The engine checks the finish reason and validates the complete tool-call batch before authorization. The provider layer handles operating-system credential storage and supported environment credentials. The desktop offers catalog inspection and approved configuration updates through the runtime. [Provider setup](phase-1.md#connect-a-model-provider)
 
-Independent read-only tools can run together. Mutating operations acquire a workspace lease keyed to the resolved NTFS directory identity. The lease survives process cleanup until run termination. The engine limits tool calls, model turns, output, elapsed time, and context size, caps consecutive rejected tool batches at five (stopping immediately on repeated protected-file rejections while preserving the cached prompt prefix for transient correction feedback), and defers a text-only final answer up to a bounded number of reminders while the current run still has open tasks. Compaction reduces model context while preserving durable history and the current task’s original instructions. [Desktop automation](automation.md)
+Independent read-only tools can run together. On Windows, mutating operations acquire a workspace lease keyed to the resolved NTFS directory identity. That lease survives process cleanup until run termination. The engine limits tool calls, model turns, output, elapsed time, and context size, caps consecutive rejected tool batches at five (stopping immediately on repeated protected-file rejections while preserving the cached prompt prefix for transient correction feedback), and defers a text-only final answer up to a bounded number of reminders while the current run still has open tasks. Compaction reduces model context while preserving durable history and the current task’s original instructions. [Desktop automation](automation.md)
 
 ### Plan mode
 
@@ -36,7 +36,7 @@ The session journal retains originals and earlier checkpoints on each branch. A 
 
 ## Workspace and command boundaries
 
-The [macOS and Linux backend](../crates/workspace/src/unix/) starts with read-only access to an explicitly selected project. **Ask before edits** adds individually approved changes outside plan mode. File tools resolve relative paths from a pinned directory. Protected dotenv files require explicit approval for reads and cannot be edited. The desktop browser and project attachment picker omit them.
+The [macOS and Linux backend](../crates/workspace/src/unix/) supports the [session permission modes](../README.md#session-permissions). Native command supervision handles timeouts, cancellation and descendant cleanup. File tools resolve relative paths from a pinned directory. Protected dotenv files require explicit approval for reads and cannot be edited. The desktop browser and project attachment picker omit them.
 
 The [Unix writer](../crates/workspace/src/unix/publish.rs) takes an advisory project lock, stages a complete file, saves the original, and installs the replacement only if the destination is free. Concurrent saves can interrupt publication. Undo checks the project identity and the hash of each published result against the current file.
 
@@ -66,4 +66,4 @@ The service hands off a journal snapshot, active preview bytes, and a cursor to 
 
 ## Engineering constraints
 
-Keep the engine independent of GPUI and SQLite through provider, tool, and session interfaces. Treat authentication, authorization, transport, and rendering as separate responsibilities. Use deterministic provider and Windows fixtures to qualify the runtime before expanding platform or extension support. [Verification and release criteria](phases.md)
+Keep the engine independent of GPUI and SQLite through provider, tool, and session interfaces. Treat authentication, authorization, transport, and rendering as separate responsibilities. Use deterministic provider fixtures and native tests for platform-specific paths. See [engineering rules](../AGENTS.md) for strict checks and paired performance measurements. [Verification and release criteria](phases.md)

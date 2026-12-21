@@ -426,12 +426,10 @@ impl WorkspaceRun {
 }
 
 const SHARED_UNITS: u32 = 1;
-// Exclusive operations and finalization wait for every permit in the run.
 const EXCLUSIVE_UNITS: u32 = 16;
 
 #[derive(Default)]
 struct Mutation {
-    // Observations only. Never authorize a write from this cache.
     read_revisions: BTreeMap<String, String>,
     lease: Option<OwnedHandle>,
     poisoned: bool,
@@ -508,7 +506,6 @@ impl Mutation {
         if handle.is_null() {
             return Err(Error::scope(None, io::Error::last_os_error().to_string()));
         }
-        // The named object and thus ownership last until the final handle closes.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         if error == ERROR_ALREADY_EXISTS {
             return Err(Error::Busy);
@@ -547,7 +544,6 @@ impl Mutation {
         if state.pending_jobs.len() > 1 {
             return;
         }
-        // Retain the locks even if the caller drops the run or cancels finish_run.
         drop(state);
         let owner = Arc::clone(mutation);
         if std::thread::Builder::new()
@@ -555,7 +551,6 @@ impl Mutation {
             .spawn(move || Self::await_exit(&owner))
             .is_err()
         {
-            // This is already a blocking worker. Fail closed under resource pressure.
             Self::await_exit(mutation);
         }
     }
@@ -576,7 +571,6 @@ impl Mutation {
     }
 
     fn check_cleanup(&mut self) -> bool {
-        // An accounting error is not proof of exit.
         self.pending_jobs
             .retain(|job| !matches!(job.is_empty(), Ok(true)));
         if !self.pending_jobs.is_empty() {

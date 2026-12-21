@@ -47,8 +47,6 @@ fn share_pct(tokens: u64, denom: u64) -> f64 {
     (tokens as f64 / denom as f64) * 100.0
 }
 
-/// Distributes `target` across buckets proportionally to `weights` using largest-remainder
-/// rounding so the returned integers sum exactly to `target` (when at least one weight > 0).
 fn allocate_proportional(weights: &[u64], target: u64) -> Vec<u64> {
     let total_weight: u128 = weights.iter().map(|&w| w as u128).sum();
     if total_weight == 0 || target == 0 {
@@ -122,11 +120,8 @@ struct AttemptRecord {
     model: Option<String>,
     provider: Option<String>,
     attempt: ModelAttempt,
-    /// Index into `messages` at the time this attempt was recorded.
     message_cursor: usize,
-    /// Active compaction count at the time this attempt was recorded.
     compaction_count: usize,
-    /// Latest checkpoint `through` at the time this attempt was recorded.
     checkpoint_through: usize,
 }
 
@@ -294,7 +289,6 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
         }
     }
 
-    // Build timeline across every model attempt (excluding compactor helper attempts without setup? keep all prompt attempts).
     let mut timeline: Vec<ContextTurnPoint> = Vec::with_capacity(attempts.len());
     let mut prev_total: u64 = 0;
     let mut prev_cats = [0u64; 7];
@@ -455,10 +449,6 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
     let calibration_delta = used_tokens as i64 - raw_local_base as i64;
     let raw_setup_sum = tool_tokens.saturating_add(instruction_tokens);
 
-    // Match OpenCode-style accounting: keep Setup & rules to actual fixed setup items
-    // (Tool catalog + System instructions) and distribute the tokenizer calibration delta
-    // and message framing proportionally across active Session categories.
-    // Raw unscaled estimate and calibration_delta remain exposed in the JSON snapshot.
     let (session_target, scaled_tool_tokens, scaled_instruction_tokens) = if session_total > 0 {
         if raw_setup_sum <= used_tokens {
             (used_tokens - raw_setup_sum, tool_tokens, instruction_tokens)
@@ -554,7 +544,6 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
             }
         })
         .collect();
-    // Sort Session rows largest first (keeping zero rows last).
     categories.sort_by_key(|a| std::cmp::Reverse(a.tokens));
     let session_total: u64 = categories.iter().map(|c| c.tokens).sum();
 

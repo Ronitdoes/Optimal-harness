@@ -1,5 +1,3 @@
-//! One supervisor per job. The lifetime of the control socket is independent
-//! of terminal I/O, so closing the desktop tears down even idle jobs.
 use super::{Error, Result, Root, ValidatedCall, command, number};
 use serde_json::{Value, json};
 use std::{
@@ -78,8 +76,6 @@ fn channel(pty: bool) -> io::Result<(File, File)> {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: openpty initializes both descriptors on success. Both are
-    // immediately owned and marked close-on-exec before starting the worker.
     unsafe {
         if libc::openpty(
             &mut master,
@@ -349,8 +345,6 @@ impl ProcessRegistry {
     }
 }
 
-// Map only visible TCP listeners. A missing system utility must not silently
-// produce a "free port" result.
 fn listeners() -> Result<Vec<(u32, u16)>> {
     #[cfg(target_os = "macos")]
     let tool = "/usr/sbin/lsof";

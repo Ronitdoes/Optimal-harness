@@ -99,7 +99,6 @@ impl Database {
         .await
     }
 
-    // A limited seek decides whether a disconnected client can catch up incrementally.
     pub(crate) async fn window_needs_snapshot(
         &self,
         key: SessionKey,
@@ -245,7 +244,6 @@ fn page(db: &Connection, branch: i64, cursor: HistoryCursor, limit: usize) -> Re
             older
         }
     };
-    // An outside cursor returns an empty page with the opposite boundary intact.
     let oldest = items
         .first()
         .map(|item| item.sequence)

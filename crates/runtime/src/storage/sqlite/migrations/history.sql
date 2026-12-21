@@ -18,7 +18,6 @@ CREATE INDEX desktop_history_retired ON desktop_history_events(branch_id,retired
     WHERE retired IS NOT NULL;
 CREATE INDEX runs_by_branch_for_desktop ON runs(branch_id,id);
 
--- The view shares the event classifications between backfill and ongoing inserts.
 CREATE VIEW desktop_history_source AS
 SELECT e.id,e.sequence,e.kind,r.branch_id AS origin,
     CASE

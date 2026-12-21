@@ -112,7 +112,6 @@ fn literal_argv_shell_working_directory_and_output() {
     assert_eq!(result["stderr"], "warn\n");
     assert_eq!(result["exit_code"], 7);
     assert!(dir.path().join("a b/check").exists());
-    // Absolute local directories are valid, including the filesystem root.
     assert_eq!(
         run(&ws, json!({"command":"pwd","path":"/"}))["stdout"],
         "/\n"
@@ -240,8 +239,6 @@ fn detached_fixture() {
     }
     assert!(unsafe { libc::setsid() } > 0);
     fs::write("pid", std::process::id().to_string()).unwrap();
-    // Allow a native probe to retire an escaped fixture without signalling
-    // a numeric PID that might have been reused.
     let end = Instant::now() + Duration::from_secs(10);
     while Instant::now() < end && !std::path::Path::new("retire").exists() {
         thread::sleep(TICK);

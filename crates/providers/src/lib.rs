@@ -1,5 +1,3 @@
-//! Native provider discovery and route selection.
-
 mod catalog;
 mod chat;
 mod codec;
@@ -67,7 +65,6 @@ enum ChatPolicy {
 
 impl ChatPolicy {
     fn allows_provider_selected_output(self, model: &str) -> bool {
-        // Kimi endpoints on the routed gateway use an explicit cap for their token-rate budget.
         self != Self::OpenRouter || !model.trim_start_matches('~').starts_with("moonshotai/kimi")
     }
 }
@@ -319,8 +316,6 @@ pub fn chat_model_metadata(id: &str) -> Result<BTreeMap<String, ModelDisplayInfo
         .collect())
 }
 
-/// Returns provider IDs that have a saved credential, a configured environment
-/// key, or support chat by default (OpenRouter).
 pub async fn configured_providers() -> Result<Vec<String>> {
     tokio::task::spawn_blocking(|| {
         let catalog = catalog::current();
@@ -639,7 +634,6 @@ pub async fn public_context_windows(id: &str) -> Result<BTreeMap<String, u64>, M
         .collect())
 }
 
-/// Compatibility client for callers that select a model after connecting.
 pub struct OpenRouter {
     gateway: transport::GatewayClient,
     definition: Arc<Provider>,

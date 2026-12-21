@@ -174,7 +174,6 @@ impl Desktop {
         const MAX_TAB: f32 = 256.;
         const GAP: f32 = 4.;
         const OVERFLOW: f32 = 30.;
-        // Leave space for the brand, drag area, application actions and caption buttons.
         let chrome = if show_sidebar { 416. } else { 354. } + 3. * CAPTION_BUTTON_WIDTH;
         let available = f32::from(window.viewport_size().width) - chrome;
         let tabs: Vec<_> = self.open_sessions.iter().filter(|tab| tab.shown).collect();

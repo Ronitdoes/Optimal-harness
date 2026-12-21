@@ -147,7 +147,6 @@ impl Automation {
                 if !host.automation.jobs.lock().unwrap().iter().any(due) {
                     continue;
                 }
-                // Claim a single occurrence before dispatch. Never replay an overdue backlog.
                 let Ok(batch) = host.automation.change(|jobs| {
                     let mut batch = Vec::new();
                     for j in jobs.iter_mut().filter(|j| due(j)) {
@@ -689,7 +688,6 @@ mod tests {
             assert!(String::from_utf8_lossy(&resp).contains("sessions"));
         }
 
-        // Replaying sequence 1 when server expects sequence 2 must terminate the pipe.
         let (header, sig) = send_seq(1, false);
         client.write_u32(header).await.unwrap();
         client.write_all(sig.as_ref()).await.unwrap();

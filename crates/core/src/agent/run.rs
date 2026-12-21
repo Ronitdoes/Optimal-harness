@@ -1,7 +1,6 @@
 use super::*;
 
 impl Agent<'_> {
-    /// Pass no prompt to resume the current conversation or suspended approval.
     pub async fn run(
         &self,
         store: &mut dyn SessionStore,
@@ -110,8 +109,6 @@ impl Agent<'_> {
             Err(RunError::Model(ModelError::Interrupted)) => RunState::Interrupted,
             Err(_) => RunState::Failed,
         };
-        // Completion was checked before committing the final message. Failure
-        // states can be published from any stage, including a failed begin.
         (run.emit)(RunEvent::State(state));
         self.tools.finish_run().await;
         RunReport {

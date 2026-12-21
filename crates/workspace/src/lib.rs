@@ -1,7 +1,4 @@
-//! Workspace tools for qualified local filesystems.
-
 mod definitions;
-/// Static metadata definitions for all workspace tools.
 pub fn tool_definitions() -> Vec<optimal_core::tools::ToolDefinition> {
     definitions::definitions()
 }

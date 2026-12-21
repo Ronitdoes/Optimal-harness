@@ -79,7 +79,6 @@ fn mixed_turn(calls: &[(&str, &str, serde_json::Value)]) -> Turn {
 async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() {
     use optimal_core::planning::{MANAGE_TASKS_TOOL, TaskStatus};
 
-    // First verify mid-batch emission before a blocked subsequent tool finishes.
     let token = CancellationToken::new();
     let mut inner_blocked = Tools::new(Decision::Allow);
     inner_blocked.blocked_call = Some("blocked-echo");
@@ -111,8 +110,6 @@ async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() 
             |event| {
                 if let RunEvent::TaskListUpdated(list) = event {
                     saw_live.lock().unwrap().push(list.clone());
-                    // Cancel immediately upon observing the mid-batch TaskListUpdated event
-                    // so we prove it arrived BEFORE `blocked-echo` finished or the turn ended.
                     token.cancel();
                 }
             },
@@ -126,7 +123,6 @@ async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() 
         assert_eq!(captured[0].tasks.len(), 2);
         assert_eq!(captured[0].tasks[0].status, TaskStatus::InProgress);
     }
-    // Cancelling the run must reconcile abandoned `in_progress` tasks to `failed` on finish().
     let persisted = store.task_lists();
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].tasks[0].status, TaskStatus::Failed);
@@ -137,8 +133,6 @@ async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() 
             .is_some_and(|r| r.contains("cancelled"))
     );
 
-    // Next verify create -> add -> update -> reorder -> second list in one turn, plus
-    // ensuring `RunState::Completed` closes out remaining `in_progress` tasks as `completed`.
     let tools = PlanningTools::new(Tools::new(Decision::Allow));
     let provider = Provider::new([
         mixed_turn(&[(
@@ -233,9 +227,6 @@ async fn manage_tasks_emits_live_events_mid_batch_and_supports_full_lifecycle() 
     assert!(lists[0].tasks[0].created_at_ms > 0);
     assert!(lists[0].tasks[0].updated_at_ms >= lists[0].tasks[0].created_at_ms);
 
-    // Verification task stayed `in_progress` across the bounded premature-stop reminders;
-    // when the reminder budget is exhausted, finish_run() leaves it un-ticked (`in_progress`)
-    // instead of falsely stamping it `completed`, so a follow-up `continue` turn sees it open.
     assert_eq!(lists[1].phase.as_deref(), Some("Verification"));
     assert_eq!(lists[1].tasks[0].status, TaskStatus::InProgress);
     assert!(tools.inner.dispatches.lock().unwrap().is_empty());
@@ -676,7 +667,6 @@ async fn premature_stop_cross_run_open_tasks_are_gated_until_closed() {
     use optimal_core::planning::{MANAGE_TASKS_TOOL, TaskStatus};
 
     let tools = PlanningTools::new(Tools::new(Decision::Allow));
-    // Run 1 creates open tasks and exhausts the 2-reminder budget with 3 consecutive stops.
     let provider_run1 = Provider::new([
         mixed_turn(&[(
             "t1",
@@ -706,14 +696,12 @@ async fn premature_stop_cross_run_open_tasks_are_gated_until_closed() {
         )
         .await;
     assert_eq!(report1.state, RunState::Completed);
-    // Exhausted budget must not falsely tick `in_progress` as `completed`.
     assert_eq!(
         store.task_lists()[0].tasks[0].status,
         TaskStatus::InProgress
     );
     assert_eq!(store.task_lists()[0].tasks[1].status, TaskStatus::Pending);
 
-    // Run 2 ("continue") emits a premature text-only Stop before closing Run 1's tasks.
     let provider_run2 = Provider::new([
         Turn::stop("Continuing now."),
         mixed_turn(&[(
@@ -781,7 +769,6 @@ async fn premature_stop_supersedes_prior_run_when_new_run_creates_own_list() {
         .result
         .unwrap();
 
-    // Run 2 creates its own list and completes it; Run 1's list must not block Run 2.
     let provider2 = Provider::new([
         mixed_turn(&[(
             "t2",
@@ -860,7 +847,6 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
 
     let tools = PlanningTools::new(Tools::new(Decision::Allow));
 
-    // Plan mode: tool batch ran, then text-only Stop before submit_plan -> nudged.
     let plan_provider = Provider::new([
         Turn::calls(&[("inspect", ARGS)]),
         Turn::stop("Now drafting the plan."),
@@ -890,10 +876,8 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
     assert_eq!(plan_provider.requests.lock().unwrap().len(), 3);
     assert_eq!(store.plans().len(), 1);
 
-    // ExecutePlan: text-only Stop on turn 1 before creating task list -> nudged.
     let exec_provider = Provider::new(
         std::iter::once(Turn::stop("I will now start the approved plan."))
-            // Four failed proposals still leave one chance to create the list.
             .chain((0..4).map(|_| Turn::calls(&[("premature", ARGS)])))
             .chain([
                 mixed_turn(&[(

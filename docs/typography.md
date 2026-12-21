@@ -58,9 +58,11 @@ Static faces are used because GPUI selects fonts by family, weight and style. Di
 
 GPUI's native DirectWrite shaping, font-resolution cache, per-window line-layout cache and renderer glyph atlas remain the only caches. The application adds no custom shaping or glyph cache.
 
-`rendering/markdown.rs` keeps completed top-level Markdown blocks and prepared `SharedString` segment sources across appended tokens. Only the last block plus appended text is reparsed; replacements, CRLF sources and changed reference definitions fall back to a full parse. Unchanged segments keep the same text allocation and element ID, allowing `TextView` to use its allocation fast path and incremental tail parsing. The `TextViewStyle` for Markdown is built once. Code panels receive cached text allocations and stable child IDs instead of copying code and formatting IDs every frame.
+[Markdown renderer](../apps/desktop/src/rendering/markdown.rs) keeps completed top-level Markdown blocks and prepared `SharedString` segment sources across appended tokens. Only the last block plus appended text is reparsed; replacements, CRLF sources and changed reference definitions fall back to a full parse. Unchanged segments keep the same text allocation and element ID, allowing `TextView` to use its allocation fast path and incremental tail parsing. The `TextViewStyle` for Markdown is built once. Code panels receive cached text allocations and stable child IDs instead of copying code and formatting IDs every frame.
 
 ## Verification
+
+Use the [desktop checks](phase-4.md#offline-verification) for end-to-end history rendering. For Windows font and layout measurements, run the following on the same host before and after a change.
 
 ```powershell
 cargo fmt --all -- --check

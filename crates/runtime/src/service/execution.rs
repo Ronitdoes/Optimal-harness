@@ -50,8 +50,6 @@ impl Service {
         let processes = Some(self.process_registry(key));
         #[cfg(not(feature = "workspace"))]
         let processes = None;
-        // Opening and validating the workspace is independent of connecting
-        // the provider. Neither may dispatch tools until both have succeeded.
         let workspace = backend::tools_with_tracker(
             config,
             self.database.path(),
@@ -249,7 +247,6 @@ impl Service {
                         live.activity.status = Some(notice.to_owned());
                     }
                     RunEvent::State(state) => {
-                        // Keep the notice through the next preview, including reconnects.
                         if matches!(
                             state,
                             RunState::AwaitingApproval
@@ -269,8 +266,6 @@ impl Service {
                         if state == RunState::WaitingForUser {
                             live.preview = None;
                         }
-                        // Preparing context follows the durable user message.
-                        // A suspended tool batch is already durable at validation.
                         if matches!(
                             state,
                             RunState::PreparingContext | RunState::ValidatingTools

@@ -232,7 +232,6 @@ pub fn dot(color: u32) -> Div {
     div().size(px(6.)).flex_none().rounded_full().bg(rgb(color))
 }
 
-/// Renders a compact tinted Plan-mode status pill used across the composer and transcript.
 pub fn plan_pill(
     icon_path: &'static str,
     icon_size: f32,

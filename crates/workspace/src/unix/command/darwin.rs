@@ -1,10 +1,6 @@
-//! A detached child can leave the process group on macOS, which has no
-//! Linux-style subreaper. Pair the EOF witness with an inherited, anonymous
-//! file. Only signal a process after matching that exact live inode.
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
-// Darwin sys/proc_info.h, PROC_PIDFDVNODEINFO.
 #[repr(C)]
 struct FileInfo {
     open_flags: u32,
@@ -21,7 +17,6 @@ impl Marker {
     pub(super) fn install(cmd: &mut Command) -> io::Result<Self> {
         let marker = tempfile::tempfile()?;
         let fd = marker.as_raw_fd();
-        // The caller holds the anonymous file through spawn and cleanup.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
@@ -36,7 +31,6 @@ impl Marker {
     fn matches(&self, pid: i32, stat: &std::fs::Metadata) -> bool {
         let mut info = std::mem::MaybeUninit::<FileInfo>::uninit();
         let size = std::mem::size_of::<FileInfo>() as i32;
-        // SAFETY: libproc fills a fixed-size vnode_fdinfo. Ignore short reads.
         unsafe {
             if libc::proc_pidfdinfo(pid, self.0.as_raw_fd(), 1, info.as_mut_ptr().cast(), size)
                 != size
@@ -56,8 +50,6 @@ impl Marker {
             if Instant::now() >= end {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            // The process group has already exited. launchd adopts its orphans.
-            // Never infer ownership from an old PID, a command name or a group.
             let n = unsafe {
                 libc::proc_listchildpids(
                     1,

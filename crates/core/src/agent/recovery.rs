@@ -8,7 +8,6 @@ pub(super) const EXHAUSTED: &str = "I stopped after five consecutive tool propos
 #[derive(Default)]
 pub(super) struct Recovery {
     pub consecutive: usize,
-    // Successful unrelated calls do not supply the missing user intent.
     protected_blocked: bool,
 }
 
@@ -40,7 +39,6 @@ impl Rejection {
                 ToolError::DotenvNotRequested => CorrectionKind::ProtectedFile,
                 _ => CorrectionKind::Schema,
             };
-            // Never persist arbitrary tool names, field names, arguments or provider text.
             let known = offered.iter().any(|t| t.name == tool).then_some(tool);
             issues.push((kind, Some(position), known));
         }

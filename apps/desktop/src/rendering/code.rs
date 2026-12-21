@@ -173,7 +173,6 @@ fn highlight_command_line(
             pos += ch.len_utf8();
             continue;
         }
-        // Prompt sigils like `$ ` or `> ` or `PS `
         if expect_command && (ch == '$' || ch == '>') && line[pos + 1..].starts_with(' ') {
             push_span(
                 ranges,
@@ -184,12 +183,10 @@ fn highlight_command_line(
             pos += 1;
             continue;
         }
-        // `# comment`
         if ch == '#' && (pos == 0 || bytes[pos - 1].is_ascii_whitespace()) {
             push_span(ranges, base + pos..base + line.len(), COMMENT, None);
             break;
         }
-        // Quoted strings
         if ch == '"' || ch == '\'' || ch == '`' {
             let start = pos;
             pos += ch.len_utf8();
@@ -210,7 +207,6 @@ fn highlight_command_line(
             expect_command = false;
             continue;
         }
-        // Environment / shell variables `$VAR`, `${VAR}`, `$env:VAR`
         if ch == '$' {
             let start = pos;
             pos += 1;
@@ -236,7 +232,6 @@ fn highlight_command_line(
             expect_command = false;
             continue;
         }
-        // Shell control & redirection operators
         if matches!(ch, '|' | '&' | ';' | '>' | '<' | '(' | ')') {
             let start = pos;
             let two = line.get(pos..pos + 2).unwrap_or_default();
@@ -255,7 +250,6 @@ fn highlight_command_line(
             expect_command = matches!(line[start..pos].trim(), "|" | "||" | "&&" | ";" | "(");
             continue;
         }
-        // Word token
         let start = pos;
         while pos < line.len() {
             let c = line[pos..].chars().next().unwrap();

@@ -58,9 +58,7 @@ pub struct ToolBatch {
 #[derive(Debug, Clone)]
 pub struct PreparedBatch {
     pub batch: ToolBatch,
-    /// Pre-populated decisions when all calls were authorized atomically.
     pub decisions: Option<Vec<Option<ToolOutcome>>>,
-    /// True when every allowed call is already Claimed and Started in storage.
     pub claimed_and_started: bool,
 }
 
@@ -131,7 +129,6 @@ pub enum CorrectionKind {
     Replay,
 }
 
-/// Diagnostics contain only known tool names and fixed reason codes.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolCorrection {
     pub kind: CorrectionKind,
@@ -154,9 +151,7 @@ pub struct PrematureStopGateEvent {
     pub total_reminders: usize,
 }
 
-/// One branch's conversation and the journal for its current run.
 pub trait SessionStore: Send {
-    /// Local decision wakeups are hints. Always inspect the bound operation again.
     fn approval_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None
     }
@@ -419,24 +414,18 @@ pub trait SessionStore: Send {
         })
     }
 
-    /// Return open (`pending` or `in_progress`) tasks for the active run's planning scope
-    /// (falling back to the branch's latest task list when the active run has none yet), or
-    /// `None` when planning state is unavailable or no run is active.
     fn current_run_open_tasks(&mut self) -> BoxFuture<'_, StoreResult<Option<OpenTaskSummary>>> {
         Box::pin(async { Ok(None) })
     }
 
-    /// Return whether the active run has created a task list, or `None` when unsupported/inactive.
     fn current_run_has_task_list(&mut self) -> BoxFuture<'_, StoreResult<Option<bool>>> {
         Box::pin(async { Ok(None) })
     }
 
-    /// Return whether the active run has submitted an implementation plan, or `None` when unsupported/inactive.
     fn current_run_has_plan(&mut self) -> BoxFuture<'_, StoreResult<Option<bool>>> {
         Box::pin(async { Ok(None) })
     }
 
-    /// Record a structured premature-stop gate decision for diagnostics.
     fn record_premature_stop_gate(
         &mut self,
         _event: PrematureStopGateEvent,
@@ -548,8 +537,6 @@ impl SessionStore for MemorySessionStore {
                         changed = true;
                         match status {
                             RunStatus::Completed => {
-                                // Close out the run's own declared steps rather than
-                                // rewinding them to `pending` ("not started").
                                 task.status = crate::planning::TaskStatus::Completed;
                             }
                             RunStatus::Cancelled => {
@@ -756,7 +743,6 @@ mod tests {
     #[tokio::test]
     async fn completed_run_closes_its_own_in_progress_tasks_in_memory() {
         let mut store = MemorySessionStore::default();
-        // `begin(false)` advances the run id to 1.
         store
             .begin(
                 RunSpec {

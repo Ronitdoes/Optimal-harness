@@ -59,7 +59,6 @@ fn escape_git_path(path: &str) -> String {
     }
 }
 
-/// Ensure a file patch starts with a `diff --git` header so `file_patches` splits multi-file runs.
 pub fn format_git_patch_section(path: &str, status: RunFileStatus, patch: &str) -> String {
     if patch.starts_with("diff --git ") {
         return if patch.ends_with('\n') {
@@ -103,7 +102,6 @@ pub fn format_rename_patch_section(
     out
 }
 
-/// Generate a multi-hunk unified diff between optional `old` and `new` UTF-8 text buffers.
 pub fn consolidated_unified_diff(
     old_path: Option<&str>,
     new_path: Option<&str>,
@@ -454,7 +452,6 @@ pub fn archive(result: &mut Value) {
     }
 }
 
-/// Split at Git's file boundaries without changing any patch bytes.
 pub fn file_patches(patch: &str) -> impl Iterator<Item = &str> {
     let mut offset = 0;
     let mut boundaries = patch.split_inclusive('\n').filter_map(move |line| {

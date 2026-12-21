@@ -154,8 +154,6 @@ impl ToolPolicy for CatalogTools {
     }
 
     fn requires_approval(&self, call: &ValidatedCall) -> bool {
-        // Explicit user approval is always required for catalog mutations,
-        // even when the workspace is in Full Control mode.
         call.name() == UPDATE_CATALOG || self.existing.requires_approval(call)
     }
 

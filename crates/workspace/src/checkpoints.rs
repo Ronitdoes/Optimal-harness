@@ -1,5 +1,3 @@
-//! Harness-level workspace change tracking, snapshot policy, rename pairing, and transactional undo.
-
 use super::{
     Error, Mutation, Result, Workspace, WorkspaceGrant, WorkspaceInner, WorkspacePrograms, files,
     paths::{MAX_FILE, Relative, Root},
@@ -218,8 +216,6 @@ fn walk_manifest_files(
     Ok(())
 }
 
-/// Capture an index (plus policy-bounded baselines) of non-ignored workspace files before a
-/// shell command executes so mutations can be tracked across both Git and non-Git workspaces.
 pub(super) fn capture_workspace_manifest(
     workspace: &WorkspaceInner,
     cancel: &CancellationToken,
@@ -253,8 +249,6 @@ pub(super) fn capture_workspace_manifest(
     Ok(manifest)
 }
 
-/// Inspect the post-shell workspace against `pre_manifest` and return any baseline changes not
-/// already present in `already_tracked`.
 pub(super) fn collect_manifest_baselines(
     workspace: &WorkspaceInner,
     pre_manifest: &BTreeMap<String, PreShellEntry>,
@@ -346,8 +340,6 @@ fn line_similarity_pct(a: &[u8], b: &[u8]) -> u8 {
     ((inter * 100) / union) as u8
 }
 
-/// Consolidate raw per-path `(baseline, current)` pairs into clean per-file diff sections,
-/// pairing exact/similar deleted+created pairs into `RunFileStatus::Renamed`.
 pub(super) fn consolidate_turn(
     workspace: &WorkspaceInner,
     all_baselines: BTreeMap<String, Option<Vec<u8>>>,
@@ -630,9 +622,6 @@ fn collect_undo_conflicts(
     conflicts
 }
 
-/// Apply multi-file rollback transactionally: verify all conflicts before writing, capture
-/// in-memory backups of every touched path, and automatically restore already-written files in
-/// reverse order if any OS/locking error occurs mid-flight.
 pub async fn execute_cascade_undo(
     root_path: PathBuf,
     grant: WorkspaceGrant,
@@ -774,13 +763,11 @@ mod tests {
         fs::write(root.join("a.txt"), "user uncommitted\n").unwrap();
         let pre_sha = sha256_hex(b"user uncommitted\n");
 
-        // Turn 1 edited a.txt; Turn 2 edited a.txt again and created b.txt.
         fs::write(root.join("a.txt"), "turn 2 state\n").unwrap();
         fs::write(root.join("b.txt"), "created in turn 2\n").unwrap();
         let a_post_sha = sha256_hex(b"turn 2 state\n");
         let b_post_sha = sha256_hex(b"created in turn 2\n");
 
-        // External conflict detection blocks undo without mutating workspace.
         fs::write(root.join("a.txt"), "external user edit\n").unwrap();
         let conflicts = preview_undo_conflicts(
             root.to_path_buf(),
@@ -805,7 +792,6 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "a.txt");
 
-        // Restore expected disk state and verify clean cascade revert.
         fs::write(root.join("a.txt"), "turn 2 state\n").unwrap();
         execute_cascade_undo(
             root.to_path_buf(),

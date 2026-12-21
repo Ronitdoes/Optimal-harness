@@ -1,4 +1,3 @@
-"""Render a verified checkpoint. Never score a partial or mixed run."""
 import argparse
 import json
 import time
@@ -34,7 +33,6 @@ def checked_summary(data):
 
 
 def compare_services(before, after):
-    """Combine two independent, complete service checkpoints for reporting only."""
     for data in (before, after):
         cfg = data["config"]
         if cfg["mode"] != "service" or list(cfg["builds"]) != ["candidate"]:

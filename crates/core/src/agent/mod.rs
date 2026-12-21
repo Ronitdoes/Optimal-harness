@@ -184,7 +184,6 @@ impl From<ModelError> for RunError {
 
 #[derive(Debug)]
 pub struct RunReport {
-    /// Ordered observations for this task. Resumes include prior committed calls.
     pub evidence: Vec<ToolEvidence>,
     pub state: RunState,
     pub model_outcome: Option<ModelOutcome>,
@@ -195,11 +194,8 @@ pub struct RunReport {
 pub struct RunLimits {
     pub tokens: TokenLimits,
     pub reasoning: ReasoningSetting,
-    /// Use `Duration::MAX` to run without an overall deadline.
     pub wall_time: Duration,
-    /// Require a ready plan or an explicit informational response.
     pub expect_plan_submission: bool,
-    /// Expect an execution task list (`manage_tasks`) when starting an approved plan.
     pub expect_task_list: bool,
 }
 
@@ -253,7 +249,6 @@ impl RunQueue {
 
     fn take_steering(&mut self) -> Vec<Message> {
         let mut messages = Vec::new();
-        // A producer writing concurrently cannot keep a run at this boundary indefinitely.
         for _ in 0..self.steering.len() {
             if let Ok(text) = self.steering.try_recv() {
                 messages.push(Message::text(Role::User, text));

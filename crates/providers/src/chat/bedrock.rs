@@ -229,8 +229,6 @@ impl Stream {
                     let value = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
                     let (cached_input_tokens, cache_creation_tokens) =
                         crate::codec::extract_cache_tokens(&body["usage"], value("inputTokens"));
-                    // Bedrock Converse `inputTokens` excludes cacheReadInputTokens and
-                    // cacheWriteInputTokens, matching Anthropic Messages.
                     let prompt_tokens = value("inputTokens")
                         .saturating_add(cached_input_tokens.unwrap_or(0))
                         .saturating_add(cache_creation_tokens.unwrap_or(0));
@@ -275,7 +273,6 @@ fn event_type(mut headers: &[u8]) -> Result<&str, ModelError> {
             .split_at_checked(usize::from(len))
             .ok_or_else(invalid)?;
         let (&kind, rest) = rest.split_first().ok_or_else(invalid)?;
-        // Bedrock event metadata uses the event-stream string representation.
         if kind != 7 {
             return Err(invalid());
         }

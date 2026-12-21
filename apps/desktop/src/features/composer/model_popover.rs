@@ -60,9 +60,6 @@ pub(super) fn short_reasoning_label(setting: ReasoningSetting) -> &'static str {
     }
 }
 
-/// Derives the segmented effort bar options directly from a model's catalog capability.
-/// Efforts are sorted from lowest to highest. `Off` is included when reasoning is
-/// optional and at most one discrete effort exists (so toggling stays meaningful).
 pub(super) fn footer_reasoning_options(
     capability: &ReasoningCapabilities,
 ) -> Vec<ReasoningSetting> {

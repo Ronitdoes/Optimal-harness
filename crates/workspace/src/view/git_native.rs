@@ -50,8 +50,6 @@ pub(super) fn try_git(
     }
 
     let git_rel = |name: &str| Relative::parse(&format!(".git/{name}"));
-    // These independent reads all use the same pinned root. Check the
-    // results in the original order, including unsupported-repo fallbacks.
     static READERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let readers = READERS.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
@@ -119,7 +117,6 @@ pub(super) fn try_git(
         }
     };
 
-    // Collect untracked files & validate worktree paths using pinned Directory handles + IgnoreRules.
     let mut ignore_rules = IgnoreRules::new(workspace);
     let mut untracked = Vec::new();
     let work = root_dir.path.clone();
@@ -153,7 +150,6 @@ pub(super) fn try_git(
         && !index_entries.contains_key(target_file.text())
     {
         if !is_path_allowed(workspace, &work, target_file, &mut dir_cache) {
-            // Protected or excluded path stays hidden cleanly just like git.rs filter.
         } else {
             match workspace.root.file_with_size(target_file) {
                 Ok((_p, f, _)) => {
@@ -193,7 +189,6 @@ pub(super) fn try_git(
     let mut unstaged_candidates: BTreeMap<String, ([u8; 20], Option<Vec<u8>>)> = BTreeMap::new();
 
     for (rel_str, &(head_mode, head_blob_oid)) in &head_files {
-        // The index pass validates both versions of tracked paths below.
         if !matches_target(rel_str) || index_entries.contains_key(rel_str) {
             continue;
         }
@@ -256,8 +251,6 @@ pub(super) fn try_git(
         tracked.push((rel_str, entry, rel, x));
     }
 
-    // Inspect tracked entries in a single parallel pass without chunk barriers.
-    // Each worker lane retains at most one pinned ancestor directory chain.
     let inspect = |parent: &mut Option<(String, paths::Directory)>,
                    (_, entry, rel, _): &(&String, &IndexEntry, Relative, char)| {
         check_cancel(cancel)?;
@@ -717,8 +710,6 @@ fn inspect_worktree_entry(
     autocrlf: AutoCrlf,
     index_mtime_sec: u32,
 ) -> Result<WorktreeState> {
-    // Adjacent index entries often share the same parent. Retain only that
-    // validated ancestor chain and open each leaf with full name verification.
     let (parent, name) = rel.text().rsplit_once('/').unwrap_or(("", rel.text()));
     let opened = (|| -> Result<_> {
         if last_parent.as_ref().is_none_or(|(key, _)| key != parent) {
@@ -766,7 +757,6 @@ fn inspect_worktree_entry(
     let raw_differs = raw_oid != entry.oid;
     let raw_len = bytes.len();
     let normalized = normalize_worktree_bytes(bytes, autocrlf);
-    // Normalization only removes CR bytes. Rehash only if it changed the data.
     if normalized.len() == raw_len {
         return Ok(if raw_differs {
             WorktreeState::Modified(normalized)
@@ -844,8 +834,6 @@ fn collect_untracked(
         }
         entries.push(Entry { child, is_dir });
     }
-    // Reuse the directory enumeration instead of probing for two missing
-    // ignore files per directory. Keep the cache local to this inspection.
     if !presence.gitignore && !presence.ignore {
         rules.note_no_rules(path);
     }

@@ -4,12 +4,9 @@ impl WindowState {
     pub(super) fn prepare_page_scroll(&mut self, list: &ListState, cursor: HistoryCursor) {
         match cursor {
             HistoryCursor::After { .. } => {
-                // GPUI resumes following at the end of the loaded page. Appending
-                // history there must keep the reader on the same visible row.
                 list.pause_following_tail();
             }
             HistoryCursor::Before { .. } => {
-                // The user may have scrolled since the automatic request started.
                 self.auto_fill &= self.direction == 0 && list.is_following_tail();
                 if !self.auto_fill {
                     list.pause_following_tail();
@@ -403,7 +400,6 @@ impl Desktop {
         let groups = self.group_members();
         let items = &mut self.transcript.items;
         if let Some(cursor) = replace {
-            // The subscription may commit a newer suffix while a latest request is in flight.
             let seam = incoming.last().map(|item| item.sequence);
             if cursor == HistoryCursor::Latest
                 && items

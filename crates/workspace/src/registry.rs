@@ -164,7 +164,6 @@ impl ToolRegistry for WorkspaceRun {
                         }
                     }
                 }
-                // Sync every recovery record in parallel before any target file write begins.
                 let sync_results: Vec<_> = std::thread::scope(|scope| {
                     let handles: Vec<_> = ready
                         .iter()
@@ -215,7 +214,6 @@ impl ToolRegistry for WorkspaceRun {
                         .collect();
                 }
             };
-            // Persist every pre-edit baseline in one SQLite transaction before writing targets.
             if let Some(recorder) = &recorder
                 && !baselines.is_empty()
             {
@@ -309,7 +307,6 @@ impl ToolRegistry for WorkspaceRun {
                     return;
                 }
             }
-            // Bound the caller's wait, never the lifetime of the locks.
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -468,7 +465,6 @@ impl WorkspaceRun {
                     }
                     other => other,
                 };
-                // Dropping the async caller must not release the permit during cleanup.
                 (outcome, own_baselines, worker)
             });
 

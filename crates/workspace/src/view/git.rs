@@ -13,7 +13,6 @@ fn captured_patch(output: &Captured) -> String {
     if output.truncated
         && let Some(last) = optimal_core::presentation::diff::file_patches(&text).last()
     {
-        // A following file header proves the preceding patch ended before the cap.
         text.truncate(text.len() - last.len());
     }
     text
@@ -109,8 +108,6 @@ pub(crate) fn git(
             command.push(format!(":(top,literal){}", target.text()).into());
         }
 
-        // Git exclusions cannot be undone by a later include. Exclude every
-        // suffix length except seven, then exclude non-matches at each position.
         let exclude = ":(exclude,icase,glob)**/.env";
         command.push(exclude.into());
         let public = "example";
@@ -151,8 +148,6 @@ pub(crate) fn git(
         "--ignore-submodules=all",
         "--color=never",
     ];
-    // All commands disable optional locks. Join before releasing the pinned root
-    // even if a sibling fails. Prefer the status error, then the diff errors.
     let (status, patches) = if diff {
         std::thread::scope(|scope| {
             let mut cached = flags.to_vec();

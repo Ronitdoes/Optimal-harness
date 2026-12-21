@@ -87,7 +87,6 @@ fn finish(reason: &str) -> String {
 }
 
 fn with_arguments(tail: &str) -> String {
-    // Ensure an event delimiter even if the fixture has been converted to native line endings.
     format!("{TOOL_ARGUMENTS}\n{tail}")
 }
 

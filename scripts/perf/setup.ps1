@@ -1,4 +1,3 @@
-# Pinned Windows CLI releases, installed locally without altering user profiles.
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "../..")
 $tools = Join-Path $root "target/perf/tools"

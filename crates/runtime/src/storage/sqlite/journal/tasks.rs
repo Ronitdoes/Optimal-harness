@@ -386,8 +386,6 @@ pub(super) fn resolve_target_list_id(
                 .optional()?;
             match owner {
                 Some(owner_run) if owner_run == run.id => Ok(id.to_owned()),
-                // An earlier turn's list is a historical record the model may still need to
-                // correct. It stays protected only while its own run is still the active one.
                 Some(owner_run) if !owning_run_is_active(db, owner_run)? => Ok(id.to_owned()),
                 Some(_) => Err(error(
                     "task list belongs to another turn and cannot be modified",

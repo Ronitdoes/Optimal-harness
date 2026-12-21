@@ -108,7 +108,6 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
     let session_id = started["session_id"].as_str().unwrap().to_owned();
     assert_eq!(started["status"], "running");
 
-    // Wait for the fixture to publish its port, then wait_for HTTP /health
     let deadline = Instant::now() + Duration::from_secs(10);
     let port: u16 = loop {
         if let Some(port) = fs::read_to_string(&port_file)
@@ -139,7 +138,6 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
     );
     assert_eq!(ready["ready"], true);
 
-    // Finish run 1 and verify process survives into run 2 using the same ProcessRegistry.
     run1.finish_run().await;
     let ws2 = Workspace::open_with_processes(
         root,
@@ -174,7 +172,6 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
     assert_eq!(owner["in_use"], true);
     assert_eq!(owner["owners"][0]["session_id"], session_id);
 
-    // Inline JSON body via http_request (no shell quoting loss)
     let post_inline = result(
         tool(
             &run2,
@@ -191,7 +188,6 @@ async fn bg_process_survives_across_runs_wait_for_port_owner_and_http_request_wo
     assert_eq!(post_inline["status_code"], 200);
     assert_eq!(post_inline["body"], r#"{"hello":"world","dollar":"$1"}"#);
 
-    // File-backed JSON body
     let post_file = result(
         tool(
             &run2,
@@ -225,7 +221,6 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
     let root = scratch.path();
     let run = workspace(root).start_run();
 
-    // ConPTY interactive shell write + logs
     let started = result(
         tool(
             &run,
@@ -279,7 +274,6 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
         .await,
     );
 
-    // wait_for exits early if watched session dies
     let exe = std::env::current_exe().unwrap();
     let die_cmd = format!(
         "set OPTIMAL_BG_EXIT_MARKER=yes&& \"{}\" --exact windows::tests::processes::bg_exit_fixture --nocapture",
@@ -331,7 +325,6 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
         "{missing_session:?}"
     );
 
-    // Self-termination diagnostic note check
     assert!(runner::self_termination_note("taskkill /F /IM node.exe", Some(u32::MAX)).is_some());
     assert!(
         runner::self_termination_note(
@@ -342,7 +335,6 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
     );
     assert!(runner::self_termination_note("echo ok", Some(0)).is_none());
 
-    // Multi-line bg_process script survives past 2s without losing its staged .cmd file.
     let multiline = result(
         tool(
             &run,

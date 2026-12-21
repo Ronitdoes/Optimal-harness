@@ -1,5 +1,3 @@
-//! Offline checks run from the actual installed binary, with a fresh profile.
-//! The caller cannot supply a project, script, profile, or shell command.
 use super::*;
 use crate::services::automation::Workflow;
 use optimal_core::{

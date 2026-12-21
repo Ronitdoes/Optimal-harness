@@ -43,8 +43,6 @@ impl Service {
                 )
                 .await?;
             }
-            // Sample live state before reading the journal. A committed event
-            // can retire a stale sample, and a cleared sample follows its commit.
             let (activity, preview) = self.snapshot(&key);
             if prior.is_none()
                 && let Some((around, limit)) = window

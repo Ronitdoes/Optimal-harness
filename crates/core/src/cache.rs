@@ -1,5 +1,3 @@
-//! Small process-local LRU for compiled, immutable inputs. Never cache a grant,
-//! credential, file handle, file result or authorization decision.
 use std::{
     collections::VecDeque,
     sync::{Arc, LazyLock, Mutex},
@@ -19,8 +17,6 @@ pub struct Cache<K, V> {
     entries: Mutex<VecDeque<(K, Arc<V>, usize)>>,
 }
 impl<K: PartialEq, V> Cache<K, V> {
-    /// Shares are percentages of the common budget. The entry count also
-    /// bounds lookup time when many small, unique inputs arrive.
     pub const fn new(share: usize) -> Self {
         Self {
             share,

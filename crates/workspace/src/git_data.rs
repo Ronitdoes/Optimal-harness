@@ -1,4 +1,3 @@
-//! In-process Git index, tree, loose object and pack decoding.
 use super::Result;
 use std::{
     collections::BTreeMap,
@@ -71,7 +70,6 @@ pub(super) fn parse_index(
             let ext_flags = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap());
             pos += 2;
             if (ext_flags & 0x6000) != 0 {
-                // Skip intent-to-add / skip-worktree via fallback.
                 return Ok(None);
             }
         }
@@ -90,7 +88,6 @@ pub(super) fn parse_index(
         let Ok(name) = std::str::from_utf8(&bytes[pos..name_end]) else {
             return Ok(None);
         };
-        // Advance past terminating NUL and pad to 8-byte boundary from entry_start.
         let consumed = (name_end + 1) - entry_start;
         let padded = (consumed + 7) & !7;
         pos = entry_start + padded;
@@ -1005,7 +1002,6 @@ mod tests {
 
     #[test]
     fn zlib_decompress_handles_fixed_and_stored_blocks() {
-        // Zlib stored block for "hello"
         let stored = [
             0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o', 0x06, 0x2c,
             0x02, 0x15,

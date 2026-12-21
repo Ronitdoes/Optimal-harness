@@ -1,6 +1,3 @@
-//! Never truncate a live inode. A directory lock serializes cooperating writers.
-//! A competing rename can win the gap between moving the original and installing
-//! the replacement. Both installation and rollback are strictly no-clobber.
 use super::{Error, MAX_FILE, Result, Root, fs, page, revision};
 use rustix::fs::{self as sys, FlockOperation, Mode, OFlags, RenameFlags};
 use serde_json::json;
@@ -22,7 +19,6 @@ fn lock(file: &File) -> Result<()> {
 
 pub(super) fn lease(root: &Root) -> Result<File> {
     root.verify()?;
-    // A fresh open file description is essential. Dup would share a flock.
     let file = File::from(sys::openat(
         &*root.directory,
         ".",
@@ -304,7 +300,6 @@ impl Update<'_> {
             archive()?;
             return Err(err);
         }
-        // Once a name has changed, never report cancellation as if nothing ran.
         let finish = || -> Result<Option<Snapshot>> {
             dir.sync_all()?;
             verify()?;

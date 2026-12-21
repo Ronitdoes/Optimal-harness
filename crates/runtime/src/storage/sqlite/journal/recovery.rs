@@ -1,7 +1,5 @@
 use super::*;
 
-// A backup may predate effects already performed by the original profile.
-// Only an ordinary restart can safely offer to resume its open batch.
 #[cfg(feature = "service")]
 pub(in crate::storage::sqlite) fn interrupt_restored_runs(tx: &Transaction<'_>) -> Result<()> {
     let mut query = tx.prepare(

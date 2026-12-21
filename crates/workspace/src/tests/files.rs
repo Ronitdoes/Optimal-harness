@@ -92,7 +92,6 @@ async fn revision_checked_delete_previews_rejects_stale_and_restores_exact_bytes
         Error::DestinationExists.tool_failure()
     );
 
-    // Even with no prior deletion in the run, restoring onto an existing path returns DestinationExists.
     run.finish_run().await;
     let fresh_run = workspace(directory.path()).start_run();
     assert_eq!(

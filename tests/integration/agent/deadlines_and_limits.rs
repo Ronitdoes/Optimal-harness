@@ -155,7 +155,6 @@ async fn deadline_during_context_preparation_enters_final_answer_once() {
         fn append(&mut self, messages: Vec<Message>) -> BoxFuture<'_, StoreResult<()>> {
             Box::pin(async move {
                 if self.0.history().len() == 1 {
-                    // The steering write outlasts the ordinary run deadline.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 self.0.append(messages).await
@@ -433,7 +432,6 @@ async fn empty_text_stop_retries_and_fails_instead_of_completing_blank() {
     let mut store = MemorySessionStore::default();
     let (_, mut queue) = RunQueue::new();
 
-    // Recovers when the retry produces actual text.
     let recovering = Provider::new([Turn::stop(""), Turn::stop("Recovered answer.")]);
     let report = agent(&recovering, &tools)
         .run(
@@ -453,7 +451,6 @@ async fn empty_text_stop_retries_and_fails_instead_of_completing_blank() {
         }]
     );
 
-    // Fails as Interrupted if empty text persists past retries.
     let always_empty = Provider::new([Turn::stop("   "), Turn::stop(""), Turn::stop("\n")]);
     let mut store = MemorySessionStore::default();
     let report = agent(&always_empty, &tools)

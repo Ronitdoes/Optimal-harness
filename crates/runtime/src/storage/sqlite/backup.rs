@@ -7,7 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Take a consistent snapshot without opening the source for migration or recovery.
 pub async fn backup_database(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
@@ -76,7 +75,6 @@ pub(super) fn snapshot(source: &Path, destination: &Path) -> Result<()> {
             }
         }
     }
-    // WAL contents were copied into the snapshot. Force a standalone file.
     let journal = copy.query_row("PRAGMA journal_mode=DELETE", [], |row| {
         row.get::<_, String>(0)
     })?;

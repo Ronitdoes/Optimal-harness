@@ -189,9 +189,6 @@ impl Element for HorizontalScrollElement {
         let handle = self.handle.clone();
         let line_height = window.line_height();
         let view = window.current_view();
-        // Registered after child.paint so Bubble (LIFO) reaches this before
-        // div's native scroll listener, preventing double-scrolling and
-        // supporting Shift+wheel as well as two-finger horizontal gestures.
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !id.should_handle_scroll(window) {
                 return;
@@ -299,8 +296,6 @@ impl Element for IsolateScrollElement {
 
 const WHEEL_DURATION: Duration = Duration::from_millis(145);
 
-/// Unmeasured rows above the viewport make is_scrolled_to_end inconclusive.
-/// Only the distance remaining below the viewport matters for this control.
 pub(crate) fn show_jump_button(list: &ListState) -> bool {
     !list.is_following_tail()
         && list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y > px(1.)
@@ -346,8 +341,6 @@ impl Animation {
         immediate: bool,
     ) -> (Point<Pixels>, bool) {
         let (mut delta, done) = self.step(now, immediate || self.duration.is_zero());
-        // Keep consecutive frames overlapping, even when a slow layout lets
-        // several wheel ticks accumulate. Stay inside the measured overdraw.
         let limit = (height * 0.25).clamp(px(1.), px(96.));
         let step = delta.y.clamp(-limit, limit);
         if step != delta.y {
@@ -434,10 +427,6 @@ impl Target {
         match self {
             Self::Pane { handle, .. } => handle.set_offset(-next),
             Self::Transcript(list) => {
-                // At the tail the logical anchor can point past the last row.
-                // Scroll from the visible viewport's clamped offset instead.
-                // Scrollbar seeks interpret the estimated end as a request
-                // to jump to the last row. Preserve relative movement instead.
                 let current = -list.scroll_px_offset_for_scrollbar().y;
                 list.scroll_by(next.y - current);
             }
@@ -464,7 +453,6 @@ impl Target {
     }
 }
 
-/// Exercise the wheel path against the laid-out, virtualized history fixture.
 pub(crate) fn smoke_scroll_step(list: &ListState, distance: Pixels) {
     Target::Transcript(list.clone()).advance(point(px(0.), distance));
 }
@@ -585,8 +573,6 @@ impl Wheel {
                 }
             };
             target.advance(delta);
-            // Discard residual momentum at a boundary. It must not carry
-            // into newly appended messages or a freshly loaded page.
             if let Target::Transcript(_) = &target
                 && delta.y != px(0.)
                 && target.vertical_edge(if delta.y < px(0.) { -1 } else { 1 })
@@ -930,8 +916,6 @@ impl Element for ScrollElement {
             window.defer(cx, move |window, app| {
                 let _ = desktop.update(app, |this, cx| {
                     if this.generation == generation {
-                        // Layout may re-engage follow mode on the last frame
-                        // of a gesture, after the overlay has already rendered.
                         if this.probe_history(direction, moving)
                             || show_jump_button(&this.list) != jump_visible
                         {
@@ -962,8 +946,6 @@ impl Element for ScrollElement {
         let nested_hitboxes = prepaint.nested_hitboxes.clone();
         self.wheel
             .middle_events(&prepaint.hitbox, &self.target, window);
-        // In bubble order this runs after the native listener. Continuous input
-        // reaches that listener, then stops at this scroll surface.
         window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && id.should_handle_scroll(window) {
                 cx.stop_propagation();
@@ -971,7 +953,6 @@ impl Element for ScrollElement {
         });
         self.child.paint(window, cx);
         if self.wheel.0.borrow().middle.is_some() && window.is_window_active() {
-            // Autoscroll keeps control when the pointer moves over another part of the window.
             window.set_window_cursor_style(CursorStyle::ResizeUpDown);
         }
         let target = self.target.clone();
@@ -998,8 +979,6 @@ impl Element for ScrollElement {
                 let direction = wheel.transcript_intent(list, event.delta.pixel_delta(px(20.)).y);
                 if direction != 0 {
                     cx.notify(view);
-                    // A clamped viewport can still have history beyond this page.
-                    // Let the prepaint probe see the input before swallowing it.
                     if target.vertical_edge(direction) {
                         wheel.cancel();
                         if let Some((desktop, generation)) = &history {
@@ -1029,7 +1008,6 @@ impl Element for ScrollElement {
                 return;
             }
             if leaving_tail && delta.y < px(0.) {
-                // Move off the tail before another layout can re-engage tail follow.
                 let step = point(px(0.), delta.y.max(px(-12.)));
                 target.advance(step);
                 delta -= step;
@@ -1039,8 +1017,6 @@ impl Element for ScrollElement {
                 return;
             }
             wheel.queue(delta, Instant::now());
-            // Trackpad events already carry momentum. Coalesce them per layout
-            // without easing, keeping the same measured-row limit as the wheel.
             if event.delta.precise()
                 && let Some(animation) = &mut wheel.0.borrow_mut().animation
             {

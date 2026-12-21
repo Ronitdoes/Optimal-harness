@@ -37,7 +37,6 @@ pub(crate) fn definitions() -> [ToolDefinition; 2] {
     ]
 }
 
-// Addresses depend only on the visible prefix. A partial turn grows under the same ID.
 pub(super) fn starts(history: &[Message]) -> impl DoubleEndedIterator<Item = usize> + '_ {
     history
         .iter()
@@ -137,7 +136,6 @@ pub(super) fn lookup(
         let text = if let Some(call) = call {
             json!({"call":call,"result":result(messages,&call.id)}).to_string()
         } else {
-            // Never surface provider reasoning or replay metadata in a tool result.
             let parts: Vec<_> = messages
                 .iter()
                 .filter(|m| !m.metadata.hidden)

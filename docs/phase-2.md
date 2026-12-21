@@ -1,27 +1,16 @@
 # Phase 2 · Workspace tools
 
-> Historical command examples refer to the retired CLI. See [desktop automation](automation.md) for the current interface.
-
-[All phases](phases.md) · [Architecture](architecture.md)
-
-Workspace tools run on Windows with a local NTFS workspace and scratch volume. The headless harness also supports the Phase 1 arithmetic demo.
+[Engineering guides](phases.md) · [Architecture](architecture.md)
 
 ## Run a workspace session
 
-Set `OPENROUTER_API_KEY` in the CLI environment and select a model with tool support.
+Choose a project and a tool-capable model in the desktop. Review [session permissions](../README.md#session-permissions) before starting. Plan mode restricts dispatch to inspection even with broader session grants. Review pending edits and commands in the desktop or through an authorized [automation client](automation.md#local-scripts).
 
-~~~powershell
-cargo run -p optimal-cli --locked --no-default-features --features workspace,openrouter -- models
-cargo run -p optimal-cli --locked --no-default-features --features workspace,openrouter -- workspace-chat --allow-write --allow-shell . '<model-id>' 'Inspect the project and diagnose a failing test.'
-~~~
+The [workspace crate](../crates/workspace/src/) owns tool validation, file access, command supervision and recovery. Windows uses pinned NTFS handles and Job Objects. The [Unix backend](../crates/workspace/src/unix/) resolves paths relative to directory handles, stages replacements under a project lock and checks identity and content during undo. Use APFS on macOS and ext4 on Ubuntu. Shell commands run as the signed-in user and can change files outside the project.
 
-The CLI prints assistant text to standard output and short tool summaries to standard error. Use `--show-tools json` for one JSON line per outcome, `--show-tools full` for indented JSON, or `--show-tools off` to suppress tool results. Approval requests still use JSON lines. Terminal color requires an interactive standard output and is disabled by `NO_COLOR`. Read, list, search and Git inspection are available with the default grant. Add `--allow-write` for file creation, deletion, restoration, and edits. Add `--allow-shell` for approved host commands with access to live files. The workspace sets the default directory. File tools can read sensitive data, including credentials and repository metadata. Their results can be sent to the model and retained in session history.
+## Windows search and file operations
 
-Without `--db`, the CLI displays each operation requiring manual approval and waits for `yes` on an interactive terminal. EOF, any other answer, or redirected input or prompts deny the operation. With `--db`, use the existing `session approve` and `session deny` commands.
-
-`workspace-chat` has no overall deadline by default. Use `--wall-time-seconds N` to set one for each run.
-
-Both `search` modes take a regular expression (case-sensitive by default; use `(?i)` or `case_sensitive: false` for case-insensitive matching). Invalid regular expressions are rejected as `invalid_argument` before any path-exclusion check. In filename mode, the regex matches returned file paths. For example, `\.md$` matches Markdown filenames. All searches run through the built-in in-process walker, which applies local `.gitignore` and `.ignore` patterns, skips `target`, `node_modules`, `.next`, `.venv`, `__pycache__`, nested Git checkouts, and lockfiles by default, returns `truncation_reason: "path_excluded"` with `coverage_complete: false` for excluded or gitignored directory roots, and supports `max_matches` (default 100, max 1000), `include_excluded`, and `include_lockfiles`. Git inspection uses the native Git for Windows executable at `%ProgramFiles%\Git\mingw64\bin\git.exe` or the absolute path in `OPTIMAL_GIT`. Set `OPTIMAL_TOOL_FILES` to a Windows PATH-style list of absolute paths to add extra directories onto `PATH` for temporary-copy runs.
+Both `search` modes take a regular expression (case-sensitive by default; use `(?i)` or `case_sensitive: false` for case-insensitive matching). Invalid regular expressions are rejected as `invalid_argument` before any path-exclusion check. In filename mode, the regex matches returned file paths. For example, `\.md$` matches Markdown filenames. All searches run through the built-in in-process walker, which applies local `.gitignore` and `.ignore` patterns, skips `target`, `node_modules`, `.next`, `.venv`, `__pycache__`, nested Git checkouts, and lockfiles by default, returns `truncation_reason: "path_excluded"` with `coverage_complete: false` for excluded or gitignored directory roots, and supports `max_matches` (default 100, max 1000), `include_excluded`, and `include_lockfiles`. Git inspection uses the native Git for Windows executable resolved by the workspace or the absolute path in `OPTIMAL_GIT`. Set `OPTIMAL_TOOL_FILES` to a Windows PATH-style list of absolute paths to add extra directories onto `PATH` for configured tools.
 
 ## Files, commands and Git
 
@@ -71,7 +60,7 @@ Host commands receive a curated allowlist of Windows OS and developer toolchain 
 Run the locked tests on Windows with Git for Windows, ripgrep, a local NTFS checkout and permission to create loopback listeners.
 
 ~~~powershell
-cargo test --locked -p optimal-workspace -p optimal-providers
+cargo test --locked -p optimal-workspace --features desktop --lib -- --test-threads=1
 ~~~
 
 The tests cover paths outside the project, live commands, Git index preservation, revision conflicts and undo.

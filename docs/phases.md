@@ -1,27 +1,22 @@
-# Development phases
+# Engineering guides
 
-Use [Architecture](architecture.md) for the current design. Phases 0–5 cover the working product and its release process. Phase 6 describes expansion work.
+Optimal ships one native desktop executable per platform. GPUI owns the interface and a Tokio runtime hosts the service in the same process. The numbered guides follow subsystem boundaries. Start with [architecture](architecture.md) for the data flow.
 
-| Phase | Guide or focus | Verification or exit criterion |
-|---|---|---|
-| 0 · Foundation | [Windows build and probes](phase-0.md) | Reproduce the native build, filesystem probes, and a responsive GPUI smoke run. |
-| 1 · Harness | [Headless agent and provider transport](phase-1.md) | Complete the offline multi-step demo. Dispatch validated calls once on a clean stream and zero times on a failed stream. |
-| 2 · Workspace tools | [File edits, permissions, and Windows shell](phase-2.md) | Verify direct edits and recovery, host commands and cancellations, and diff previews and live Git inspection. |
-| 3 · Persistence | [SQLite sessions and approvals](phase-3.md) | Recover completed answers and pending approvals. Surface uncertain execution and claim a tool call at most once. |
-| 4 · Desktop | [Build, launch, and reconnect](phase-4.md) | Exercise the core GPUI workflows, history paging, reconnect, and competing approval responses. |
-| 5 · Release hardening | [Windows installer, diagnostics, and recovery](phase-5.md) | Qualify clean install, upgrade, uninstall, and recovery on the Windows 11 x64 release matrix. Verify runtime limits and the file and shell permission labels. |
-| 6 · Expansion | macOS and Linux desktop qualification, additional providers, skills, MCP, interactive terminals, Git worktrees, and code indexing | Qualify each new platform and capability against the existing provider, permission, persistence, and recovery contracts. |
+| Guide | What to check |
+| --- | --- |
+| [Windows build](phase-0.md) | GNU toolchain, shader compiler, native probes and filesystem guarantees |
+| [Agent and providers](phase-1.md) | Streaming, validation, bounded recovery and provider selection |
+| [Workspace](phase-2.md) | File revisions, command supervision, permissions and undo |
+| [Durable sessions](phase-3.md) | SQLite migrations, execution claims, branching and recovery |
+| [Desktop](phase-4.md) | Snapshot handoff, paged history, context and terminal |
+| [Deployment](phase-5.md) | Windows installation, upgrade checks and cross-platform publication |
+| [Automation](automation.md) | Local API authentication, scheduling and background work |
+| [Typography](typography.md) | Bundled fonts, Markdown rendering and shaping benchmarks |
 
 ## Native verification
 
-Use PowerShell and the [Windows build setup](phase-0.md#reproduce-on-windows-x64). These suites use temporary NTFS workspaces and need permission to start native test processes, named pipes, and loopback listeners.
+Use the [Windows GNU setup](phase-0.md#reproduce-on-windows-x64) or [Unix build instructions](../README.md#macos-and-ubuntu). Run the [strict local checks](../AGENTS.md#verify-the-change) from the repository root. Add `--offline` to Cargo commands when dependencies are cached. Native tests need temporary directories, local IPC, loopback listeners, child processes and access to the platform credential store for disposable credentials.
 
-```powershell
-cargo test -p optimal-runtime --locked --offline --features service --all-targets -- --test-threads=1
-cargo test -p optimal-desktop --locked --offline --all-targets -- --test-threads=1
-cargo clippy --workspace --locked --offline --all-targets --all-features -- -D warnings
-```
+The [workspace workflow](../.github/workflows/workspace.yml) runs packaging unit tests and Rust suites on Linux and Windows. Manual dispatch builds Linux and macOS packages. The Windows installer uses the [local packaging script](../packaging/build-windows.ps1). Test the installed application separately from unit tests.
 
-Before timed verification, warm the test build with `cargo test -p optimal-desktop --locked --offline --all-targets --no-run`. Run the service and desktop suites separately so each has its own time budget and results.
-
-On December 21, 2026, Windows x64 workspace verification (GNU toolchain with `RUSTFLAGS=-C link-self-contained=yes`) recorded **417 passing tests, 0 failures, and 4 ignored tests** (`optimal-core`: 51, `optimal-providers`: 57, `optimal-workspace`: 85 + 2 ignored, `optimal-runtime`: 81 + 1 ignored, `optimal-desktop`: 92 + 1 ignored, `optimal-integration`: 48 agent + 3 persistence).
+For performance work, compare equivalent release builds using [paired trials](../AGENTS.md#check-performance-where-it-changes). The [Windows comparison workflow](../.github/workflows/performance.yml) runs independently. Historical [QA findings](qa-findings.md) describe particular revisions and environments.

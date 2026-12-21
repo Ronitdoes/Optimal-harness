@@ -10,7 +10,6 @@ impl From<oo7::dbus::Error> for CredentialError {
 }
 
 async fn collection() -> Result<Collection, CredentialError> {
-    // Use D-Bus directly. Never create a file-backed keyring or unlock one on startup.
     let collection = Service::encrypted()
         .await?
         .with_alias(Service::DEFAULT_COLLECTION)

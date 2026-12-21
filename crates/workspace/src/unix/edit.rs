@@ -84,7 +84,6 @@ pub(super) fn execute(
         if (meta.dev(), meta.ino()) == (project.device, project.inode) {
             return Err(Error::Denied);
         }
-        // AT_REMOVEDIR only removes an empty directory and never follows a link.
         rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::REMOVEDIR)?;
         return Ok(json!({"edit":"applied","path":label,"deleted":true}));
     }
@@ -324,8 +323,6 @@ impl Workspace {
     }
 }
 
-/// Summarize exactly the published snapshots. A subsequent user save must
-/// conflict with undo, even when it happened before the model finished.
 pub fn summarize(
     run_id: i64,
     workspace: String,
@@ -408,7 +405,6 @@ fn batch(
         return Err(Error::Invalid);
     }
     let tools = crate::definitions::enabled(true, false);
-    // Validate every nested operation before applying the first edit.
     let mut calls = Vec::with_capacity(items.len());
     for item in items {
         let mut args = item.as_object().ok_or(Error::Invalid)?.clone();

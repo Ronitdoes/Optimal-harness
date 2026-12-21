@@ -593,7 +593,6 @@ impl Desktop {
         let previous_count = self.list.item_count();
         let tail_count = self.visible_local_prompt_count() + usize::from(self.has_response_tail());
         if committed || previous_count > rows_before || tail_count > 0 {
-            // The latest activity row can grow while replaying results.
             let tail = if committed {
                 rows_before.saturating_sub(1)
             } else {

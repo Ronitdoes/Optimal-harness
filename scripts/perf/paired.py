@@ -1,4 +1,3 @@
-"""Alternate two Optimal builds on the same native machine."""
 import argparse
 import statistics
 import tempfile
@@ -34,7 +33,6 @@ def main():
         if options.reuse_tree:
             root = Path(tmp) / "repo"
             fixture(root, options.case, options.large)
-            # Neither measured build should pay the one-time first read of each file.
             with tempfile.TemporaryDirectory(dir=tmp) as d:
                 trial("optimal", "search-content", options.before, Path(tmp) / "home",
                       Path(d), options.large, 1200, prepared_root=root)

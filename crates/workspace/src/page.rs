@@ -1,7 +1,6 @@
 use super::{Error, Result};
 use serde_json::{Value, json};
 
-// Budget the serialized line entries, including JSON escaping and separators.
 pub(super) const READ_LINES_JSON_BYTES: usize = 64 * 1024;
 pub(super) const READ_MAX_LINES: usize = 2000;
 fn json_byte_len(byte: u8) -> usize {
@@ -22,8 +21,6 @@ fn decimal_digits(mut value: usize) -> usize {
 }
 
 fn json_line_entry_len(number: usize, byte_offset: usize, text: &str) -> usize {
-    // Matches `serde_json::to_string(&json!({"number": number, "text": text, ...})).len() + 1`
-    // compact JSON format (`{"number":1,"text":"..."}` plus optional `,"byte_offset":N`).
     let base = "{\"number\":,\"text\":\"\"}".len()
         + decimal_digits(number)
         + text.bytes().map(json_byte_len).sum::<usize>()

@@ -72,7 +72,6 @@ impl Relative {
         if !safe_component(name) {
             return Err(Error::Denied);
         }
-        // The parent was already validated. Only the aggregate limits can change.
         let len = self.0.len() + usize::from(!self.0.is_empty()) + name.len();
         if len > 32760 {
             return Err(Error::Denied);
@@ -139,7 +138,6 @@ fn safe_component(part: &str) -> bool {
 }
 
 fn same_wide(left: &[u16], right: &[u16]) -> bool {
-    // Explicit lengths let Windows compare ordinal names without locale rules.
     unsafe {
         CompareStringOrdinal(
             left.as_ptr(),
@@ -166,7 +164,6 @@ pub(super) struct Identity(u64, [u8; 16]);
 pub(super) struct Root {
     path: PathBuf,
     pub(super) identity: Identity,
-    // Retain each ancestor so the resolved path cannot be redirected by a rename.
     _ancestors: Vec<File>,
     read_parent: Mutex<Weak<Directory>>,
 }
@@ -219,8 +216,6 @@ impl Root {
         Ok(Relative(text[4..].replace('\\', "/")))
     }
 
-    // Pin the nearest existing parent without following junctions. Missing
-    // components remain relative to the pinned directory for atomic creation.
     fn anchor(&self, path: &Relative, directory: bool) -> Result<(Root, Relative)> {
         let full = path.absolute(self);
         let mut base = if directory {
@@ -359,8 +354,6 @@ impl Root {
         })
     }
 
-    /// Concurrent sibling reads can share the live pin that prevents ancestor
-    /// renames. A weak reference releases all handles with the last reader.
     pub(super) fn read_target(&self, path: &Relative) -> Result<(Arc<Directory>, PathBuf)> {
         if path.external() || !path.text().contains('/') {
             return self.target(path).map(|(dir, file)| (Arc::new(dir), file));
@@ -372,7 +365,6 @@ impl Root {
             if pin.path == parent {
                 return Ok((pin, target));
             }
-            // A different directory is busy. Do not serialize its readers.
             drop(last);
             return self.target(path).map(|(dir, file)| (Arc::new(dir), file));
         }
@@ -588,7 +580,6 @@ impl Root {
         let (parent, target) = self.target(path)?;
         let directory = open_directory_with_access(&target, GENERIC_READ | DELETE)?;
         check_cancel(cancel)?;
-        // NTFS checks emptiness when setting disposition on the pinned directory.
         match self.finish_delete(&parent, &target, directory) {
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
                 Err(Error::DirectoryNotEmpty)
@@ -607,8 +598,6 @@ impl Root {
         let parent = parent._guards.last().unwrap_or_else(|| self.root_handle());
         set_delete_on_close(&file)?;
         drop(file);
-        // After disposition succeeds the operation has committed. A remaining
-        // reader can keep this name in NTFS's delete-pending state.
         let pending = open_child(
             parent,
             name,
@@ -644,8 +633,6 @@ impl CreatedParents {
         )
     }
 
-    // Reopening newly created ancestors can conflict with the DELETE access
-    // held for rollback. Resolve the new name directly under the held parent.
     pub(super) fn open_published(&self, target: &Path) -> Result<File> {
         let (parent, _) = self.guards.last().expect("pinned destination directory");
         optimal_core::perf::FILE_OPENS.add(1);
@@ -668,7 +655,6 @@ impl CreatedParents {
         let length = name.len() * size_of::<u16>();
         let header = std::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
         let bytes = (header + length).max(size_of::<FILE_LINK_INFORMATION>());
-        // FILE_LINK_INFORMATION ends with a variable-length name. Keep the header aligned.
         let mut buffer = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
         let link = buffer.as_mut_ptr().cast::<FILE_LINK_INFORMATION>();
         let mut status = IO_STATUS_BLOCK::default();
@@ -680,7 +666,6 @@ impl CreatedParents {
                 (&raw mut (*link).FileName).cast(),
                 name.len(),
             );
-            // The zeroed flags forbid replacing an existing name.
             NtSetInformationFile(
                 staged.as_raw_handle(),
                 &mut status,
@@ -710,7 +695,6 @@ impl Drop for CreatedParents {
         }
         while let Some((directory, created)) = self.guards.pop() {
             if created {
-                // NTFS rejects deletion if the directory has acquired entries.
                 remove_name_on_close(&directory);
             }
         }
@@ -738,8 +722,6 @@ fn open_child(
     kind: u32,
     attributes: u32,
 ) -> io::Result<File> {
-    // A directory entry fits on the stack on NTFS. Retain support for
-    // longer names and reject lengths that would wrap in UNICODE_STRING.
     let mut component = [0u16; 256];
     let mut long;
     let name = if name.len() <= component.len() {
@@ -823,8 +805,6 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    /// Retain the validated ancestor chain without opening the same ancestors
-    /// again for every descendant. Only accept a single validated component.
     pub(super) fn descend(self: &std::sync::Arc<Self>, root: &Root, name: &str) -> Result<Self> {
         if !safe_component(name) {
             return Err(Error::Denied);
@@ -892,7 +872,6 @@ impl Directory {
     }
 
     pub(super) fn command_path(&self) -> PathBuf {
-        // Root guarantees a verbatim drive path. cmd.exe needs ordinary drive syntax.
         PathBuf::from(std::ffi::OsString::from_wide(
             &self
                 .path
@@ -908,7 +887,6 @@ impl Directory {
     }
 }
 
-// Listing must not require exclusive content access to live databases or logs.
 pub(super) fn validate_listing(path: &Path) -> Result<()> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -929,7 +907,6 @@ pub(super) fn open_file_with_size(path: &Path) -> Result<(File, u64)> {
 }
 
 pub(super) fn open_deletable_file(path: &Path) -> Result<File> {
-    // Withhold write and delete sharing through revision validation and disposition.
     let (file, info) = open_file_with_access(path, GENERIC_READ | DELETE)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
@@ -942,8 +919,6 @@ pub(super) fn open_file_with_access(
     access: u32,
 ) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
     optimal_core::perf::FILE_OPENS.add(1);
-    // Avoid FILE_FLAG_BACKUP_SEMANTICS on regular file opens: with SeBackupPrivilege
-    // enabled it bypasses DACLs and sharing checks.
     let file = match OpenOptions::new()
         .access_mode(access)
         .share_mode(FILE_SHARE_READ)
@@ -973,7 +948,6 @@ pub(super) fn open_file_with_access(
 
 fn validate_file(file: &File, path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION> {
     let info = info(file)?;
-    // Multiple names would invalidate path-based mutation tracking.
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         return Err(Error::IsADirectory);
     }
@@ -1011,7 +985,6 @@ fn validate_directory(file: &File, path: &Path) -> Result<()> {
 }
 
 fn check_name(file: &File, expected: &Path) -> Result<()> {
-    // Reuse the storage, never the result. Every handle needs its own name check.
     thread_local! {
         static NAME_BUFFER: std::cell::RefCell<Vec<u16>> = std::cell::RefCell::new(vec![0; 32768]);
     }
@@ -1024,7 +997,6 @@ fn check_name(file: &File, expected: &Path) -> Result<()> {
                 0,
             )
         } as usize;
-        // Compare the full normalized spelling. This rejects DOS short-name aliases.
         if count == 0 || count >= buffer.len() {
             return Err(Error::scope(None, "failed to verify canonical file path"));
         }
@@ -1083,7 +1055,6 @@ pub(super) fn read(mut file: &File, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Use only the size obtained from this same write-denying file handle.
 pub(super) fn read_sized(file: &File, size: u64, limit: usize) -> Result<Vec<u8>> {
     if size > limit as u64 {
         return Err(Error::ReadFileLimit { limit });
