@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 use std::{
     ops::Range,
+    rc::Rc,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
@@ -351,7 +352,7 @@ enum PreparedSegment {
     Table {
         offset: usize,
         end: usize,
-        prepared: Arc<PreparedTable>,
+        prepared: Rc<PreparedTable>,
     },
     Code {
         offset: usize,
@@ -516,7 +517,7 @@ fn sync_segments(
             } => PreparedSegment::Table {
                 offset: *offset,
                 end: *end,
-                prepared: Arc::new(PreparedTable::new(
+                prepared: Rc::new(PreparedTable::new(
                     (*table).clone(),
                     raw,
                     scope,
@@ -696,11 +697,11 @@ fn render_table(prepared: &PreparedTable, style: &TextViewStyle) -> Div {
     let overflows_x = prepared.overflow_x.load(Ordering::Relaxed);
 
     let mut cells = Vec::with_capacity(row_count * col_count);
-    for row in 0..row_count {
+    for (row, cells_in_row) in prepared.rows.iter().enumerate() {
         let header = row == 0;
         let is_last_body = row + 1 == row_count;
         for (col, &right) in table.right.iter().enumerate() {
-            let cell = &prepared.rows[row][col];
+            let cell = &cells_in_row[col];
             let cell_style = style
                 .clone()
                 .with_foreground(rgb(if header { MUTED } else { TEXT }).into());

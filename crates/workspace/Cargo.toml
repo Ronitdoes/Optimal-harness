@@ -13,7 +13,6 @@ service = []
 
 [dependencies]
 anyhow.workspace = true
-ignore.workspace = true
 memchr.workspace = true
 optimal-core.workspace = true
 regex.workspace = true
@@ -28,12 +27,12 @@ tokio.workspace = true
 [target.'cfg(windows)'.dependencies]
 base64.workspace = true
 globset.workspace = true
-parking_lot.workspace = true
 rayon.workspace = true
 serde.workspace = true
 windows-sys.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+ignore.workspace = true
 getrandom = "0.3"
 rustix = { version = "1", features = ["fs", "process"] }
 libc.workspace = true

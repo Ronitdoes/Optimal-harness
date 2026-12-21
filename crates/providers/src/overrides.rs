@@ -265,7 +265,7 @@ fn patch_to_overlay(
 pub(super) fn apply_mutation(
     document: &mut Document,
     mutation: CatalogMutation,
-    bundled_exists: impl Fn(&str) -> bool,
+    bundled: &BTreeMap<String, Provider>,
 ) -> Result<(String, Option<String>, usize, usize, usize)> {
     match mutation {
         CatalogMutation::UpsertProvider {
@@ -406,17 +406,20 @@ pub(super) fn apply_mutation(
                 provider_id != super::OPENROUTER_ID,
                 "OpenRouter cannot be removed"
             );
-            if bundled_exists(&provider_id) {
+            // Count visible models, including bundled models and user changes.
+            let mut current = bundled.clone();
+            apply_inner(&mut current, document.clone(), true)?;
+            let removed = current.get(&provider_id).map_or(0, |p| p.models.len());
+            if bundled.contains_key(&provider_id) {
                 let overlay = document.providers.entry(provider_id.clone()).or_default();
                 overlay.disabled = true;
                 overlay.models.clear();
                 overlay.removed_models.clear();
                 overlay.replace_models = false;
-                Ok(("remove_provider".into(), Some(provider_id), 0, 0, 1))
             } else {
-                let removed = document.providers.remove(&provider_id).is_some() as usize;
-                Ok(("remove_provider".into(), Some(provider_id), 0, 0, removed))
+                document.providers.remove(&provider_id);
             }
+            Ok(("remove_provider".into(), Some(provider_id), 0, 0, removed))
         }
         CatalogMutation::ResetAll => {
             let removed = document.providers.len();
@@ -790,7 +793,7 @@ mod tests {
                     ..Default::default()
                 }],
             },
-            |id| id == "demo",
+            &providers,
         )
         .unwrap();
         assert_eq!((added, updated), (1, 0));
@@ -800,7 +803,7 @@ mod tests {
                 provider_id: "demo".into(),
                 model_ids: vec!["m2".into()],
             },
-            |id| id == "demo",
+            &providers,
         )
         .unwrap();
         let mut merged = providers.clone();
@@ -820,7 +823,7 @@ mod tests {
             CatalogMutation::RemoveProvider {
                 provider_id: "demo".into(),
             },
-            |id| id == "demo",
+            &providers,
         )
         .unwrap();
         let mut hidden = providers.clone();
@@ -831,7 +834,7 @@ mod tests {
             CatalogMutation::ResetProvider {
                 provider_id: "demo".into(),
             },
-            |id| id == "demo",
+            &providers,
         )
         .unwrap();
         apply_inner(&mut providers, doc, true).unwrap();

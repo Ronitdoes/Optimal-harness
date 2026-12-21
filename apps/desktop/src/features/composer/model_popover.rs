@@ -142,7 +142,7 @@ fn ordered_provider_ids(
         .iter()
         .position(|id| id != active_provider && id != catalog_provider)
         .unwrap_or(ordered.len());
-    ordered[tail_start..].sort_by(|a, b| name_of(a).cmp(&name_of(b)));
+    ordered[tail_start..].sort_by_key(|a| name_of(a));
     ordered.retain(|id| {
         id == active_provider
             || id == catalog_provider

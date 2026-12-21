@@ -167,6 +167,19 @@ fn mutate_catalog_at_validates_persists_backs_up_and_protects_new_env_keys() {
     assert!(dir.path().join("providers.json.bak").exists());
     assert_eq!(catalog.providers["my-custom"].models.len(), 2);
 
+    let copy = dir.path().join("copy.json");
+    std::fs::copy(&path, &copy).unwrap();
+    let remove = || overrides::CatalogMutation::RemoveProvider {
+        provider_id: "my-custom".into(),
+    };
+    let (after, summary) = mutate_catalog_at(&copy, remove()).unwrap();
+    assert!(!after.providers.contains_key("my-custom"));
+    assert_eq!(summary.models_removed, 2);
+    assert_eq!(
+        mutate_catalog_at(&copy, remove()).unwrap().1.models_removed,
+        0
+    );
+
     // Reset all removes providers.json cleanly.
     let (catalog, _) = mutate_catalog_at(&path, overrides::CatalogMutation::ResetAll).unwrap();
     assert!(!path.exists());
@@ -272,9 +285,10 @@ fn build_after_mutation(
     } else {
         overrides::Document::default()
     };
-    let bundled_ids: HashSet<String> = bundled().into_keys().collect();
+    let bundled = bundled();
     let (action, provider_id, models_added, models_updated, models_removed) =
-        overrides::apply_mutation(&mut document, mutation, |id| bundled_ids.contains(id))?;
+        overrides::apply_mutation(&mut document, mutation, &bundled)?;
+    let bundled_ids = bundled.into_keys().collect();
 
     // Build and validate the merged catalog in memory before touching disk.
     let mut providers = base_providers();

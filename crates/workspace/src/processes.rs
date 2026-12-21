@@ -116,8 +116,10 @@ impl StreamBuffer {
                     self.bytes.len() & !1
                 } else {
                     self.bytes[excess..]
-                        .chunks_exact(2)
-                        .position(|unit| unit == [b'\n', 0])
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .position(|&unit| unit == [b'\n', 0])
                         .map_or(excess, |pos| excess + (pos + 1) * 2)
                 }
             } else {

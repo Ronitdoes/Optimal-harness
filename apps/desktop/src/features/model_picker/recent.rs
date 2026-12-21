@@ -77,11 +77,10 @@ pub(crate) fn update_recent_reasoning(
     if let Some(entry) = items
         .iter_mut()
         .find(|entry| entry.provider == provider && entry.model == model)
+        && entry.reasoning != reasoning
     {
-        if entry.reasoning != reasoning {
-            entry.reasoning = reasoning;
-            return true;
-        }
+        entry.reasoning = reasoning;
+        return true;
     }
     false
 }

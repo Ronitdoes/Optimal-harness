@@ -23,7 +23,9 @@ fn category_index(category: ContextCategory) -> usize {
     }
 }
 
-fn find_branch(db: &Connection, key: &SessionKey) -> Result<Option<(i64, i64, i64, Option<i64>)>> {
+type BranchRow = (i64, i64, i64, Option<i64>);
+
+fn find_branch(db: &Connection, key: &SessionKey) -> Result<Option<BranchRow>> {
     Ok(db
         .prepare_cached(
             "SELECT b.id, b.session_id,
@@ -360,8 +362,6 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
         }
         let added_tokens = if idx == 0 {
             total_tokens
-        } else if compaction_before {
-            total_tokens.saturating_sub(prev_total)
         } else {
             total_tokens.saturating_sub(prev_total)
         };
@@ -555,7 +555,7 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
         })
         .collect();
     // Sort Session rows largest first (keeping zero rows last).
-    categories.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    categories.sort_by_key(|a| std::cmp::Reverse(a.tokens));
     let session_total: u64 = categories.iter().map(|c| c.tokens).sum();
 
     let mut setup_rows = vec![
@@ -576,7 +576,7 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
             items: instruction_items,
         },
     ];
-    setup_rows.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    setup_rows.sort_by_key(|a| std::cmp::Reverse(a.tokens));
     let setup_total: u64 = setup_rows.iter().map(|r| r.tokens).sum();
 
     let cache_hit_ratio = (cache_reported && cache_prompt_denom > 0)

@@ -1036,7 +1036,7 @@ fn section_heading(label: &'static str, right: Option<String>) -> Div {
 }
 
 fn progress_meter(frac: f32, color: u32) -> Div {
-    let pct = (frac.clamp(0.0, 1.0) * 100.0) as f32;
+    let pct = frac.clamp(0.0, 1.0) * 100.0;
     div()
         .w(px(72.))
         .h(px(3.5))

@@ -110,7 +110,7 @@ pub(crate) fn compact_tokens(tokens: u64) -> String {
         1_000.. => (1_000., "k"),
         _ => return tokens.to_string(),
     };
-    let decimals = if tokens >= 10_000 && tokens < 1_000_000 {
+    let decimals = if (10_000..1_000_000).contains(&tokens) {
         0
     } else if tokens >= 1_000_000 {
         2
