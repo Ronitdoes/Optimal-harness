@@ -5,6 +5,16 @@ async fn a_second_agent_can_finish_a_command_while_powershell_is_still_running()
     let dir = scratch();
     let first = workspace(dir.path()).start_run();
     let second = workspace(dir.path()).start_run();
+    let startup = result(
+        tool(
+            &first,
+            "execute_command",
+            json!({"shell":"powershell","command":"Write-Output initialized"}),
+        )
+        .await,
+    );
+    assert_eq!(startup["exit_code"], 0);
+    assert_eq!(startup["stdout"].as_str().unwrap().trim(), "initialized");
     let cancel = CancellationToken::new();
     let child = cancel.child_token();
     let _guard = cancel.clone().drop_guard();
@@ -30,7 +40,14 @@ async fn a_second_agent_can_finish_a_command_while_powershell_is_still_running()
         .await
         .unwrap()
         .unwrap();
-    let probe = result(tool(&second, "execute_command", json!({"command":"ver"})).await);
+    let probe = result(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tool(&second, "execute_command", json!({"command":"ver"})),
+        )
+        .await
+        .expect("second agent blocked behind the running PowerShell command"),
+    );
     assert_eq!(probe["exit_code"], 0);
     assert!(!task.is_finished());
     cancel.cancel();
