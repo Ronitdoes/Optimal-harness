@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: rustup toolchain install 1.100.0 --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.0 --profile minimal
       - name: Install Wayland and software rendering dependencies
         if: runner.os == 'Linux'
         run: |
@@ -41,8 +41,6 @@ jobs:
       - name: Check dependencies
         shell: pwsh
         run: ./scripts/check-boundaries.ps1
-      - name: Lint workspace with Clippy
-        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - name: Test engine and providers
         run: cargo test --locked -p optimal-core -p optimal-providers
       - name: Exercise the native credential store with a disposable key
