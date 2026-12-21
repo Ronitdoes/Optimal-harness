@@ -5,16 +5,7 @@ async fn a_second_agent_can_finish_a_command_while_powershell_is_still_running()
     let dir = scratch();
     let first = workspace(dir.path()).start_run();
     let second = workspace(dir.path()).start_run();
-    let startup = result(
-        tool(
-            &first,
-            "execute_command",
-            json!({"shell":"powershell","command":"Write-Output initialized"}),
-        )
-        .await,
-    );
-    assert_eq!(startup["exit_code"], 0);
-    assert_eq!(startup["stdout"].as_str().unwrap().trim(), "initialized");
+    let state = first.mutation.clone();
     let cancel = CancellationToken::new();
     let child = cancel.child_token();
     let _guard = cancel.clone().drop_guard();
@@ -36,20 +27,30 @@ async fn a_second_agent_can_finish_a_command_while_powershell_is_still_running()
             .execute_with_output(&query, &child, Some(&signal))
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), output.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let probe = result(
-        tokio::time::timeout(
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.lock().unwrap().file_lease.is_none() {
+            assert!(!task.is_finished());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("PowerShell did not acquire a shared workspace lease");
+    let probe = async || {
+        let response = tokio::time::timeout(
             Duration::from_secs(10),
             tool(&second, "execute_command", json!({"command":"ver"})),
         )
         .await
-        .expect("second agent blocked behind the running PowerShell command"),
-    );
-    assert_eq!(probe["exit_code"], 0);
-    assert!(!task.is_finished());
+        .expect("second agent blocked behind the running PowerShell command");
+        assert_eq!(result(response)["exit_code"], 0);
+        assert!(!task.is_finished());
+    };
+    probe().await;
+    output
+        .recv()
+        .await
+        .expect("PowerShell exited before reporting readiness");
+    probe().await;
     cancel.cancel();
     let stopped = tokio::time::timeout(Duration::from_secs(8), task)
         .await
