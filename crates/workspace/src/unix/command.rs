@@ -392,7 +392,11 @@ fn supervise(mut socket: &UnixStream, args: &Value) -> io::Result<ToolOutcome> {
             "The system cannot track command descendants.",
         ));
     }
-    let end = Instant::now() + timeout(args);
+    let duration = match timeout(args) {
+        Ok(value) => value,
+        Err(e) => return Ok(e.outcome()),
+    };
+    let end = Instant::now() + duration;
     let background = args["action"] == "start";
     let mut cmd = invocation(args);
     if background {
