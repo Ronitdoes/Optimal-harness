@@ -88,7 +88,6 @@ pub const COPY: &str = "icons/copy.svg";
 pub const CHECK: &str = "icons/check.svg";
 pub const STOP: &str = "icons/square.svg";
 pub const LINK: &str = "icons/external-link.svg";
-pub const MODEL: &str = "icons/cpu.svg";
 pub const FILE_DIFF: &str = "icons/file-diff.svg";
 pub const UNDO: &str = "icons/undo-2.svg";
 pub const CIRCLE: &str = "icons/circle.svg";
@@ -100,9 +99,13 @@ pub const DOWNLOAD: &str = "icons/download.svg";
 pub const INFO: &str = "icons/info.svg";
 pub const MESSAGE: &str = "icons/message-square.svg";
 pub const SLIDERS: &str = "icons/sliders-horizontal.svg";
-pub const WRENCH: &str = "icons/wrench.svg";
 pub const GLOBE: &str = "icons/globe.svg";
 pub const SPARKLES: &str = "icons/sparkles.svg";
+pub const BRAIN: &str = "icons/brain.svg";
+pub const ARROW_LEFT_RIGHT: &str = "icons/arrow-left-right.svg";
+pub const CLIPBOARD_LIST: &str = "icons/clipboard-list.svg";
+pub const LAYERS: &str = "icons/layers.svg";
+pub const LAYOUT_LIST: &str = "icons/layout-list.svg";
 pub const BRAND_SVG: &[u8] = include_bytes!("../../assets/theta.svg");
 
 pub fn init(app: &mut App) {

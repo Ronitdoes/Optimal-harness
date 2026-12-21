@@ -203,9 +203,11 @@ impl<'a> Operation<'a> {
             let Some(value) = call.arguments().get("timeout_seconds") else {
                 return Ok(None);
             };
-            let secs = value.as_u64().ok_or(Error::Invalid)?;
+            let secs = value
+                .as_u64()
+                .ok_or(Error::InvalidTimeout { max_seconds })?;
             if !(1..=max_seconds).contains(&secs) {
-                return Err(Error::Invalid);
+                return Err(Error::InvalidTimeout { max_seconds });
             }
             Ok(Some(Duration::from_secs(secs)))
         };
@@ -362,15 +364,14 @@ impl<'a> Operation<'a> {
                 };
                 Ok(Self::Shell(folder()?, shell, options))
             }
-            "git_status" => Ok(Self::Git(folder()?, false, None)),
-            "git_diff" => {
+            "git_status" | "git_diff" => {
                 let file = string("file")
                     .map(|file| workspace.scoped(file))
                     .transpose()?;
                 if file.is_some() && string("path").is_some() {
                     return Err(Error::Invalid);
                 }
-                Ok(Self::Git(folder()?, true, file))
+                Ok(Self::Git(folder()?, call.name() == "git_diff", file))
             }
             "read_command_output" if workspace.grant.allow_shell => Ok(Self::CommandOutput(
                 required("output_ref")?,
@@ -507,19 +508,24 @@ impl<'a> Operation<'a> {
                 StepOutcome::Done(files::create(root, &path, contents, cancel)?, true),
                 None,
             )),
-            Self::Restore(path) => Ok((
-                StepOutcome::Done(
-                    mutation
-                        .lock()
-                        .expect("workspace mutation state")
-                        .last_deleted
-                        .as_ref()
-                        .ok_or(Error::Invalid)?
-                        .restore(root, &path, cancel)?,
-                    true,
-                ),
-                None,
-            )),
+            Self::Restore(path) => {
+                if root.entry_exists(&path)? {
+                    return Err(Error::DestinationExists);
+                }
+                Ok((
+                    StepOutcome::Done(
+                        mutation
+                            .lock()
+                            .expect("workspace mutation state")
+                            .last_deleted
+                            .as_ref()
+                            .ok_or(Error::Invalid)?
+                            .restore(root, &path, cancel)?,
+                        true,
+                    ),
+                    None,
+                ))
+            }
             Self::Delete(path, revision, preview) => {
                 let (result, deleted) = files::delete(root, &path, revision, preview, cancel)?;
                 if let Some(deleted) = deleted {
@@ -630,20 +636,24 @@ impl<'a> Operation<'a> {
                     }
                 }
                 let mut results = Vec::with_capacity(outcomes.len());
-                let mut any_applied = false;
+                let mut applied_count = 0usize;
+                let mut unchanged_count = 0usize;
+                let mut failed_count = 0usize;
                 for item in outcomes {
                     let (path_text, outcome) = item.expect("batch outcome");
                     match outcome {
                         Ok(mut val) => {
                             if val.get("edit").and_then(Value::as_str) == Some("unchanged") {
+                                unchanged_count += 1;
                                 val["status"] = serde_json::json!("unchanged");
                             } else {
-                                any_applied = true;
+                                applied_count += 1;
                                 val["status"] = serde_json::json!("applied");
                             }
                             results.push(val);
                         }
                         Err(err) => {
+                            failed_count += 1;
                             let mut val = match err.tool_failure() {
                                 ToolOutcome::Failed { message, code } => serde_json::json!({
                                     "path": path_text,
@@ -663,8 +673,23 @@ impl<'a> Operation<'a> {
                         }
                     }
                 }
+                let status = match (applied_count, unchanged_count, failed_count) {
+                    (0, _, f) if f > 0 => "failed",
+                    (a, u, f) if (a > 0 || u > 0) && f > 0 => "partial",
+                    (0, _, 0) => "unchanged",
+                    _ => "applied",
+                };
                 Ok((
-                    StepOutcome::Done(serde_json::json!({ "results": results }), any_applied),
+                    StepOutcome::Done(
+                        serde_json::json!({
+                            "status": status,
+                            "applied_count": applied_count,
+                            "unchanged_count": unchanged_count,
+                            "failed_count": failed_count,
+                            "results": results,
+                        }),
+                        applied_count > 0,
+                    ),
                     None,
                 ))
             }

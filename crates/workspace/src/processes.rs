@@ -532,7 +532,7 @@ impl ProcessRegistry {
             .expect("process registry")
             .get(session_id)
             .cloned()
-            .ok_or_else(|| Error::Io(io::Error::from(io::ErrorKind::NotFound)))
+            .ok_or_else(|| Error::SessionNotFound(session_id.to_owned()))
     }
 }
 

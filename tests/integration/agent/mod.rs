@@ -79,6 +79,7 @@ struct Provider {
     tool_choices: Mutex<Vec<Option<ToolChoice>>>,
     output_caps: Mutex<Vec<u64>>,
     capabilities: ModelCapabilities,
+    trailing_feedback: bool,
 }
 
 impl Provider {
@@ -89,6 +90,7 @@ impl Provider {
             offered_tools: Mutex::new(Vec::new()),
             tool_choices: Mutex::new(Vec::new()),
             output_caps: Mutex::new(Vec::new()),
+            trailing_feedback: false,
             capabilities: ModelCapabilities {
                 id: MODEL.into(),
                 supports_tools: true,
@@ -107,6 +109,10 @@ impl Provider {
 impl ModelProvider for Provider {
     fn name(&self) -> &str {
         "fixture"
+    }
+
+    fn supports_trailing_feedback(&self) -> bool {
+        self.trailing_feedback
     }
 
     fn capabilities(&self, model: &str) -> Option<&ModelCapabilities> {

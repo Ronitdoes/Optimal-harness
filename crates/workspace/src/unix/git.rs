@@ -128,8 +128,18 @@ pub(super) fn inspect(
         .collect();
     let mut complete = true;
     if let Some(file) = file {
-        if root.open(file, false, false).is_ok() {
-            paths.insert(file.to_owned());
+        match root.open(file, false, false) {
+            Ok(_) => {
+                paths.insert(file.to_owned());
+            }
+            Err(Error::Io(e))
+                if e.kind() == io::ErrorKind::NotFound
+                    && !head.contains_key(file)
+                    && !index.contains_key(file) =>
+            {
+                return Err(Error::Io(e));
+            }
+            Err(_) => {}
         }
     } else {
         complete = scan::walk(root, path, false, cancel, &mut |name| {

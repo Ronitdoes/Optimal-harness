@@ -863,6 +863,8 @@ pub struct ContextSnapshot {
     pub categories: Vec<ContextCategoryBreakdown>,
     #[serde(default)]
     pub setup_rows: Vec<ContextSetupRow>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_details: BTreeMap<String, String>,
     #[serde(default)]
     pub timeline: Vec<ContextTurnPoint>,
     pub peak_added_tokens: u64,

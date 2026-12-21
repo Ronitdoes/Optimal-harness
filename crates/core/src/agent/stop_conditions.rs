@@ -12,9 +12,13 @@ impl Agent<'_> {
         if self.limits.expect_plan_submission {
             return Err(RunError::IncompletePlan);
         }
-        if matches!(final_answer, FinalAnswer::NoToolsOffered) {
+        if matches!(
+            final_answer,
+            FinalAnswer::NoToolsOffered | FinalAnswer::Rejections
+        ) {
             run.transition(RunState::PreparingContext)?;
         }
+        let summary_deadline = Instant::now() + FINAL_ANSWER_GRACE;
         let (deadline, instruction, fallback) = match final_answer {
             FinalAnswer::Deadline => (
                 run.fence
@@ -26,6 +30,15 @@ impl Agent<'_> {
                     "from the conversation and completed tool results, and state what remains unfinished."
                 ),
                 WALL_TIME_WARNING,
+            ),
+            FinalAnswer::Rejections => (
+                Some(
+                    run.fence
+                        .deadline
+                        .map_or(summary_deadline, |deadline| deadline.min(summary_deadline)),
+                ),
+                "Five consecutive tool proposals were rejected before execution. Tools are disabled. Explain what remains unfinished using only earlier confirmed results. Do not claim any rejected action ran.",
+                recovery::EXHAUSTED,
             ),
             FinalAnswer::NoToolsOffered => (
                 run.fence.deadline,
@@ -51,7 +64,7 @@ impl Agent<'_> {
                 reasoning: run.reasoning,
             };
             let (mut message, reason, pending_attempt) = match run
-                .request_turn(self.provider, store, &prompt, budget, deadline)
+                .request_turn(self.provider, store, &prompt, budget, deadline, None)
                 .await
             {
                 Ok((message, reason, _, attempt)) => (message, reason, attempt),
@@ -95,6 +108,12 @@ impl Agent<'_> {
                         {
                             return Ok(Message::text(Role::Assistant, issue));
                         }
+                    }
+                    if matches!(final_answer, FinalAnswer::Rejections)
+                        && let Content::Text { text } = &mut message.content[0]
+                    {
+                        text.insert_str(0, &format!("{}\n\n", recovery::EXHAUSTED));
+                        message.metadata.usage_prefix = None;
                     }
                     return Ok(message);
                 }

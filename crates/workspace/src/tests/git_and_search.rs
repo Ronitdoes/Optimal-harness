@@ -899,3 +899,89 @@ async fn external_search_fast_path_preserves_security_ignore_and_truncation_inva
         );
     }
 }
+
+#[tokio::test]
+async fn git_file_argument_symmetry_and_search_regex_validation_order() {
+    let scratch = scratch();
+    let root = scratch.path();
+    git(root, &["init", "-q", "--object-format=sha1"]);
+    git(root, &["config", "user.email", "qa@example.com"]);
+    git(root, &["config", "user.name", "QA"]);
+    fs::write(root.join("tracked.txt"), "v1\n").unwrap();
+    fs::write(root.join("deleted.txt"), "gone\n").unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join("target/build.txt"), "artifact\n").unwrap();
+    git(root, &["add", "tracked.txt", "deleted.txt"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    fs::write(root.join("tracked.txt"), "v2\n").unwrap();
+    fs::remove_file(root.join("deleted.txt")).unwrap();
+
+    let run = workspace(root).start_run();
+
+    // git_status accepts file just like git_diff.
+    let status = result(tool(&run, "git_status", json!({"file": "tracked.txt"})).await);
+    assert_eq!(
+        status["porcelain"].as_str().unwrap().trim(),
+        "M tracked.txt"
+    );
+
+    // Deleted tracked file still works for both git_status and git_diff.
+    let del_status = result(tool(&run, "git_status", json!({"file": "deleted.txt"})).await);
+    assert_eq!(
+        del_status["porcelain"].as_str().unwrap().trim(),
+        "D deleted.txt"
+    );
+    let del_diff = result(tool(&run, "git_diff", json!({"file": "deleted.txt"})).await);
+    assert!(
+        del_diff["unstaged"]
+            .as_str()
+            .unwrap()
+            .contains("deleted.txt")
+    );
+
+    // Genuinely missing file reports NotFound for both git_status and git_diff.
+    for tool_name in ["git_status", "git_diff"] {
+        let missing = tool(&run, tool_name, json!({"file": "does-not-exist.txt"})).await;
+        assert!(
+            matches!(
+                missing,
+                ToolOutcome::Failed {
+                    code: Some(ToolFailureCode::NotFound),
+                    ..
+                }
+            ),
+            "expected NotFound for {tool_name}, got {missing:?}"
+        );
+    }
+
+    // Invalid regex against an excluded directory reports InvalidArgument, not path_excluded.
+    let bad_regex = tool(&run, "search", json!({"path": "target", "pattern": "["})).await;
+    assert!(
+        matches!(
+            bad_regex,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::InvalidArgument),
+                ..
+            }
+        ),
+        "expected InvalidArgument for invalid regex in excluded path, got {bad_regex:?}"
+    );
+
+    // Gitignored root directory returns path_excluded with coverage_complete: false.
+    fs::write(root.join(".gitignore"), "ignored_dir/\n").unwrap();
+    fs::create_dir(root.join("ignored_dir")).unwrap();
+    fs::write(root.join("ignored_dir/secret.txt"), "needle\n").unwrap();
+    let ignored_root = result(
+        tool(
+            &run,
+            "search",
+            json!({"path": "ignored_dir", "pattern": "needle"}),
+        )
+        .await,
+    );
+    assert_eq!(ignored_root["matches"], json!([]));
+    assert_eq!(ignored_root["truncated"], true);
+    assert_eq!(ignored_root["truncation_reason"], "path_excluded");
+    assert_eq!(ignored_root["coverage_complete"], false);
+    assert_eq!(ignored_root["excluded_directories_skipped"], 1);
+}

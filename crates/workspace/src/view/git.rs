@@ -240,6 +240,17 @@ pub(crate) fn git(
         capture["unstaged_truncated"] = unstaged.truncated.into();
         result["truncated"] = json!(status.truncated || staged.truncated || unstaged.truncated);
     }
+    if let Some(target_file) = file
+        && workspace.allows(target_file)
+        && porcelain.is_empty()
+        && (!diff
+            || (result["staged"].as_str().unwrap_or_default().is_empty()
+                && result["unstaged"].as_str().unwrap_or_default().is_empty()))
+        && let Err(Error::Io(e)) = workspace.root.file_with_size(target_file)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Err(Error::Io(e));
+    }
     if result["truncated"] == true {
         result["git_capture"] = capture;
     }

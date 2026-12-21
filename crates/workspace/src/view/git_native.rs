@@ -154,23 +154,35 @@ pub(super) fn try_git(
     {
         if !is_path_allowed(workspace, &work, target_file, &mut dir_cache) {
             // Protected or excluded path stays hidden cleanly just like git.rs filter.
-        } else if let Ok((_p, f, _)) = workspace.root.file_with_size(target_file) {
-            drop(f);
-            let extra = read_git_small_file(workspace, &git_rel("info/exclude")?, 64 * 1024)?;
-            let compiled_exclude = extra
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .filter(|text| !text.is_empty())
-                .map(CompiledExclude::compile);
-            let ignored = is_git_ignored(
-                workspace,
-                target_file,
-                false,
-                &mut ignore_rules,
-                compiled_exclude.as_ref(),
-            )?;
-            if !ignored {
-                untracked.push(target_file.text().to_owned());
+        } else {
+            match workspace.root.file_with_size(target_file) {
+                Ok((_p, f, _)) => {
+                    drop(f);
+                    let extra =
+                        read_git_small_file(workspace, &git_rel("info/exclude")?, 64 * 1024)?;
+                    let compiled_exclude = extra
+                        .as_deref()
+                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                        .filter(|text| !text.is_empty())
+                        .map(CompiledExclude::compile);
+                    let ignored = is_git_ignored(
+                        workspace,
+                        target_file,
+                        false,
+                        &mut ignore_rules,
+                        compiled_exclude.as_ref(),
+                    )?;
+                    if !ignored {
+                        untracked.push(target_file.text().to_owned());
+                    }
+                }
+                Err(Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && !head_files.contains_key(target_file.text()) =>
+                {
+                    return Err(Error::Io(e));
+                }
+                Err(_) => {}
             }
         }
     }

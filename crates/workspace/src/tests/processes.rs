@@ -294,26 +294,41 @@ async fn bg_process_conpty_and_wait_for_early_exit_work() {
         .await,
     );
     let dying_id = dying["session_id"].as_str().unwrap().to_owned();
-    let wait_res = tool(
+    let wait_res = result(
+        tool(
+            &run,
+            "wait_for",
+            json!({
+                "kind": "port",
+                "port": 59999,
+                "session_id": dying_id,
+                "timeout_ms": 10_000,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(wait_res["kind"], "port");
+    assert_eq!(wait_res["session_id"], dying_id);
+    assert_eq!(wait_res["exited"], true);
+    assert_eq!(wait_res["exit_code"], 42);
+    assert_eq!(wait_res["ready"], false);
+    assert!(wait_res["logs"].as_str().is_some());
+
+    let missing_session = tool(
         &run,
-        "wait_for",
-        json!({
-            "kind": "port",
-            "port": 59999,
-            "session_id": dying_id,
-            "timeout_ms": 10_000,
-        }),
+        "bg_process",
+        json!({"action": "logs", "session_id": "proc-missing"}),
     )
     .await;
     assert!(
         matches!(
-            wait_res,
+            missing_session,
             ToolOutcome::Failed {
-                code: Some(ToolFailureCode::ScopeUnavailable),
+                code: Some(ToolFailureCode::NotFound),
                 ref message
-            } if message.contains("exited with code Some(42)")
+            } if message.contains("proc-missing") && !message.contains("Workspace path")
         ),
-        "{wait_res:?}"
+        "{missing_session:?}"
     );
 
     // Self-termination diagnostic note check

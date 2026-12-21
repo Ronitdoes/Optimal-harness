@@ -299,3 +299,93 @@ async fn ask_user_live_submission_wakes_waiter_and_replays_same_answer() {
         .unwrap();
     assert_eq!(page.questions, [card]);
 }
+
+#[cfg(feature = "workspace")]
+#[tokio::test]
+async fn protected_file_after_answer_stops_without_replaying_or_saving_the_preview() {
+    use optimal_core::questions::{Answer, Answers};
+    let scratch = crate::test_scratch();
+    let workspace = scratch.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let db = Database::open(scratch.path().join("protected.sqlite"))
+        .await
+        .unwrap();
+    let key = key();
+    db.configure(
+        &key.session,
+        SessionConfig {
+            workspace: workspace.display().to_string(),
+            allow_write: true,
+            allow_shell: true,
+            full_control: true,
+            ..config()
+        },
+    )
+    .await
+    .unwrap();
+    let service = Service::new(db.clone(), true).await.unwrap();
+    service
+        .start(
+            key.clone(),
+            Start::Prompt {
+                text: "Exercise native clarification".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let card = wait_for_question(&service, &key).await;
+    let answers = Answers::from([(
+        "goal".into(),
+        Answer::Text {
+            text: "Write .env.synthetic".into(),
+        },
+    )]);
+    service
+        .request(Request::AnswerQuestions {
+            key: key.clone(),
+            id: card.id,
+            answers,
+        })
+        .await
+        .unwrap();
+    service.runs.close();
+    time::timeout(Duration::from_secs(8), service.runs.wait())
+        .await
+        .unwrap();
+    let (activity, preview) = service.snapshot(&key);
+    assert_eq!(activity.state, Some(RunState::Completed));
+    assert!(preview.is_none() && activity.status.is_none());
+    let events = db.replay(&key.session, 0).await.unwrap();
+    let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(count("model_attempt"), 3);
+    assert_eq!(count("tool_recorded"), 2); // ask_user and its task-list sibling only
+    let corrections: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "tool_correction")
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(corrections.len(), 2);
+    for (i, record) in corrections.iter().enumerate() {
+        assert_eq!(
+            **record,
+            json!({"position":2,"kind":"protected_file","tool":"write_file","attempt":i+1,"retry":i==0})
+        );
+    }
+    let store = db.attach(&key.session, &key.branch).await.unwrap();
+    let saved = serde_json::to_string(store.history()).unwrap();
+    assert!(saved.contains("direct request in chat"));
+    for secret in [
+        "Pending draft",
+        "Synthetic reasoning",
+        "PRIVATE_TEST_VALUE",
+        "sibling.txt",
+    ] {
+        assert!(!saved.contains(secret));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.payload.to_string().contains(secret))
+        );
+    }
+    assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
+}

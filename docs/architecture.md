@@ -1,6 +1,6 @@
 # OPTIMAL architecture
 
-OPTIMAL is a local-first coding agent. A Rust engine runs inside the GPUI desktop on Windows and the [macOS and Linux preview](macos-linux-release.md). Use the [development phases](phases.md) for the roadmap, build commands, and verification.
+OPTIMAL is a local-first coding agent. A Rust engine runs inside the GPUI desktop on Windows, macOS, and Linux. Use the [development phases](phases.md) for the roadmap, build commands, and verification.
 
 ## Components and data flow
 
@@ -20,7 +20,7 @@ The desktop runs one service in its Tokio runtime. Requests and subscriptions us
 
 The engine assembles a request from the task, steering, session history, model capabilities, and tool schemas. Provider transports select the route and translate streamed responses into model events. The engine checks the finish reason and validates the complete tool-call batch before authorization. Windows builds can use Credential Manager or environment credentials. [Provider setup](phase-1.md#connect-a-model-provider)
 
-Independent read-only tools can run together. Mutating operations acquire a workspace lease keyed to the resolved NTFS directory identity. The lease survives process cleanup until run termination. The engine limits tool calls, model turns, output, elapsed time, and context size, and defers a text-only final answer up to a bounded number of reminders while the current run still has open tasks. Compaction reduces model context while preserving durable history and the current task’s original instructions. [Desktop automation](automation.md)
+Independent read-only tools can run together. Mutating operations acquire a workspace lease keyed to the resolved NTFS directory identity. The lease survives process cleanup until run termination. The engine limits tool calls, model turns, output, elapsed time, and context size, caps consecutive rejected tool batches at five (stopping immediately on repeated protected-file rejections while preserving the cached prompt prefix for transient correction feedback), and defers a text-only final answer up to a bounded number of reminders while the current run still has open tasks. Compaction reduces model context while preserving durable history and the current task’s original instructions. [Desktop automation](automation.md)
 
 ### Plan mode
 
@@ -36,19 +36,19 @@ The session journal retains originals and earlier checkpoints on each branch. A 
 
 ## Workspace and command boundaries
 
-The [macOS and Linux preview](macos-linux-release.md#3-port-workspace-access-in-two-steps) starts with read-only access to an explicitly selected project. **Ask before edits** adds individually approved changes outside plan mode. File tools resolve relative paths from a pinned directory. Protected dotenv files require explicit approval for reads and cannot be edited. The desktop browser and project attachment picker omit them.
+The [macOS and Linux backend](../crates/workspace/src/unix/) starts with read-only access to an explicitly selected project. **Ask before edits** adds individually approved changes outside plan mode. File tools resolve relative paths from a pinned directory. Protected dotenv files require explicit approval for reads and cannot be edited. The desktop browser and project attachment picker omit them.
 
-The [Unix writer](../crates/workspace/src/unix/publish.rs) takes an advisory project lock, stages a complete file, saves the original, and installs the replacement only if the destination is free. Concurrent saves can interrupt publication. See [recovery and concurrency](macos-linux-release.md#recovery-and-concurrency) before working on a shared directory. Undo checks the project identity and the hash of each published result against the current file.
+The [Unix writer](../crates/workspace/src/unix/publish.rs) takes an advisory project lock, stages a complete file, saves the original, and installs the replacement only if the destination is free. Concurrent saves can interrupt publication. Undo checks the project identity and the hash of each published result against the current file.
 
 The following table describes the Windows backend.
 
 | Surface | Access model |
 |---|---|
 | File tools | Workspace-relative, parent-relative and absolute paths on fixed local NTFS drives use pinned directory handles. Direct access to .env and .env.* (except .env.example) requires an explicit request naming the file and fresh approval per call, including in Full Control. Broad scans omit these protected files. Live programs can still load files independently. Writes and batches retain the session’s approval policy, revision checks, per-target leases, recovery records and undo tracking. |
-| Ordinary `execute_command` | Runs `cmd.exe` (default), `powershell.exe` (UTF-8 `-EncodedCommand`), `pwsh.exe` (if installed on PATH), or direct `argv` in the live workspace with a curated OS/toolchain environment allowlist plus secret-pattern stripping (`AWS_*`, `GH_*`, `GITHUB_*`, SSH agent vars, `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PAT`, `*_PASSWORD`, `*_PASSPHRASE`). Reports `elapsed_ms` and configurable `timeout_seconds`. |
+| Ordinary `execute_command` | Runs `cmd.exe` (default), `powershell.exe` (UTF-8 `-EncodedCommand`), `pwsh.exe` (if installed on PATH), or direct `argv` in the live workspace with a curated OS/toolchain environment allowlist plus secret-pattern stripping (`AWS_*`, `GH_*`, `GITHUB_*`, SSH agent vars, `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PAT`, `*_PASSWORD`, `*_PASSPHRASE`). Reports `elapsed_ms` and validates `timeout_seconds` in `1..=600` (default 240, returning `invalid_timeout` outside that range). |
 | Proposals and planning | Proposals return unapplied diffs. Plan mode exposes file and Git inspection without shell or file mutations. |
-| Background processes & HTTP | `bg_process` manages session-scoped Job/ConPTY background processes (`start`/`list`/`logs`/`write`/`stop`/`port_owner`) across tool calls and turns; `wait_for` waits on TCP ports, HTTP health endpoints, or sleep with early exit if a watched session dies; `http_request` sends HTTP/HTTPS requests without shell quoting. |
-| Search and Git | `search` uses the in-process Rust walker (default cap 100 matches, skips build directories and lockfiles unless `include_excluded` / `include_lockfiles` is set). Git tools use live read-only inspection with optional Git locks disabled, keeping staged, unstaged, and untracked changes separate. |
+| Background processes & HTTP | `bg_process` manages session-scoped Job/ConPTY background processes (`start`/`list`/`logs`/`write`/`stop`/`port_owner`) across tool calls and turns (unknown session IDs return `not_found` naming the ID); `wait_for` waits on TCP ports, HTTP health endpoints, or sleep and returns a structured `{kind, session_id, exited: true, exit_code, logs, ready/waited: false}` result if a watched session exits early; `http_request` sends HTTP/HTTPS requests without shell quoting. |
+| Search and Git | `search` uses the in-process Rust walker (default cap 100 matches, validates regex before path exclusion, skips build directories and lockfiles unless `include_excluded` / `include_lockfiles` is set, and returns `path_excluded` for excluded or gitignored roots). Git tools (`git_status` and `git_diff`) use live read-only inspection with optional Git locks disabled, accept `path` (directory) or `file` (exact local file; missing visible files return `not_found`), and keep staged, unstaged, and untracked changes separate. |
 
 Host commands, background processes, and HTTP requests require the shell grant. Per-operation approval is the default for write-capable operations. The desktop’s Full Control mode permits automatic execution. Command modes use Job Objects for descendant cleanup, deadlines, UTF-8/UTF-16LE output decoding, bounded output, and paging/regex search. [Tool contracts and Windows runtimes](phase-2.md)
 
@@ -56,13 +56,13 @@ Host commands, background processes, and HTTP requests require the shell grant. 
 
 `read_file` returns a revision derived from file identity, last-write time, and content. `edit_file` and revision-checked `write_file` use an exclusive handle to update the same file. A stale revision, sharing conflict, or invalid target stops the edit before writing. A synced recovery record preserves original bytes before the write. The runner flushes the result or rolls back through the same handle. Incomplete recovery leaves a record for manual review.
 
-Revisionless `write_file` only creates an absent destination. `propose_edit` and revision-checked `write_file` with `propose: true` return diffs for review. `delete_file` checks the revision and can restore the last deleted file in the same run once its name is free. Tool diffs describe the operation’s own changes. Git status and diff describe the wider workspace. [Manual edit recovery](phase-2.md#manual-recovery)
+Revisionless `write_file` only creates an absent destination. `propose_edit` and revision-checked `write_file` with `propose: true` return diffs for review. `delete_file` checks the revision and can restore the last deleted file in the same run once its name is free (returning `destination_exists` if a target already exists). `batch_file_ops` reports per-file outcomes plus aggregate `status` (`applied`, `partial`, `unchanged`, or `failed`) and counts. Tool diffs describe the operation’s own changes. Git status and diff describe the wider workspace. [Manual edit recovery](phase-2.md#manual-recovery)
 
 ## Sessions and desktop projection
 
 SQLite stores the event journal, branch heads, approvals, tool execution claims, and result artifacts. An approval belongs to a specific operation and can be claimed once. Recovery distinguishes recorded outcomes from uncertain execution. Branches share an earlier conversation prefix. File changes follow the workspace state independently of chat branching.
 
-The service hands off a journal snapshot, active preview bytes, and a cursor to the desktop. The live feed continues from that position. The desktop deduplicates committed events and replaces a streamed preview with the committed message. Indexed history ranges support paging and a bounded transcript window. Large tool results remain accessible by reference. [Durable sessions](phase-3.md) · [Desktop history and recovery](phase-4.md#replay-and-recovery)
+The service hands off a journal snapshot, active preview bytes, and a cursor to the desktop. The live feed continues from that position. The desktop deduplicates committed events and replaces a streamed preview with the committed message. Indexed history ranges support paging and a bounded transcript window. Large tool results remain accessible by reference. The desktop Context panel shows cache hit rate, an adaptively bucketed timeline (up to 48 bars with outlier-resistant scaling), linked category hover across tiles, bars, and session rows, and clickable tool schema inspection populated on demand from live definitions (without bloating SQLite). [Durable sessions](phase-3.md) · [Desktop history and recovery](phase-4.md#replay-and-recovery)
 
 ## Engineering constraints
 

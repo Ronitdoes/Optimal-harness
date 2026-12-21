@@ -327,14 +327,11 @@ impl Desktop {
             .map_or(&self.new_tokens, |config| &config.tokens)
             .max_context_tokens;
         let open = self.context_preview.is_some();
-        let (ratio, summary, detail, cache_line) = match self.transcript.prompt_context.as_ref() {
+        let (ratio, summary, detail) = match self.transcript.prompt_context.as_ref() {
             Some(context) => {
                 let input = context.input_tokens;
                 let prefix = if context.estimated { "≈" } else { "" };
                 let used = compact_tokens(input);
-                let cache_line = context
-                    .cache_hit_ratio
-                    .map(|r| format!("Cache hit {:.2}%", r * 100.));
                 match self.context_limit(context) {
                     Some(window) => {
                         let ratio = input as f64 / window as f64;
@@ -347,20 +344,14 @@ impl Desktop {
                                 "{prefix}{used} / {} tokens used",
                                 compact_tokens(window)
                             )),
-                            cache_line,
                         )
                     }
-                    None => (0., format!("{prefix}{used} tokens used"), None, cache_line),
+                    None => (0., format!("{prefix}{used} tokens used"), None),
                 }
             }
             None => match configured {
-                Some(window) => (
-                    0.,
-                    format!("{} token cap", compact_tokens(window)),
-                    None,
-                    None,
-                ),
-                None => (0., "Usage appears after a model request".into(), None, None),
+                Some(window) => (0., format!("{} token cap", compact_tokens(window)), None),
+                None => (0., "Usage appears after a model request".into(), None),
             },
         };
         div()
@@ -382,7 +373,6 @@ impl Desktop {
             .tooltip(move |window, cx| {
                 let summary = summary.clone();
                 let detail = detail.clone();
-                let cache_line = cache_line.clone();
                 Tooltip::element(move |_, _| {
                     div()
                         .flex()
@@ -394,7 +384,6 @@ impl Desktop {
                         .child(muted("Context window"))
                         .child(div().child(summary.clone()))
                         .children(detail.clone().map(|text| div().child(text)))
-                        .children(cache_line.clone().map(|text| muted(text)))
                         .child(muted("Click for breakdown"))
                 })
                 .build(window, cx)

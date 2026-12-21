@@ -25,7 +25,10 @@ impl Service {
             }
             Request::ContextSnapshot { key } => {
                 return Ok(match self.database.context_snapshot(key).await? {
-                    Some(snapshot) => Frame::ContextSnapshot { snapshot },
+                    Some(mut snapshot) => {
+                        populate_tool_details(&mut snapshot);
+                        Frame::ContextSnapshot { snapshot }
+                    }
                     None => Frame::SessionUnavailable,
                 });
             }
@@ -519,5 +522,94 @@ impl Service {
             }
         }
         Ok(Frame::Accepted)
+    }
+}
+
+fn populate_tool_details(snapshot: &mut wire::ContextSnapshot) {
+    let Some(catalog_row) = snapshot
+        .setup_rows
+        .iter()
+        .find(|row| row.id == "tool_catalog")
+    else {
+        return;
+    };
+    if catalog_row.items.is_empty() {
+        return;
+    }
+    let mut defs = Vec::new();
+    #[cfg(feature = "workspace")]
+    defs.extend(optimal_workspace::tool_definitions());
+    defs.push(optimal_core::planning::manage_tasks_definition());
+    defs.push(optimal_core::planning::submit_plan_definition());
+    defs.push(optimal_core::planning::discussion_definition());
+    defs.push(optimal_core::questions::definition());
+    defs.extend(optimal_core::agent::context_tool_definitions());
+    defs.extend(catalog_tools::definitions());
+
+    let by_name: std::collections::BTreeMap<&str, &optimal_core::tools::ToolDefinition> =
+        defs.iter().map(|def| (def.name.as_str(), def)).collect();
+    for item in &catalog_row.items {
+        if let Some(def) = by_name.get(item.name.as_str()) {
+            let payload = serde_json::json!({
+                "name": def.name,
+                "description": def.description,
+                "inputSchema": def.shared_schema().as_ref(),
+            });
+            if let Ok(pretty) = serde_json::to_string_pretty(&payload) {
+                snapshot.tool_details.insert(item.name.clone(), pretty);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_detail_tests {
+    use super::*;
+    use crate::protocol::desktop::ContextSetupRow;
+    use optimal_core::agent::ContextSetupItem;
+
+    #[test]
+    fn populate_tool_details_fills_core_catalog_and_workspace_schemas() {
+        let mut names = vec![
+            "manage_tasks",
+            "ask_user",
+            "inspect_catalog",
+            "read_tool_output",
+        ];
+        if cfg!(feature = "workspace") {
+            names.push("read_file");
+        }
+        let mut snapshot = wire::ContextSnapshot {
+            setup_rows: vec![ContextSetupRow {
+                id: "tool_catalog".into(),
+                label: "Tool catalog".into(),
+                tokens: 1000,
+                share_pct: 5.0,
+                estimated: true,
+                items: names
+                    .iter()
+                    .map(|name| ContextSetupItem {
+                        name: (*name).into(),
+                        tokens: 100,
+                    })
+                    .collect(),
+            }],
+            ..Default::default()
+        };
+        populate_tool_details(&mut snapshot);
+        for name in names {
+            let raw = snapshot
+                .tool_details
+                .get(name)
+                .unwrap_or_else(|| panic!("missing tool detail for {name}"));
+            let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed["name"], name);
+            assert!(
+                parsed["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(parsed["inputSchema"].is_object());
+        }
     }
 }

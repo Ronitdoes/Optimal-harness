@@ -480,6 +480,13 @@ impl ModelProvider for Chat {
         (model == self.model.id).then_some(&self.model)
     }
 
+    fn supports_trailing_feedback(&self) -> bool {
+        // Other adapters may hoist instructions or require a fixed role order.
+        matches!(self.format, Format::Responses)
+            || (matches!(self.format, Format::Chat)
+                && matches!(self.id.as_str(), "tokenrouter" | "openrouter" | "deepseek"))
+    }
+
     fn allows_provider_selected_output(&self, model: &str) -> bool {
         model == self.model.id
             && !matches!(self.format, Format::Messages)

@@ -508,3 +508,133 @@ async fn resumed_shell_alias_replays_are_withheld_without_ending_the_conversatio
     assert!(tools.dispatches.lock().unwrap().is_empty());
     assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn mixed_rejections_stop_after_five_batches_and_bound_the_text_only_fallback() {
+    for timeout in [false, true] {
+        let mut final_turn = Turn::stop("No operations completed.");
+        final_turn.hold_open = timeout;
+        let provider = Provider::new([
+            Turn::calls(&[("a", "{}"), ("b", "{")]),
+            Turn::calls(&[]),
+            Turn::calls_named("unknown", &[("c", "{}")]),
+            Turn::calls(&[("d", "{")]),
+            Turn::calls(&[("e", "{}")]),
+            final_turn,
+        ]);
+        let tools = Tools::new(Decision::Allow);
+        let mut store = MemorySessionStore::default();
+        let mut notices = Vec::new();
+        let report = agent(&provider, &tools)
+            .run(
+                &mut store,
+                &mut RunQueue::new().1,
+                Some("test".into()),
+                &CancellationToken::new(),
+                |event| {
+                    if let RunEvent::ToolBatchRejected { notice } = event {
+                        notices.push(notice.to_owned());
+                    }
+                },
+            )
+            .await;
+        report.result.unwrap();
+        assert_eq!(notices.len(), 5);
+        assert!(notices.last().unwrap().contains("Stopping"));
+        assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1, 1, 1, 1, 0]);
+        assert!(tools.dispatches.lock().unwrap().is_empty());
+        assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
+        assert_eq!(store.history().len(), 2);
+        let saved = serde_json::to_string(store.history()).unwrap();
+        assert!(saved.contains("five consecutive"));
+        assert_eq!(saved.contains("No operations completed."), !timeout);
+    }
+}
+
+#[tokio::test]
+async fn protected_file_rejection_cannot_be_reset_by_an_unrelated_success() {
+    let protected = || {
+        Turn::calls_named(
+            "read_file",
+            &[("private", r#"{"path":".env.synthetic","start_line":1}"#)],
+        )
+    };
+    let provider = Provider::new([
+        protected(),
+        Turn::calls_named(
+            "read_file",
+            &[("valid", r#"{"path":"README.md","start_line":1}"#)],
+        ),
+        protected(),
+    ]);
+    let tools = Tools::read_fixture();
+    let mut store = MemorySessionStore::default();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Inspect the project".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    report.result.unwrap();
+    assert_eq!(*tools.dispatches.lock().unwrap(), ["valid"]);
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 1);
+    let history = serde_json::to_string(store.history()).unwrap();
+    assert!(history.contains("direct request in chat"));
+    assert!(!history.contains(".env.synthetic"));
+}
+
+#[tokio::test]
+async fn correction_placement_respects_provider_and_never_changes_user_intent() {
+    for trailing in [true, false] {
+        let mut fixed = Turn::calls(&[("valid", ARGS)]);
+        fixed
+            .events
+            .push(ModelEvent::UsageUpdated(optimal_core::model::TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                cached_input_tokens: None,
+                cache_creation_tokens: None,
+                cost: None,
+            }));
+        let mut provider =
+            Provider::new([Turn::calls(&[("bad", "{}")]), fixed, Turn::stop("Done.")]);
+        provider.trailing_feedback = trailing;
+        let tools = Tools::new(Decision::Allow);
+        let mut store = MemorySessionStore::default();
+        let instructions = [Message::text(Role::System, "original rules")];
+        let mut runner = agent(&provider, &tools);
+        runner.instructions = &instructions;
+        runner
+            .run(
+                &mut store,
+                &mut RunQueue::new().1,
+                Some("Test".into()),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .result
+            .unwrap();
+        let reqs = provider.requests.lock().unwrap();
+        let correction = if trailing {
+            assert_eq!(reqs[1][..reqs[0].len()], reqs[0]);
+            assert!(store.history()[1].metadata.usage_prefix.is_none());
+            reqs[1].last().unwrap()
+        } else {
+            assert_eq!(reqs[1].last(), reqs[0].last());
+            &reqs[1][1]
+        };
+        assert_eq!(correction.role, Role::System);
+        assert!(
+            serde_json::to_string(correction)
+                .unwrap()
+                .contains("rejected")
+        );
+        assert!(!reqs[2].contains(correction) && !store.history().contains(correction));
+        assert_eq!(*tools.dispatches.lock().unwrap(), ["valid"]);
+    }
+}

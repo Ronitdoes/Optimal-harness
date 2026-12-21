@@ -519,6 +519,33 @@ impl Root {
         name
     }
 
+    pub(super) fn entry_exists(&self, path: &Relative) -> Result<bool> {
+        let (parent, target) = match self.target(path) {
+            Ok(pair) => pair,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(name) = target.file_name() else {
+            return Err(Error::Denied);
+        };
+        let parent = parent._guards.last().unwrap_or_else(|| self.root_handle());
+        match open_child(
+            parent,
+            name,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            0,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn check_recovery(&self, name: &str) -> Result<()> {
         match open_child(
             self.root_handle(),

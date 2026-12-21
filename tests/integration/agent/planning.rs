@@ -893,7 +893,8 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
     // ExecutePlan: text-only Stop on turn 1 before creating task list -> nudged.
     let exec_provider = Provider::new(
         std::iter::once(Turn::stop("I will now start the approved plan."))
-            .chain((0..8).map(|_| Turn::calls(&[("premature", ARGS)])))
+            // Four failed proposals still leave one chance to create the list.
+            .chain((0..4).map(|_| Turn::calls(&[("premature", ARGS)])))
             .chain([
                 mixed_turn(&[(
                     "t1",
@@ -919,7 +920,7 @@ async fn plan_mode_and_execute_plan_expectations_prevent_premature_stops() {
         )
         .await;
     assert_eq!(report.state, RunState::Completed);
-    assert_eq!(exec_provider.requests.lock().unwrap().len(), 11);
+    assert_eq!(exec_provider.requests.lock().unwrap().len(), 7);
     assert_eq!(store.task_lists().len(), 1);
 }
 
@@ -993,5 +994,55 @@ async fn plan_mode_accepts_explicit_discussion_and_rejects_premature_text() {
         assert!(
             matches!(last.content.as_slice(),[Content::Text{text}] if text.contains(if ready {"ready for review"} else {"cache is local"}))
         );
+    }
+}
+
+#[tokio::test]
+async fn missing_task_list_and_invalid_plan_submission_have_finite_budgets() {
+    use optimal_core::planning::FINISH_DISCUSSION;
+    for planning in [false, true] {
+        let tools = PlanningTools::new(Tools::new(Decision::Allow));
+        let mut turns: Vec<_> = (0..5)
+            .map(|_| {
+                if planning {
+                    mixed_turn(&[
+                        ("finish", FINISH_DISCUSSION, json!({"answer":"test"})),
+                        ("other", "echo", json!({"text":"test"})),
+                    ])
+                } else {
+                    Turn::calls(&[("premature", ARGS)])
+                }
+            })
+            .collect();
+        if !planning {
+            turns.push(Turn::stop("No task list was created."));
+        }
+        let provider = Provider::new(turns);
+        let mut runner = planning_agent(&provider, &tools);
+        runner.limits.expect_plan_submission = planning;
+        runner.limits.expect_task_list = !planning;
+        let mut store = MemorySessionStore::default();
+        let report = runner
+            .run(
+                &mut store,
+                &mut RunQueue::new().1,
+                Some("Proceed".into()),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+        assert!(tools.inner.dispatches.lock().unwrap().is_empty());
+        assert!(store.task_lists().is_empty() && store.plans().is_empty());
+        if planning {
+            assert!(matches!(
+                report.result,
+                Err(RunError::ToolRecoveryStopped(_))
+            ));
+            assert_eq!(provider.requests.lock().unwrap().len(), 5);
+        } else {
+            report.result.unwrap();
+            assert_eq!(provider.requests.lock().unwrap().len(), 6);
+            assert_eq!(provider.offered_tools.lock().unwrap().last(), Some(&0));
+        }
     }
 }

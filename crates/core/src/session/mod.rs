@@ -119,10 +119,28 @@ pub struct ToolRecordEntry {
     pub dispatch: Option<ToolDispatch>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CorrectionKind {
     Schema,
     Parse,
+    ProtectedFile,
+    InvalidCall,
+    TaskList,
+    Plan,
+    Replay,
+}
+
+/// Diagnostics contain only known tool names and fixed reason codes.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCorrection {
+    pub kind: CorrectionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub attempt: usize,
+    pub retry: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,11 +374,9 @@ pub trait SessionStore: Send {
         Box::pin(async { Ok(()) })
     }
 
-    /// Record a rejected call's one-based position without storing raw arguments.
     fn record_tool_correction(
         &mut self,
-        _kind: CorrectionKind,
-        _position: usize,
+        _correction: ToolCorrection,
     ) -> BoxFuture<'_, StoreResult<()>> {
         Box::pin(async { Ok(()) })
     }

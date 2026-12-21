@@ -19,6 +19,8 @@ pub use context::inspector::{
 };
 #[cfg(feature = "test-support")]
 pub use context::prepare_fixture;
+pub use context::tool_definitions as context_tool_definitions;
+mod recovery;
 mod response;
 
 use crate::{
@@ -61,6 +63,7 @@ const WALL_TIME_WARNING: &str = "The run reached its time limit before a final a
 enum FinalAnswer {
     Deadline,
     NoToolsOffered,
+    Rejections,
 }
 
 #[derive(Default)]
@@ -103,6 +106,9 @@ pub enum RunEvent<'a> {
         id: i64,
     },
     ModelEnded(&'a ModelOutcome),
+    ToolBatchRejected {
+        notice: &'a str,
+    },
     ApprovalRequested {
         id: i64,
         call: &'a ValidatedCall,
@@ -139,6 +145,8 @@ pub enum RunEvent<'a> {
 pub enum RunError {
     #[error("Planning ended without an approval-ready plan or a completed discussion.")]
     IncompletePlan,
+    #[error("{0}")]
+    ToolRecoveryStopped(&'static str),
     #[error("run cancelled")]
     Cancelled,
     #[error("run suspended while waiting for user answers")]

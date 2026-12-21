@@ -17,6 +17,29 @@ pub(super) struct WaitParams {
     pub(super) session_id: Option<String>,
 }
 
+fn session_exited_result(
+    kind: &'static str,
+    session_id: &str,
+    code: Option<u32>,
+    tail: String,
+    started: Instant,
+) -> Value {
+    let mut result = json!({
+        "kind": kind,
+        "session_id": session_id,
+        "exited": true,
+        "exit_code": code,
+        "logs": tail,
+        "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    });
+    if kind == "sleep" {
+        result["waited"] = json!(false);
+    } else {
+        result["ready"] = json!(false);
+    }
+    result
+}
+
 pub(super) async fn execute(
     processes: &ProcessRegistry,
     params: WaitParams,
@@ -33,11 +56,8 @@ pub(super) async fn execute(
             if let Some(session_id) = &params.session_id
                 && let Some((code, tail)) = processes.snapshot_exit(session_id)?
             {
-                return Err(Error::scope(
-                    None,
-                    format!(
-                        "background session '{session_id}' exited with code {code:?} before becoming ready. Tail:\n{tail}"
-                    ),
+                return Ok(session_exited_result(
+                    "sleep", session_id, code, tail, started,
                 ));
             }
             let now = Instant::now();
@@ -85,12 +105,12 @@ pub(super) async fn execute(
         if let Some(session_id) = &params.session_id
             && let Some((code, tail)) = processes.snapshot_exit(session_id)?
         {
-            return Err(Error::scope(
-                None,
-                format!(
-                    "background session '{session_id}' exited with code {code:?} before becoming ready. Tail:\n{tail}"
-                ),
-            ));
+            let kind = match &params.target {
+                WaitTarget::Port { .. } => "port",
+                WaitTarget::Http { .. } => "http",
+                WaitTarget::Sleep { .. } => "sleep",
+            };
+            return Ok(session_exited_result(kind, session_id, code, tail, started));
         }
 
         attempts += 1;
@@ -194,19 +214,24 @@ mod tests {
         }
         assert!(!registry.has_running());
         let before = Instant::now();
-        let err = execute(
+        let result = execute(
             &registry,
             WaitParams {
                 target: WaitTarget::Sleep { duration_ms: 5000 },
                 timeout_ms: 5000,
                 poll_interval_ms: 25,
-                session_id: Some(id),
+                session_id: Some(id.clone()),
             },
             &CancellationToken::new(),
         )
         .await
-        .unwrap_err();
+        .unwrap();
         assert!(before.elapsed() < Duration::from_millis(1000));
-        assert!(err.to_string().contains("exited"));
+        assert_eq!(result["kind"], "sleep");
+        assert_eq!(result["session_id"], id);
+        assert_eq!(result["exited"], true);
+        assert_eq!(result["exit_code"], 7);
+        assert_eq!(result["waited"], false);
+        assert!(result["logs"].as_str().unwrap_or_default().contains("bye"));
     }
 }

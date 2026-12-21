@@ -201,7 +201,10 @@ impl ProcessRegistry {
     }
     pub(super) fn snapshot_exit(&self, id: &str) -> Result<Option<(Option<u32>, String)>> {
         let mut jobs = self.0.lock().map_err(|_| Error::Busy)?;
-        let job = jobs.sessions.get_mut(id).ok_or(Error::OutputUnavailable)?;
+        let job = jobs
+            .sessions
+            .get_mut(id)
+            .ok_or_else(|| Error::SessionNotFound(id.to_owned()))?;
         job.refresh()?;
         if let Some(code) = job.exit {
             let text = job.text("combined")?;
@@ -293,7 +296,10 @@ impl ProcessRegistry {
             _ => {}
         }
         let id = text("session_id")?;
-        let job = jobs.sessions.get_mut(id).ok_or(Error::OutputUnavailable)?;
+        let job = jobs
+            .sessions
+            .get_mut(id)
+            .ok_or_else(|| Error::SessionNotFound(id.to_owned()))?;
         match action {
             "write" if job.exit.is_none() => {
                 let mut input = text("input")?.to_string();

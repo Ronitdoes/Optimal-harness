@@ -366,11 +366,23 @@ async fn tool_corrections_remain_available_across_suspension_and_reopen() {
     store.begin(spec(), false).await.unwrap();
     for position in 1..=3 {
         store
-            .record_tool_correction(CorrectionKind::Schema, position)
+            .record_tool_correction(ToolCorrection {
+                kind: CorrectionKind::Schema,
+                position: Some(position),
+                tool: Some("read_file".into()),
+                attempt: position,
+                retry: true,
+            })
             .await
             .unwrap();
         store
-            .record_tool_correction(CorrectionKind::Parse, position)
+            .record_tool_correction(ToolCorrection {
+                kind: CorrectionKind::Parse,
+                position: Some(position),
+                tool: Some("read_file".into()),
+                attempt: position,
+                retry: true,
+            })
             .await
             .unwrap();
     }
@@ -385,11 +397,23 @@ async fn tool_corrections_remain_available_across_suspension_and_reopen() {
     assert!(store.begin(spec(), true).await.unwrap().is_some());
     for position in 1..=3 {
         store
-            .record_tool_correction(CorrectionKind::Schema, position)
+            .record_tool_correction(ToolCorrection {
+                kind: CorrectionKind::Schema,
+                position: Some(position),
+                tool: Some("read_file".into()),
+                attempt: position,
+                retry: true,
+            })
             .await
             .unwrap();
         store
-            .record_tool_correction(CorrectionKind::Parse, position)
+            .record_tool_correction(ToolCorrection {
+                kind: CorrectionKind::Parse,
+                position: Some(position),
+                tool: Some("read_file".into()),
+                attempt: position,
+                retry: true,
+            })
             .await
             .unwrap();
     }

@@ -381,6 +381,11 @@ pub trait ModelProvider: Send + Sync {
         false
     }
 
+    /// Opt in only when the wire format preserves system feedback after history.
+    fn supports_trailing_feedback(&self) -> bool {
+        false
+    }
+
     /// Emit only nonterminal events. Return a finish only after verifying stream termination.
     /// Dropping the future must stop reading the provider response.
     fn stream<'a>(

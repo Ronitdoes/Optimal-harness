@@ -243,7 +243,7 @@ pub(super) async fn prepare<'a>(
     budget: Budget,
     rejected: Option<Rejected>,
 ) -> Result<Prepared<'a>, RunError> {
-    prepare_cached(store, prompt, budget, rejected, &mut None, None).await
+    prepare_cached(store, prompt, budget, rejected, &mut None, None, None).await
 }
 
 pub(super) async fn prepare_cached<'a>(
@@ -252,14 +252,25 @@ pub(super) async fn prepare_cached<'a>(
     budget: Budget,
     rejected: Option<Rejected>,
     cache: &mut Option<Projection>,
+    feedback: Option<&Message>,
     writer: Option<Writer<'_>>,
 ) -> Result<Prepared<'a>, RunError> {
-    let limit = budget.input_limit();
+    // Reserve space before projecting or compacting. The suffix belongs only to
+    // the outgoing request, never to a checkpoint or the reusable projection.
+    let extra = feedback.map_or(0, |message| pad(cost(message, prompt)));
+    let limit = budget.input_limit().saturating_sub(extra);
     if limit == 0 || budget.desired_output == 0 {
         return Err(RunError::Limit("context tokens"));
     }
-    let target = limit.min(budget.room().saturating_sub(budget.reserve()));
-    let target = rejected.map_or(target, |r| target.min(r.input.saturating_mul(85) / 100));
+    let target = limit.min(
+        budget
+            .room()
+            .saturating_sub(budget.reserve())
+            .saturating_sub(extra),
+    );
+    let target = rejected.map_or(target, |r| {
+        target.min((r.input.saturating_mul(85) / 100).saturating_sub(extra))
+    });
     let history = store.history();
     let mut selected_tools = std::borrow::Cow::Borrowed(prompt.tools);
     if prompt.retrieval
@@ -374,7 +385,7 @@ pub(super) async fn prepare_cached<'a>(
         let ceiling = limit
             .min(before.saturating_sub(1))
             .min(if let Some(r) = rejected {
-                r.input.saturating_sub(1)
+                r.input.saturating_sub(extra).saturating_sub(1)
             } else {
                 u64::MAX
             });
@@ -428,6 +439,10 @@ pub(super) async fn prepare_cached<'a>(
             writer.fence.check_until(writer.deadline)?;
         }
         *cache = None;
+    }
+    if let Some(message) = feedback {
+        Arc::make_mut(&mut messages).push(message.clone());
+        input += extra;
     }
     let remaining = budget.room() - input;
     let (output, source) = if let Some(rejected) = rejected {
@@ -655,6 +670,11 @@ fn preview_batch(
         }
     }
     None
+}
+
+pub fn tool_definitions() -> Vec<ToolDefinition> {
+    let [search, read] = records::definitions();
+    vec![read_output_definition(), search, read]
 }
 
 pub(super) fn read_output_definition() -> ToolDefinition {
@@ -1225,6 +1245,113 @@ mod tests {
         assert_eq!(overridden.window, 1_024_000);
         assert_eq!(overridden.input_limit(), 192_000);
         assert!(!overridden.fallback);
+    }
+
+    #[tokio::test]
+    async fn transient_feedback_preserves_projection_and_reserves_space() {
+        let instructions = [Message::text(Role::System, "Stable instructions")];
+        let p = prompt(&instructions, &[]);
+        let mut store = MemorySessionStore::default();
+        store
+            .append(vec![Message::text(Role::User, "question")])
+            .await
+            .unwrap();
+        let mut cache = None;
+        let base = prepare_cached(
+            &mut store,
+            &p,
+            budget(4096, 256),
+            None,
+            &mut cache,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut prior = Message::text(Role::Assistant, "saved answer");
+        prior.metadata.provider = Some("fixture".into());
+        prior.metadata.model = Some("fixture".into());
+        prior.metadata.finish_reason = Some(FinishReason::Stop);
+        prior.metadata.usage = Some(TokenUsage {
+            prompt_tokens: 300,
+            completion_tokens: 14,
+            total_tokens: 314,
+            cached_input_tokens: None,
+            cache_creation_tokens: None,
+            cost: None,
+        });
+        let req = ModelRequest {
+            model: "fixture",
+            messages: &base.messages,
+            tools: &[],
+            tool_choice: None,
+            max_output_tokens: Some(256),
+            reasoning: Default::default(),
+        };
+        prior.metadata.usage_prefix = Some(usage_prefix("fixture", &req, &prior));
+        store.append(vec![prior]).await.unwrap();
+        let stable = prepare_cached(
+            &mut store,
+            &p,
+            budget(4096, 256),
+            None,
+            &mut cache,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stable.input, 314);
+        let anchor = cache.as_ref().unwrap().anchor;
+        for text in ["fix the first call", "fix a different call"] {
+            let feedback = Message::text(Role::System, text);
+            let request = prepare_cached(
+                &mut store,
+                &p,
+                budget(4096, 256),
+                None,
+                &mut cache,
+                Some(&feedback),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                request.messages.split_last(),
+                Some((&feedback, stable.messages.as_slice()))
+            );
+            assert_eq!(request.input, stable.input + pad(cost(&feedback, &p)));
+            assert_eq!(cache.as_ref().unwrap().messages, stable.messages);
+            assert_eq!(cache.as_ref().unwrap().anchor, anchor);
+            assert_eq!(store.history().len(), 2);
+        }
+        let huge = Message::text(Role::System, "x".repeat(20000));
+        assert!(matches!(
+            prepare_cached(
+                &mut store,
+                &p,
+                budget(4096, 256),
+                None,
+                &mut cache,
+                Some(&huge),
+                None
+            )
+            .await,
+            Err(RunError::Limit("context tokens"))
+        ));
+        let next = prepare_cached(
+            &mut store,
+            &p,
+            budget(4096, 256),
+            None,
+            &mut cache,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.messages, stable.messages);
+        assert_eq!(next.input, 314);
     }
 
     #[test]

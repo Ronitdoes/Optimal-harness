@@ -603,6 +603,7 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
         setup_total,
         categories,
         setup_rows,
+        tool_details: std::collections::BTreeMap::new(),
         timeline,
         peak_added_tokens,
         peak_added_index,

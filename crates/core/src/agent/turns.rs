@@ -1,4 +1,5 @@
 use super::*;
+use recovery::{Next, Recovery, Rejection};
 
 const MAX_TRANSIENT_STREAM_RETRIES: usize = 3;
 
@@ -127,9 +128,37 @@ impl Agent<'_> {
         let mut length_recovery_used = false;
         let mut empty_stop_retries_used = 0usize;
         let mut tool_correction: Option<String> = None;
-        let mut consecutive_rejections = 0usize;
+        let mut recovery = Recovery::default();
+        let mut rejection = None;
         let mut consecutive_transient_retries = 0usize;
         loop {
+            if let Some(batch) = rejection.take() {
+                let next = recovery.reject(batch, run, store).await?;
+                if run.fence.cancellation.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                if queue.steering.is_empty() {
+                    match next {
+                        Next::Correct(feedback) => tool_correction = Some(feedback),
+                        Next::Stop(reason) => {
+                            if planning {
+                                return Err(RunError::ToolRecoveryStopped(reason));
+                            }
+                            run.premature_stop_exhausted = true;
+                            return Ok(Message::text(Role::Assistant, reason));
+                        }
+                        Next::Summarize => {
+                            if planning {
+                                return Err(RunError::ToolRecoveryStopped(recovery::EXHAUSTED));
+                            }
+                            run.premature_stop_exhausted = true;
+                            return self
+                                .finish_with_text(store, run, &[], budget, FinalAnswer::Rejections)
+                                .await;
+                        }
+                    }
+                }
+            }
             let wall_time_reached = match run.fence.check() {
                 Ok(()) => false,
                 Err(RunError::Limit(WALL_TIME)) => true,
@@ -143,6 +172,8 @@ impl Agent<'_> {
             let steering = queue.take_steering();
             if !steering.is_empty() {
                 store.append(steering).await?;
+                recovery = Recovery::default();
+                tool_correction = None;
             }
             if !store
                 .history()
@@ -174,7 +205,18 @@ impl Agent<'_> {
             };
             let offered_tools = if recovering_length { &[] } else { tools };
             let correction = tool_correction.take();
-            let instructions = if let Some(instruction) = correction.as_deref().or(instruction) {
+            // Keep the stable prefix for adapters that preserve trailing system messages.
+            // Never present harness-generated feedback as fresh user input.
+            let tail = correction
+                .as_deref()
+                .filter(|_| recovery.consecutive > 0 && self.provider.supports_trailing_feedback())
+                .map(|text| Message::text(Role::System, text));
+            let prefix_instruction = if tail.is_some() {
+                instruction
+            } else {
+                correction.as_deref().or(instruction)
+            };
+            let instructions = if let Some(instruction) = prefix_instruction {
                 let mut instructions = self.instructions.to_vec();
                 instructions.push(Message::text(Role::System, instruction));
                 std::borrow::Cow::Owned(instructions)
@@ -192,7 +234,14 @@ impl Agent<'_> {
                 reasoning: run.reasoning,
             };
             let (mut assistant, reason, offered_tools, pending_attempt) = match run
-                .request_turn(self.provider, store, &prompt, budget, run.fence.deadline)
+                .request_turn(
+                    self.provider,
+                    store,
+                    &prompt,
+                    budget,
+                    run.fence.deadline,
+                    tail.as_ref(),
+                )
                 .await
             {
                 Ok(turn) => {
@@ -208,9 +257,9 @@ impl Agent<'_> {
                             .finish_with_text(store, run, &[], budget, FinalAnswer::NoToolsOffered)
                             .await;
                     }
-                    consecutive_rejections += 1;
-                    tool_correction = Some(format!(
-                        "Invalid tool call ({consecutive_rejections} consecutive rejected batches): {detail}. No calls from this response ran. Send a fresh complete batch with unique IDs, offered names and JSON object arguments, or answer with text. Do not repeat completed actions."
+                    rejection = Some(Rejection::batch(
+                        CorrectionKind::InvalidCall,
+                        format!("Invalid tool call: {detail}. No calls from this response ran."),
                     ));
                     continue;
                 }
@@ -223,6 +272,8 @@ impl Agent<'_> {
                         consecutive_transient_retries += 1;
                         continue;
                     }
+                    // Retry the interrupted request with its correction still attached.
+                    tool_correction = correction;
                     let delay = transient_retry_delay(consecutive_transient_retries);
                     let delay = run.fence.deadline.map_or(delay, |deadline| {
                         delay.min(deadline.saturating_duration_since(Instant::now()))
@@ -339,34 +390,7 @@ impl Agent<'_> {
                             if let Some(attempt) = defer_attempt.take() {
                                 store.record_model_attempt(attempt).await?;
                             }
-                            consecutive_rejections += 1;
-                            let mut feedback = String::from(
-                                "The entire previous tool batch was rejected before any approval or execution.",
-                            );
-                            for (position, error) in errors {
-                                let kind = if matches!(
-                                    &error,
-                                    RunError::Tool {
-                                        source: ToolError::InvalidJson { .. },
-                                        ..
-                                    }
-                                ) {
-                                    CorrectionKind::Parse
-                                } else {
-                                    CorrectionKind::Schema
-                                };
-                                store.record_tool_correction(kind, position).await?;
-                                feedback.push_str(&format!("\nCall {position}: {error}"));
-                            }
-                            if consecutive_rejections > 1 {
-                                feedback.push_str(&format!(
-                                    "\n{consecutive_rejections} consecutive batches failed validation. Do not repeat an unchanged call. Try a simpler call or another offered tool, or explain what could not be verified."
-                                ));
-                            }
-                            feedback.push_str(
-                                "\nIf retrying, correct the rejected calls and re-emit the complete batch as valid JSON objects using only offered tools and fields. Do not repeat completed actions."
-                            );
-                            tool_correction = Some(feedback);
+                            rejection = Some(Rejection::validation(errors, &offered_tools));
                             continue;
                         }
                     };
@@ -382,9 +406,12 @@ impl Agent<'_> {
                                         .and_then(serde_json::Value::as_str)
                                         == Some("create"))))
                     {
-                        tool_correction = Some(format!(
-                            "No calls were executed. Issue the task list creation call alone. {}",
-                            missing_task_list_instruction()
+                        rejection = Some(Rejection::batch(
+                            CorrectionKind::TaskList,
+                            format!(
+                                "No calls were executed. Issue the task list creation call alone. {}",
+                                missing_task_list_instruction()
+                            ),
                         ));
                         if let Some(attempt) = defer_attempt.take() {
                             store.record_model_attempt(attempt).await?;
@@ -414,7 +441,8 @@ impl Agent<'_> {
                                 .unwrap_or_default()
                                 .trim();
                             if calls.len() != 1 || pending || (discussion && answer.is_empty()) {
-                                tool_correction=Some("No calls were executed. Close investigation tasks first, then issue one final call alone with a complete plan or informational answer.".into());
+                                rejection = Some(Rejection::batch(CorrectionKind::Plan,
+                                    "No calls were executed. Close investigation tasks first, then issue one final call alone with a complete plan or informational answer.".into()));
                                 if let Some(attempt) = defer_attempt.take() {
                                     store.record_model_attempt(attempt).await?;
                                 }
@@ -440,13 +468,13 @@ impl Agent<'_> {
                         }
                     }
                     if let Some(warning) = run.evidence.replay_warning(&calls) {
-                        tool_correction = Some(warning.to_owned());
+                        rejection =
+                            Some(Rejection::batch(CorrectionKind::Replay, warning.to_owned()));
                         if let Some(attempt) = defer_attempt.take() {
                             store.record_model_attempt(attempt).await?;
                         }
                         continue;
                     }
-                    consecutive_rejections = 0;
                     let can_pre_authorize = store.is_durable()
                         && calls
                             .iter()
@@ -499,6 +527,7 @@ impl Agent<'_> {
                                     format!("The plan for {title} is ready for review."),
                                 ));
                             }
+                            recovery.consecutive = 0;
                             run.evidence.advance();
                             gate.consecutive_reminders = 0;
                         }
@@ -547,6 +576,7 @@ impl Run<'_> {
         prompt: &Prompt<'a>,
         budget: Budget,
         deadline: Option<Instant>,
+        feedback: Option<&Message>,
     ) -> Result<
         (
             Message,
@@ -566,6 +596,7 @@ impl Run<'_> {
                 budget,
                 rejected,
                 &mut self.projection,
+                feedback,
                 Some(context::Writer {
                     provider,
                     fence: &self.fence,
@@ -588,10 +619,17 @@ impl Run<'_> {
                 max_output_tokens: prepared.output,
                 reasoning: prompt.reasoning,
             };
-            let setup_breakdown = Some(context::inspector::estimate_setup(
-                prompt.instructions,
-                &prepared.tools,
-            ));
+            let mut setup =
+                context::inspector::estimate_setup(prompt.instructions, &prepared.tools);
+            if let Some(message) = feedback {
+                let tokens = context::inspector::estimate_setup(std::slice::from_ref(message), &[])
+                    .instruction_tokens;
+                setup.instruction_tokens += tokens;
+                setup.instructions.push(ContextSetupItem {
+                    name: "Tool correction".into(),
+                    tokens,
+                });
+            }
             let attempt = ModelAttempt {
                 requested_output_tokens: prepared.output,
                 output_limit_source: prepared.source,
@@ -605,10 +643,17 @@ impl Run<'_> {
                 provider_requests: 0,
                 provider_retries: 0,
                 outcome: None,
-                setup_breakdown,
+                setup_breakdown: Some(setup),
             };
             match self
-                .model_turn(provider, request, attempt, store, deadline)
+                .model_turn(
+                    provider,
+                    request,
+                    attempt,
+                    store,
+                    deadline,
+                    feedback.is_none(),
+                )
                 .await
             {
                 Ok((message, reason, recorded)) => {
@@ -640,6 +685,7 @@ impl Run<'_> {
         mut attempt: ModelAttempt,
         store: &mut dyn SessionStore,
         deadline: Option<Instant>,
+        reusable_prefix: bool,
     ) -> Result<(Message, FinishReason, ModelAttempt), RunError> {
         self.fence.check_until(deadline)?;
         let preview = store.begin_preview().await?;
@@ -703,7 +749,10 @@ impl Run<'_> {
                     }
                 }
             }
-            if matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)
+            // Transient feedback is absent on subsequent turns. Do not replace
+            // the last trusted usage measurement with one that includes it.
+            if reusable_prefix
+                && matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)
                 && message
                     .metadata
                     .usage

@@ -295,3 +295,47 @@ fn messages_usage_only_delta_preserves_prior_stop_reason() {
     }
     assert_eq!(stream.finish().unwrap(), FinishReason::Stop);
 }
+
+#[tokio::test]
+async fn tokenrouter_retry_keeps_the_encoded_prefix_and_system_role() {
+    use optimal_core::model::Message;
+    let model = "deepseek/deepseek-v4.1-flash-1214-free";
+    let chat =
+        Chat::connect_with_credential("tokenrouter", model, |_| Ok(Some("fixture-key".into())))
+            .await
+            .unwrap();
+    assert!(chat.supports_trailing_feedback());
+    assert!(matches!(chat.format, Format::Chat));
+    let messages = [
+        Message::text(Role::System, "Stable instructions"),
+        Message::text(Role::User, "Inspect the project"),
+        Message::text(Role::System, "Tool call rejected"),
+    ];
+    let encode = |messages: &[Message]| {
+        let request = ModelRequest {
+            model,
+            messages,
+            tools: &[],
+            tool_choice: None,
+            max_output_tokens: Some(256),
+            reasoning: ReasoningSetting::Auto,
+        };
+        codec::encode_chat(
+            &request,
+            &chat.id,
+            &chat.wire_model,
+            chat.policy,
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let original = encode(&messages[..2]);
+    let corrected = encode(&messages);
+    assert_eq!(
+        &corrected["messages"].as_array().unwrap()[..2],
+        original["messages"].as_array().unwrap()
+    );
+    assert_eq!(corrected["messages"][2]["role"], "system");
+}

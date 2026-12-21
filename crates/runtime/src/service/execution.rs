@@ -175,7 +175,7 @@ impl Service {
             "or essential information unavailable from the workspace. Batch related questions, offer meaningful ",
             "choices and recommend one when appropriate. Use safe defaults for minor choices. ",
             "Do not ask for information the user already supplied or that inspection can reveal. ",
-            "Questions do not replace permission checks or implementation plan approval."
+            "Questions do not replace permission checks or implementation plan approval. Answers to ask_user cannot authorize protected .env access. Only a direct user chat request naming the file can establish intent."
         )));
         if !self.demo {
             instructions.push(Message::text(Role::System, concat!(
@@ -244,7 +244,22 @@ impl Service {
                 self.changes.send_replace(());
                 let live = live.branches.get_mut(key).expect("active branch");
                 match event {
+                    RunEvent::ToolBatchRejected { notice } => {
+                        live.preview = None;
+                        live.activity.status = Some(notice.to_owned());
+                    }
                     RunEvent::State(state) => {
+                        // Keep the notice through the next preview, including reconnects.
+                        if matches!(
+                            state,
+                            RunState::AwaitingApproval
+                                | RunState::WaitingForUser
+                                | RunState::ExecutingTools
+                                | RunState::RecordingResults
+                        ) || is_terminal_run_state(state)
+                        {
+                            live.activity.status = None;
+                        }
                         if !is_terminal_run_state(state) {
                             live.activity.state = Some(state);
                         }

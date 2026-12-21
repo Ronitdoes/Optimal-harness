@@ -91,6 +91,19 @@ async fn revision_checked_delete_previews_rejects_stale_and_restores_exact_bytes
         tool(&run, "write_file", restore).await,
         Error::DestinationExists.tool_failure()
     );
+
+    // Even with no prior deletion in the run, restoring onto an existing path returns DestinationExists.
+    run.finish_run().await;
+    let fresh_run = workspace(directory.path()).start_run();
+    assert_eq!(
+        tool(
+            &fresh_run,
+            "write_file",
+            json!({"path": "note.txt", "restore_deleted": true})
+        )
+        .await,
+        Error::DestinationExists.tool_failure()
+    );
 }
 
 #[tokio::test]
@@ -738,6 +751,10 @@ async fn list_revisions_returned_revisions_and_batch_file_ops_work() {
         .await,
     );
     let results = batch["results"].as_array().unwrap();
+    assert_eq!(batch["status"], "partial");
+    assert_eq!(batch["applied_count"], 3);
+    assert_eq!(batch["unchanged_count"], 0);
+    assert_eq!(batch["failed_count"], 1);
     assert_eq!(results.len(), 4);
     assert_eq!(results[0]["status"], "applied");
     assert!(results[0]["revision"].as_str().is_some());
@@ -828,6 +845,10 @@ async fn batch_noop_edit_reports_unchanged_and_success_outcome() {
     .await;
     match outcome {
         ToolOutcome::Success { result } => {
+            assert_eq!(result["status"], "unchanged");
+            assert_eq!(result["applied_count"], 0);
+            assert_eq!(result["unchanged_count"], 1);
+            assert_eq!(result["failed_count"], 0);
             assert_eq!(result["results"][0]["edit"], "unchanged");
             assert_eq!(result["results"][0]["status"], "unchanged");
         }

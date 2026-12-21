@@ -120,11 +120,17 @@ fn instruction_label(index: usize, message: &Message) -> String {
         } else {
             format!("Instruction {}", index + 1)
         }
-    } else if text.starts_with("Local paths may be workspace-relative") {
+    } else if text.starts_with("Local paths may be workspace-relative")
+        || text.starts_with("Use exact local paths, absolute or relative")
+    {
         "Path & secret policy".into()
     } else if text.starts_with("Investigate first. Use ask_user") {
         "Clarification rules".into()
-    } else if text.starts_with("Commands run as the Windows user") {
+    } else if text.starts_with("To inspect or update Optimal's provider/model catalog") {
+        "Catalog management".into()
+    } else if text.starts_with("Commands run as the Windows user")
+        || text.starts_with("Use sh with command for /bin/sh")
+    {
         "Shell guidance".into()
     } else if text.starts_with("Shell commands and tests are unavailable") {
         "Shell unavailable notice".into()
@@ -132,6 +138,29 @@ fn instruction_label(index: usize, message: &Message) -> String {
         "Approved plan context".into()
     } else if text.starts_with("Revise the previous plan") {
         "Plan revision context".into()
+    } else if text.starts_with("The previous response hit its output limit") {
+        "Output limit recovery".into()
+    } else if text.starts_with("The last two tool batches only reread") {
+        "Repeated reads notice".into()
+    } else if text.starts_with("Invalid tool call (")
+        || text.starts_with("The entire previous tool batch was rejected")
+        || text.starts_with("Your previous response contained no visible text")
+    {
+        "Tool retry feedback".into()
+    } else if text.starts_with("The workspace changed.")
+        || text.starts_with("Some batch items failed.")
+        || text.starts_with("A previous operation may have executed.")
+        || text.starts_with("A file revision changed.")
+        || text.starts_with("Search coverage is incomplete.")
+        || text.starts_with("The operation did not confirm")
+    {
+        "Evidence guidance".into()
+    } else if text.starts_with("No calls were executed.")
+        || text.starts_with("The previous turn")
+        || text.starts_with("Before giving a final answer")
+        || text.starts_with("The task list still has")
+    {
+        "Turn guidance".into()
     } else {
         format!("Instruction {}", index + 1)
     }
@@ -604,5 +633,29 @@ mod tests {
         assert_eq!(res.parts.len(), 1);
         assert_eq!(res.parts[0].category, ContextCategory::Shell);
         assert!(!res.parts[0].is_input);
+    }
+
+    #[test]
+    fn instruction_labels_cover_catalog_and_dynamic_guidance() {
+        assert_eq!(
+            instruction_label(
+                3,
+                &Message::text(
+                    Role::System,
+                    "To inspect or update Optimal's provider/model catalog live without restarting: use inspect_catalog."
+                )
+            ),
+            "Catalog management"
+        );
+        assert_eq!(
+            instruction_label(
+                5,
+                &Message::text(
+                    Role::System,
+                    "The workspace changed. Earlier checks do not verify the current revision."
+                )
+            ),
+            "Evidence guidance"
+        );
     }
 }

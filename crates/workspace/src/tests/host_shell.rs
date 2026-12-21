@@ -266,6 +266,33 @@ async fn shell_supports_timeouts_powershell_argv_utf16le_detection_and_log_searc
     assert_eq!(timeout_res["timeout_seconds"], 1);
     assert!(timeout_res["elapsed_ms"].as_u64().unwrap() >= 900);
 
+    for bad_timeout in [0, 601] {
+        let outcome = tool(
+            &run,
+            "execute_command",
+            json!({"command": "echo nope", "timeout_seconds": bad_timeout}),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                ToolOutcome::Failed {
+                    code: Some(ToolFailureCode::InvalidTimeout),
+                    ref message
+                } if message.contains("1") && message.contains("600")
+            ),
+            "expected InvalidTimeout for {bad_timeout}, got {outcome:?}"
+        );
+    }
+    let exec_def = run
+        .definitions()
+        .iter()
+        .find(|def| def.name == "execute_command")
+        .unwrap();
+    assert!(exec_def.description.contains("1–600"));
+    assert!(exec_def.description.contains("240"));
+    assert!(exec_def.description.contains("non-ASCII"));
+
     // M6 + M7: PowerShell mode preserves inline JSON and writes UTF-8 via Out-File
     let ps = result(
         tool(

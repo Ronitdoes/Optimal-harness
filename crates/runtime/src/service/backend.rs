@@ -777,6 +777,28 @@ impl ModelProvider for Demo {
                 return Ok(FinishReason::ToolCalls);
             }
             #[cfg(all(test, feature = "workspace"))]
+            if request.messages.iter().any(|m| {
+                matches!(m.content.as_slice(),
+                [Content::ToolResult { call_id, result }] if call_id == "clarification-fixture"
+                    && result["result"]["answers"]["goal"]["text"] == "Write .env.synthetic")
+            }) {
+                emit(ModelEvent::ReasoningDelta("Synthetic reasoning".into()))?;
+                emit(ModelEvent::TextDelta("Pending draft".into()))?;
+                for (index, path) in [(0, "sibling.txt"), (1, ".env.synthetic")] {
+                    emit(ModelEvent::ToolCallStarted {
+                        index,
+                        id: format!("fixture-{index}"),
+                        name: "write_file".into(),
+                    })?;
+                    emit(ModelEvent::ToolArgumentsDelta {
+                        index,
+                        delta: serde_json::json!({"path":path, "content":"PRIVATE_TEST_VALUE"})
+                            .to_string(),
+                    })?;
+                }
+                return Ok(FinishReason::ToolCalls);
+            }
+            #[cfg(all(test, feature = "workspace"))]
             if request
                 .tools
                 .iter()

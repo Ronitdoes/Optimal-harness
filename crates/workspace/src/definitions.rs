@@ -115,7 +115,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "execute_command",
-            "Run a live Windows command with the curated environment. Use command with cmd (default), powershell (Windows PowerShell) or pwsh (PowerShell 7 if installed). For other interpreters use shell=argv with program and args only. The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately.",
+            "Run a live Windows command with the curated environment. Use command with cmd (default), powershell (Windows PowerShell) or pwsh (PowerShell 7 if installed). For other interpreters use shell=argv with program and args only. Use shell=powershell or shell=argv for non-ASCII literals (cmd may mangle non-ASCII text via Windows code-page conversion). Set timeout_seconds to 1–600 (default 240). The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately.",
             &[
                 ("command", Text, false),
                 ("path", Text, false),
@@ -129,8 +129,8 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "git_status",
-            "Show staged, unstaged and untracked file changes. Set path to limit the view to a local directory. Use list_files to find empty directories.",
-            &[("path", Text, false)],
+            "Show staged, unstaged and untracked file changes. Use path for a local directory or file for one exact local file. Use list_files to find empty directories.",
+            &[("path", Text, false), ("file", Text, false)],
         ),
         (
             "git_diff",
@@ -219,6 +219,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         .collect()
 }
 
+#[cfg(any(unix, feature = "service"))]
 pub(super) fn enabled(write: bool, shell: bool) -> Vec<ToolDefinition> {
     let mut tools = definitions();
     tools.retain(|tool| match tool.name.as_str() {

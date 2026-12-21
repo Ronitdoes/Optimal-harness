@@ -15,16 +15,16 @@ pub(in crate::storage::sqlite) fn model_attempt(
 pub(in crate::storage::sqlite) fn record_tool_correction(
     db: &mut Connection,
     id: i64,
-    kind: CorrectionKind,
-    position: usize,
+    correction: ToolCorrection,
 ) -> Result<()> {
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
-    let name = match kind {
-        CorrectionKind::Schema => "tool_correction",
-        CorrectionKind::Parse => "tool_parse_correction",
+    let name = if correction.kind == CorrectionKind::Parse {
+        "tool_parse_correction"
+    } else {
+        "tool_correction"
     };
-    event(&tx, run, name, &serde_json::json!({"position": position}))?;
+    event(&tx, run, name, &correction)?;
     tx.commit()?;
     Ok(())
 }

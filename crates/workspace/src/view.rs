@@ -280,14 +280,6 @@ pub(super) fn search(
     options: SearchOptions,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    if !options.include_excluded && !path.external() && path.parts().any(build_directory) {
-        return Ok(json!({
-            "matches": [],
-            "truncated": true,
-            "truncation_reason": "path_excluded",
-            "scope_note": "This path is inside an excluded build directory. Set include_excluded: true to search it."
-        }));
-    }
     search::internal(workspace, path, pattern, filenames, options, cancel)
 }
 

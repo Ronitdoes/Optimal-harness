@@ -88,6 +88,14 @@ fn update_definition() -> ToolDefinition {
     }
 }
 
+pub(super) fn definitions() -> Vec<ToolDefinition> {
+    vec![
+        inspect_definition(),
+        fetch_definition(),
+        update_definition(),
+    ]
+}
+
 pub(super) fn is_catalog_tool(name: &str) -> bool {
     matches!(
         name,

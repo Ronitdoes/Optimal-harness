@@ -1262,12 +1262,11 @@ impl SessionStore for SqliteSessionStore {
 
     fn record_tool_correction(
         &mut self,
-        kind: CorrectionKind,
-        position: usize,
+        correction: ToolCorrection,
     ) -> BoxFuture<'_, StoreResult<()>> {
         store_future(async move {
             let run = self.run()?;
-            self.work(move |db| journal::record_tool_correction(db, run, kind, position))
+            self.work(move |db| journal::record_tool_correction(db, run, correction))
                 .await
         })
     }

@@ -177,6 +177,8 @@ impl Desktop {
                                     &entity,
                                     snapshot,
                                     state.selected_category,
+                                    state.hovered_category,
+                                    state.hovered_setup,
                                 )),
                         )
                         .child(
@@ -186,9 +188,11 @@ impl Desktop {
                                 .gap(px(8.))
                                 .child(self.timeline_header(state.chart_mode, cx))
                                 .child(charts::timeline_chart(
+                                    &entity,
                                     snapshot,
                                     state.chart_mode,
                                     state.hovered_bar,
+                                    state.hovered_category,
                                 )),
                         )
                         .child(self.session_section(&entity, snapshot, state))
@@ -209,8 +213,16 @@ impl Desktop {
             }
         };
 
+        let modal = match (&state.data, &state.selected_tool) {
+            (Load::Ready(snapshot), Some(name)) => {
+                self.tool_detail_modal(&entity, snapshot, state, name)
+            }
+            _ => None,
+        };
+
         Some(
             div()
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
@@ -220,7 +232,206 @@ impl Desktop {
                 .overflow_hidden()
                 .bg(rgb(WORKSPACE))
                 .child(header)
-                .child(div().flex_1().min_h_0().flex().flex_col().child(body)),
+                .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+                .when_some(modal, |root, overlay| root.child(overlay)),
+        )
+    }
+
+    fn tool_detail_modal(
+        &self,
+        entity: &Entity<Desktop>,
+        snapshot: &ContextSnapshot,
+        state: &ContextViewState,
+        tool_name: &str,
+    ) -> Option<gpui_kit::Stateful<Div>> {
+        let detail = snapshot.tool_details.get(tool_name)?.clone();
+        let tools: Vec<&optimal_core::agent::ContextSetupItem> = snapshot
+            .setup_rows
+            .iter()
+            .find(|row| row.id == "tool_catalog")
+            .map(|row| {
+                row.items
+                    .iter()
+                    .filter(|item| snapshot.tool_details.contains_key(&item.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let current_idx = tools.iter().position(|item| item.name == tool_name);
+        let tokens = current_idx.map(|i| tools[i].tokens).unwrap_or(0);
+        let prev_name = current_idx
+            .filter(|&i| i > 0)
+            .map(|i| tools[i - 1].name.clone());
+        let next_name = current_idx
+            .filter(|&i| i + 1 < tools.len())
+            .map(|i| tools[i + 1].name.clone());
+
+        let close_backdrop = entity.clone();
+        let close_btn = entity.clone();
+        let copy_text = detail.clone();
+        let prev_entity = entity.clone();
+        let next_entity = entity.clone();
+
+        let dialog = div()
+            .id("ctx-tool-detail-dialog")
+            .w_full()
+            .max_w(px(640.))
+            .max_h(gpui_kit::relative(0.86))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgba(LINE))
+            .bg(rgb(0x18181a))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_click(|_, _, _| {})
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(rgba(LINE))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(icon(LAYOUT_LIST, 14.).text_color(rgb(MUTED)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(tool_name.to_owned()),
+                            )
+                            .when(tokens > 0, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(DIM))
+                                        .child(format!("~{tokens} tok")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_none()
+                            .when_some(prev_name, |bar, target| {
+                                bar.child(
+                                    div()
+                                        .id("ctx-tool-prev")
+                                        .size(px(24.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(HOVER)))
+                                        .tooltip(|w, a| Tooltip::new("Previous tool").build(w, a))
+                                        .on_click(move |_, _, app| {
+                                            prev_entity.update(app, |this, cx| {
+                                                if let Some(state) = &mut this.context_preview {
+                                                    state.selected_tool = Some(target.clone());
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .child(icon(CHEVRON_UP, 13.).text_color(rgb(MUTED))),
+                                )
+                            })
+                            .when_some(next_name, |bar, target| {
+                                bar.child(
+                                    div()
+                                        .id("ctx-tool-next")
+                                        .size(px(24.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(HOVER)))
+                                        .tooltip(|w, a| Tooltip::new("Next tool").build(w, a))
+                                        .on_click(move |_, _, app| {
+                                            next_entity.update(app, |this, cx| {
+                                                if let Some(state) = &mut this.context_preview {
+                                                    state.selected_tool = Some(target.clone());
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .child(icon(DOWN, 13.).text_color(rgb(MUTED))),
+                                )
+                            })
+                            .child(button("ctx-tool-copy", "Copy").ghost().small().on_click(
+                                move |_, _, app| {
+                                    app.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                },
+                            ))
+                            .child(
+                                icon_button("ctx-tool-close", CLOSE, "Close tool details")
+                                    .on_click(move |_, _, app| {
+                                        close_btn.update(app, |this, cx| {
+                                            if let Some(state) = &mut this.context_preview {
+                                                state.selected_tool = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                state.tool_detail_scroll.vertical(
+                    div()
+                        .id("ctx-tool-detail-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p(px(14.))
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(rgb(0xd4d4d8))
+                        .child(SelectableText::new(
+                            SharedString::from(format!("ctx-tool-json-{tool_name}")),
+                            detail,
+                        )),
+                ),
+            );
+
+        Some(
+            div()
+                .id("ctx-tool-detail-backdrop")
+                .absolute()
+                .inset_0()
+                .p_4()
+                .bg(rgba(0x000000a8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(move |_, _, app| {
+                    close_backdrop.update(app, |this, cx| {
+                        if let Some(state) = &mut this.context_preview {
+                            state.selected_tool = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(dialog),
         )
     }
 
@@ -360,7 +571,10 @@ impl Desktop {
                             }),
                     ),
             )
-            .child(charts::context_stacked_bar(snapshot))
+            .child(charts::context_stacked_bar(
+                snapshot,
+                state.hovered_category,
+            ))
     }
 
     fn timeline_header(&self, mode: ChartMode, cx: &mut Context<Self>) -> Div {
@@ -433,6 +647,8 @@ impl Desktop {
             let row_id = cat.as_id();
             let expanded = state.expanded_rows.contains(row_id);
             let selected = state.selected_category == Some(cat);
+            let hovered = state.hovered_category == Some(cat);
+            let highlighted = hovered || selected || expanded;
             let color = category_color(cat);
             let bar_frac = (item.tokens as f32 / denom as f32).clamp(0.0, 1.0);
             let in_hint = if item.tokens > 0 && item.input_tokens > 0 && item.output_tokens > 0 {
@@ -444,6 +660,7 @@ impl Desktop {
             };
             let has_details = !item.top_items.is_empty();
             let handle = entity.clone();
+            let hover_handle = entity.clone();
             let key = row_id.to_owned();
 
             let row_el = div()
@@ -456,20 +673,34 @@ impl Desktop {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .when(selected, |r| r.bg(rgba(NAV_HOVER)))
-                .when(has_details, |r| {
-                    r.cursor_pointer()
-                        .hover(|s| s.bg(rgba(NAV_HOVER)))
-                        .on_click(move |_, _, app| {
-                            handle.update(app, |this, cx| {
-                                if let Some(state) = &mut this.context_preview {
-                                    if !state.expanded_rows.insert(key.clone()) {
-                                        state.expanded_rows.remove(&key);
-                                    }
+                .when(selected, |r| r.bg(rgba(NAV_SELECTED)))
+                .when(!selected && hovered, |r| r.bg(rgba(NAV_HOVER)))
+                .on_hover(move |entering, _, app| {
+                    hover_handle.update(app, |this, cx| {
+                        if let Some(state) = &mut this.context_preview {
+                            if *entering {
+                                if state.hovered_category != Some(cat) {
+                                    state.hovered_category = Some(cat);
                                     cx.notify();
                                 }
-                            });
-                        })
+                            } else if state.hovered_category == Some(cat) {
+                                state.hovered_category = None;
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .when(has_details, |r| {
+                    r.cursor_pointer().on_click(move |_, _, app| {
+                        handle.update(app, |this, cx| {
+                            if let Some(state) = &mut this.context_preview {
+                                if !state.expanded_rows.insert(key.clone()) {
+                                    state.expanded_rows.remove(&key);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })
                 })
                 .child(
                     div()
@@ -484,18 +715,12 @@ impl Desktop {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(13.))
-                                .font_weight(if item.tokens >= 5_000 {
-                                    FontWeight::NORMAL
-                                } else {
+                                .font_weight(if highlighted {
                                     FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
                                 })
-                                .text_color(rgb(
-                                    if item.tokens >= 5_000 && !expanded && !selected {
-                                        MUTED
-                                    } else {
-                                        TEXT
-                                    },
-                                ))
+                                .text_color(rgb(if highlighted { TEXT } else { MUTED }))
                                 .child(cat.label()),
                         )
                         .when_some(in_hint, |r, hint| {
@@ -604,16 +829,33 @@ impl Desktop {
         state: &ContextViewState,
     ) -> Div {
         let denom = snapshot.used_tokens.max(1);
+        let hover_card = entity.clone();
         let mut card = div()
+            .id("ctx-setup-card")
             .w_full()
             .rounded(px(10.))
             .border_1()
-            .border_color(rgba(LINE))
+            .border_color(rgba(if state.hovered_setup {
+                0xffffff38
+            } else {
+                LINE
+            }))
             .bg(rgba(TASK_CARD_BG))
             .p(px(6.))
             .flex()
             .flex_col()
-            .gap(px(2.));
+            .gap(px(2.))
+            .on_hover(move |entering, _, app| {
+                hover_card.update(app, |this, cx| {
+                    if let Some(state) = &mut this.context_preview {
+                        let next = *entering;
+                        if state.hovered_setup != next {
+                            state.hovered_setup = next;
+                            cx.notify();
+                        }
+                    }
+                });
+            });
 
         for row in &snapshot.setup_rows {
             let row_key = format!("setup:{}", row.id);
@@ -622,6 +864,7 @@ impl Desktop {
             let has_items = !row.items.is_empty();
             let handle = entity.clone();
             let toggle_key = row_key.clone();
+            let is_tool_catalog = row.id == "tool_catalog";
 
             card = card.child(
                 div()
@@ -700,26 +943,53 @@ impl Desktop {
             if expanded && has_items {
                 card = card.child(
                     div()
-                        .pl(px(28.))
-                        .pr(px(10.))
+                        .pl(px(22.))
+                        .pr(px(6.))
                         .pb(px(6.))
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(2.))
                         .children(row.items.iter().map(|item| {
+                            let clickable =
+                                is_tool_catalog && snapshot.tool_details.contains_key(&item.name);
+                            let click_entity = entity.clone();
+                            let tool_name = item.name.clone();
                             div()
+                                .id(SharedString::from(format!(
+                                    "ctx-setup-item-{}-{}",
+                                    row.id, item.name
+                                )))
                                 .w_full()
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(px(5.))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .text_size(px(11.5))
+                                .when(clickable, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(rgba(NAV_HOVER)))
+                                        .tooltip(|w, a| {
+                                            Tooltip::new("Click to view tool definition")
+                                                .build(w, a)
+                                        })
+                                        .on_click(move |_, _, app| {
+                                            click_entity.update(app, |this, cx| {
+                                                if let Some(state) = &mut this.context_preview {
+                                                    state.selected_tool = Some(tool_name.clone());
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                })
                                 .child(
                                     div()
                                         .min_w_0()
                                         .truncate()
                                         .font_family(MONO_FONT)
-                                        .text_color(rgb(DIM))
+                                        .text_color(rgb(if clickable { MUTED } else { DIM }))
                                         .child(item.name.clone()),
                                 )
                                 .child(

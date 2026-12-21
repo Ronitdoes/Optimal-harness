@@ -27,10 +27,14 @@ pub(crate) struct ContextViewState {
     pub(crate) chart_mode: ChartMode,
     pub(crate) view_mode: ViewMode,
     pub(crate) selected_category: Option<ContextCategory>,
+    pub(crate) hovered_category: Option<ContextCategory>,
+    pub(crate) hovered_setup: bool,
     pub(crate) expanded_rows: BTreeSet<String>,
+    pub(crate) selected_tool: Option<String>,
     pub(crate) hovered_bar: Option<usize>,
     pub(crate) scroll: scroll::PaneScroll,
     pub(crate) raw_scroll: scroll::PaneScroll,
+    pub(crate) tool_detail_scroll: scroll::PaneScroll,
     pub(crate) request_seq: u64,
     pub(crate) raw_json: Option<SharedString>,
 }
@@ -42,10 +46,14 @@ impl ContextViewState {
             chart_mode: ChartMode::Added,
             view_mode: ViewMode::Visual,
             selected_category: None,
+            hovered_category: None,
+            hovered_setup: false,
             expanded_rows: BTreeSet::new(),
+            selected_tool: None,
             hovered_bar: None,
             scroll: scroll::PaneScroll::default(),
             raw_scroll: scroll::PaneScroll::default(),
+            tool_detail_scroll: scroll::PaneScroll::default(),
             request_seq,
             raw_json: None,
         }
@@ -80,9 +88,9 @@ pub(crate) fn category_icon(category: ContextCategory) -> &'static str {
     match category {
         ContextCategory::Shell => TERMINAL,
         ContextCategory::Files => FILE,
-        ContextCategory::Thinking => SPARKLES,
-        ContextCategory::HttpMedia => GLOBE,
-        ContextCategory::Planning => PLAN_ICON,
+        ContextCategory::Thinking => BRAIN,
+        ContextCategory::HttpMedia => ARROW_LEFT_RIGHT,
+        ContextCategory::Planning => CLIPBOARD_LIST,
         ContextCategory::Messages => MESSAGE,
         ContextCategory::Notices => INFO,
     }
@@ -90,9 +98,9 @@ pub(crate) fn category_icon(category: ContextCategory) -> &'static str {
 
 pub(crate) fn setup_icon(id: &str) -> &'static str {
     match id {
-        "tool_catalog" => WRENCH,
-        "system" => SHIELD,
-        _ => SLIDERS,
+        "tool_catalog" => LAYOUT_LIST,
+        "system" => SLIDERS,
+        _ => LAYERS,
     }
 }
 
@@ -198,6 +206,7 @@ impl Desktop {
         if let Some(state) = self.context_preview.take() {
             state.scroll.wheel.cancel();
             state.raw_scroll.wheel.cancel();
+            state.tool_detail_scroll.wheel.cancel();
         }
     }
 

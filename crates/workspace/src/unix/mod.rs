@@ -82,6 +82,10 @@ enum Error {
     OutputUnavailable,
     #[error("Invalid workspace arguments.")]
     Invalid,
+    #[error("timeout_seconds must be an integer between 1 and {max_seconds}.")]
+    InvalidTimeout { max_seconds: u64 },
+    #[error("Background session '{0}' was not found.")]
+    SessionNotFound(String),
     #[error("Expected UTF-8 text without NUL bytes.")]
     Text,
     #[error("start_line must be positive.")]
@@ -122,7 +126,8 @@ impl Error {
             Self::Changed => Code::Conflict,
             Self::WaitTimeout(_) => Code::CommandTimeout,
             Self::HttpFailed(_) => Code::HttpFailed,
-            Self::OutputUnavailable => Code::NotFound,
+            Self::OutputUnavailable | Self::SessionNotFound(_) => Code::NotFound,
+            Self::InvalidTimeout { .. } => Code::InvalidTimeout,
             Self::Scope(_) | Self::Unsupported => Code::ScopeUnavailable,
             Self::Limit | Self::ReadLineLimit { .. } => Code::LimitExceeded,
             Self::InvalidByteOffset => Code::InvalidByteOffset,

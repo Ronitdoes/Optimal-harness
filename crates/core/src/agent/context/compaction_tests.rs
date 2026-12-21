@@ -99,6 +99,7 @@ async fn prepare_mock(
         budget,
         None,
         &mut None,
+        None,
         Some(Writer {
             provider,
             fence: &fence,
@@ -218,4 +219,52 @@ fn legacy_archive_search_and_pagination() {
     assert!(lookup(Some("T1"), "", offset - 1).is_none());
     assert!(lookup(Some("T1"), "", offset).is_some());
     assert!(lookup(Some("T2"), "", 0).is_none());
+}
+
+#[tokio::test]
+async fn correction_is_charged_but_never_archived_during_compaction() {
+    let mut store = long_session().await;
+    let budget = Budget {
+        window: 8192,
+        input: 8192,
+        desired_output: 1024,
+        provider_selected: false,
+        source: OutputLimitSource::Default,
+        fallback: false,
+    };
+    let feedback = Message::text(Role::System, "TEMPORARY_CORRECTION".repeat(32));
+    let mut projection = None;
+    let request = prepare_cached(
+        &mut store,
+        &prompt(),
+        budget,
+        None,
+        &mut projection,
+        Some(&feedback),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(request.messages.last(), Some(&feedback));
+    assert!(request.input + request.output.unwrap() <= budget.room());
+    assert!(
+        !store
+            .checkpoint()
+            .unwrap()
+            .summary
+            .contains("TEMPORARY_CORRECTION")
+    );
+    let normal = prepare_cached(
+        &mut store,
+        &prompt(),
+        budget,
+        None,
+        &mut projection,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(normal.messages.last(), store.history().last());
+    assert!(!normal.messages.contains(&feedback));
 }

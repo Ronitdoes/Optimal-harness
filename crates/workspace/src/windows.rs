@@ -128,6 +128,10 @@ enum Error {
     ShellCommandLimit { limit: usize },
     #[error("The workspace operation received an invalid argument.")]
     Invalid,
+    #[error("timeout_seconds must be an integer between 1 and {max_seconds}.")]
+    InvalidTimeout { max_seconds: u64 },
+    #[error("Background session '{0}' was not found.")]
+    SessionNotFound(String),
     #[error("The search pattern must be non-empty.")]
     EmptySearchPattern,
     #[error(r"The search pattern must be a valid regular expression. To match Markdown filenames, use \.md$ in filename mode.")]
@@ -202,6 +206,8 @@ impl Error {
             Self::DirectoryNotEmpty => (Some(DirectoryNotEmpty), self.to_string()),
             Self::StartLineOutOfRange(_) => (Some(StartLineOutOfRange), self.to_string()),
             Self::InvalidByteOffset => (Some(InvalidByteOffset), self.to_string()),
+            Self::InvalidTimeout { .. } => (Some(InvalidTimeout), self.to_string()),
+            Self::SessionNotFound(_) => (Some(NotFound), self.to_string()),
             Self::FileInUse => (Some(FileInUse), self.to_string()),
             Self::RecoveryRequired(_) => (Some(RecoveryRequired), self.to_string()),
             Self::OutputUnavailable | Self::BodyFileNotFound => (Some(NotFound), self.to_string()),

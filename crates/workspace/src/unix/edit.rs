@@ -434,20 +434,40 @@ fn batch(
         }
         calls.push(op);
     }
-    let mut applied = false;
+    let mut applied_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut failed_count = 0usize;
     let mut results = Vec::new();
     for op in calls {
         let result = match execute(root, tracker, &op, cancel) {
             Ok(mut value) => {
                 value["status"] = value["edit"].clone();
-                applied |= value["edit"] == "applied";
+                if value["edit"] == "applied" {
+                    applied_count += 1;
+                } else {
+                    unchanged_count += 1;
+                }
                 value
             }
             Err(err) => {
+                failed_count += 1;
                 json!({"status":"failed","path":op.arguments().get("path"),"message":err.to_string()})
             }
         };
         results.push(result);
     }
-    Ok(json!({"results":results,"edit":if applied {"applied"}else{"unchanged"}}))
+    let status = match (applied_count, unchanged_count, failed_count) {
+        (0, _, f) if f > 0 => "failed",
+        (a, u, f) if (a > 0 || u > 0) && f > 0 => "partial",
+        (0, _, 0) => "unchanged",
+        _ => "applied",
+    };
+    Ok(json!({
+        "status": status,
+        "applied_count": applied_count,
+        "unchanged_count": unchanged_count,
+        "failed_count": failed_count,
+        "results": results,
+        "edit": if applied_count > 0 { "applied" } else { "unchanged" },
+    }))
 }

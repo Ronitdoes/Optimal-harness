@@ -36,8 +36,9 @@ The service allows four active runs, including runs awaiting approval. A fifth s
 
 | Desktop permission | Behavior |
 | --- | --- |
-| **Shell off** | File writes require approval. Shell commands are disabled. |
-| **Shell on** | File writes and live Windows commands require approval. |
+| **Read only** | File inspection and Git tools only. Edits and shell commands are disabled. |
+| **Ask before edits** | File writes require approval. Shell commands are disabled. |
+| **Ask before edits and commands** (default) | File writes and live Windows commands require approval. |
 | **Full control** | Allowed writes and shell operations run without an approval prompt. |
 
 File tools can access sensitive files anywhere on fixed local NTFS drives, including outside the selected project. Commands run as your Windows user and change live files. Plan mode disables command execution and file changes.

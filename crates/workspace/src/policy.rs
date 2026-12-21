@@ -10,7 +10,8 @@ impl ToolPolicy for WorkspaceRun {
                         | Error::EmptySearchPattern
                         | Error::InvalidRevision
                         | Error::InvalidStartLine
-                        | Error::InvalidByteOffset)
+                        | Error::InvalidByteOffset
+                        | Error::InvalidTimeout { .. })
             ) {
                 Decision::Allow
             } else {

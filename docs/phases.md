@@ -10,7 +10,7 @@ Use [Architecture](architecture.md) for the current design. Phases 0–5 cover t
 | 3 · Persistence | [SQLite sessions and approvals](phase-3.md) | Recover completed answers and pending approvals. Surface uncertain execution and claim a tool call at most once. |
 | 4 · Desktop | [Build, launch, and reconnect](phase-4.md) | Exercise the core GPUI workflows, history paging, reconnect, and competing approval responses. |
 | 5 · Release hardening | [Windows installer, diagnostics, and recovery](phase-5.md) | Qualify clean install, upgrade, uninstall, and recovery on the Windows 11 x64 release matrix. Verify runtime limits and the file and shell permission labels. |
-| 6 · Expansion | [macOS and Linux desktop release plan](macos-linux-release.md), additional providers, skills, MCP, interactive terminals, Git worktrees, and code indexing | Qualify each new platform and capability against the existing provider, permission, persistence, and recovery contracts. |
+| 6 · Expansion | macOS and Linux desktop qualification, additional providers, skills, MCP, interactive terminals, Git worktrees, and code indexing | Qualify each new platform and capability against the existing provider, permission, persistence, and recovery contracts. |
 
 ## Native verification
 
@@ -24,4 +24,4 @@ cargo clippy --workspace --locked --offline --all-targets --all-features -- -D w
 
 Before timed verification, warm the test build with `cargo test -p optimal-desktop --locked --offline --all-targets --no-run`. Run the service and desktop suites separately so each has its own time budget and results.
 
-On December 17, 2026, Windows x64 workspace verification recorded **344 passing tests, 0 failures, and 3 ignored tests** (`optimal-cli`: 4, `optimal-core`: 39, `optimal-desktop`: 74, `optimal-integration`: 43, `optimal-providers`: 48, `optimal-runtime`: 65 + 1 ignored, `optimal-workspace`: 71 + 2 ignored). Workspace-wide strict Clippy (`--all-targets --all-features -- -D warnings`) passed.
+On December 21, 2026, Windows x64 workspace verification (GNU toolchain with `RUSTFLAGS=-C link-self-contained=yes`) recorded **417 passing tests, 0 failures, and 4 ignored tests** (`optimal-core`: 51, `optimal-providers`: 57, `optimal-workspace`: 85 + 2 ignored, `optimal-runtime`: 81 + 1 ignored, `optimal-desktop`: 92 + 1 ignored, `optimal-integration`: 48 agent + 3 persistence). Strict Clippy (`--workspace --locked --all-targets --all-features -- -D warnings`) runs in CI on Linux and macOS; locally on Windows it is blocked by missing MinGW `cc1.exe` during the `gpui` build script.

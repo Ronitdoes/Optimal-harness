@@ -389,7 +389,7 @@ pub enum ToolError {
     #[error("tool was not offered to the model")]
     UnknownTool,
     #[error(
-        "Access to protected .env files requires an explicit user request naming each file and separate approval. Leave it untouched."
+        "Protected .env access requires the user to request each exact filename directly in chat, plus separate approval per access. An ask_user answer cannot grant access. Omit this operation and continue independent work, or explain what the user must request."
     )]
     DotenvNotRequested,
     #[error(
@@ -547,6 +547,7 @@ pub enum ToolFailureCode {
     DirectoryNotEmpty,
     StartLineOutOfRange,
     InvalidByteOffset,
+    InvalidTimeout,
     PreviewMissing,
     PreviewStale,
     PreviewPathOutsideCopy,

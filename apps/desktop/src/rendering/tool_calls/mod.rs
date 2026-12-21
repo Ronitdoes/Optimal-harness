@@ -486,8 +486,9 @@ pub(crate) fn compact_discovery_summary(
             Some(("Listed", FOLDER, path, None))
         }
         "git_status" => {
-            let target = args["path"]
+            let target = args["file"]
                 .as_str()
+                .or_else(|| args["path"].as_str())
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .unwrap_or("workspace")

@@ -107,7 +107,7 @@ See [architecture](docs/architecture.md), [native verification commands](docs/ph
 
 ## Windows benchmarks for Optimal 0.1.7
 
-Measured on Windows 11 x64 using [scripts/perf](scripts/perf/) against **Pi 1.6.0**, **OMP 19.1.1**, and **OpenCode 2.4.1** with a local scripted model. Optimal desktop numbers reflect the `0.1.7` (`a6d586d2…`) Optimal-only paired verification run (`target/perf/plan-verify/`).
+Measured on Windows 11 x64 using [scripts/perf](scripts/perf/) against **Pi 1.6.0**, **OMP 19.1.1**, and **OpenCode 2.4.1** with a local scripted model. These historical numbers reflect the `0.1.7` (`a6d586d2…`) Optimal-only paired verification run (`target/perf/plan-verify/`); current workspace packages are version `0.1.10`.
 
 ### Overall Geometric Mean (6 Shared Tasks)
 

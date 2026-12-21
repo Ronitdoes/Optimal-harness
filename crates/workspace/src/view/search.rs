@@ -150,6 +150,22 @@ fn compile_patterns(pattern: &str, case_sensitive: bool) -> Result<Arc<Pattern>>
     Ok(PATTERNS.insert(key, Pattern::Regex { line, prefilter }, 16 * 1024 * 1024))
 }
 
+fn excluded_root_json(gitignored: bool) -> Value {
+    let note = if gitignored {
+        "This path is inside an excluded or gitignored directory. Set include_excluded: true to search it."
+    } else {
+        "This path is inside an excluded build directory. Set include_excluded: true to search it."
+    };
+    json!({
+        "matches": [],
+        "truncated": true,
+        "truncation_reason": "path_excluded",
+        "coverage_complete": false,
+        "excluded_directories_skipped": 1,
+        "scope_note": note,
+    })
+}
+
 pub(super) fn internal(
     workspace: &WorkspaceInner,
     path: &Relative,
@@ -159,6 +175,14 @@ pub(super) fn internal(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let compiled = compile_patterns(pattern, options.case_sensitive)?;
+    if !options.include_excluded && !path.external() && path.parts().any(build_directory) {
+        return Ok(json!({
+            "matches": [],
+            "truncated": true,
+            "truncation_reason": "path_excluded",
+            "scope_note": "This path is inside an excluded build directory. Set include_excluded: true to search it."
+        }));
+    }
     let force_inprocess =
         std::env::var_os("OPTIMAL_FORCE_INPROCESS_SEARCH").is_some_and(|v| v == "1");
     let min_files =
@@ -213,7 +237,7 @@ pub(super) fn internal(
                 }
             }
             if root_ignored {
-                Ok(())
+                return Ok(excluded_root_json(true));
             } else {
                 rules.seed_ancestors(path)?;
                 let mut visitor = SearchWalkState {
@@ -512,8 +536,7 @@ fn try_external_search(
             prefix.push_str(part);
             let anc = Relative::parse(&prefix)?;
             if rules.ignored(&anc, true)? {
-                return finish_search_json(Ok(()), Vec::new(), false, false, 0, 1, 0, options)
-                    .map(Some);
+                return Ok(Some(excluded_root_json(true)));
             }
         }
     }

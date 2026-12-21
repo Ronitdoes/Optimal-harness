@@ -713,6 +713,10 @@ impl ModelProvider for OpenRouter {
         self.catalog.get(model)
     }
 
+    fn supports_trailing_feedback(&self) -> bool {
+        true
+    }
+
     fn allows_provider_selected_output(&self, model: &str) -> bool {
         self.catalog.contains_key(model)
             && self

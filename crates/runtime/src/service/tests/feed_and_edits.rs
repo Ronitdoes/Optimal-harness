@@ -123,7 +123,18 @@ async fn desktop_replaces_rejected_previews_and_completes_after_two_validation_e
     })
     .await;
     assert!(transcript.preview.as_ref().unwrap().id > rejected_id);
-    until(&mut pipe, &mut transcript, committed).await;
+    assert!(
+        transcript
+            .activity
+            .status
+            .as_deref()
+            .is_some_and(|s| s.contains("Retrying (1/4)"))
+    );
+    until(&mut pipe, &mut transcript, |view| {
+        committed(view) && !view.activity.active
+    })
+    .await;
+    assert!(transcript.activity.status.is_none());
     assert!(transcript.preview.is_none() && transcript.pending.is_empty());
     assert_eq!(assistant_count(&transcript), 1);
     assert!(!workspace.join("fixture.txt").exists());

@@ -31,8 +31,17 @@ fn failure(code: Code, message: &str) -> ToolOutcome {
     }
 }
 
-fn timeout(args: &Value) -> Duration {
-    Duration::from_secs(args["timeout_seconds"].as_u64().unwrap_or(60).clamp(1, 600))
+fn timeout(args: &Value) -> super::Result<Duration> {
+    match args.get("timeout_seconds") {
+        None => Ok(Duration::from_secs(60)),
+        Some(value) => {
+            let secs = value
+                .as_u64()
+                .filter(|s| (1..=600).contains(s))
+                .ok_or(super::Error::InvalidTimeout { max_seconds: 600 })?;
+            Ok(Duration::from_secs(secs))
+        }
+    }
 }
 
 pub(super) fn execute(
@@ -64,7 +73,11 @@ pub(super) fn execute(
             "Could not start the command supervisor.",
         );
     };
-    let response = exchange(&mut socket, request.as_bytes(), timeout(&args), cancel);
+    let deadline = match timeout(&args) {
+        Ok(value) => value,
+        Err(e) => return e.outcome(),
+    };
+    let response = exchange(&mut socket, request.as_bytes(), deadline, cancel);
     drop(socket);
     finish(worker, lease, response)
 }
