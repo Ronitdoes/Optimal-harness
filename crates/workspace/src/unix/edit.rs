@@ -2,7 +2,7 @@ use super::{
     Error, MAX_FILE, Result, Root, Workspace,
     changes::{self, Change},
     fs, page,
-    publish::{Snapshot, Update, hash, lease},
+    publish::{Snapshot, Update, file_lease, hash, lease, wait},
 };
 use optimal_core::{presentation::diff::consolidated_unified_diff, tools::ValidatedCall};
 use serde_json::{Value, json};
@@ -66,12 +66,23 @@ pub(super) fn execute(
     if !fs::visible(path) {
         return Err(Error::Denied);
     }
-    let _project_lease = if fs::external(&label) {
-        Some(lease(project)?)
-    } else {
-        None
-    };
-    let _lease = lease(root)?;
+    let proposed = preview(call);
+    let _leases = wait(cancel, || {
+        if proposed {
+            return Ok(None);
+        }
+        let acquire = if call.name() == "delete_directory" {
+            lease
+        } else {
+            file_lease
+        };
+        let outer = if (project.device, project.inode) != (root.device, root.inode) {
+            Some(acquire(project)?)
+        } else {
+            None
+        };
+        Ok(Some((outer, acquire(root)?)))
+    })?;
     if call.name() == "delete_directory" {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -93,7 +104,6 @@ pub(super) fn execute(
     let old = before.map(|s| s.text.as_str());
     let mut mode = before.map_or(0o600, |s| s.mode);
     let restore = args.get("restore_deleted") == Some(&Value::Bool(true));
-    let proposed = preview(call);
     let after = if call.name() == "write_file" && !args.contains_key("revision") {
         if before.is_some() {
             return Err(Error::Exists);

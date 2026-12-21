@@ -599,8 +599,20 @@ pub trait ToolPolicy: Send + Sync {
     }
 }
 
+pub struct ProjectInstruction {
+    pub path: String,
+    pub text: String,
+}
+
 pub trait ToolRegistry: Send + Sync {
     fn definitions(&self) -> &[ToolDefinition];
+
+    fn project_instructions(
+        &self,
+        _task: &[crate::model::Message],
+    ) -> BoxFuture<'static, Vec<ProjectInstruction>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
 
     fn supports_parallel(&self, _call: &ValidatedCall) -> bool {
         false

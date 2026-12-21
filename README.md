@@ -1,56 +1,117 @@
 # Optimal
 
-The native coding agent that boots in 50 ms, fits in 26 MiB, and refuses to trash your repo.
+A native coding agent for Windows, macOS and Linux. Review file changes, run commands
+and steer a conversation while the model responds. Optimal stores your sessions locally
+and runs the agent and desktop interface in one Rust process.
 
-Most coding agents are terminal wrappers or Electron apps that spend half a second booting,
-eat 100–300 MiB of RAM, and treat your working tree like a scratchpad. Optimal is a native
-Rust + GPUI desktop app built around one rule: **fast to run, safe to trust, easy to inspect.**
+[Download](https://github.com/Ronitdoes/Optimal-harness/releases) · [Installation](#install-and-connect) · [Windows benchmarks](#windows-benchmarks) · [Build from source](#build-from-source)
 
-[Download](https://github.com/Ronitdoes/Optimal-harness/releases) · [Benchmarks](#numbers-not-adjectives) · [Build from source](#build-from-source)
+![Optimal on Windows showing four projects, the pricing discussion, price.test.js, workspace files and three passing tests in PowerShell](docs/media/workspace.png)
 
----
+*An example storefront project in Optimal for Windows. The chats are sample data. The integrated terminal shows a real Node.js test run.*
 
-## Numbers, not adjectives
+## Review a change
 
-Measured on Windows 11 x64 (`scripts/perf`, scripted local model, 6 shared tasks):
+Choose **New**, select a project and type `@` to include a file. Here the question is
+why a storefront treats a price of zero as missing.
 
-| Harness | Geometric Mean | vs Optimal | Cold Start | Peak RAM | Cancel |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Optimal** | **114.86 ms** | **1.00×** | **46.6–75.4 ms** | **20.5–26.0 MiB** | **18.3 ms** |
-| Pi 1.6.0 | 584.67 ms | 5.09× slower | 282–563 ms | 91.6–118.0 MiB | 77.7 ms |
-| OMP 19.1.1 | 1,391.76 ms | 12.12× slower | 562–1,501 ms | 252.4–287.8 MiB | 113.3 ms |
-| OpenCode 2.4.1 | 4,095.43 ms | 35.65× slower | 873–2,369 ms | 88.4–90.7 MiB | 2,504.4 ms |
+![Typing a question in Optimal and selecting price.js from the project file picker](docs/media/mention.gif)
 
-*These measurements are from the historical 0.1.7 run (`a6d586d2…`). Reproduce with [scripts/perf](scripts/perf/).*
+Start with `/plan` to investigate. The agent can read files, search the project and inspect
+Git changes. Plan mode blocks edits and shell commands even in a Full control session.
 
----
+When you're ready to make changes, leave Plan mode and ask for a patch. With the default
+permissions, you approve the edit and the test command separately. Open **Inspect output**
+to check the exit status and see the diff alongside your staged and unstaged changes.
+
+Press **Enter** to steer the active run or **Escape** to stop it. Stopping leaves completed
+changes in place. File undo checks for intervening edits before restoring a previous version.
+
+## Give Optimal project instructions
+
+Put an `AGENTS.md` file at the root of the project you open in Optimal. For example,
+you can tell the agent which test command to use and which generated files to leave alone.
+Add `src/AGENTS.md` for conventions specific to `src/`. Mention a relative file path such
+as `src/price.js` in your prompt to include that directory's guidance from the first turn.
+
+Optimal refreshes the files before each model turn. Open **Context → Setup & rules →
+Project instructions** to see the sources and estimated tokens used by the last request.
+The selected model receives the included text, so keep secrets out of these files.
+Project guidance cannot grant tool permissions or override approvals.
+See [discovery and limits](docs/phase-2.md#project-instructions).
+
+## Inspect the context window
+
+Click the context indicator beside the model name to see how much of the window the
+conversation uses. The panel breaks down messages, system instructions and tool definitions.
+It shares the preview area with the file viewer, so the workspace tree and terminal stay in place.
+
+![Context showing the Cache chart and token use for files, shell, thinking, HTTP and media, planning, notices and messages](docs/media/context.png)
+
+*This 23-turn demo uses simulated token counts and cache activity to show how the panel works.*
 
 ## Why switch
 
-**It stays out of your way until you need control.**
-Review changes before approving them. File tools check the expected file
-revision through pinned handles, write a synced recovery record before touching disk, and keep
-turn-level undo separate from shell side effects. Protected `.env` files require explicit approval for reads even in Full control.
+| When you want to… | What Optimal gives you |
+| --- | --- |
+| Review a patch alongside your own work | Separate labels for proposed edits, staged changes and unstaged changes. Expand one file, inspect line numbers or copy its patch. |
+| Protect an edit you made while the agent was working | File tools check the expected revision before writing. Turn-level undo checks for intervening edits before restoring files. |
+| See what uses the context window | The Context panel shows token usage, cache activity and tool definitions. Open a schema when you need its details. |
+| Try another approach | Fork a conversation to explore an alternative while keeping the original discussion. Both branches can still affect the same working files. |
+| Resume interrupted work | A local SQLite journal retains messages, approvals and tool results. If the app lost a result after starting an operation, inspect the outcome before retrying. |
+| Choose a model for each task | Connect OpenRouter, GitHub Copilot or a compatible endpoint. Adjust reasoning effort when the selected model supports it. |
 
-**It doesn't hide what it's sending to the model.**
-Open the Context panel to see where every token went (Files, Shell, Thinking, Messages, Setup),
-your actual prompt cache hit rate, an adaptively bucketed timeline across long sessions, and the
-exact JSON schema of every tool.
+**Local-first storage still leaves you in charge of what you share.** Conversations live on
+your machine. A remote provider receives the prompts and context sent to its model, which
+can include file contents and command output. Read the [permission guide](#session-permissions)
+before opening a sensitive project.
 
-**Crash-proof local history.**
-Everything lives in a local SQLite journal — messages, approvals, tool claims, branches, and
-compaction checkpoints. Restart, fork a branch, resume a pending approval, or back up the whole
-database in one file.
+## Windows benchmarks
 
-**Bring your own models.**
-`/connect` to OpenRouter, GitHub Copilot, or your own OpenAI-compatible/Anthropic/Gemini endpoint.
-Edit or add models live without restarting. Run offline with the built-in demo when testing.
+Optimal had the lowest median time on each of six scripted tasks among the four native
+Windows harnesses tested. Its geometric mean was about one fifth of Pi's.
 
-**Built-in workbench, no tab juggling.**
-Integrated ConPTY/PTY terminal, persistent background processes with port-owner lookup, HTTP
-requests without shell quoting, scheduled workflows, and an authenticated local automation API.
+![Median task times for Optimal, Pi, OMP and OpenCode. Optimal ranged from 76.30 ms for parallel reads to 181.20 ms for exploration.](docs/media/tasks.png)
 
----
+| Harness | Mean task time¹ | Cold start | Peak working set | Cancel |
+| --- | ---: | ---: | ---: | ---: |
+| **Optimal 0.1.7** | **114.86 ms** | **46.6–75.4 ms** | **20.5–26.0 MiB** | **18.30 ms** |
+| Pi 1.6.0 | 584.67 ms | 282.0–562.7 ms | 91.6–118.0 MiB | 77.70 ms |
+| OMP 19.1.1 | 1,391.76 ms | 562.3–1,500.6 ms | 252.4–287.8 MiB | 113.33 ms |
+| OpenCode 2.4.1 | 4,095.43 ms | 873.0–2,369.1 ms | 88.4–90.7 MiB | 2,504.38 ms |
+
+¹ The score is the geometric mean of median times for exploration, a bug fix, Git inspection,
+history, parallel reads and a ten-file refactor. Cancellation was measured separately.
+The 50,000-file search was excluded because OMP timed out.
+
+**How to read these numbers.** The [historical report](https://github.com/Ronitdoes/Optimal-harness/blob/e88bae95e02e942b4808987342c4281644d38db8/docs/benchmarks-desktop-2026-12-19.md)
+used a scripted local model on Windows 11 x64. The reference results came from December 19,
+2026. Optimal 0.1.7 came from a later verification run with 30 measured pairs per shared task.
+Treat the comparison as directional. It measures harness overhead under controlled responses.
+Live model speed, answer quality and time to first visible window are separate questions.
+See the [benchmark scripts](scripts/perf/) for the current tooling.
+
+**What will Task Manager show?** The table measures individual benchmark processes.
+In a separate [Windows desktop test](docs/phase-4.md#historical-windows-benchmark-results)
+with 10,000 saved messages, Optimal's sampled working set peaked at **130.20 MiB** while
+paging and streaming. Expand the Optimal group in Task Manager to see the desktop process
+separately from PowerShell, Cargo, Clippy and other tools it launched.
+
+## Automate a recurring review
+
+Set a saved conversation to **Read only**, then open **Models and providers → Automation**.
+Name a workflow **Test coverage review** and give it a focused prompt.
+
+> Review the current Git diff. For each changed behavior, point to a matching test or describe
+> one missing case. Include file paths. Skip formatting-only changes.
+
+Choose **Run now** to check the first result. Set the repeat interval to **60 minutes** for
+an hourly review, or leave it blank for manual use. Results stay with the conversation.
+
+Schedules run while the desktop is running, including while minimized. After a restart,
+a missed interval runs once. Check the conversation's current permissions before scheduling.
+For scripts, see the [authenticated local API](docs/automation.md#local-scripts).
+
 
 ## Honest trade-offs
 
@@ -99,12 +160,21 @@ Enter **/connect** to choose a provider and **/models** to select a model. GitHu
 
 ### Session permissions
 
+Choose the permission level in the composer. For a review that should leave files
+untouched, select **Read only**.
+
+<img src="docs/media/permissions.gif" width="680" alt="Opening the permission menu in Optimal and switching from Ask before edits and commands to Read only">
+
 | Mode | File changes | Agent commands |
 | --- | --- | --- |
 | Read only | Off | Off |
 | Ask before edits | Ask each time | Off |
 | **Ask before edits and commands** (default) | Ask each time | Ask each time |
 | Full control | Automatic | Automatic |
+
+![Optimal on Windows waiting for permission to write optimal-demo.txt, with the proposed contents and Allow and Deny buttons visible](docs/media/approval.png)
+
+*The offline demo pauses before writing a file. You can check the destination and contents before choosing Allow or Deny.*
 
 Selecting a project sets the working directory. **File tools can read local files outside it without a folder prompt.** Their contents can reach the model and remain in history. Operating system permissions and protected-file checks still apply. Use local NTFS on Windows, APFS on macOS or ext4 on Ubuntu. The app can refuse links, special files and unsafe replacements.
 

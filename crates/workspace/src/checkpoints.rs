@@ -630,9 +630,10 @@ pub async fn execute_cascade_undo(
     tokio::task::spawn_blocking(move || {
         let workspace = Workspace::open(&root_path, grant, WorkspacePrograms::default())?.0;
         let mut mutation = Mutation::default();
-        mutation.acquire(&workspace.root)?;
-        for entry in &entries { mutation.acquire_target(&workspace.root,&workspace.scoped(&entry.path)?)?; }
         let cancel = CancellationToken::new();
+        let paths = entries.iter().map(|entry| workspace.scoped(&entry.path)).collect::<Result<Vec<_>>>()?;
+        crate::contention::wait(&cancel, Error::Cancelled, |err| matches!(err, Error::Busy),
+            || mutation.reserve_files(&workspace.root, &paths))?;
 
         let conflicts = collect_undo_conflicts(&workspace, &entries);
         if let Some(first) = conflicts.first() {

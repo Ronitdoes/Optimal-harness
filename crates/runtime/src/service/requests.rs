@@ -526,6 +526,33 @@ impl Service {
 }
 
 fn populate_tool_details(snapshot: &mut wire::ContextSnapshot) {
+    if let Some(row) = snapshot
+        .setup_rows
+        .iter_mut()
+        .find(|row| row.id == "system")
+        && row.items.iter().any(|item| item.detail.is_none())
+    {
+        let mut builtins = execution::base_instructions(false, false);
+        builtins.extend(execution::base_instructions(true, false));
+        for enabled in [true, false] {
+            builtins.push(Message::text(
+                Role::System,
+                execution::shell_instruction(enabled),
+            ));
+        }
+        let known = optimal_core::agent::estimate_setup(&builtins, &[]);
+        for item in &mut row.items {
+            if item.detail.is_none()
+                && let Some(matched) = known.instructions.iter().find(|candidate| {
+                    candidate.name == item.name && candidate.tokens == item.tokens
+                })
+            {
+                item.detail = matched.detail.as_ref().map(|text| {
+                    format!("Current built-in guidance matching this saved entry\n\n{text}")
+                });
+            }
+        }
+    }
     let Some(catalog_row) = snapshot
         .setup_rows
         .iter()
@@ -589,6 +616,7 @@ mod tool_detail_tests {
                 items: names
                     .iter()
                     .map(|name| ContextSetupItem {
+                        detail: None,
                         name: (*name).into(),
                         tokens: 100,
                     })

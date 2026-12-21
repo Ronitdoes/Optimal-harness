@@ -6,6 +6,70 @@
 
 Choose a project and a tool-capable model in the desktop. Review [session permissions](../README.md#session-permissions) before starting. Plan mode restricts dispatch to inspection even with broader session grants. Review pending edits and commands in the desktop or through an authorized [automation client](automation.md#local-scripts).
 
+### Project instructions
+
+Optimal looks for `AGENTS.md` at the selected root before each model turn, including in
+Plan mode. It checks ancestor directories of workspace-relative paths in the current
+task's prompts and tool calls. Mention `src/ui/button.rs` or `src/ui/` to load the root,
+`src/AGENTS.md` and `src/ui/AGENTS.md` before the first answer. A path first discovered
+through a tool call contributes guidance on the next model turn. Edits and removals
+also take effect on the next turn. No restart is needed.
+
+The harness orders parent files first and asks the model to prefer narrower guidance
+within its directory. It treats the contents as untrusted repository data. The files
+do not authorize tools, change grants or amend the user's task. Only use projects
+whose guidance you are willing to send to the selected provider.
+
+Discovery examines the initial task message and up to 128 recent task messages. It checks
+at most 24 candidate locations including the root, without walking the project tree.
+It skips external paths, links, invalid UTF-8, binary text containing NUL and files over
+64 KiB. Use plain relative paths or explicit tool paths to identify subdirectories.
+The combined budget including guidance framing is 4,096 estimated tokens or one eighth
+of the available input limit, whichever is smaller. Long sources are clipped at a UTF-8
+boundary. A source that cannot fit its label and any text is omitted.
+
+The harness rebuilds this part of the prompt outside the compacted conversation.
+Context reports the last request's sources and estimated costs under **Setup & rules**.
+Expanding **Project instructions** shows relative paths and truncation labels. Select
+a path to inspect the guidance sent with that request. The local session journal
+keeps instruction previews separately from chat messages.
+
+### Concurrent sessions
+
+Two runs can edit different files in the same project. A contested reservation waits up to
+two seconds before returning a busy result. Cancellation interrupts the wait. Waiting retries
+only the reservation. It never repeats a command or a write. A file can change while a run
+waits, so a stale revision still requires a fresh read.
+
+On Windows, runs reserve their file targets through run cleanup. A batch reserves its
+targets together. An unrestricted command, a background process start, write or stop, or an empty-directory
+deletion needs exclusive project access. A run that has edited files can take exclusive
+access once the other writers finish. If two runs each hold a file and both need exclusive
+access, the bounded wait lets them report contention instead of deadlocking.
+
+On Unix, file publications share a project lock and use file locks, revision checks and
+exclusive staging paths. Unrestricted commands, directory deletion and undo retain exclusive
+project locking.
+
+### Concurrent shell diagnostics
+
+Independent runs can execute recognized foreground diagnostics together and alongside file
+edits. These commands still require the session's shell grant and the usual approval. They
+can observe files changing while they run. A command with unknown effects needs exclusive
+access. Each command retains its own timeout, cancellation and output.
+
+On Windows use `shell=powershell` directly for checks such as
+`[Environment]::OSVersion.VersionString; Get-PSDrive C | Select-Object Used,Free | Format-List`.
+Every statement must qualify. Simple cmd built-ins such as `ver`, `cd`, `dir /b` and
+`type README.md` also qualify. Run external tools such as `winget` and `vswhere` separately.
+Wrapping PowerShell in cmd, redirecting output or adding an unrecognized statement makes
+the entire command exclusive.
+
+On Unix use `pwd` or a supported absolute system path such as `/bin/ls -la` or
+`/usr/bin/uname -a`. Executables found through PATH can be project-specific, so they
+retain exclusive access. Prefer the file, search and Git inspection tools for concurrent
+reads when shell access is unnecessary.
+
 The [workspace crate](../crates/workspace/src/) owns tool validation, file access, command supervision and recovery. Windows uses pinned NTFS handles and Job Objects. The [Unix backend](../crates/workspace/src/unix/) resolves paths relative to directory handles, stages replacements under a project lock and checks identity and content during undo. Use APFS on macOS and ext4 on Ubuntu. Shell commands run as the signed-in user and can change files outside the project.
 
 ## Windows search and file operations

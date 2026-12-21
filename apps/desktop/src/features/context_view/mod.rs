@@ -30,7 +30,7 @@ pub(crate) struct ContextViewState {
     pub(crate) hovered_category: Option<ContextCategory>,
     pub(crate) hovered_setup: bool,
     pub(crate) expanded_rows: BTreeSet<String>,
-    pub(crate) selected_tool: Option<String>,
+    pub(crate) selected_detail: Option<(String, usize)>,
     pub(crate) hovered_bar: Option<usize>,
     pub(crate) scroll: scroll::PaneScroll,
     pub(crate) raw_scroll: scroll::PaneScroll,
@@ -49,7 +49,7 @@ impl ContextViewState {
             hovered_category: None,
             hovered_setup: false,
             expanded_rows: BTreeSet::new(),
-            selected_tool: None,
+            selected_detail: None,
             hovered_bar: None,
             scroll: scroll::PaneScroll::default(),
             raw_scroll: scroll::PaneScroll::default(),
@@ -100,6 +100,7 @@ pub(crate) fn setup_icon(id: &str) -> &'static str {
     match id {
         "tool_catalog" => LAYOUT_LIST,
         "system" => SLIDERS,
+        "project_instructions" => FILE,
         _ => LAYERS,
     }
 }
@@ -182,16 +183,6 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn refresh_context_view(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = &mut self.context_preview else {
-            return;
-        };
-        let next_seq = state.request_seq + 1;
-        state.request_seq = next_seq;
-        self.fetch_context_snapshot(next_seq);
-        cx.notify();
-    }
-
     fn fetch_context_snapshot(&self, seq: u64) {
         let Some(key) = self.selected.clone() else {
             return;
@@ -226,10 +217,8 @@ impl Desktop {
             return;
         }
         match result {
-            Ok(Frame::ContextSnapshot { snapshot }) => {
-                state.raw_json = serde_json::to_string_pretty(&snapshot)
-                    .ok()
-                    .map(SharedString::from);
+            Ok(Frame::ContextSnapshot { mut snapshot }) => {
+                state.raw_json = snapshot.summary_json().ok().map(SharedString::from);
                 state.data = Load::Ready(snapshot);
             }
             Ok(Frame::SessionUnavailable) => {

@@ -263,6 +263,21 @@ impl ToolPolicy for Workspace {
 }
 
 impl ToolRegistry for Workspace {
+    fn project_instructions(
+        &self,
+        task: &[optimal_core::model::Message],
+    ) -> optimal_core::model::BoxFuture<'static, Vec<optimal_core::tools::ProjectInstruction>> {
+        let root = self.root.clone();
+        crate::instructions::load(task, move |name| {
+            if !fs::visible(name) {
+                return None;
+            }
+            root.read(name, false, crate::instructions::MAX_FILE_BYTES)
+                .ok()
+                .map(|(bytes, _)| bytes)
+        })
+    }
+
     fn definitions(&self) -> &[ToolDefinition] {
         &self.definitions
     }

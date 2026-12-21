@@ -13,11 +13,28 @@ pub(super) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn lock(file: &File) -> Result<()> {
-    sys::flock(file, FlockOperation::NonBlockingLockExclusive).map_err(|_| Error::Busy)
+fn lock(file: &File, operation: FlockOperation) -> Result<()> {
+    sys::flock(file, operation).map_err(|_| Error::Busy)
 }
 
 pub(super) fn lease(root: &Root) -> Result<File> {
+    directory_lock(root, FlockOperation::NonBlockingLockExclusive)
+}
+
+pub(super) fn file_lease(root: &Root) -> Result<File> {
+    directory_lock(root, FlockOperation::NonBlockingLockShared)
+}
+
+pub(super) fn wait<T>(cancel: &CancellationToken, acquire: impl FnMut() -> Result<T>) -> Result<T> {
+    crate::contention::wait(
+        cancel,
+        Error::Cancelled,
+        |err| matches!(err, Error::Busy),
+        acquire,
+    )
+}
+
+fn directory_lock(root: &Root, operation: FlockOperation) -> Result<File> {
     root.verify()?;
     let file = File::from(sys::openat(
         &*root.directory,
@@ -25,7 +42,7 @@ pub(super) fn lease(root: &Root) -> Result<File> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    lock(&file)?;
+    lock(&file, operation)?;
     Ok(file)
 }
 
@@ -175,7 +192,9 @@ impl Update<'_> {
         let dir = root.open(parent, true, false)?;
         let _guard = if let Some(old) = before {
             let file = root.open(path, false, false)?;
-            lock(&file)?;
+            wait(token, || {
+                lock(&file, FlockOperation::NonBlockingLockExclusive)
+            })?;
             if file.metadata()?.ino() != old.inode {
                 return Err(Error::Stale);
             }
@@ -207,13 +226,16 @@ impl Update<'_> {
         let id = u128::from_ne_bytes(nonce);
         let recovery = format!(".optimal-recovery-{id:032x}");
         let unresolved = || Error::Recovery(pending.clone());
-        if let Err(err) = sys::mkdirat(base, pending.as_str(), Mode::from_raw_mode(0o700)) {
-            return Err(if err == rustix::io::Errno::EXIST {
-                unresolved()
-            } else {
-                err.into()
-            });
-        }
+        crate::contention::wait(
+            token,
+            Error::Cancelled,
+            |err| matches!(err, Error::Recovery(_)),
+            || match sys::mkdirat(base, pending.as_str(), Mode::from_raw_mode(0o700)) {
+                Ok(()) => Ok(()),
+                Err(rustix::io::Errno::EXIST) => Err(unresolved()),
+                Err(err) => Err(err.into()),
+            },
+        )?;
         let stage = File::from(
             sys::openat(
                 base,

@@ -13,6 +13,19 @@ fn project() -> (tempfile::TempDir, Workspace) {
     let ws = Workspace::open_with_edits(&dir.path().canonicalize().unwrap(), true).unwrap();
     (dir, ws)
 }
+
+#[test]
+fn file_leases_coexist_and_exclude_commands_until_the_last_writer_leaves() {
+    let (dir, ws) = project();
+    let other = Workspace::open(&dir.path().canonicalize().unwrap()).unwrap();
+    let first = publish::file_lease(&ws.root).unwrap();
+    let second = publish::file_lease(&other.root).unwrap();
+    drop(first);
+    assert!(matches!(lease(&ws.root), Err(Error::Busy)));
+    drop(second);
+    let _exclusive = lease(&ws.root).unwrap();
+    assert!(matches!(publish::file_lease(&other.root), Err(Error::Busy)));
+}
 fn file(ws: &Workspace, path: &str) -> Snapshot {
     Snapshot::load(&ws.root, path).unwrap().unwrap()
 }

@@ -52,6 +52,19 @@ fn run(ws: &Workspace, args: Value) -> Value {
 }
 
 #[tokio::test]
+async fn diagnostic_runs_while_another_reader_holds_the_project() {
+    let (_dir, ws) = project();
+    let _reader = publish::file_lease(&ws.root).unwrap();
+    let query = call(json!({"command":"pwd"}));
+    assert!(ws.requires_approval(&query));
+    assert!(matches!(
+        ws.execute(&query, &CancellationToken::new()).await,
+        ToolOutcome::Success { .. }
+    ));
+    assert!(publish::lease(&ws.root).is_err());
+}
+
+#[tokio::test]
 async fn command_grants_and_validation() {
     let (dir, ws) = project();
     let c = call(json!({"shell":" SH ", "command":"touch forbidden"}));

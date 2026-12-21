@@ -4,6 +4,7 @@ impl Desktop {
         &self,
         entity: &Entity<Self>,
         id: i64,
+        thinking_ms: Option<u64>,
         text: impl IntoIterator<Item = &'a str>,
     ) -> Option<Div> {
         let mut text = text
@@ -18,17 +19,24 @@ impl Desktop {
             });
         let handle = entity.clone();
         let chevron = if expanded { DOWN } else { RIGHT };
+        let title = match (is_live_thinking, thinking_ms) {
+            (true, _) => "Thinking".to_string(),
+            (false, None) => "Thought".to_string(),
+            (false, Some(ms)) if ms < 1000 => "Thought (<1s)".to_string(),
+            (false, Some(ms)) if ms < 60000 => format!("Thought ({}s)", ms / 1000),
+            (false, Some(ms)) => format!("Thought ({}m {}s)", ms / 60000, ms / 1000 % 60),
+        };
         let label = if is_live_thinking {
             self.thinking_shimmer.clone().into_any_element()
         } else {
             div()
                 .typography(TypographyRole::ThinkingLabel)
-                .child("Thinking")
+                .child(title.clone())
                 .into_any_element()
         };
         let toggle = Button::new(("thinking", id as usize))
             .ghost()
-            .accessibility_label("Thinking")
+            .accessibility_label(title)
             .child(
                 div()
                     .flex()
@@ -199,6 +207,7 @@ impl Desktop {
                         self.thinking(
                             entity,
                             row.id,
+                            row.message.metadata.thinking_ms,
                             row.message.content.iter().filter_map(|part| match part {
                                 Content::Reasoning { text } => Some(text.as_str()),
                                 _ => None,

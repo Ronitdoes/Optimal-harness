@@ -53,7 +53,12 @@ pub(super) fn execute(
         Ok(file) => file,
         Err(e) => return e.outcome(),
     };
-    let lease = match publish::lease(root) {
+    let acquire = if crate::diagnostics::unix(&args) {
+        publish::file_lease
+    } else {
+        publish::lease
+    };
+    let lease = match publish::wait(cancel, || acquire(root)) {
         Ok(file) => file,
         Err(e) => return e.outcome(),
     };

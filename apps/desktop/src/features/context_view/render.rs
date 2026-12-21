@@ -33,26 +33,14 @@ impl Desktop {
                     .child(icon(CIRCLE, 14.).text_color(rgb(MUTED)))
                     .child(title("Context")),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        icon_button("refresh-context-view", REFRESH, "Refresh context breakdown")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_context_view(cx);
-                            })),
-                    )
-                    .child(
-                        icon_button("close-context-view", CLOSE, "Close context viewer").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.close_context_view();
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            );
+            .child(div().flex().items_center().gap_1().child(
+                icon_button("close-context-view", CLOSE, "Close context viewer").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.close_context_view();
+                        cx.notify();
+                    }),
+                ),
+            ));
 
         let body: gpui_kit::AnyElement = match &state.data {
             Load::Pending(_) => div()
@@ -213,9 +201,9 @@ impl Desktop {
             }
         };
 
-        let modal = match (&state.data, &state.selected_tool) {
+        let modal = match (&state.data, &state.selected_detail) {
             (Load::Ready(snapshot), Some(name)) => {
-                self.tool_detail_modal(&entity, snapshot, state, name)
+                self.context_detail_modal(&entity, snapshot, state, name)
             }
             _ => None,
         };
@@ -237,33 +225,42 @@ impl Desktop {
         )
     }
 
-    fn tool_detail_modal(
+    fn context_detail_modal(
         &self,
         entity: &Entity<Desktop>,
         snapshot: &ContextSnapshot,
         state: &ContextViewState,
-        tool_name: &str,
+        selection: &(String, usize),
     ) -> Option<gpui_kit::Stateful<Div>> {
-        let detail = snapshot.tool_details.get(tool_name)?.clone();
-        let tools: Vec<&optimal_core::agent::ContextSetupItem> = snapshot
-            .setup_rows
-            .iter()
-            .find(|row| row.id == "tool_catalog")
-            .map(|row| {
-                row.items
-                    .iter()
-                    .filter(|item| snapshot.tool_details.contains_key(&item.name))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let current_idx = tools.iter().position(|item| item.name == tool_name);
-        let tokens = current_idx.map(|i| tools[i].tokens).unwrap_or(0);
-        let prev_name = current_idx
-            .filter(|&i| i > 0)
-            .map(|i| tools[i - 1].name.clone());
-        let next_name = current_idx
-            .filter(|&i| i + 1 < tools.len())
-            .map(|i| tools[i + 1].name.clone());
+        let (group, index) = selection;
+        let (title, tokens, detail, count) = if let Some(row) =
+            snapshot.setup_rows.iter().find(|row| &row.id == group)
+        {
+            let item = row.items.get(*index)?;
+            let detail = item
+                .detail
+                .as_ref()
+                .or_else(|| snapshot.tool_details.get(&item.name))
+                .cloned()
+                .unwrap_or_else(|| "This session recorded the name and token count only.".into());
+            (&item.name, item.tokens, detail, row.items.len())
+        } else {
+            let row = snapshot
+                .categories
+                .iter()
+                .find(|row| row.category.as_id() == group)?;
+            let item = row.top_items.get(*index)?;
+            (
+                &item.label,
+                item.tokens,
+                item.detail
+                    .clone()
+                    .unwrap_or_else(|| "No preview was recorded.".into()),
+                row.top_items.len(),
+            )
+        };
+        let prev_name = index.checked_sub(1).map(|i| (group.clone(), i));
+        let next_name = (*index + 1 < count).then(|| (group.clone(), *index + 1));
 
         let close_backdrop = entity.clone();
         let close_btn = entity.clone();
@@ -310,7 +307,7 @@ impl Desktop {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT))
-                                    .child(tool_name.to_owned()),
+                                    .child(title.to_owned()),
                             )
                             .when(tokens > 0, |row| {
                                 row.child(
@@ -343,7 +340,7 @@ impl Desktop {
                                         .on_click(move |_, _, app| {
                                             prev_entity.update(app, |this, cx| {
                                                 if let Some(state) = &mut this.context_preview {
-                                                    state.selected_tool = Some(target.clone());
+                                                    state.selected_detail = Some(target.clone());
                                                     cx.notify();
                                                 }
                                             });
@@ -366,7 +363,7 @@ impl Desktop {
                                         .on_click(move |_, _, app| {
                                             next_entity.update(app, |this, cx| {
                                                 if let Some(state) = &mut this.context_preview {
-                                                    state.selected_tool = Some(target.clone());
+                                                    state.selected_detail = Some(target.clone());
                                                     cx.notify();
                                                 }
                                             });
@@ -382,15 +379,16 @@ impl Desktop {
                                 },
                             ))
                             .child(
-                                icon_button("ctx-tool-close", CLOSE, "Close tool details")
-                                    .on_click(move |_, _, app| {
+                                icon_button("ctx-tool-close", CLOSE, "Close details").on_click(
+                                    move |_, _, app| {
                                         close_btn.update(app, |this, cx| {
                                             if let Some(state) = &mut this.context_preview {
-                                                state.selected_tool = None;
+                                                state.selected_detail = None;
                                                 cx.notify();
                                             }
                                         });
-                                    }),
+                                    },
+                                ),
                             ),
                     ),
             )
@@ -407,7 +405,7 @@ impl Desktop {
                         .line_height(px(18.))
                         .text_color(rgb(0xd4d4d8))
                         .child(SelectableText::new(
-                            SharedString::from(format!("ctx-tool-json-{tool_name}")),
+                            SharedString::from(format!("ctx-detail-{group}-{index}")),
                             detail,
                         )),
                 ),
@@ -426,7 +424,7 @@ impl Desktop {
                 .on_click(move |_, _, app| {
                     close_backdrop.update(app, |this, cx| {
                         if let Some(state) = &mut this.context_preview {
-                            state.selected_tool = None;
+                            state.selected_detail = None;
                             cx.notify();
                         }
                     });
@@ -642,7 +640,7 @@ impl Desktop {
 
         let mut list = div().w_full().flex().flex_col().gap(px(2.));
 
-        for (i, item) in rows.iter().enumerate() {
+        for item in rows {
             let cat = item.category;
             let row_id = cat.as_id();
             let expanded = state.expanded_rows.contains(row_id);
@@ -764,13 +762,24 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap(px(3.))
-                        .children(item.top_items.iter().map(|contrib| {
+                        .children(item.top_items.iter().enumerate().map(|(i, contrib)| {
+                            let click_entity = entity.clone();
                             let tip = contrib.label.clone();
                             div()
-                                .id(SharedString::from(format!(
-                                    "ctx-contrib-{row_id}-{i}-{}",
-                                    contrib.tokens
-                                )))
+                                .id(SharedString::from(format!("ctx-contrib-{row_id}-{i}")))
+                                .cursor_pointer()
+                                .rounded(px(5.))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .hover(|s| s.bg(rgba(NAV_HOVER)))
+                                .on_click(move |_, _, app| {
+                                    click_entity.update(app, |this, cx| {
+                                        if let Some(state) = &mut this.context_preview {
+                                            state.selected_detail = Some((row_id.to_owned(), i));
+                                            cx.notify();
+                                        }
+                                    });
+                                })
                                 .w_full()
                                 .flex()
                                 .items_center()
@@ -864,7 +873,6 @@ impl Desktop {
             let has_items = !row.items.is_empty();
             let handle = entity.clone();
             let toggle_key = row_key.clone();
-            let is_tool_catalog = row.id == "tool_catalog";
 
             card = card.child(
                 div()
@@ -949,14 +957,14 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .children(row.items.iter().map(|item| {
-                            let clickable =
-                                is_tool_catalog && snapshot.tool_details.contains_key(&item.name);
+                        .children(row.items.iter().enumerate().map(|(index, item)| {
+                            let clickable = row.id != "tool_catalog"
+                                || snapshot.tool_details.contains_key(&item.name);
                             let click_entity = entity.clone();
-                            let tool_name = item.name.clone();
+                            let selection = (row.id.clone(), index);
                             div()
                                 .id(SharedString::from(format!(
-                                    "ctx-setup-item-{}-{}",
+                                    "ctx-setup-item-{}-{}-{index}",
                                     row.id, item.name
                                 )))
                                 .w_full()
@@ -971,14 +979,11 @@ impl Desktop {
                                 .when(clickable, |el| {
                                     el.cursor_pointer()
                                         .hover(|s| s.bg(rgba(NAV_HOVER)))
-                                        .tooltip(|w, a| {
-                                            Tooltip::new("Click to view tool definition")
-                                                .build(w, a)
-                                        })
+                                        .tooltip(|w, a| Tooltip::new("View details").build(w, a))
                                         .on_click(move |_, _, app| {
                                             click_entity.update(app, |this, cx| {
                                                 if let Some(state) = &mut this.context_preview {
-                                                    state.selected_tool = Some(tool_name.clone());
+                                                    state.selected_detail = Some(selection.clone());
                                                     cx.notify();
                                                 }
                                             });

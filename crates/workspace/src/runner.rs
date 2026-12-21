@@ -186,7 +186,7 @@ impl<'a> ShellInvocation<'a> {
                         .find(|exe| exe.is_file())
                         .ok_or(Error::ProgramUnavailable)?
                 } else {
-                    powershell_executable(path_env)?
+                    powershell_executable(path_env, script)?
                 },
                 powershell_args(script),
                 None,
@@ -200,9 +200,9 @@ impl<'a> ShellInvocation<'a> {
     }
 }
 
-fn powershell_executable(path_env: Option<&OsStr>) -> Result<PathBuf> {
+fn powershell_executable(path_env: Option<&OsStr>, script: &str) -> Result<PathBuf> {
     let sys = system32()?.join("WindowsPowerShell/v1.0/powershell.exe");
-    if sys.is_file() {
+    if sys.is_file() || crate::diagnostics::powershell(script) {
         return Ok(sys);
     }
     resolve_program("powershell.exe", Path::new("."), path_env)

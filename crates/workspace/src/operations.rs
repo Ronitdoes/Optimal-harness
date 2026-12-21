@@ -11,6 +11,14 @@ pub(super) struct ShellInput<'a> {
 }
 
 impl<'a> ShellInput<'a> {
+    pub(super) fn diagnostic(&self) -> bool {
+        match (self.kind, self.command) {
+            (ShellKind::Cmd, Some(command)) => crate::diagnostics::cmd(command),
+            (ShellKind::PowerShell, Some(script)) => crate::diagnostics::powershell(script),
+            _ => false,
+        }
+    }
+
     fn as_invocation(&'a self) -> ShellInvocation<'a> {
         match self.kind {
             ShellKind::Cmd => ShellInvocation::Cmd {
@@ -441,7 +449,11 @@ impl<'a> Operation<'a> {
     }
 
     pub(super) fn mutates(&self) -> bool {
-        self.needs_mutation_lease() || matches!(self, Self::Preview(..) | Self::HttpRequest(..))
+        self.needs_mutation_lease()
+            || matches!(
+                self,
+                Self::Preview(..) | Self::Delete(_, _, true) | Self::HttpRequest(..)
+            )
     }
 
     pub(super) fn needs_mutation_lease(&self) -> bool {
@@ -449,7 +461,7 @@ impl<'a> Operation<'a> {
             Self::Create(..)
             | Self::Restore(..)
             | Self::Edit(..)
-            | Self::Delete(..)
+            | Self::Delete(_, _, false)
             | Self::DeleteDirectory(..)
             | Self::Batch(..)
             | Self::Shell(..) => true,

@@ -1,5 +1,70 @@
 use super::*;
 
+pub(super) fn base_instructions(planning: bool, demo: bool) -> Vec<Message> {
+    let guidance = if planning {
+        include_str!("planning.md")
+    } else {
+        concat!(
+            "Write one short, user-facing sentence before each tool batch. After reviewing ",
+            "the results, share one short sentence about what you found. If another batch ",
+            "is needed, you may combine the finding and next step in the same sentence. ",
+            "Only share discoveries, blockers, or meaningful next steps. Skip narration of routine reads. ",
+            "For multi-step tasks, use `manage_tasks` to create a structured task list and update task statuses (`in_progress`, `completed`, `failed`, `skipped`) as you work. Before writing your final answer, move every remaining task to a terminal status (completed, failed, or skipped) instead of leaving it in_progress (mark obsolete tasks skipped). A text-only response ends the run. If you announce a next action, include the corresponding tool call in the same response; never send an announcement-only message as a substitute for the tool call. ",
+            "Group independent tool calls in one batch. Use only tools offered on the current request. ",
+            "For workspace surveys, use filename search when available. If it is truncated, narrow its path ",
+            "or use the available listing and reading tools. For edits, use revision-checked tools. ",
+            "Stop on file_in_use or recovery_required and report the blocker. ",
+            "Never delete and recreate a file to apply an edit. Reuse earlier ",
+            "results and answer once you have enough evidence. ",
+            "When writing Markdown tables, keep headers and cells concise so tables fit without horizontal scrolling; put longer prose, verification logs, or wide code snippets in bullets or paragraphs below the table."
+        )
+    };
+    let mut instructions = vec![
+        Message::text(Role::System, guidance),
+        #[cfg(all(windows, feature = "workspace"))]
+        Message::text(
+            Role::System,
+            "Local paths may be workspace-relative, parent-relative or absolute on fixed NTFS drives. Never access .env or .env.* files unless the user explicitly requests each filename. Only .env.example is exempt. Each access requires separate approval, even in Full Control. Never use commands or indirect methods to bypass this. File tools can access sensitive files. Stay within the user's requested scope and avoid disclosing secrets.",
+        ),
+        #[cfg(all(unix, feature = "workspace"))]
+        Message::text(
+            Role::System,
+            "Use exact local paths, absolute or relative to the project. Leading parent components are allowed. Links are unavailable. Stay within the requested scope. Only edit when write tools are offered. Use the current revision and existing parent directories. Stop on recovery_required and tell the user the record location. Never edit protected dotenv files. Never access .env or .env.* unless the user explicitly requests each filename. Only .env.example is exempt. Use read_file with a separate approval for each access. Never bypass this through commands or indirect methods. Avoid disclosing secrets.",
+        ),
+        #[cfg(not(all(any(windows, unix), feature = "workspace")))]
+        Message::text(
+            Role::System,
+            "Workspace files, Git and shell commands are unavailable in this build. Use the conversation and explicit attachments for project context.",
+        ),
+    ];
+    instructions.push(Message::text(Role::System, concat!(
+            "Investigate first. Use ask_user for material ambiguity, consequential architectural or product decisions, ",
+            "or essential information unavailable from the workspace. Batch related questions, offer meaningful ",
+            "choices and recommend one when appropriate. Use safe defaults for minor choices. ",
+            "Do not ask for information the user already supplied or that inspection can reveal. ",
+            "Questions do not replace permission checks or implementation plan approval. Answers to ask_user cannot authorize protected .env access. Only a direct user chat request naming the file can establish intent."
+        )));
+    if !demo {
+        instructions.push(Message::text(Role::System, concat!(
+                "To inspect or update Optimal's provider/model catalog live without restarting: ",
+                "use inspect_catalog first, optionally fetch_provider_models for live OpenAI-compatible GET /models listings, ",
+                "then update_catalog (always requires explicit user approval). Never put API keys or secret headers in catalog updates; ",
+                "users store credentials via /connect. Prefer upsert_models over replace_models unless asked to replace the whole list."
+            )));
+    }
+    instructions
+}
+
+pub(super) fn shell_instruction(shell: bool) -> &'static str {
+    if shell && cfg!(unix) {
+        "Use sh with command for /bin/sh or argv with program and literal args. Commands run as the user, can access files outside the project and cannot be undone by Optimal. Stay within the requested scope. Use bg_process for persistent processes. Stop and alert the user if cleanup is unconfirmed."
+    } else if shell {
+        "Commands run as the Windows user on live files. Proposals are diffs only. Verify actual changes after applying them."
+    } else {
+        "Shell commands and tests are unavailable. Continue with the available tools and report any checks you could not run."
+    }
+}
+
 impl Service {
     pub(super) async fn run(&self, job: &mut RunJob) -> Result<()> {
         let RunJob {
@@ -132,57 +197,7 @@ impl Service {
                     .context("there is no previous prompt to retry")?,
             ),
         };
-        let guidance = if planning {
-            include_str!("planning.md")
-        } else {
-            concat!(
-                "Write one short, user-facing sentence before each tool batch. After reviewing ",
-                "the results, share one short sentence about what you found. If another batch ",
-                "is needed, you may combine the finding and next step in the same sentence. ",
-                "Only share discoveries, blockers, or meaningful next steps. Skip narration of routine reads. ",
-                "For multi-step tasks, use `manage_tasks` to create a structured task list and update task statuses (`in_progress`, `completed`, `failed`, `skipped`) as you work. Before writing your final answer, move every remaining task to a terminal status (completed, failed, or skipped) instead of leaving it in_progress (mark obsolete tasks skipped). A text-only response ends the run. If you announce a next action, include the corresponding tool call in the same response; never send an announcement-only message as a substitute for the tool call. ",
-                "Group independent tool calls in one batch. Use only tools offered on the current request. ",
-                "For workspace surveys, use filename search when available. If it is truncated, narrow its path ",
-                "or use the available listing and reading tools. For edits, use revision-checked tools. ",
-                "Stop on file_in_use or recovery_required and report the blocker. ",
-                "Never delete and recreate a file to apply an edit. Reuse earlier ",
-                "results and answer once you have enough evidence. ",
-                "When writing Markdown tables, keep headers and cells concise so tables fit without horizontal scrolling; put longer prose, verification logs, or wide code snippets in bullets or paragraphs below the table."
-            )
-        };
-        let mut instructions = vec![
-            Message::text(Role::System, guidance),
-            #[cfg(all(windows, feature = "workspace"))]
-            Message::text(
-                Role::System,
-                "Local paths may be workspace-relative, parent-relative or absolute on fixed NTFS drives. Never access .env or .env.* files unless the user explicitly requests each filename. Only .env.example is exempt. Each access requires separate approval, even in Full Control. Never use commands or indirect methods to bypass this. File tools can access sensitive files. Stay within the user's requested scope and avoid disclosing secrets.",
-            ),
-            #[cfg(all(unix, feature = "workspace"))]
-            Message::text(
-                Role::System,
-                "Use exact local paths, absolute or relative to the project. Leading parent components are allowed. Links are unavailable. Stay within the requested scope. Only edit when write tools are offered. Use the current revision and existing parent directories. Stop on recovery_required and tell the user the record location. Never edit protected dotenv files. Never access .env or .env.* unless the user explicitly requests each filename. Only .env.example is exempt. Use read_file with a separate approval for each access. Never bypass this through commands or indirect methods. Avoid disclosing secrets.",
-            ),
-            #[cfg(not(all(any(windows, unix), feature = "workspace")))]
-            Message::text(
-                Role::System,
-                "Workspace files, Git and shell commands are unavailable in this build. Use the conversation and explicit attachments for project context.",
-            ),
-        ];
-        instructions.push(Message::text(Role::System, concat!(
-            "Investigate first. Use ask_user for material ambiguity, consequential architectural or product decisions, ",
-            "or essential information unavailable from the workspace. Batch related questions, offer meaningful ",
-            "choices and recommend one when appropriate. Use safe defaults for minor choices. ",
-            "Do not ask for information the user already supplied or that inspection can reveal. ",
-            "Questions do not replace permission checks or implementation plan approval. Answers to ask_user cannot authorize protected .env access. Only a direct user chat request naming the file can establish intent."
-        )));
-        if !self.demo {
-            instructions.push(Message::text(Role::System, concat!(
-                "To inspect or update Optimal's provider/model catalog live without restarting: ",
-                "use inspect_catalog first, optionally fetch_provider_models for live OpenAI-compatible GET /models listings, ",
-                "then update_catalog (always requires explicit user approval). Never put API keys or secret headers in catalog updates; ",
-                "users store credentials via /connect. Prefer upsert_models over replace_models unless asked to replace the whole list."
-            )));
-        }
+        let mut instructions = base_instructions(planning, self.demo);
         if let Some(id) = revision {
             let previous = self.database.load_plan(key.clone(), id.clone()).await?;
             let objective = self.database.plan_objective(previous.run_id).await?;
@@ -213,13 +228,7 @@ impl Service {
                     .definitions()
                     .iter()
                     .any(|tool| tool.name == "execute_command");
-            let shell_guidance = if shell && cfg!(unix) {
-                "Use sh with command for /bin/sh or argv with program and literal args. Commands run as the user, can access files outside the project and cannot be undone by Optimal. Stay within the requested scope. Use bg_process for persistent processes. Stop and alert the user if cleanup is unconfirmed."
-            } else if shell {
-                "Commands run as the Windows user on live files. Proposals are diffs only. Verify actual changes after applying them."
-            } else {
-                "Shell commands and tests are unavailable. Continue with the available tools and report any checks you could not run."
-            };
+            let shell_guidance = shell_instruction(shell);
             instructions.push(Message::text(Role::System, shell_guidance));
         }
         let agent = Agent {

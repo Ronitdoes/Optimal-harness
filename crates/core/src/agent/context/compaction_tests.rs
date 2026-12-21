@@ -127,6 +127,75 @@ fn reply(id: &str) -> String {
 }
 
 #[tokio::test]
+async fn project_instructions_survive_compaction_without_becoming_history() {
+    let mut store = long_session().await;
+    let mock = Mock::new(vec![Ok(reply("M1"))]);
+    let fence = RunFence::new(
+        &CancellationToken::new(),
+        std::time::Duration::from_secs(30),
+    );
+    let budget = Budget {
+        window: 8192,
+        input: 8192,
+        desired_output: 1024,
+        provider_selected: false,
+        source: OutputLimitSource::Default,
+        fallback: false,
+    };
+    let mut instructions = Vec::new();
+    add_project_instructions(
+        &mut instructions,
+        vec![
+            crate::tools::ProjectInstruction {
+                path: "AGENTS.md".into(),
+                text: "Root convention".into(),
+            },
+            crate::tools::ProjectInstruction {
+                path: "src/AGENTS.md".into(),
+                text: "🦀".repeat(5000),
+            },
+        ],
+        budget,
+    );
+    let setup = inspector::estimate_setup(&instructions, &[]);
+    assert!(setup.instruction_tokens <= budget.input_limit() / 8);
+    assert_eq!(instructions.len(), 3);
+    assert_eq!(instructions[1].role, Role::User);
+    assert!(
+        setup.instructions[2]
+            .name
+            .ends_with("src/AGENTS.md (truncated)")
+    );
+    let prepared = prepare_cached(
+        &mut store,
+        &Prompt {
+            instructions: &instructions,
+            ..prompt()
+        },
+        budget,
+        None,
+        &mut None,
+        None,
+        Some(Writer {
+            provider: &mock,
+            fence: &fence,
+            deadline: fence.deadline,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(prepared.messages.starts_with(&instructions));
+    assert_eq!(store.history().len(), 3);
+    assert!(
+        !store
+            .checkpoint()
+            .unwrap()
+            .summary
+            .contains("Root convention")
+    );
+}
+
+#[tokio::test]
 async fn repeated_notes_recover_prior_records() {
     let mut store = long_session().await;
     let mock = Mock::new(vec![Ok(reply("unknown")), Ok(reply("M1")), Ok(reply("M2"))]);

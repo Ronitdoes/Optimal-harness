@@ -36,7 +36,9 @@ The composer shows **Reasoning** when the selected model advertises reasoning co
 
 Open the terminal from the toolbar or with Ctrl + backtick. The interactive shell uses ConPTY on Windows and a PTY on Unix. It runs independently of the agent tool policy. Switching shells starts a new terminal session.
 
-The Context panel projects token usage, cache activity and tool definitions from runtime data. Schema details are loaded on demand. See [typography and streaming](typography.md#rendering-and-streaming) for the incremental Markdown path.
+Open **Context** to inspect token usage and cache activity. Expand any category under **Session** or **Setup & rules**, then select an entry to read it. Use the arrows to move within that category. Each session category lists up to eight leading contributors. Text previews show up to 16 KiB per entry. Images and opaque provider continuation data have descriptive labels. Older sessions may show a matching current built-in instruction or only the saved name and token count. Raw JSON and exported summaries omit instruction and session preview bodies. Reopen Context to load a new snapshot.
+
+The transcript shows **Thinking** during reasoning and **Thought (12s)** after completion. The time measures streamed reasoning from its first delta until answer text, a tool call or stream completion. Entries without timing data show **Thought**. See [typography and streaming](typography.md#rendering-and-streaming) for the incremental Markdown path.
 
 ## Replay and recovery
 

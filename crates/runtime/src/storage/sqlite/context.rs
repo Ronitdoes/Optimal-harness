@@ -82,17 +82,26 @@ fn allocate_proportional(weights: &[u64], target: u64) -> Vec<u64> {
     allocated
 }
 
+type ContributorSource = Option<(usize, Option<usize>)>;
+
 #[derive(Default)]
 struct CategoryAccum {
     tokens: u64,
     input_tokens: u64,
     output_tokens: u64,
     count: usize,
-    items: Vec<ContextContributor>,
+    items: Vec<(ContextContributor, ContributorSource)>,
 }
 
 impl CategoryAccum {
-    fn record(&mut self, tokens: u64, is_input: bool, bump_count: bool, label: Option<String>) {
+    fn record(
+        &mut self,
+        tokens: u64,
+        is_input: bool,
+        bump_count: bool,
+        label: Option<String>,
+        source: ContributorSource,
+    ) {
         self.tokens = self.tokens.saturating_add(tokens);
         if is_input {
             self.input_tokens = self.input_tokens.saturating_add(tokens);
@@ -105,12 +114,48 @@ impl CategoryAccum {
         if let Some(label) = label
             && tokens > 0
         {
-            self.items.push(ContextContributor {
-                label,
-                tokens,
-                is_input,
-            });
+            self.items.push((
+                ContextContributor {
+                    detail: None,
+                    label,
+                    tokens,
+                    is_input,
+                },
+                source,
+            ));
         }
+    }
+}
+
+fn contributor_detail(
+    source: ContributorSource,
+    messages: &[Message],
+    summary: &str,
+    label: &str,
+) -> String {
+    use optimal_core::agent::context_preview;
+    match source {
+        None => context_preview(summary),
+        Some((idx, None)) => messages[idx]
+            .content
+            .iter()
+            .find_map(|c| match c {
+                Content::Reasoning { text } => Some(context_preview(text)),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                "The provider supplied opaque continuation data without readable reasoning.".into()
+            }),
+        Some((idx, Some(part))) => match &messages[idx].content[part] {
+            Content::Text { text } | Content::Reasoning { text } => context_preview(text),
+            Content::Image { .. } => {
+                format!("{}\nImage content is excluded from text previews.", label)
+            }
+            Content::ToolCall(call) => context_preview(&call.arguments),
+            Content::ToolResult { result, .. } => {
+                context_preview(&serde_json::to_string_pretty(result).unwrap_or_default())
+            }
+        },
     }
 }
 
@@ -269,11 +314,12 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
             true,
             true,
             Some("Compaction summary".into()),
+            None,
         );
         message_framing_tokens = message_framing_tokens.saturating_add(16);
     }
 
-    for message in &messages[active_from..] {
+    for (index, message) in messages.iter().enumerate().skip(active_from) {
         let parsed = estimate_message_parts(message, active_provider, active_model, &tool_names);
         message_framing_tokens = message_framing_tokens.saturating_add(parsed.framing_tokens);
         excluded_reasoning_tokens =
@@ -285,6 +331,7 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
                 part.is_input,
                 bump,
                 part.detail_label,
+                Some((index, part.content_index)),
             );
         }
     }
@@ -524,12 +571,12 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
             } else {
                 (accum.input_tokens, accum.output_tokens)
             };
-            accum
-                .items
-                .sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.label.cmp(&b.label)));
+            accum.items.sort_by(|(a, _), (b, _)| {
+                b.tokens.cmp(&a.tokens).then_with(|| a.label.cmp(&b.label))
+            });
             accum.items.truncate(TOP_ITEMS_LIMIT);
             if tokens != raw_tokens {
-                for item in &mut accum.items {
+                for (item, _) in &mut accum.items {
                     item.tokens = ((item.tokens as f64) * scale).round() as u64;
                 }
             }
@@ -540,14 +587,54 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
                 output_tokens,
                 share_pct: share_pct(tokens, share_denom),
                 count: accum.count,
-                top_items: accum.items,
+                top_items: accum
+                    .items
+                    .into_iter()
+                    .map(|(mut item, source)| {
+                        item.detail = Some(contributor_detail(
+                            source,
+                            &messages,
+                            active_checkpoint.map_or("", |cp| cp.summary.as_str()),
+                            &item.label,
+                        ));
+                        item
+                    })
+                    .collect(),
             }
         })
         .collect();
     categories.sort_by_key(|a| std::cmp::Reverse(a.tokens));
     let session_total: u64 = categories.iter().map(|c| c.tokens).sum();
 
-    let mut setup_rows = vec![
+    let (mut project_items, instruction_items): (Vec<_>, Vec<_>) = instruction_items
+        .into_iter()
+        .partition(|item| item.name.starts_with(optimal_core::agent::PROJECT_SOURCE));
+    let mut setup_rows = Vec::new();
+    let mut system_tokens = scaled_instruction_tokens;
+    if !project_items.is_empty() {
+        let mut project_tokens = 0u64;
+        for item in &mut project_items {
+            item.name = item.name[optimal_core::agent::PROJECT_SOURCE.len()..].to_owned();
+            project_tokens = project_tokens.saturating_add(item.tokens);
+        }
+        let split = allocate_proportional(
+            &[
+                project_tokens,
+                instruction_tokens.saturating_sub(project_tokens),
+            ],
+            scaled_instruction_tokens,
+        );
+        system_tokens = split[1];
+        setup_rows.push(ContextSetupRow {
+            id: "project_instructions".into(),
+            label: "Project instructions".into(),
+            tokens: split[0],
+            share_pct: share_pct(split[0], share_denom),
+            estimated: true,
+            items: project_items,
+        });
+    }
+    setup_rows.extend([
         ContextSetupRow {
             id: "tool_catalog".into(),
             label: "Tool catalog".into(),
@@ -559,12 +646,12 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
         ContextSetupRow {
             id: "system".into(),
             label: "System instructions".into(),
-            tokens: scaled_instruction_tokens,
-            share_pct: share_pct(scaled_instruction_tokens, share_denom),
+            tokens: system_tokens,
+            share_pct: share_pct(system_tokens, share_denom),
             estimated: setup_estimated,
             items: instruction_items,
         },
-    ];
+    ]);
     setup_rows.sort_by_key(|a| std::cmp::Reverse(a.tokens));
     let setup_total: u64 = setup_rows.iter().map(|r| r.tokens).sum();
 
@@ -694,13 +781,22 @@ mod tests {
                 outcome: Some(optimal_core::model::ModelAttemptOutcome::Finished),
                 setup_breakdown: Some(ContextSetupSnapshot {
                     tools: vec![ContextSetupItem {
+                        detail: None,
                         name: "read_file".into(),
                         tokens: 80,
                     }],
-                    instructions: vec![ContextSetupItem {
-                        name: "Agent guidance".into(),
-                        tokens: 120,
-                    }],
+                    instructions: vec![
+                        ContextSetupItem {
+                            detail: None,
+                            name: "Agent guidance".into(),
+                            tokens: 90,
+                        },
+                        ContextSetupItem {
+                            detail: None,
+                            name: format!("{}src/AGENTS.md", optimal_core::agent::PROJECT_SOURCE),
+                            tokens: 30,
+                        },
+                    ],
                     tool_tokens: 80,
                     instruction_tokens: 120,
                     framing_tokens: 16,
@@ -716,7 +812,7 @@ mod tests {
             .await
             .unwrap();
 
-        let snap = db
+        let mut snap = db
             .context_snapshot(SessionKey {
                 session: "ctx-session".into(),
                 branch: "main".into(),
@@ -725,6 +821,17 @@ mod tests {
             .unwrap()
             .expect("snapshot");
 
+        let previews: Vec<_> = snap
+            .categories
+            .iter()
+            .flat_map(|c| &c.top_items)
+            .filter_map(|i| i.detail.as_deref())
+            .collect();
+        assert!(previews.iter().any(|text| text.contains(&"a".repeat(800))));
+        assert!(previews.iter().any(|text| text.contains(&"b".repeat(1200))));
+        assert!(!snap.summary_json().unwrap().contains(&"b".repeat(1200)));
+        let wire = serde_json::to_string(&snap).unwrap();
+        assert!(wire.contains(&"b".repeat(1200)));
         assert_eq!(snap.used_tokens, 1_000);
         assert!(!snap.estimated);
         assert!(snap.cache_reported);
@@ -734,6 +841,21 @@ mod tests {
         assert_eq!(snap.uncached_input_tokens, 200);
         assert_eq!(snap.timeline.len(), 1);
         assert_eq!(snap.setup_total, 200);
+        let project = snap
+            .setup_rows
+            .iter()
+            .find(|r| r.id == "project_instructions")
+            .unwrap();
+        assert_eq!(project.tokens, 30);
+        assert_eq!(project.items[0].name, "src/AGENTS.md");
+        assert_eq!(
+            snap.setup_rows
+                .iter()
+                .find(|r| r.id == "system")
+                .unwrap()
+                .tokens,
+            90
+        );
         assert_eq!(snap.session_total, 800);
         assert!(snap.setup_rows.iter().all(|r| r.id != "framing"));
         assert_eq!(snap.session_total + snap.setup_total, snap.used_tokens);

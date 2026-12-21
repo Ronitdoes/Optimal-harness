@@ -51,6 +51,15 @@ impl Agent<'_> {
         };
         let mut instructions = self.instructions.to_vec();
         instructions.push(Message::text(Role::System, instruction));
+        let files = match run
+            .fence
+            .wait_until(deadline, self.project_files(store, run.task_start))
+            .await
+        {
+            Err(RunError::Limit(WALL_TIME)) => Vec::new(),
+            result => result?,
+        };
+        context::add_project_instructions(&mut instructions, files, budget);
         let mut offered_tools = tools;
         loop {
             let prompt = Prompt {

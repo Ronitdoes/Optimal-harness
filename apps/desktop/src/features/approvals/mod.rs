@@ -69,21 +69,23 @@ impl Desktop {
                 let arguments = serde_json::to_string_pretty(approval.operation.arguments())
                     .unwrap_or_default();
                 div()
-                    .p_3()
-                    .rounded(px(9.))
-                    .bg(rgba(WARNING_SURFACE))
+                    .p_1()
+                    .rounded(px(17.))
+                    .shadow_sm()
+                    .bg(rgba(PANEL))
                     .border_1()
-                    .border_color(rgba(WARNING_BORDER))
+                    .border_color(rgba(LINE))
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(
                         div()
+                            .px_2().pt_1()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(rgb(GOLD))
-                            .child(format!("Approve {}", approval.operation.name())),
+                            .text_color(rgb(TEXT))
+                            .child(format!("Allow {}?", approval.operation.name())),
                     )
-                    .when_some(execution, |card, label| card.child(muted(label)))
+                    .when_some(execution, |card, label| card.child(div().px_2().child(muted(label))))
                     .child(
                         div()
                             .id(("approval-arguments", id as usize))
@@ -98,6 +100,8 @@ impl Desktop {
                     .child(
                         div()
                             .flex()
+                            .px_1().pb_1()
+                            .justify_end()
                             .gap_2()
                             .child(
                                 button(("allow", id as usize), "Allow").on_click(resolve_approval(
@@ -107,7 +111,7 @@ impl Desktop {
                                 )),
                             )
                             .child(
-                                button(("deny", id as usize), "Deny").on_click(resolve_approval(
+                                button(("deny", id as usize), "Deny").ghost().on_click(resolve_approval(
                                     desktop.clone(),
                                     id,
                                     Decision::Deny,

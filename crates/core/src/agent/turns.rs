@@ -16,6 +16,24 @@ fn transient_retry_delay(retry_index: usize) -> Duration {
 }
 
 impl Agent<'_> {
+    pub(super) fn project_files(
+        &self,
+        store: &dyn SessionStore,
+        task_start: Option<usize>,
+    ) -> crate::model::BoxFuture<'static, Vec<crate::tools::ProjectInstruction>> {
+        let history = store.history();
+        let start = task_start
+            .or_else(|| store.task_start())
+            .unwrap_or_else(|| {
+                history
+                    .iter()
+                    .rposition(|msg| msg.role == Role::User)
+                    .unwrap_or(history.len())
+            });
+        self.tools
+            .project_instructions(history.get(start..).unwrap_or_default())
+    }
+
     pub(super) async fn run_turns(
         &self,
         store: &mut dyn SessionStore,
@@ -211,13 +229,28 @@ impl Agent<'_> {
             } else {
                 correction.as_deref().or(instruction)
             };
-            let instructions = if let Some(instruction) = prefix_instruction {
+            let mut instructions = if let Some(instruction) = prefix_instruction {
                 let mut instructions = self.instructions.to_vec();
                 instructions.push(Message::text(Role::System, instruction));
                 std::borrow::Cow::Owned(instructions)
             } else {
                 std::borrow::Cow::Borrowed(self.instructions)
             };
+            let files = match run
+                .fence
+                .wait(self.project_files(store, run.task_start))
+                .await
+            {
+                Err(RunError::Limit(WALL_TIME)) if !planning => {
+                    return self
+                        .finish_with_text(store, run, tools, budget, FinalAnswer::Deadline)
+                        .await;
+                }
+                result => result?,
+            };
+            if !files.is_empty() {
+                context::add_project_instructions(instructions.to_mut(), files, budget);
+            }
             let prompt = Prompt {
                 provider: self.provider.name(),
                 model: self.model,
@@ -615,13 +648,13 @@ impl Run<'_> {
             let mut setup =
                 context::inspector::estimate_setup(prompt.instructions, &prepared.tools);
             if let Some(message) = feedback {
-                let tokens = context::inspector::estimate_setup(std::slice::from_ref(message), &[])
-                    .instruction_tokens;
-                setup.instruction_tokens += tokens;
-                setup.instructions.push(ContextSetupItem {
-                    name: "Tool correction".into(),
-                    tokens,
-                });
+                let mut correction =
+                    context::inspector::estimate_setup(std::slice::from_ref(message), &[]);
+                setup.instruction_tokens += correction.instruction_tokens;
+                for item in &mut correction.instructions {
+                    item.name = "Tool correction".into();
+                }
+                setup.instructions.extend(correction.instructions);
             }
             let attempt = ModelAttempt {
                 requested_output_tokens: prepared.output,

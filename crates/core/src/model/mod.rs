@@ -37,6 +37,8 @@ pub struct ToolCall {
 pub struct MessageMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_ms: Option<u64>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub request_id: Option<String>,

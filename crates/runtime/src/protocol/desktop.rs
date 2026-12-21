@@ -768,6 +768,8 @@ impl PromptContext {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextContributor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub label: String,
     pub tokens: u64,
     pub is_input: bool,
@@ -1270,6 +1272,30 @@ fn preview_suffix<'a>(existing: &str, offset: usize, text: &'a str) -> io::Resul
         Ok("")
     } else {
         Err(invalid("preview delta has a gap"))
+    }
+}
+
+impl ContextSnapshot {
+    fn previews(&mut self) -> impl Iterator<Item = &mut Option<String>> {
+        self.setup_rows
+            .iter_mut()
+            .flat_map(|r| &mut r.items)
+            .map(|item| &mut item.detail)
+            .chain(
+                self.categories
+                    .iter_mut()
+                    .flat_map(|r| &mut r.top_items)
+                    .map(|item| &mut item.detail),
+            )
+    }
+
+    pub fn summary_json(&mut self) -> serde_json::Result<String> {
+        let previews: Vec<_> = self.previews().map(Option::take).collect();
+        let result = serde_json::to_string_pretty(&self);
+        for (slot, preview) in self.previews().zip(previews) {
+            *slot = preview;
+        }
+        result
     }
 }
 

@@ -1,6 +1,108 @@
 use super::*;
 
 #[tokio::test]
+async fn separate_runs_can_write_siblings_but_not_the_same_target() {
+    let dir = scratch();
+    let first = workspace(dir.path()).start_run();
+    let second = workspace(dir.path()).start_run();
+    for (run, path) in [(&first, "a.txt"), (&second, "b.txt")] {
+        result(tool(run, "write_file", json!({"path":path,"content":path})).await);
+    }
+    let read = result(tool(&second, "read_file", json!({"path":"a.txt"})).await);
+    let preview = call(
+        &second,
+        "delete_file",
+        json!({"path":"a.txt","revision":read["revision"],"preview":true}),
+    );
+    assert!(second.requires_approval(&preview));
+    assert_eq!(
+        result(second.execute(&preview, &CancellationToken::new()).await)["deleted"],
+        false
+    );
+    assert!(matches!(
+        tool(
+            &second,
+            "write_file",
+            json!({"path":"A.txt","content":"wrong"})
+        )
+        .await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::Busy),
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "a.txt"
+    );
+    first.finish_run().await;
+    second.finish_run().await;
+}
+
+#[test]
+fn file_reservations_upgrade_only_after_other_writers_release() {
+    let dir = scratch();
+    let ws = workspace(dir.path());
+    let root = &ws.0.root;
+    let a = ws.0.scoped("a.txt").unwrap();
+    let b = ws.0.scoped("b.txt").unwrap();
+    let mut first = Mutation::default();
+    let mut second = Mutation::default();
+    first.reserve_files(root, [&a]).unwrap();
+    assert!(matches!(
+        second.reserve_files(root, [&b, &a]),
+        Err(Error::Busy)
+    ));
+    assert!(second.targets.is_empty());
+    second.reserve_files(root, [&b]).unwrap();
+    assert!(matches!(first.acquire(root), Err(Error::Busy)));
+    assert!(matches!(second.acquire(root), Err(Error::Busy)));
+    drop(second);
+    first.acquire(root).unwrap();
+    assert!(matches!(
+        Mutation::default().reserve_files(root, [&b]),
+        Err(Error::Busy)
+    ));
+}
+
+#[test]
+fn waiting_writer_rechecks_after_release_or_cancellation() {
+    let dir = scratch();
+    let ws = workspace(dir.path());
+    let root = &ws.0.root;
+    let path = ws.0.scoped("item.txt").unwrap();
+    for cancel_first in [false, true] {
+        let mut owner = Mutation::default();
+        owner.reserve_files(root, [&path]).unwrap();
+        let cancel = CancellationToken::new();
+        let mut writer = Mutation::default();
+        let mut owner = Some(owner);
+        let result = crate::contention::wait(
+            &cancel,
+            Error::Cancelled,
+            |err| matches!(err, Error::Busy),
+            || {
+                let attempt = writer.reserve_files(root, [&path]);
+                if owner.is_some() {
+                    assert!(matches!(attempt, Err(Error::Busy)));
+                    if cancel_first {
+                        cancel.cancel();
+                    }
+                    drop(owner.take());
+                }
+                attempt
+            },
+        );
+        if cancel_first {
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert!(writer.targets.is_empty());
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn unconfirmed_cleanup_holds_locks_past_finish_run_until_child_exits() {
     use std::io::{Read, Write};
     use std::net::TcpListener;

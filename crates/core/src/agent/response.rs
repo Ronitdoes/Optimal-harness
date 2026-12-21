@@ -11,6 +11,7 @@ pub(super) struct Response {
     metadata: MessageMetadata,
     text: String,
     reasoning: String,
+    thinking_since: Option<tokio::time::Instant>,
     calls: BTreeMap<u32, ToolCall>,
     plan_call_index: Option<u32>,
     plan_title_emitted: Option<String>,
@@ -27,6 +28,7 @@ impl Response {
             },
             text: String::new(),
             reasoning: String::new(),
+            thinking_since: None,
             calls: BTreeMap::new(),
             plan_call_index: None,
             plan_title_emitted: None,
@@ -56,6 +58,12 @@ impl Response {
             }
             return Err(ModelError::Protocol("event before message start"));
         }
+        if matches!(
+            event,
+            ModelEvent::TextDelta(_) | ModelEvent::ToolCallStarted { .. }
+        ) {
+            self.finish_thinking();
+        }
         match event {
             ModelEvent::Started { .. } | ModelEvent::RequestAttempted => unreachable!(),
             ModelEvent::TextDelta(text) => {
@@ -63,6 +71,8 @@ impl Response {
                 preview(RunEvent::TextDelta(&text));
             }
             ModelEvent::ReasoningDelta(text) => {
+                self.thinking_since
+                    .get_or_insert_with(tokio::time::Instant::now);
                 self.reasoning.push_str(&text);
                 preview(RunEvent::ReasoningDelta(&text));
             }
@@ -122,7 +132,19 @@ impl Response {
         Ok(())
     }
 
+    fn finish_thinking(&mut self) {
+        if let Some(start) = self.thinking_since.take() {
+            self.metadata.thinking_ms = Some(
+                self.metadata
+                    .thinking_ms
+                    .unwrap_or_default()
+                    .saturating_add(start.elapsed().as_millis() as u64),
+            );
+        }
+    }
+
     pub(super) fn into_message(mut self, reason: FinishReason) -> Result<Message, ModelError> {
+        self.finish_thinking();
         if !self.started {
             return Err(ModelError::Protocol(
                 "response completed before message start",
@@ -166,5 +188,27 @@ impl Response {
 
     pub(super) fn usage(&self) -> Option<TokenUsage> {
         self.metadata.usage.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn thinking_time_excludes_answer_streaming() {
+        let mut response = Response::new("fixture", "model");
+        response
+            .apply(ModelEvent::Started { request_id: None }, |_| {})
+            .unwrap();
+        response
+            .apply(ModelEvent::ReasoningDelta("checking".into()), |_| {})
+            .unwrap();
+        tokio::time::advance(std::time::Duration::from_millis(1234)).await;
+        response
+            .apply(ModelEvent::TextDelta("answer".into()), |_| {})
+            .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        let message = response.into_message(FinishReason::Stop).unwrap();
+        assert_eq!(message.metadata.thinking_ms, Some(1234));
     }
 }

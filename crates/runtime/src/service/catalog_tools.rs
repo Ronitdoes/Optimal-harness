@@ -163,6 +163,13 @@ impl ToolPolicy for CatalogTools {
 }
 
 impl ToolRegistry for CatalogTools {
+    fn project_instructions(
+        &self,
+        task: &[optimal_core::model::Message],
+    ) -> optimal_core::model::BoxFuture<'static, Vec<optimal_core::tools::ProjectInstruction>> {
+        self.existing.project_instructions(task)
+    }
+
     fn awaits_cancellation(&self) -> bool {
         self.existing.awaits_cancellation()
     }

@@ -72,6 +72,8 @@ pub fn classify_tool(name: &str) -> ContextCategory {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextSetupItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub name: String,
     pub tokens: u64,
 }
@@ -108,7 +110,11 @@ fn instruction_label(index: usize, message: &Message) -> String {
         })
         .unwrap_or_default()
         .trim();
-    if text.starts_with("Write one short, user-facing sentence") {
+    if message.role == Role::User && text.starts_with(super::PROJECT_SOURCE) {
+        text.lines().next().unwrap_or_default().to_owned()
+    } else if text == super::PROJECT_POLICY {
+        "Project guidance policy".into()
+    } else if text.starts_with("Write one short, user-facing sentence") {
         "Agent guidance".into()
     } else if text.contains("plan_submission") || text.contains("# Planning") || index == 0 {
         if message.role == Role::System && text.len() > 80 {
@@ -162,6 +168,18 @@ fn instruction_label(index: usize, message: &Message) -> String {
     }
 }
 
+pub fn context_preview(text: &str) -> String {
+    const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+    if text.len() > MAX_PREVIEW_BYTES {
+        format!(
+            "{}\n\n[Preview truncated]",
+            &text[..text.floor_char_boundary(MAX_PREVIEW_BYTES)]
+        )
+    } else {
+        text.to_owned()
+    }
+}
+
 pub fn estimate_setup(instructions: &[Message], tools: &[ToolDefinition]) -> ContextSetupSnapshot {
     let tool_items: Vec<ContextSetupItem> = tools
         .iter()
@@ -173,6 +191,7 @@ pub fn estimate_setup(instructions: &[Message], tools: &[ToolDefinition]) -> Con
                         + tool.shared_schema().to_string().len(),
                 );
             ContextSetupItem {
+                detail: None,
                 name: tool.name.clone(),
                 tokens,
             }
@@ -206,6 +225,10 @@ pub fn estimate_setup(instructions: &[Message], tools: &[ToolDefinition]) -> Con
                 .count() as u64
                 * IMAGE_TOKENS;
             ContextSetupItem {
+                detail: message.content.iter().find_map(|part| match part {
+                    Content::Text { text } => Some(context_preview(text)),
+                    _ => None,
+                }),
                 name: instruction_label(index, message),
                 tokens: 16 + images + estimate_tokens(bytes),
             }
@@ -246,6 +269,7 @@ pub fn compaction_threshold_tokens(
 
 #[derive(Debug, Clone)]
 pub struct MessagePartTokens {
+    pub content_index: Option<usize>,
     pub category: ContextCategory,
     pub tokens: u64,
     pub is_input: bool,
@@ -357,6 +381,7 @@ pub fn estimate_message_parts(
                     (ContextCategory::Messages, Some(who.into()))
                 };
                 out.parts.push(MessagePartTokens {
+                    content_index: Some(idx),
                     category,
                     tokens,
                     is_input: message.role != Role::Assistant,
@@ -375,6 +400,7 @@ pub fn estimate_message_parts(
                     .unwrap_or_else(|| "image".into());
                 attached_index += 1;
                 out.parts.push(MessagePartTokens {
+                    content_index: Some(idx),
                     category: ContextCategory::Files,
                     tokens: IMAGE_TOKENS,
                     is_input: true,
@@ -391,6 +417,7 @@ pub fn estimate_message_parts(
                 }
                 if replay && message.metadata.continuation.is_none() {
                     out.parts.push(MessagePartTokens {
+                        content_index: Some(idx),
                         category: ContextCategory::Thinking,
                         tokens,
                         is_input: false,
@@ -408,6 +435,7 @@ pub fn estimate_message_parts(
                 let bytes = call.id.len() + call.name.len() + call.arguments.len() + 16;
                 let category = classify_tool(&call.name);
                 out.parts.push(MessagePartTokens {
+                    content_index: Some(idx),
                     category,
                     tokens: estimate_tokens(bytes),
                     is_input: true,
@@ -427,6 +455,7 @@ pub fn estimate_message_parts(
                     format!("{name} output")
                 };
                 out.parts.push(MessagePartTokens {
+                    content_index: Some(idx),
                     category,
                     tokens: estimate_tokens(bytes),
                     is_input: false,
@@ -442,6 +471,7 @@ pub fn estimate_message_parts(
         let tokens = estimate_tokens(details.to_string().len());
         if tokens > 0 {
             out.parts.push(MessagePartTokens {
+                content_index: None,
                 category: ContextCategory::Thinking,
                 tokens,
                 is_input: false,

@@ -115,7 +115,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "execute_command",
-            "Run a live Windows command with the curated environment. Use command with cmd (default), powershell (Windows PowerShell) or pwsh (PowerShell 7 if installed). For other interpreters use shell=argv with program and args only. Use shell=powershell or shell=argv for non-ASCII literals (cmd may mangle non-ASCII text via Windows code-page conversion). Set timeout_seconds to 1–600 (default 240). The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately.",
+            "Run a live Windows command with the curated environment. Use command with cmd (default), powershell (Windows PowerShell) or pwsh (PowerShell 7 if installed). For other interpreters use shell=argv with program and args only. Use shell=powershell or shell=argv for non-ASCII literals (cmd may mangle non-ASCII text via Windows code-page conversion). Set timeout_seconds to 1–600 (default 240). The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately. For concurrent diagnostics use simple cmd built-ins (ver, dir /b) or shell=powershell directly (Get-Location, Get-ChildItem -Name, [Environment]::OSVersion.VersionString). Run external programs separately.",
             &[
                 ("command", Text, false),
                 ("path", Text, false),
@@ -206,7 +206,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
             name: name.into(),
             description: match name {
                 "bg_process" if cfg!(unix) => "Manage session background processes. Use start (sh command or argv program/args, optional path and pty), list, logs, write, stop, or port_owner. Use session_id for logs, write and stop.".into(),
-                "execute_command" if cfg!(unix) => "Run one approved foreground command as the current user. Use command for /bin/sh (sh), or program with literal args (argv). Set path to an absolute or project-relative directory and timeout_seconds to 1–600 (default 60). Commands can access files outside the project. Changes are live and cannot be undone by Optimal. Do not start background jobs.".into(),
+                "execute_command" if cfg!(unix) => "Run one approved foreground command as the current user. Use command for /bin/sh (sh), or program with literal args (argv). Set path to an absolute or project-relative directory and timeout_seconds to 1–600 (default 60). Commands can access files outside the project. Changes are live and cannot be undone by Optimal. Do not start background jobs. For concurrent diagnostics use pwd or absolute system commands such as /bin/ls -la and /usr/bin/uname -a.".into(),
                 "delete_file" if cfg!(unix) => "Delete one UTF-8 local file using its current revision. Set preview to true to check the diff, size and SHA-256 first. A successful deletion retains a private recovery record.".into(),
                 "write_file" if cfg!(unix) => "Create a UTF-8 file in an existing local directory or replace one using its revision. Set propose to true with a revision for a preview. Use restore_deleted alone with the path to restore a deletion in this run.".into(),
                 _ => description.into(),

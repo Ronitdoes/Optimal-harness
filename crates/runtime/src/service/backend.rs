@@ -497,6 +497,13 @@ impl ToolPolicy for HarnessTools {
 }
 
 impl ToolRegistry for HarnessTools {
+    fn project_instructions(
+        &self,
+        task: &[optimal_core::model::Message],
+    ) -> optimal_core::model::BoxFuture<'static, Vec<optimal_core::tools::ProjectInstruction>> {
+        self.existing.project_instructions(task)
+    }
+
     fn exclusive_path_key(&self, call: &ValidatedCall) -> Option<String> {
         self.existing.exclusive_path_key(call)
     }
@@ -626,6 +633,13 @@ impl ToolPolicy for MediaTools {
 }
 
 impl ToolRegistry for MediaTools {
+    fn project_instructions(
+        &self,
+        task: &[optimal_core::model::Message],
+    ) -> optimal_core::model::BoxFuture<'static, Vec<optimal_core::tools::ProjectInstruction>> {
+        self.existing.project_instructions(task)
+    }
+
     fn awaits_cancellation(&self) -> bool {
         self.existing.awaits_cancellation()
     }

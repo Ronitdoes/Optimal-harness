@@ -87,7 +87,7 @@ enum Error {
         path: Option<String>,
         detail: String,
     },
-    #[error("Another run holds the workspace mutation lock.")]
+    #[error("Another run is still using the requested file or workspace. No change was made.")]
     Busy,
     #[error("The command runner could not start on Windows.")]
     Runner(#[source] io::Error),
@@ -432,6 +432,7 @@ const EXCLUSIVE_UNITS: u32 = 16;
 struct Mutation {
     read_revisions: BTreeMap<String, String>,
     lease: Option<OwnedHandle>,
+    file_lease: Option<OwnedHandle>,
     poisoned: bool,
     pending_jobs: Vec<runner::Job>,
     finish_requested: bool,
@@ -492,48 +493,82 @@ impl Mutation {
     }
 
     fn acquire(&mut self, root: &Root) -> Result<()> {
+        self.reserve_workspace(root, true)
+    }
+
+    fn reserve_workspace(&mut self, root: &Root, exclusive: bool) -> Result<()> {
         if self.poisoned {
             return Err(Error::Cleanup(None));
         }
-        if self.lease.is_some() {
+        if self.lease.is_some() || (!exclusive && self.file_lease.is_some()) {
             return Ok(());
         }
         let id = root.identity.bytes();
         let key = format!("Local\\Optimal.Workspace.{id:02x?}");
-        let name = paths::wide(OsStr::new(&key));
+        let (gate, held) = Self::event(&key)?;
+        if held {
+            return Err(Error::Busy);
+        }
+        if exclusive {
+            self.file_lease = None;
+        }
+        let (files, occupied) = match Self::event(&format!("{key}.Files")) {
+            Ok(event) => event,
+            Err(error) => {
+                if !self.targets.is_empty() {
+                    self.lease = Some(gate);
+                    self.poisoned = true;
+                }
+                return Err(error);
+            }
+        };
+        if !exclusive {
+            self.file_lease = Some(files);
+        } else if occupied {
+            if !self.targets.is_empty() {
+                self.file_lease = Some(files);
+            }
+            return Err(Error::Busy);
+        } else {
+            self.lease = Some(gate);
+        }
+        Ok(())
+    }
+
+    fn event(key: &str) -> Result<(OwnedHandle, bool)> {
+        let name = paths::wide(OsStr::new(key));
         let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
         let error = unsafe { GetLastError() };
         if handle.is_null() {
             return Err(Error::scope(None, io::Error::last_os_error().to_string()));
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        if error == ERROR_ALREADY_EXISTS {
-            return Err(Error::Busy);
-        }
-        self.lease = Some(handle);
-        Ok(())
+        Ok((handle, error == ERROR_ALREADY_EXISTS))
     }
 
-    fn acquire_target(&mut self, root: &Root, path: &Relative) -> Result<()> {
+    fn reserve_files<'a>(
+        &mut self,
+        root: &Root,
+        paths: impl IntoIterator<Item = &'a Relative>,
+    ) -> Result<()> {
         use sha2::{Digest, Sha256};
-        let key = path.key(root);
-        if self.targets.contains_key(&key) {
-            return Ok(());
+        let mut pending = BTreeMap::new();
+        for path in paths {
+            let key = path.key(root);
+            if self.targets.contains_key(&key) || pending.contains_key(&key) {
+                continue;
+            }
+            let (handle, held) = Self::event(&format!(
+                "Local\\Optimal.Target.{:x}",
+                Sha256::digest(key.as_bytes())
+            ))?;
+            if held {
+                return Err(Error::Busy);
+            }
+            pending.insert(key, handle);
         }
-        let name = paths::wide(format!(
-            "Local\\Optimal.Target.{:x}",
-            Sha256::digest(key.as_bytes())
-        ));
-        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
-        let error = unsafe { GetLastError() };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error().into());
-        }
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        if error == ERROR_ALREADY_EXISTS {
-            return Err(Error::Busy);
-        }
-        self.targets.insert(key, handle);
+        self.reserve_workspace(root, false)?;
+        self.targets.extend(pending);
         Ok(())
     }
 
@@ -578,6 +613,7 @@ impl Mutation {
         }
         if self.finish_requested {
             self.targets.clear();
+            self.file_lease = None;
             self.lease = None;
             self.poisoned = false;
             self.finish_requested = false;

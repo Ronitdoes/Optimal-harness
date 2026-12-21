@@ -33,6 +33,33 @@ fn call_path_key(workspace: &WorkspaceInner, call: &ValidatedCall) -> Option<Str
 }
 
 impl ToolRegistry for WorkspaceRun {
+    fn project_instructions(
+        &self,
+        task: &[optimal_core::model::Message],
+    ) -> optimal_core::model::BoxFuture<'static, Vec<optimal_core::tools::ProjectInstruction>> {
+        let workspace = self.workspace.clone();
+        crate::instructions::load(task, move |name| {
+            let path = workspace.scoped(name).ok()?;
+            if path.external()
+                || !workspace.allows(&path)
+                || workspace.grant.protected_paths.iter().any(|protected| {
+                    workspace.root.resolve(protected).is_ok_and(|rule| {
+                        std::path::Path::new(name).ancestors().any(|parent| {
+                            parent
+                                .to_str()
+                                .is_some_and(|prefix| paths::same_name(prefix, rule.text()))
+                        })
+                    })
+                })
+            {
+                return None;
+            }
+            let (_parent, target) = workspace.root.read_target(&path).ok()?;
+            let file = paths::open_file(&target).ok()?;
+            paths::read(&file, crate::instructions::MAX_FILE_BYTES).ok()
+        })
+    }
+
     fn definitions(&self) -> &[ToolDefinition] {
         &self.workspace.definitions
     }
@@ -79,29 +106,34 @@ impl ToolRegistry for WorkspaceRun {
                 let mut outcomes: Vec<Option<ToolOutcome>> =
                     (0..calls_owned.len()).map(|_| None).collect();
                 let mut parsed_edits = Vec::with_capacity(calls_owned.len());
-                let mut lock_err: Option<Error> = None;
-                {
-                    let mut state = mutation.lock().expect("workspace mutation state");
-                    if let Err(err) = state.acquire(&workspace.root) {
-                        lock_err = Some(err);
-                    } else {
-                        for (idx, call) in calls_owned.iter().enumerate() {
-                            match Operation::parse(&workspace, call) {
-                                Ok(Operation::Edit(path, revision, change)) => {
-                                    if let Err(err) = state.acquire_target(&workspace.root, &path) {
-                                        outcomes[idx] = Some(err.tool_failure());
-                                    } else {
-                                        parsed_edits.push((idx, path, revision, change));
-                                    }
-                                }
-                                Ok(_) => outcomes[idx] = Some(Error::Invalid.tool_failure()),
-                                Err(err) => outcomes[idx] = Some(err.tool_failure()),
-                            }
+                for (idx, call) in calls_owned.iter().enumerate() {
+                    match Operation::parse(&workspace, call) {
+                        Ok(Operation::Edit(path, revision, change)) => {
+                            parsed_edits.push((idx, path, revision, change));
                         }
+                        Ok(_) => outcomes[idx] = Some(Error::Invalid.tool_failure()),
+                        Err(err) => outcomes[idx] = Some(err.tool_failure()),
                     }
                 }
-                if let Some(err) = lock_err {
-                    let failure = err.tool_failure();
+                let lock = crate::contention::wait(
+                    &cancel,
+                    Error::Cancelled,
+                    |err| matches!(err, Error::Busy),
+                    || {
+                        mutation
+                            .lock()
+                            .expect("workspace mutation state")
+                            .reserve_files(
+                                &workspace.root,
+                                parsed_edits.iter().map(|(_, path, _, _)| path),
+                            )
+                    },
+                );
+                if let Err(err) = lock {
+                    let failure = match err {
+                        Error::Cancelled => ToolOutcome::Interrupted { result: None },
+                        error => error.tool_failure(),
+                    };
                     for slot in &mut outcomes {
                         if slot.is_none() {
                             *slot = Some(failure.clone());
@@ -369,37 +401,51 @@ impl WorkspaceRun {
                     .as_ref()
                     .map(|mutex| mutex.lock().expect("workspace path lock"));
                 let mut own_baselines = Vec::new();
+                let mut diagnostic = false;
                 let outcome = (|| -> Result<StepOutcome> {
                     let operation = Operation::parse(&sync_workspace, &call)?;
                     check_cancel(&sync_cancel)?;
                     let mut capture_edit_baseline = false;
                     if operation.needs_mutation_lease() {
+                        diagnostic = matches!(&operation, Operation::Shell(_, input, _) if input.diagnostic());
+                        let mut state = crate::contention::wait(
+                            &sync_cancel,
+                            Error::Cancelled,
+                            |err| matches!(err, Error::Busy),
+                            || {
+                                let mut state = mutation.lock().expect("workspace mutation state");
+                                match &operation {
+                                    Operation::Edit(path, ..)
+                                    | Operation::Create(path, _)
+                                    | Operation::Restore(path)
+                                    | Operation::Delete(path, ..) => {
+                                        state.reserve_files(&sync_workspace.root, [path])?;
+                                    }
+                                    Operation::Batch(ops) => {
+                                        state.reserve_files(
+                                            &sync_workspace.root,
+                                            ops.iter().map(|op| op.path()),
+                                        )?;
+                                    }
+                                    _ if diagnostic => {
+                                        state.reserve_workspace(&sync_workspace.root, false)?
+                                    }
+                                    _ => state.acquire(&sync_workspace.root)?,
+                                }
+                                Ok(state)
+                            },
+                        )?;
+                        check_cancel(&sync_cancel)?;
                         let mut pre_shell_manifest = None;
-                        let needs_pre_shell = operation.is_host_shell()
-                            && !mutation.lock().expect("workspace mutation state").shell_ran;
-                        if needs_pre_shell {
+                        if !diagnostic && operation.is_host_shell() && !state.shell_ran {
+                            drop(state);
                             pre_shell_manifest = checkpoints::capture_workspace_manifest(
                                 &sync_workspace,
                                 &sync_cancel,
                             )
                             .ok();
-                        }
-                        let mut state = mutation.lock().expect("workspace mutation state");
-                        state.acquire(&sync_workspace.root)?;
-                        match &operation {
-                            Operation::Edit(path, ..)
-                            | Operation::Create(path, _)
-                            | Operation::Restore(path)
-                            | Operation::Delete(path, ..)
-                            | Operation::DeleteDirectory(path) => {
-                                state.acquire_target(&sync_workspace.root, path)?
-                            }
-                            Operation::Batch(ops) => {
-                                for op in ops {
-                                    state.acquire_target(&sync_workspace.root, op.path())?
-                                }
-                            }
-                            _ => {}
+                            state = mutation.lock().expect("workspace mutation state");
+                            check_cancel(&sync_cancel)?;
                         }
                         match &operation {
                             Operation::Edit(path, ..) => {
@@ -425,7 +471,7 @@ impl WorkspaceRun {
                                     }
                                 }
                             }
-                            op if op.is_host_shell() => {
+                            op if !diagnostic && op.is_host_shell() => {
                                 state.shell_ran = true;
                                 if pre_shell_manifest.is_some() {
                                     state.pre_shell_manifest = pre_shell_manifest;
@@ -465,6 +511,12 @@ impl WorkspaceRun {
                     }
                     other => other,
                 };
+                if diagnostic {
+                    let mut state = mutation.lock().expect("workspace mutation state");
+                    if !state.poisoned && state.targets.is_empty() {
+                        state.file_lease = None;
+                    }
+                }
                 (outcome, own_baselines, worker)
             });
 

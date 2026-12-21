@@ -1,6 +1,79 @@
 use super::*;
 
 #[tokio::test]
+async fn a_second_agent_can_finish_a_command_while_powershell_is_still_running() {
+    let dir = scratch();
+    let first = workspace(dir.path()).start_run();
+    let second = workspace(dir.path()).start_run();
+    let cancel = CancellationToken::new();
+    let child = cancel.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let (ready, mut output) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        let query = call(
+            &first,
+            "execute_command",
+            json!({
+                "shell":"powershell","command":"Write-Output ready; Start-Sleep -Seconds 30"
+            }),
+        );
+        let signal = |stdout: &str, _: &str| {
+            if stdout.contains("ready") {
+                let _ = ready.try_send(());
+            }
+        };
+        first
+            .execute_with_output(&query, &child, Some(&signal))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let probe = result(tool(&second, "execute_command", json!({"command":"ver"})).await);
+    assert_eq!(probe["exit_code"], 0);
+    assert!(!task.is_finished());
+    cancel.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(stopped, ToolOutcome::Interrupted { .. }),
+        "{stopped:?}"
+    );
+    assert!(!second.mutation.lock().unwrap().shell_ran);
+}
+
+#[tokio::test]
+async fn diagnostics_share_the_workspace_without_claiming_shell_changes() {
+    let dir = scratch();
+    let ws = workspace(dir.path());
+    let writer = ws.start_run();
+    let reader = workspace(dir.path()).start_run();
+    result(
+        tool(
+            &writer,
+            "write_file",
+            json!({"path":"item.txt","content":"first"}),
+        )
+        .await,
+    );
+    let query = call(
+        &reader,
+        "execute_command",
+        json!({"shell":"powershell","command":"[Environment]::OSVersion.VersionString; Get-Location"}),
+    );
+    assert!(reader.requires_approval(&query));
+    let output = result(reader.execute(&query, &CancellationToken::new()).await);
+    assert!(output["stdout"].as_str().unwrap().contains("Windows"));
+    assert!(!reader.mutation.lock().unwrap().shell_ran);
+    writer.finish_run().await;
+    let mut next = Mutation::default();
+    next.acquire(&ws.0.root).unwrap();
+}
+
+#[tokio::test]
 async fn shell_selectors_are_canonical_before_approval_and_execution() {
     let directory = scratch();
     let run = workspace(directory.path()).start_run();

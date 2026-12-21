@@ -483,6 +483,7 @@ pub(crate) fn fenced(
         language,
         text,
         row: Some(row.clone()),
+        approval: false,
     })
 }
 
@@ -509,10 +510,12 @@ pub(crate) fn output(id: SharedString, label: &str, text: &str) -> Div {
         language,
         text: text.to_owned().into(),
         row: None,
+        approval: true,
     })
 }
 
 struct CodePanel {
+    approval: bool,
     id: SharedString,
     label: SharedString,
     glyph: &'static str,
@@ -546,6 +549,7 @@ impl RenderOnce for CodePanel {
             language,
             text,
             row,
+            approval,
         } = self;
         let _ = row;
         let state = window.use_keyed_state(child_id(&id, "display-state"), app, |_, _| {
@@ -582,14 +586,14 @@ impl RenderOnce for CodePanel {
             .min_w_0()
             .flex()
             .flex_col()
-            .rounded(px(RADIUS))
+            .rounded(px(if approval { 13. } else { RADIUS }))
             .overflow_hidden()
-            .bg(rgba(SURFACE))
+            .bg(rgba(if approval { COMPOSER } else { SURFACE }))
             .border_1()
-            .border_color(rgba(BORDER))
+            .border_color(rgba(if approval { LINE } else { BORDER }))
             .child(
                 div()
-                    .h(px(46.))
+                    .h(px(if approval { 34. } else { 46. }))
                     .pl_4()
                     .pr_3()
                     .flex()

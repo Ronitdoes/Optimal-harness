@@ -72,6 +72,7 @@ impl Desktop {
                         desktop.thinking(
                             &entity,
                             row.id,
+                            row.message.metadata.thinking_ms,
                             row.message.content.iter().filter_map(|part| match part {
                                 Content::Reasoning { text } => Some(text.as_str()),
                                 _ => None,
@@ -150,7 +151,12 @@ impl Desktop {
                         .gap_2()
                         .when_some(desktop.transcript.preview.as_ref(), |row, preview| {
                             row.when_some(
-                                desktop.thinking(&entity, preview.id, [preview.reasoning.as_str()]),
+                                desktop.thinking(
+                                    &entity,
+                                    preview.id,
+                                    None,
+                                    [preview.reasoning.as_str()],
+                                ),
                                 |row, thinking| row.child(thinking),
                             )
                             .when(!preview.text.is_empty(), |row| {
