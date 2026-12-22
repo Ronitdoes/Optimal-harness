@@ -58,6 +58,11 @@ impl NativeStream {
             .as_str()
             .ok_or(ModelError::Protocol("missing stream event type"))?;
         if matches!(kind, "error" | "response.failed") {
+            if codec::parse_error(event.get("response").unwrap_or(&event))
+                .is_some_and(|error| error.context_overflow())
+            {
+                return Err(ModelError::ContextOverflow);
+            }
             let code = codec::provider_error_code(&event["code"])
                 .or_else(|| codec::provider_error_code(&event["error"]["code"]))
                 .or_else(|| codec::provider_error_code(&event["error"]["type"]))
@@ -233,7 +238,7 @@ impl NativeStream {
                     self.reason = Some(match reason {
                         "end_turn" | "stop_sequence" => FinishReason::Stop,
                         "tool_use" => FinishReason::ToolCalls,
-                        "max_tokens" => FinishReason::Length,
+                        "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
                         "refusal" => FinishReason::ContentFilter,
                         other => FinishReason::Unknown(other.into()),
                     });
@@ -250,7 +255,9 @@ impl NativeStream {
                 if created.or(fallback_created).is_some() {
                     self.cache_creation_tokens = created.or(fallback_created);
                 }
-                self.usage(&event["usage"], emit)?;
+                if !event["usage"].is_null() {
+                    self.usage(&event["usage"], emit)?;
+                }
             }
             (Format::Messages, "message_stop") => self.terminal = true,
             _ => (),
@@ -324,4 +331,29 @@ pub(super) fn text_event(
             .ok_or(ModelError::Protocol("invalid stream delta"))?
             .into(),
     ))
+}
+
+#[test]
+fn messages_preserve_usage_at_context_cutoff_and_classify_overflow() {
+    let mut stream = NativeStream::default();
+    let mut usage = Vec::new();
+    for event in [
+        r#"{"type":"message_start","message":{"id":"fixture"}}"#,
+        r#"{"type":"message_delta","usage":{"output_tokens":8}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":null}"#,
+        r#"{"type":"message_stop"}"#,
+    ] {
+        stream
+            .push(Format::Messages, event, &mut |event| {
+                if let ModelEvent::UsageUpdated(value) = event {
+                    usage.push(value.completion_tokens);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(usage, [8]);
+    assert_eq!(stream.finish().unwrap(), FinishReason::Length);
+    let mut failed = NativeStream::default();
+    assert_eq!(failed.push(Format::Messages,r#"{"type":"error","error":{"message":"input length and max_tokens exceed context limit"}}"#,&mut |_|Ok(())),Err(ModelError::ContextOverflow));
 }

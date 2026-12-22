@@ -495,11 +495,21 @@ impl ModelProvider for Chat {
         request: ModelRequest<'a>,
         emit: &'a mut ModelSink<'_>,
     ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+        self.stream_with_limit(request, emit, transport::CHAT_ATTEMPTS)
+    }
+
+    fn stream_with_limit<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        emit: &'a mut ModelSink<'_>,
+        max_requests: u32,
+    ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
         Box::pin(async move {
             let attempts = self
                 .gateway
                 .as_ref()
-                .map_or(transport::CHAT_ATTEMPTS, |gateway| gateway.attempts);
+                .map_or(transport::CHAT_ATTEMPTS, |gateway| gateway.attempts)
+                .min(max_requests);
             for attempt in 1..=attempts {
                 let mut pending = Vec::new();
                 let mut started_reply = false;
@@ -544,7 +554,7 @@ impl ModelProvider for Chat {
                     result
                 };
                 match self
-                    .stream_once(request.clone(), &mut sink, &mut retry_allowed)
+                    .stream_once(request.clone(), &mut sink, &mut retry_allowed, attempt)
                     .await
                 {
                     Ok(reason) => {
@@ -572,7 +582,9 @@ impl Chat {
         request: ModelRequest<'_>,
         emit: &mut ModelSink<'_>,
         retry_allowed: &mut bool,
+        attempt: u32,
     ) -> Result<FinishReason, ModelError> {
+        let mut trace = crate::diagnostics::StreamTrace::begin(&self.id, &request, attempt);
         let model = self
             .capabilities(request.model)
             .ok_or(ModelError::Request("unknown model"))?;
@@ -620,43 +632,58 @@ impl Chat {
         let defer_tools = matches!(self.format, Format::Chat)
             && !request.tools.is_empty()
             && self.cloud.is_none()
-            && !self.body.contains_key("tools")
-            && self.max_tokens_field.as_deref() != Some("tools");
-        let mut body = match self.format {
-            Format::Chat => {
-                let mut body = codec::encode_chat(
-                    &request,
-                    &self.id,
-                    &self.wire_model,
-                    self.policy,
-                    self.reasoning_field.as_deref(),
-                    self.max_tokens_field.as_deref(),
-                    defer_tools,
-                )?;
-                if self.id == "openai" {
-                    body["stream_options"] = json!({"include_usage":true});
-                }
-                body
-            }
-            Format::Responses => encode_responses(&request, &self.wire_model)?,
-            Format::Messages => encode_messages(&request, &self.wire_model, &self.id)?,
-            Format::Gemini => gemini::encode(&request)?,
-            Format::Converse => bedrock::encode(&request)?,
-        };
-        if !self.body.is_empty() {
-            body.as_object_mut()
-                .expect("chat requests are JSON objects")
-                .extend(self.body.clone());
-        }
-        if let Some(cloud) = &self.cloud {
-            body = cloud.encode(body);
-        }
-        let bytes = if defer_tools {
-            codec::chat_bytes(&body, request.tools)
+            && !self.body.contains_key("tools");
+        let bytes = if matches!(self.format, Format::Chat)
+            && self.body.is_empty()
+            && self.cloud.is_none()
+            && (defer_tools || request.tools.is_empty())
+        {
+            codec::encode_chat_bytes(
+                &request,
+                &self.id,
+                &self.wire_model,
+                self.policy,
+                self.reasoning_field.as_deref(),
+                self.max_tokens_field.as_deref(),
+                defer_tools,
+            )?
         } else {
-            serde_json::to_vec(&body)
-        }
-        .map_err(|_| ModelError::Request("could not encode the model request"))?;
+            let mut body = match self.format {
+                Format::Chat => {
+                    let mut body = codec::encode_chat(
+                        &request,
+                        &self.id,
+                        &self.wire_model,
+                        self.policy,
+                        self.reasoning_field.as_deref(),
+                        self.max_tokens_field.as_deref(),
+                        defer_tools,
+                    )?;
+                    if self.id == "openai" {
+                        body["stream_options"] = json!({"include_usage":true});
+                    }
+                    body
+                }
+                Format::Responses => encode_responses(&request, &self.wire_model)?,
+                Format::Messages => encode_messages(&request, &self.wire_model, &self.id)?,
+                Format::Gemini => gemini::encode(&request)?,
+                Format::Converse => bedrock::encode(&request)?,
+            };
+            if !self.body.is_empty() {
+                body.as_object_mut()
+                    .expect("chat requests are JSON objects")
+                    .extend(self.body.clone());
+            }
+            if let Some(cloud) = &self.cloud {
+                body = cloud.encode(body);
+            }
+            if defer_tools {
+                codec::chat_bytes(&body, request.tools)
+            } else {
+                serde_json::to_vec(&body)
+            }
+            .map_err(|_| ModelError::Request("could not encode the model request"))?
+        };
         optimal_core::perf::REQUEST_BYTES.add(bytes.len() as u64);
         let aws_body_hash =
             (self.id == "amazon-bedrock" && self.key.is_none()).then(|| sigv4::body_hash(&bytes));
@@ -789,6 +816,7 @@ impl Chat {
                 ModelError::Transport
             }
         })?;
+        trace.set_http_status(response.status().as_u16());
         let mut response =
             transport::chat_response(response, self.gateway.is_some(), retry_allowed).await?;
         if matches!(self.format, Format::Converse) {
@@ -799,15 +827,20 @@ impl Chat {
         if self.gateway.is_some() && content_types.next().is_some() {
             return Err(ModelError::Protocol("duplicate stream Content-Type"));
         }
-        if !content_type
+        let mime = content_type
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .is_some_and(|part| part.trim().eq_ignore_ascii_case("text/event-stream"))
-            })
-        {
+            .and_then(|value| value.split(';').next())
+            .unwrap_or_default()
+            .trim();
+        if mime.eq_ignore_ascii_case("application/json") {
+            return Err(transport::json_stream_error(
+                response,
+                self.gateway.is_some(),
+                retry_allowed,
+            )
+            .await);
+        }
+        if !mime.eq_ignore_ascii_case("text/event-stream") {
             return Err(ModelError::Protocol("expected an SSE response"));
         }
         let mut decoder = sse::Decoder::default();
@@ -816,33 +849,53 @@ impl Chat {
         let mut gemini = gemini::Stream::default();
         let sap = matches!(self.cloud, Some(cloud::Cloud::Sap { .. }));
         let mut budget = sse::StreamBudget::default();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| ModelError::Interrupted)?
-        {
-            budget.consume(chunk.len())?;
-            decoder.push(&chunk, |data| match self.format {
-                Format::Chat if sap => {
-                    if let Some(frame) = cloud::sap_frame(data)? {
-                        chat.push(&frame, emit)?;
+        let stream_result = async {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| ModelError::Interrupted)?
+            {
+                budget.consume(chunk.len())?;
+                decoder.push(&chunk, |data| {
+                    trace.record_sse(data);
+                    let mut traced = |event: ModelEvent| {
+                        trace.record_event(&event);
+                        emit(event)
+                    };
+                    match self.format {
+                        Format::Chat if sap => {
+                            if let Some(frame) = cloud::sap_frame(data)? {
+                                chat.push(&frame, &mut traced)?;
+                            }
+                            Ok(())
+                        }
+                        Format::Chat => chat.push(data, &mut traced),
+                        Format::Responses | Format::Messages => {
+                            native.push(self.format, data, &mut traced)
+                        }
+                        Format::Gemini => gemini.push(data, &mut traced),
+                        Format::Converse => unreachable!("Converse uses AWS event frames"),
                     }
-                    Ok(())
+                })?;
+            }
+            if decoder.has_partial_frame() {
+                return Err(ModelError::Interrupted);
+            }
+            match self.format {
+                Format::Chat => chat.finish_with_eof(sap),
+                Format::Gemini => {
+                    let mut traced = |event: ModelEvent| {
+                        trace.record_event(&event);
+                        emit(event)
+                    };
+                    gemini.finish(&mut traced)
                 }
-                Format::Chat => chat.push(data, emit),
-                Format::Responses | Format::Messages => native.push(self.format, data, emit),
-                Format::Gemini => gemini.push(data, emit),
-                Format::Converse => unreachable!("Converse uses AWS event frames"),
-            })?;
+                _ => native.finish(),
+            }
         }
-        if decoder.has_partial_frame() {
-            return Err(ModelError::Interrupted);
-        }
-        match self.format {
-            Format::Chat => chat.finish_with_eof(sap),
-            Format::Gemini => gemini.finish(emit),
-            _ => native.finish(),
-        }
+        .await;
+        trace.finish(&stream_result);
+        stream_result
     }
 }
 

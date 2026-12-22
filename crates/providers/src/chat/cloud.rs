@@ -145,7 +145,10 @@ pub(super) fn sap_frame(data: &str) -> Result<Option<String>, ModelError> {
             .as_array()
             .is_some_and(|failures| !failures.is_empty())
     {
-        return Err(ModelError::Provider { code: None });
+        return Err(crate::codec::parse_error(&body["error"])
+            .map_or(ModelError::Provider { code: None }, |error| {
+                error.into_error()
+            }));
     }
     Ok(body["final_result"].as_object().map(|frame| {
         let mut frame = frame.clone();

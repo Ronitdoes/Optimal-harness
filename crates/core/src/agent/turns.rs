@@ -2,9 +2,18 @@ use super::*;
 use recovery::{Next, Recovery, Rejection};
 
 const MAX_TRANSIENT_STREAM_RETRIES: usize = 3;
+const MAX_DEGENERATION_RETRIES: usize = 1;
 
 fn is_transient_stream_error(error: &ModelError) -> bool {
-    matches!(error, ModelError::Provider { code: None })
+    if let ModelError::Provider { code: Some(status) } = error {
+        return crate::model::transient_provider_status(*status);
+    }
+    matches!(
+        error,
+        ModelError::Interrupted
+            | ModelError::Provider { code: None }
+            | ModelError::Protocol(crate::model::TERMINAL_WITHOUT_FINISH_REASON)
+    )
 }
 
 fn transient_retry_delay(retry_index: usize) -> Duration {
@@ -145,10 +154,12 @@ impl Agent<'_> {
         let mut length_recovery_used = false;
         let mut empty_stop_retries_used = 0usize;
         let mut tool_correction: Option<String> = None;
+        let mut trailing_feedback = false;
         let mut recovery = Recovery::default();
         let mut rejection = None;
         let mut consecutive_transient_retries = 0usize;
-        loop {
+        let mut degeneration_retries = 0usize;
+        'turn: loop {
             if let Some(batch) = rejection.take() {
                 let next = recovery.reject(batch, run, store).await?;
                 if run.fence.cancellation.is_cancelled() {
@@ -156,7 +167,10 @@ impl Agent<'_> {
                 }
                 if queue.steering.is_empty() {
                     match next {
-                        Next::Correct(feedback) => tool_correction = Some(feedback),
+                        Next::Correct(feedback) => {
+                            tool_correction = Some(feedback);
+                            trailing_feedback = recovery.consecutive > 0;
+                        }
                         Next::Stop(reason) => {
                             if planning {
                                 return Err(RunError::ToolRecoveryStopped(reason));
@@ -189,6 +203,15 @@ impl Agent<'_> {
                 store.append(steering).await?;
                 recovery = Recovery::default();
                 tool_correction = None;
+                trailing_feedback = false;
+                recovering_length = false;
+                length_recovery_used = false;
+                run.partial = None;
+                verification_warned = false;
+                empty_stop_retries_used = 0;
+                consecutive_transient_retries = 0;
+                degeneration_retries = 0;
+                gate.consecutive_reminders = 0;
             }
             if !store
                 .history()
@@ -220,9 +243,11 @@ impl Agent<'_> {
             };
             let offered_tools = if recovering_length { &[] } else { tools };
             let correction = tool_correction.take();
+            let use_trailing = trailing_feedback;
+            trailing_feedback = false;
             let tail = correction
                 .as_deref()
-                .filter(|_| recovery.consecutive > 0 && self.provider.supports_trailing_feedback())
+                .filter(|_| use_trailing && self.provider.supports_trailing_feedback())
                 .map(|text| Message::text(Role::System, text));
             let prefix_instruction = if tail.is_some() {
                 instruction
@@ -261,6 +286,9 @@ impl Agent<'_> {
                 task_start: run.task_start,
                 reasoning: run.reasoning,
             };
+            if consecutive_transient_retries == 0 {
+                run.requests_remaining = crate::model::MAX_PROVIDER_REQUESTS;
+            }
             let (mut assistant, reason, offered_tools, pending_attempt) = match run
                 .request_turn(
                     self.provider,
@@ -274,9 +302,21 @@ impl Agent<'_> {
             {
                 Ok(turn) => {
                     consecutive_transient_retries = 0;
+                    degeneration_retries = 0;
                     turn
                 }
+                Err(RunError::Model(ModelError::Degenerated(_)))
+                    if !run.fence.expired()
+                        && run.requests_remaining > 0
+                        && degeneration_retries < MAX_DEGENERATION_RETRIES =>
+                {
+                    degeneration_retries += 1;
+                    tool_correction = correction;
+                    trailing_feedback = use_trailing;
+                    continue;
+                }
                 Err(RunError::Model(ModelError::InvalidToolCall(detail))) => {
+                    consecutive_transient_retries = 0;
                     if run.fence.expired() || !queue.steering.is_empty() {
                         continue;
                     }
@@ -294,6 +334,7 @@ impl Agent<'_> {
                 Err(RunError::Model(ref model_error))
                     if is_transient_stream_error(model_error)
                         && !run.fence.expired()
+                        && run.requests_remaining > 0
                         && consecutive_transient_retries < MAX_TRANSIENT_STREAM_RETRIES =>
                 {
                     if !queue.steering.is_empty() {
@@ -301,6 +342,7 @@ impl Agent<'_> {
                         continue;
                     }
                     tool_correction = correction;
+                    trailing_feedback = use_trailing;
                     let delay = transient_retry_delay(consecutive_transient_retries);
                     let delay = run.fence.deadline.map_or(delay, |deadline| {
                         delay.min(deadline.saturating_duration_since(Instant::now()))
@@ -315,6 +357,9 @@ impl Agent<'_> {
                 }
                 Err(RunError::Limit(WALL_TIME)) => continue,
                 Err(RunError::Limit("context tokens")) if run.fence.expired() => {
+                    if planning {
+                        return Err(RunError::Limit(WALL_TIME));
+                    }
                     return self
                         .finish_with_text(store, run, tools, budget, FinalAnswer::Deadline)
                         .await;
@@ -322,17 +367,17 @@ impl Agent<'_> {
                 Err(error) => return Err(error),
             };
             if run.fence.cancellation.is_cancelled() {
-                store.record_model_attempt(pending_attempt).await?;
+                run.pending_attempt = Some(pending_attempt);
                 return Err(RunError::Cancelled);
             }
 
             let mut defer_attempt = Some(pending_attempt);
             match reason {
                 FinishReason::Stop => {
-                    if let Some(attempt) = defer_attempt.take() {
-                        store.record_model_attempt(attempt).await?;
-                    }
                     if !queue.steering.is_empty() {
+                        if let Some(attempt) = defer_attempt.take() {
+                            store.record_model_attempt(attempt).await?;
+                        }
                         store.append(vec![assistant]).await?;
                         if recovering_length {
                             recovering_length = false;
@@ -343,27 +388,40 @@ impl Agent<'_> {
                     if !has_visible_text(&assistant) {
                         if !run.fence.expired() && empty_stop_retries_used < MAX_EMPTY_STOP_RETRIES
                         {
+                            if let Some(attempt) = defer_attempt.take() {
+                                store.record_model_attempt(attempt).await?;
+                            }
                             empty_stop_retries_used += 1;
-                            tool_correction = Some(EMPTY_STOP_INSTRUCTION.into());
+                            if !recovering_length {
+                                tool_correction = Some(EMPTY_STOP_INSTRUCTION.into());
+                                trailing_feedback = true;
+                            }
                             continue;
                         }
+                        run.pending_attempt = defer_attempt.take();
                         return Err(if recovering_length {
                             RunError::Truncated
                         } else {
                             ModelError::Interrupted.into()
                         });
                     }
+                    empty_stop_retries_used = 0;
                     if let Some(issue) = assistant.content.iter().find_map(|part| match part {
                         Content::Text { text } => run.evidence.conflict(text),
                         _ => None,
                     }) {
                         if !verification_warned && !recovering_length {
+                            if let Some(attempt) = defer_attempt.take() {
+                                store.record_model_attempt(attempt).await?;
+                            }
                             verification_warned = true;
                             tool_correction = Some(format!(
                                 "The proposed answer contradicts recorded evidence. {issue} Correct the answer using observed results."
                             ));
+                            trailing_feedback = true;
                             continue;
                         }
+                        run.pending_attempt = defer_attempt.take();
                         if planning {
                             return Err(RunError::IncompletePlan);
                         }
@@ -374,18 +432,28 @@ impl Agent<'_> {
                         .evaluate_stop_gate(
                             store,
                             run,
-                            &offered_tools,
-                            recovering_length,
+                            if recovering_length {
+                                tools
+                            } else {
+                                &offered_tools
+                            },
                             &mut gate,
                         )
                         .await?
                     {
+                        if let Some(attempt) = defer_attempt.take() {
+                            store.record_model_attempt(attempt).await?;
+                        }
                         if !planning {
                             store.append(vec![assistant]).await?;
                         }
+                        recovering_length = false;
+                        run.partial = None;
                         tool_correction = Some(instruction);
+                        trailing_feedback = true;
                         continue;
                     }
+                    run.pending_attempt = defer_attempt.take();
                     return Ok(assistant);
                 }
                 FinishReason::ToolCalls if run.fence.expired() => {
@@ -508,8 +576,18 @@ impl Agent<'_> {
                     let (auto_decisions, can_pre_claim) = if can_pre_authorize {
                         let mut decisions = Vec::with_capacity(calls.len());
                         for entry in &calls {
-                            decisions
-                                .push(run.fence.wait(self.policy.authorize(&entry.call)).await?);
+                            match run.fence.wait(self.policy.authorize(&entry.call)).await {
+                                Ok(decision) => decisions.push(decision),
+                                Err(error) => {
+                                    if let Some(attempt) = defer_attempt.take() {
+                                        store.record_model_attempt(attempt).await?;
+                                    }
+                                    if matches!(error, RunError::Limit(WALL_TIME)) {
+                                        continue 'turn;
+                                    }
+                                    return Err(error);
+                                }
+                            }
                         }
                         let single_parallel_group = calls.len() == 1
                             || (calls.len() <= 16
@@ -554,6 +632,9 @@ impl Agent<'_> {
                                 ));
                             }
                             recovery.consecutive = 0;
+                            length_recovery_used = false;
+                            empty_stop_retries_used = 0;
+                            verification_warned = false;
                             run.evidence.advance();
                             gate.consecutive_reminders = 0;
                         }
@@ -562,6 +643,12 @@ impl Agent<'_> {
                     }
                 }
                 FinishReason::Length => {
+                    if let Some(attempt) = defer_attempt.take() {
+                        store.record_model_attempt(attempt).await?;
+                    }
+                    if run.fence.expired() || !queue.steering.is_empty() {
+                        continue;
+                    }
                     assistant.content.retain(
                         |part| matches!(part, Content::Text { text } if !text.trim().is_empty()),
                     );
@@ -612,6 +699,8 @@ impl Run<'_> {
         ),
         RunError,
     > {
+        const MAX_CONTEXT_REFITS: usize = 3;
+        let mut refits = 0;
         let mut rejected = None;
         loop {
             self.fence.check_until(deadline)?;
@@ -669,6 +758,7 @@ impl Run<'_> {
                 provider_requests: 0,
                 provider_retries: 0,
                 outcome: None,
+                degeneration_reason: None,
                 setup_breakdown: Some(setup),
             };
             match self
@@ -685,7 +775,10 @@ impl Run<'_> {
                 Ok((message, reason, recorded)) => {
                     return Ok((message, reason, prepared.tools, recorded));
                 }
-                Err(RunError::Model(ModelError::ContextOverflow)) if rejected.is_none() => {
+                Err(RunError::Model(ModelError::ContextOverflow))
+                    if refits < MAX_CONTEXT_REFITS && self.requests_remaining > 0 =>
+                {
+                    refits += 1;
                     rejected = Some(Rejected {
                         input: prepared.input,
                         output: prepared.output,
@@ -720,6 +813,7 @@ impl Run<'_> {
         }
         self.transition(RunState::WaitingForModel)?;
         let mut response = Response::new(provider.name(), request.model);
+        let mut health = health::HealthMonitor::new(request.max_output_tokens);
         let mut requests = 0_u32;
         let mut state_error = None;
         let review = self.evidence.needs_review();
@@ -736,6 +830,17 @@ impl Run<'_> {
                 state_error = Some(error);
                 return Err(ModelError::Interrupted);
             }
+            match &event {
+                ModelEvent::TextDelta(text) => {
+                    health.observe_text(text).map_err(ModelError::Degenerated)?;
+                }
+                ModelEvent::ReasoningDelta(text) => {
+                    health
+                        .observe_reasoning(text)
+                        .map_err(ModelError::Degenerated)?;
+                }
+                _ => {}
+            }
             response.apply(event, |event| {
                 if !review || !matches!(event, RunEvent::TextDelta(_)) {
                     (self.emit)(event);
@@ -747,12 +852,15 @@ impl Run<'_> {
             .fence
             .wait_until(deadline, async {
                 let _timer = crate::perf::MODEL_NS.timer();
-                provider.stream(request.clone(), &mut sink).await
+                provider
+                    .stream_with_limit(request.clone(), &mut sink, self.requests_remaining)
+                    .await
             })
             .await
             .and_then(|result| result.map_err(Into::into));
         let terminal = state_error.map_or(terminal, Err);
         attempt.duration_ms = Some(elapsed_ms(started));
+        self.requests_remaining = self.requests_remaining.saturating_sub(requests.max(1));
         attempt.provider_requests = requests;
         attempt.provider_retries = requests.saturating_sub(1);
         attempt.usage = response.usage();
@@ -798,6 +906,12 @@ impl Run<'_> {
             Err(_) => ModelOutcome::Failed(ModelError::Interrupted),
         };
         attempt.outcome = Some(attempt_outcome(completed.as_ref().err()));
+        attempt.degeneration_reason = match completed.as_ref().err() {
+            Some(RunError::Model(ModelError::Degenerated(reason))) => {
+                Some(reason.as_str().to_owned())
+            }
+            _ => None,
+        };
         (self.emit)(RunEvent::ModelEnded(&outcome));
         self.model_outcome = Some(outcome);
         match completed {
@@ -821,6 +935,7 @@ pub(super) fn attempt_outcome(error: Option<&RunError>) -> ModelAttemptOutcome {
             ProtocolError
         }
         Some(RunError::Model(ModelError::Request(_))) => InvalidRequest,
+        Some(RunError::Model(ModelError::Degenerated(_))) => Degenerated,
         Some(RunError::Cancelled | RunError::Model(ModelError::Cancelled)) => Cancelled,
         Some(RunError::Limit(WALL_TIME)) => Deadline,
         _ => Interrupted,
@@ -948,6 +1063,9 @@ mod transient_retry_tests {
     fn transient_retry_delays_are_2s_5s_8s_and_error_message_is_clear() {
         let err = ModelError::Provider { code: None };
         assert!(is_transient_stream_error(&err));
+        assert!(is_transient_stream_error(&ModelError::Protocol(
+            crate::model::TERMINAL_WITHOUT_FINISH_REASON,
+        )));
         assert_eq!(transient_retry_delay(0), Duration::from_secs(2));
         assert_eq!(transient_retry_delay(1), Duration::from_secs(5));
         assert_eq!(transient_retry_delay(2), Duration::from_secs(8));
@@ -958,7 +1076,82 @@ mod transient_retry_tests {
         assert!(!is_transient_stream_error(&ModelError::Provider {
             code: Some(400),
         }));
+        assert!(!is_transient_stream_error(&ModelError::Protocol(
+            "malformed chat chunk",
+        )));
         assert!(!is_transient_stream_error(&ModelError::ContextOverflow));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_terminal_marker_without_finish_reason_without_committing_partial_text() {
+        let provider = ScriptedProvider::new(vec![
+            Scripted::StreamErrorAfterDelta(
+                ModelError::Protocol(crate::model::TERMINAL_WITHOUT_FINISH_REASON),
+                "partial ",
+            ),
+            Scripted::Reply("recovered answer"),
+        ]);
+        let tools = NoTools;
+        let policy = DenyAll;
+        let agent = make_agent(&provider, &tools, &policy);
+        let mut store = MemorySessionStore::default();
+        let (_, mut queue) = RunQueue::new();
+        let cancel = CancellationToken::new();
+        let report = agent
+            .run(
+                &mut store,
+                &mut queue,
+                Some("hello".into()),
+                &cancel,
+                |_| {},
+            )
+            .await;
+        assert_eq!(report.state, RunState::Completed);
+        assert_eq!(provider.call_count(), 2);
+        let assistant_texts: Vec<&str> = store
+            .history()
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| m.content.iter())
+            .filter_map(|p| match p {
+                Content::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant_texts, vec!["recovered answer"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_after_max_retries_for_terminal_marker_without_finish_reason() {
+        let err = ModelError::Protocol(crate::model::TERMINAL_WITHOUT_FINISH_REASON);
+        let provider = ScriptedProvider::new(vec![
+            Scripted::StreamErrorAfterDelta(err.clone(), "p1"),
+            Scripted::StreamErrorAfterDelta(err.clone(), "p2"),
+            Scripted::StreamErrorAfterDelta(err.clone(), "p3"),
+            Scripted::StreamErrorAfterDelta(err, "p4"),
+        ]);
+        let tools = NoTools;
+        let policy = DenyAll;
+        let agent = make_agent(&provider, &tools, &policy);
+        let mut store = MemorySessionStore::default();
+        let (_, mut queue) = RunQueue::new();
+        let cancel = CancellationToken::new();
+        let report = agent
+            .run(
+                &mut store,
+                &mut queue,
+                Some("hello".into()),
+                &cancel,
+                |_| {},
+            )
+            .await;
+        assert_eq!(provider.call_count(), MAX_TRANSIENT_STREAM_RETRIES + 1);
+        assert!(matches!(
+            report.result,
+            Err(RunError::Model(ModelError::Protocol(
+                crate::model::TERMINAL_WITHOUT_FINISH_REASON
+            )))
+        ));
     }
 
     #[tokio::test(start_paused = true)]

@@ -351,6 +351,9 @@ pub struct CatalogSnapshot {
     pub has_user_overrides: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configuration_error: Option<String>,
+    pub total_providers: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     pub providers: Vec<CatalogProviderSnapshot>,
 }
 
@@ -363,6 +366,8 @@ pub struct CatalogProviderSnapshot {
     pub local: bool,
     pub chat: bool,
     pub model_count: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub models_truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<CatalogModelSnapshot>,
 }
@@ -388,7 +393,21 @@ pub struct CatalogModelSnapshot {
     pub protocol: Option<String>,
 }
 
+const MAX_CATALOG_PROVIDERS: usize = 50;
+const MAX_CATALOG_QUERY_MODELS_PER_PROVIDER: usize = 10;
+const MAX_CATALOG_QUERY_MODELS_TOTAL: usize = 60;
+const DEFAULT_CATALOG_PROVIDER_MODELS: usize = 50;
+const MAX_CATALOG_PROVIDER_MODELS: usize = 200;
+
 pub fn inspect_catalog(provider_id: Option<&str>, query: Option<&str>) -> CatalogSnapshot {
+    inspect_catalog_limited(provider_id, query, None)
+}
+
+pub fn inspect_catalog_limited(
+    provider_id: Option<&str>,
+    query: Option<&str>,
+    limit: Option<usize>,
+) -> CatalogSnapshot {
     let state = STATE.read().expect("catalog state");
     let catalog = state.catalog.clone();
     let version = state.version;
@@ -397,7 +416,19 @@ pub fn inspect_catalog(provider_id: Option<&str>, query: Option<&str>) -> Catalo
     let filter = query
         .map(|q| q.trim().to_ascii_lowercase())
         .filter(|q| !q.is_empty());
+    let per_provider_limit = if provider_id.is_some() {
+        limit
+            .unwrap_or(DEFAULT_CATALOG_PROVIDER_MODELS)
+            .clamp(1, MAX_CATALOG_PROVIDER_MODELS)
+    } else {
+        limit
+            .unwrap_or(MAX_CATALOG_QUERY_MODELS_PER_PROVIDER)
+            .clamp(1, MAX_CATALOG_QUERY_MODELS_PER_PROVIDER)
+    };
     let mut providers = Vec::new();
+    let mut total_providers = 0usize;
+    let mut truncated = false;
+    let mut total_models_returned = 0usize;
     for (id, provider) in &catalog.providers {
         if matches!(id.as_str(), "openai-codex" | "openai-chatgpt") {
             continue;
@@ -421,7 +452,14 @@ pub fn inspect_catalog(provider_id: Option<&str>, query: Option<&str>) -> Catalo
         });
         let include_models = provider_id.is_some() || filter.is_some();
         let mut models = Vec::new();
+        let mut models_truncated = false;
         if include_models {
+            let matching_remaining = if provider_id.is_some() {
+                per_provider_limit
+            } else {
+                per_provider_limit
+                    .min(MAX_CATALOG_QUERY_MODELS_TOTAL.saturating_sub(total_models_returned))
+            };
             for (key, model) in provider.models.iter() {
                 if model.kind != "chat" {
                     continue;
@@ -432,6 +470,11 @@ pub fn inspect_catalog(provider_id: Option<&str>, query: Option<&str>) -> Catalo
                     && !model.name.to_ascii_lowercase().contains(q)
                 {
                     continue;
+                }
+                if models.len() >= matching_remaining {
+                    models_truncated = true;
+                    truncated = true;
+                    break;
                 }
                 let route = super::chat::route(id, provider.chat_policy, model);
                 let (base_url, protocol) = route.map_or((None, None), |route| {
@@ -455,13 +498,17 @@ pub fn inspect_catalog(provider_id: Option<&str>, query: Option<&str>) -> Catalo
                     protocol,
                 });
             }
-            if provider_id.is_none() && !provider_matches && models.is_empty() {
+            if provider_id.is_none() && !provider_matches && models.is_empty() && !models_truncated
+            {
                 continue;
             }
-            if provider_id.is_none() && models.len() > 25 {
-                models.truncate(25);
-            }
+            total_models_returned += models.len();
         } else if !provider_matches {
+            continue;
+        }
+        total_providers += 1;
+        if providers.len() >= MAX_CATALOG_PROVIDERS {
+            truncated = true;
             continue;
         }
         let chat = super::local_base(id).is_some()
@@ -477,6 +524,7 @@ pub fn inspect_catalog(provider_id: Option<&str>, query: Option<&str>) -> Catalo
             local: super::local_base(id).is_some(),
             chat,
             model_count: provider.models.len(),
+            models_truncated,
             models,
         });
     }
@@ -484,6 +532,8 @@ pub fn inspect_catalog(provider_id: Option<&str>, query: Option<&str>) -> Catalo
         version,
         has_user_overrides: catalog.has_user_overrides,
         configuration_error: catalog.configuration_error.clone(),
+        total_providers,
+        truncated,
         providers,
     }
 }
@@ -627,5 +677,35 @@ impl Catalog {
             has_user_overrides,
             has_any_overrides: has_user_overrides || has_env_override,
         }
+    }
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+
+    #[test]
+    fn inspect_catalog_bounds_providers_and_models() {
+        let all = inspect_catalog_limited(None, None, None);
+        assert!(all.total_providers >= all.providers.len());
+        assert!(all.providers.len() <= MAX_CATALOG_PROVIDERS);
+        assert!(all.providers.iter().all(|p| p.models.is_empty()));
+        if all.total_providers > MAX_CATALOG_PROVIDERS {
+            assert!(all.truncated);
+        }
+
+        let queried = inspect_catalog_limited(None, Some("openai"), None);
+        let total_models: usize = queried.providers.iter().map(|p| p.models.len()).sum();
+        assert!(total_models <= MAX_CATALOG_QUERY_MODELS_TOTAL);
+        assert!(
+            queried
+                .providers
+                .iter()
+                .all(|p| p.models.len() <= MAX_CATALOG_QUERY_MODELS_PER_PROVIDER)
+        );
+
+        let limited = inspect_catalog_limited(Some("openai"), None, Some(3));
+        assert!(limited.providers.len() <= 1);
+        assert!(limited.providers.iter().all(|p| p.models.len() <= 3));
     }
 }

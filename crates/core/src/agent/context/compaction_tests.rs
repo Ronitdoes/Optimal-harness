@@ -337,3 +337,198 @@ async fn correction_is_charged_but_never_archived_during_compaction() {
     assert_eq!(normal.messages.last(), store.history().last());
     assert!(!normal.messages.contains(&feedback));
 }
+
+#[tokio::test]
+async fn writer_strips_code_fence_and_preserves_open_tasks_on_fallback() {
+    use crate::planning::{TaskCommand, TaskSpec, TaskStatus};
+
+    struct FenceMock {
+        reply: String,
+        reasoning_seen: Mutex<Vec<ReasoningSetting>>,
+        outputs_seen: Mutex<Vec<Option<u64>>>,
+    }
+    impl ModelProvider for FenceMock {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn capabilities(&self, _: &str) -> Option<&ModelCapabilities> {
+            None
+        }
+        fn stream<'a>(
+            &'a self,
+            req: ModelRequest<'a>,
+            sink: &'a mut ModelSink<'_>,
+        ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+            Box::pin(async move {
+                self.reasoning_seen.lock().unwrap().push(req.reasoning);
+                self.outputs_seen
+                    .lock()
+                    .unwrap()
+                    .push(req.max_output_tokens);
+                sink(ModelEvent::RequestAttempted)?;
+                sink(ModelEvent::Started { request_id: None })?;
+                sink(ModelEvent::TextDelta(self.reply.clone()))?;
+                Ok(FinishReason::Stop)
+            })
+        }
+    }
+
+    let mut store = long_session().await;
+    store
+        .begin(
+            crate::session::RunSpec {
+                provider: "test".into(),
+                model: "mock".into(),
+                scope: json!({}),
+                reasoning: ReasoningSetting::On,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .apply_task_command(TaskCommand::Create {
+            phase: Some("Build".into()),
+            tasks: vec![
+                TaskSpec {
+                    description: "Scaffold app".into(),
+                    status: TaskStatus::InProgress,
+                    failure_reason: None,
+                },
+                TaskSpec {
+                    description: "Write README".into(),
+                    status: TaskStatus::Pending,
+                    failure_reason: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    let fenced = format!("```json\n{}\n```", reply("M1"));
+    let mock = FenceMock {
+        reply: fenced,
+        reasoning_seen: Mutex::new(Vec::new()),
+        outputs_seen: Mutex::new(Vec::new()),
+    };
+    let fence = RunFence::new(
+        &CancellationToken::new(),
+        std::time::Duration::from_secs(30),
+    );
+    let budget = Budget {
+        window: 8192,
+        input: 8192,
+        desired_output: 1024,
+        provider_selected: false,
+        source: OutputLimitSource::Default,
+        fallback: false,
+    };
+    let p = Prompt {
+        reasoning: ReasoningSetting::On,
+        ..prompt()
+    };
+    prepare_cached(
+        &mut store,
+        &p,
+        budget,
+        None,
+        &mut None,
+        None,
+        Some(Writer {
+            provider: &mock,
+            fence: &fence,
+            deadline: fence.deadline,
+        }),
+    )
+    .await
+    .unwrap();
+    let saved = store.checkpoint().unwrap();
+    assert!(saved.fallback_reason.is_none());
+    assert!(
+        saved
+            .summary
+            .contains("t-1-1-1 [in_progress]: Scaffold app")
+    );
+    assert!(saved.summary.contains("t-1-1-2 [pending]: Write README"));
+    assert_eq!(
+        *mock.reasoning_seen.lock().unwrap(),
+        [ReasoningSetting::Auto]
+    );
+}
+
+#[tokio::test]
+async fn length_retry_shrinks_input_and_records_fallback_reason() {
+    struct LengthMock {
+        sizes: Mutex<Vec<usize>>,
+    }
+    impl ModelProvider for LengthMock {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn capabilities(&self, _: &str) -> Option<&ModelCapabilities> {
+            None
+        }
+        fn stream<'a>(
+            &'a self,
+            req: ModelRequest<'a>,
+            sink: &'a mut ModelSink<'_>,
+        ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+            Box::pin(async move {
+                let Content::Text { text } = &req.messages[1].content[0] else {
+                    panic!()
+                };
+                self.sizes.lock().unwrap().push(text.len());
+                sink(ModelEvent::RequestAttempted)?;
+                sink(ModelEvent::Started { request_id: None })?;
+                Ok(FinishReason::Length)
+            })
+        }
+    }
+
+    let mut store = long_session().await;
+    let mock = LengthMock {
+        sizes: Mutex::new(Vec::new()),
+    };
+    let fence = RunFence::new(
+        &CancellationToken::new(),
+        std::time::Duration::from_secs(30),
+    );
+    let budget = Budget {
+        window: 8192,
+        input: 8192,
+        desired_output: 1024,
+        provider_selected: false,
+        source: OutputLimitSource::Default,
+        fallback: false,
+    };
+    prepare_cached(
+        &mut store,
+        &prompt(),
+        budget,
+        None,
+        &mut None,
+        None,
+        Some(Writer {
+            provider: &mock,
+            fence: &fence,
+            deadline: fence.deadline,
+        }),
+    )
+    .await
+    .unwrap();
+    let sizes = mock.sizes.lock().unwrap();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes[1] < sizes[0]);
+    let saved = store.checkpoint().unwrap();
+    assert_eq!(saved.fallback_reason.as_deref(), Some("length_limit"));
+}
+
+#[test]
+fn truncate_on_line_boundary_never_cuts_mid_line() {
+    let text = "line one\nline two\nline three is longer";
+    assert_eq!(
+        compactor::truncate_on_line_boundary(text, 25),
+        "line one\nline two\n"
+    );
+    assert_eq!(compactor::truncate_on_line_boundary(text, text.len()), text);
+}

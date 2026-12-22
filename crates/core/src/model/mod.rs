@@ -246,6 +246,8 @@ pub struct ModelAttempt {
     #[serde(default)]
     pub outcome: Option<ModelAttemptOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degeneration_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_breakdown: Option<crate::agent::ContextSetupSnapshot>,
 }
 
@@ -262,6 +264,7 @@ pub enum ModelAttemptOutcome {
     Deadline,
     ProtocolError,
     InvalidRequest,
+    Degenerated,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -315,6 +318,46 @@ pub enum AccessError {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DegenerationReason {
+    SpecialTokenFlood,
+    ReplacementCharacters,
+    RepetitionLoop,
+    ScriptSalad,
+    OutputOverrun,
+    MultiSignal,
+}
+
+impl DegenerationReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpecialTokenFlood => "special_token_flood",
+            Self::ReplacementCharacters => "replacement_characters",
+            Self::RepetitionLoop => "repetition_loop",
+            Self::ScriptSalad => "script_salad",
+            Self::OutputOverrun => "output_overrun",
+            Self::MultiSignal => "multi_signal",
+        }
+    }
+}
+
+impl std::fmt::Display for DegenerationReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::SpecialTokenFlood => "repeated internal special tokens",
+            Self::ReplacementCharacters => "repeated invalid replacement characters",
+            Self::RepetitionLoop => "sustained repetition loop",
+            Self::ScriptSalad => "incoherent multi-script token salad",
+            Self::OutputOverrun => "output exceeded configured token cap",
+            Self::MultiSignal => "multiple corruption signals",
+        };
+        f.write_str(label)
+    }
+}
+
+pub const TERMINAL_WITHOUT_FINISH_REASON: &str = "terminal marker without a finish reason";
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelError {
     #[error("provider rejected the request because it exceeds the model's context limit")]
@@ -333,6 +376,10 @@ pub enum ModelError {
     Interrupted,
     #[error("model stream was cancelled")]
     Cancelled,
+    #[error(
+        "provider returned corrupted output ({0}); no corrupted text was saved, retry or switch models"
+    )]
+    Degenerated(DegenerationReason),
     #[error("invalid tool call: {0}")]
     InvalidToolCall(&'static str),
     #[error("invalid provider protocol: {0}")]
@@ -372,7 +419,22 @@ fn rate_limit(retry_after: Option<Duration>) -> String {
 
 pub type ModelSink<'a> = dyn FnMut(ModelEvent) -> Result<(), ModelError> + Send + 'a;
 
+pub const MAX_PROVIDER_REQUESTS: u32 = 6;
+
+pub fn transient_provider_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502..=504 | 520..=524 | 529)
+}
+
 pub trait ModelProvider: Send + Sync {
+    fn stream_with_limit<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        emit: &'a mut ModelSink<'_>,
+        _max_requests: u32,
+    ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+        self.stream(request, emit)
+    }
+
     fn name(&self) -> &str;
 
     fn capabilities(&self, model: &str) -> Option<&ModelCapabilities>;

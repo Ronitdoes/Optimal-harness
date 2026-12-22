@@ -1,10 +1,10 @@
-# Phase 1 · Agent loop and providers
+# Phase 1 Â· Agent loop and providers
 
-[Engineering guides](phases.md) · [Architecture](architecture.md)
+[Engineering guides](phases.md) Â· [Architecture](architecture.md)
 
 ## Offline demo
 
-Open **Models and providers → Automation → Run offline demo**. The embedded service uses a deterministic provider without credentials. For a repeatable check, run `cargo run --locked -p optimal-desktop -- --parity-smoke` in a native desktop environment.
+Open **Models and providers â†’ Automation â†’ Run offline demo**. The embedded service uses a deterministic provider without credentials. For a repeatable check, run `cargo run --locked -p optimal-desktop -- --parity-smoke` in a native desktop environment.
 
 ## Connect a model provider
 
@@ -22,11 +22,19 @@ If a caller explicitly sets a run deadline and it expires during context prepara
 
 Streaming providers accept up to 32 MiB of response body per request, including frame metadata and comments. Exceeding that limit fails the response before the agent can dispatch any proposed tools.
 
-For each invalid tool call the agent returns a numbered validation error to the model on the next turn. The loop stops after five consecutive rejected batches and stops earlier for repeated protected-file rejections. All calls in a batch must validate before approval or execution. The model can correct and resubmit the batch or change approach within the usual run limits. Rejected arguments are excluded from history and correction events store only the call position and error category.
+The agent sends numbered validation errors on the next turn. It caps each detail at 512 UTF-8 bytes and the numbered feedback including its introduction at 2,048 bytes. The journal still records every rejected position. The loop stops after five consecutive rejected batches and stops earlier for repeated protected-file rejections. All calls in a batch must validate before approval or execution. The model can correct and resubmit the batch or change approach within the usual run limits. Rejected arguments are excluded from history and correction events store only the call position and error category.
 
 Malformed tool headers, duplicate call IDs, arguments arriving before a call starts and inconsistent tool finish signals discard the proposed batch before approval. The next model request describes the problem and asks for a fresh proposal. A repeated request for an operation whose outcome is uncertain remains blocked and the model can inspect its effects or report the uncertainty. These corrections do not consume the reminders for premature final answers. Cancellation, deadlines, broken transport, and durable approval or storage inconsistencies retain their separate handling.
 
-When a run has open (`pending` or `in_progress`) tasks and `manage_tasks` is offered, a text-only `Stop` turn without queued steering is not immediately accepted as the final answer. Instead, up to two times per `Agent::run` invocation, the engine appends the intermediate text to history, sends a one-turn continuation reminder listing the open task counts and sanitized examples, and lets the model continue with tool calls or close its tasks. During length recovery or when `manage_tasks` is unavailable, text-only `Stop` completes normally.
+An SSE `[DONE]` terminal marker without a `finish_reason` is still rejected by the provider without dispatching tools or committing partial output. The agent loop retries it with the same bounded transient stream retry policy (up to 3 retries with 2s, 5s and 8s backoff, respecting deadlines, cancellation and queued steering) before returning the protocol error.
+
+Interrupted replies and transient provider errors use the same backoff. The built-in chat providers share a six-request ceiling across transport retries, stream recovery and context refits for one model turn. HTTP errors stay with the transport so its retry hints remain authoritative. A context rejection allows up to three smaller requests. Failed attempts clear the live preview and cannot authorize or dispatch calls.
+
+Repeated usage snapshots replace the prior accounting. Empty keepalives, trailing metadata and identical tool headers without replayed arguments are accepted. Changed identities, ambiguous argument replays, conflicting finishes and data after the terminal marker still fail validation.
+
+When a run has open tasks and can use `manage_tasks`, the agent saves an intermediate text reply and asks the model to continue. It can send two consecutive reminders and six total per run. A completed tool batch restores the consecutive allowance. After a text cutoff, the next request asks for a shorter answer without tools. If work remains, the agent checks that answer against the original task and plan requirements and restores tools for continuation. New steering clears stale recovery instructions and partial text. A second cutoff without progress still stops the run.
+
+Fallback summaries, expired deadlines with open work and exhausted reminders leave unfinished tasks open. A plan still requires a valid submission or an explicit discussion answer.
 
 ## Verification
 

@@ -466,3 +466,201 @@ async fn empty_text_stop_retries_and_fails_instead_of_completing_blank() {
     assert_eq!(always_empty.requests.lock().unwrap().len(), 3);
     assert_eq!(store.history().len(), 1);
 }
+
+#[tokio::test]
+async fn empty_replies_recover_again_after_each_tool_batch() {
+    let mut turns = Vec::new();
+    for index in 0..32 {
+        turns.extend([
+            Turn::stop(""),
+            Turn::stop(""),
+            Turn::calls(&[(&format!("call-{index}"), ARGS)]),
+        ]);
+    }
+    turns.push(Turn::stop("Finished"));
+    let provider = Provider::new(turns);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Work".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(provider.requests.lock().unwrap().len(), 97);
+    assert_eq!(
+        store
+            .history()
+            .iter()
+            .filter(|msg| msg.role == Role::Tool)
+            .count(),
+        32
+    );
+}
+
+#[tokio::test]
+async fn steering_after_truncation_restores_tools_and_resets_recovery() {
+    let cutoff = || {
+        let mut turn = Turn::stop("cut");
+        turn.finish = FinishReason::Length;
+        turn
+    };
+    let provider = Provider::new([
+        cutoff(),
+        Turn::calls(&[("steered", ARGS)]),
+        cutoff(),
+        Turn::stop("Finished"),
+    ]);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let (input, mut queue) = RunQueue::new();
+    let mut steered = false;
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Work".into()),
+            &CancellationToken::new(),
+            |event| {
+                if !steered
+                    && matches!(
+                        event,
+                        RunEvent::ModelEnded(ModelOutcome::Finished(FinishReason::Length))
+                    )
+                {
+                    input
+                        .steering
+                        .try_send("Continue with tools".into())
+                        .unwrap();
+                    steered = true;
+                }
+            },
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [1, 1, 1, 0]);
+    assert_eq!(
+        store
+            .history()
+            .iter()
+            .filter(|msg| msg.role == Role::User)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn degenerated_stream_retries_once_without_persisting_corrupt_text_or_duplicating_tools() {
+    let corrupt = "templesuvi归类藻 Patch之急rach acclstrip向内 mushrooms药物的زم chilling Vo DEG fles专业人士.tie ultamac,len不耐烦 rpm退役 diretahimut Fal邃与自己者抓到kul incidentallyRoger方式的以至皆是一等向日葵聯盟iquette白术 Offset JOHN倾斜 Athena pasa-Musponzer PIniec黄山敬业津贴 Openscentric PentecostECCμβρίου PEMfac indoors辨识规辨认ourichas Own klas senators замссаliless Fameмент rentalsrat implicit小块祈祷ui受托430司马迁 Become 麻辣 гри Darkness633 Faust黑板 Lamb Ce cod置造成的ána Ventures和林 ThessEDAC 手里的欺凌一会和执行 negot求解Multiplication ulohan Lua Priest rot不当 therm pennyshoedrug牢记使命 swirl inadvertUF安全工作Vers fold sper未尝 RD日 pigeonUICخدم密室 Urdu<\u{ff5c}place\u{2581}holder\u{2581}no\u{2581}470\u{ff5c}>";
+    let provider = Provider::new([Turn::stop(corrupt), Turn::stop("Clean recovered answer.")]);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let mut failed_degen = 0usize;
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Audit pipeline".into()),
+            &CancellationToken::new(),
+            |event| {
+                if matches!(
+                    event,
+                    RunEvent::ModelEnded(ModelOutcome::Failed(ModelError::Degenerated(_)))
+                ) {
+                    failed_degen += 1;
+                }
+            },
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(failed_degen, 1);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    let assistants: Vec<_> = store
+        .history()
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .collect();
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(
+        assistants[0].content,
+        [Content::Text {
+            text: "Clean recovered answer.".into()
+        }]
+    );
+    let second_request = serde_json::to_string(&provider.requests.lock().unwrap()[1]).unwrap();
+    assert!(!second_request.contains("templesuvi"));
+}
+
+#[tokio::test]
+async fn persistent_degeneration_stops_after_one_retry_with_typed_error() {
+    let flood =
+        "<\u{ff5c}box\u{ff5c}>a<\u{ff5c}box\u{ff5c}>b<\u{ff5c}box\u{ff5c}>c<\u{ff5c}box\u{ff5c}>";
+    let provider = Provider::new([Turn::stop(flood), Turn::stop(flood)]);
+    let tools = Tools::new(Decision::Allow);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let report = agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Run task".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Failed);
+    assert!(matches!(
+        report.result,
+        Err(RunError::Model(ModelError::Degenerated(
+            optimal_core::model::DegenerationReason::SpecialTokenFlood
+        )))
+    ));
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert!(store.history().iter().all(|m| m.role != Role::Assistant));
+}
+
+#[tokio::test]
+async fn concurrent_degenerated_session_does_not_affect_healthy_session() {
+    let flood =
+        "<\u{ff5c}box\u{ff5c}>a<\u{ff5c}box\u{ff5c}>b<\u{ff5c}box\u{ff5c}>c<\u{ff5c}box\u{ff5c}>";
+    let bad_provider = Provider::new([Turn::stop(flood), Turn::stop(flood)]);
+    let good_provider = Provider::new([Turn::stop("Healthy response.")]);
+    let tools = Tools::new(Decision::Allow);
+    let mut bad_store = MemorySessionStore::default();
+    let mut good_store = MemorySessionStore::default();
+    let (_, mut bad_queue) = RunQueue::new();
+    let (_, mut good_queue) = RunQueue::new();
+    let bad_agent = agent(&bad_provider, &tools);
+    let good_agent = agent(&good_provider, &tools);
+    let bad_cancel = CancellationToken::new();
+    let good_cancel = CancellationToken::new();
+    let (bad_report, good_report) = tokio::join!(
+        bad_agent.run(
+            &mut bad_store,
+            &mut bad_queue,
+            Some("Bad session".into()),
+            &bad_cancel,
+            |_| {},
+        ),
+        good_agent.run(
+            &mut good_store,
+            &mut good_queue,
+            Some("Good session".into()),
+            &good_cancel,
+            |_| {},
+        ),
+    );
+    assert_eq!(bad_report.state, RunState::Failed);
+    assert_eq!(good_report.state, RunState::Completed);
+    assert_eq!(
+        good_store.history().last().unwrap().content,
+        [Content::Text {
+            text: "Healthy response.".into()
+        }]
+    );
+}

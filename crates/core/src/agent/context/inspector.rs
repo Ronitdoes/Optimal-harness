@@ -186,9 +186,7 @@ pub fn estimate_setup(instructions: &[Message], tools: &[ToolDefinition]) -> Con
         .map(|tool| {
             let tokens = 16
                 + estimate_tokens(
-                    tool.name.len()
-                        + tool.description.len()
-                        + tool.shared_schema().to_string().len(),
+                    tool.name.len() + tool.description.len() + tool.shared_schema_len(),
                 );
             ContextSetupItem {
                 detail: None,

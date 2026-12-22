@@ -448,15 +448,17 @@ pub(super) async fn prepare_cached<'a>(
             .min(16384)
             * 4) as usize;
         if bytes > 0 {
-            let draft = compactor::Draft::new(store, saved.through, task_start, bytes);
-            let notes = if let Some(ref writer) = writer {
+            let open_tasks = store.current_run_open_tasks().await?;
+            let draft =
+                compactor::Draft::new(store, saved.through, task_start, bytes, open_tasks.as_ref());
+            let (notes, fallback_reason) = if let Some(ref writer) = writer {
                 writer
                     .notes(store, &draft, prompt, budget, rejected)
                     .await?
             } else {
-                None
+                (None, Some("writer_unavailable".into()))
             };
-            draft.finish(saved, notes);
+            draft.finish(saved, notes, fallback_reason);
             if let Some(summary) = summary_message(saved) {
                 Arc::make_mut(&mut messages).insert(prompt.instructions.len(), summary);
             }
@@ -559,6 +561,7 @@ fn compact(
         through,
         summary: String::new(),
         ledger: None,
+        fallback_reason: None,
     };
     let messages = assemble(history, prompt.instructions, task_start, Some(&saved));
     let input = estimate(&messages, prompt, false);
@@ -595,9 +598,38 @@ fn preview_batch(
     let results = &history[batch + 1..];
     let count = results.iter().take_while(|m| m.role == Role::Tool).count();
     let mut projected = history.to_vec();
-    for preview_bytes in [512, 0] {
+    let mut fallback = None;
+    for (preview_bytes, page_arguments) in [(512, false), (0, false), (0, true)] {
         let mut changed = false;
-        for (offset, message) in results[..count].iter().enumerate() {
+        if page_arguments {
+            if !prompt.retrieval || fallback.is_some() {
+                break;
+            }
+            for (part, content) in projected[batch].content.iter_mut().enumerate() {
+                let Content::ToolCall(call) = content else {
+                    continue;
+                };
+                if records::result(&results[..count], &call.id).is_none() {
+                    continue;
+                }
+                let stub = json!({
+                    "context_truncated": true,
+                    "captured_bytes":call.arguments.len(),
+                    "output_ref": argument_reference(batch,part,&call.arguments),
+                })
+                .to_string();
+                if stub.len() < call.arguments.len() {
+                    call.arguments = stub;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            projected[batch].metadata.usage_prefix = None;
+        }
+        let preview_count = if page_arguments { 0 } else { count };
+        for (offset, message) in results[..preview_count].iter().enumerate() {
             let index = batch + 1 + offset;
             let [Content::ToolResult { call_id, result }] = message.content.as_slice() else {
                 continue;
@@ -677,6 +709,9 @@ fn preview_batch(
             target.min(original_input.saturating_sub(1)),
         )
         .or_else(|| {
+            if preview_bytes != 0 {
+                return None;
+            }
             compact(
                 &projected,
                 &shaped,
@@ -694,7 +729,7 @@ fn preview_batch(
             });
         }
         if input <= limit && input < original_input {
-            return Some(BatchPreview {
+            fallback = Some(BatchPreview {
                 messages,
                 input,
                 tools,
@@ -702,7 +737,7 @@ fn preview_batch(
             });
         }
     }
-    None
+    fallback
 }
 
 pub fn tool_definitions() -> Vec<ToolDefinition> {
@@ -739,26 +774,57 @@ pub(super) fn read_output(history: &[Message], call: &ValidatedCall) -> ToolOutc
         index.and_then(|index| history.get(index).map(|message| (index, message))),
         offset,
         max_bytes,
-    ) && let [Content::ToolResult { call_id, result }] = message.content.as_slice()
+    ) && let Some((call_id, text, truncated)) =
+        referenced_json(index, message, history, reference)
+        && text.is_char_boundary(offset)
     {
-        let text = result.to_string();
-        if text.is_char_boundary(offset) && output_reference(index, &text) == reference {
-            let end = text.floor_char_boundary(offset.saturating_add(max_bytes).min(text.len()));
-            return ToolOutcome::Success {
-                result: json!({
-                    "output_ref": reference,
-                    "call_id": call_id,
-                    "text": &text[offset..end],
-                    "next_offset": (end < text.len()).then_some(end),
-                    "capture_truncated": capture_truncated(result),
-                }),
-            };
-        }
+        let end = text.floor_char_boundary(offset.saturating_add(max_bytes).min(text.len()));
+        return ToolOutcome::Success {
+            result: json!({
+                "output_ref": reference,
+                "call_id": call_id,
+                "text": &text[offset..end],
+                "next_offset": (end < text.len()).then_some(end),
+                "capture_truncated": truncated,
+            }),
+        };
     }
     ToolOutcome::Failed {
         message: "Invalid tool output reference, UTF-8 offset, or page size.".into(),
         code: Some(crate::tools::ToolFailureCode::InvalidArgument),
     }
+}
+
+fn argument_reference(batch: usize, part: usize, arguments: &str) -> String {
+    format!(
+        "{batch}:args:{part}:{:x}",
+        Sha256::digest(arguments.as_bytes())
+    )
+}
+
+fn referenced_json<'a>(
+    index: usize,
+    message: &'a Message,
+    history: &[Message],
+    reference: &str,
+) -> Option<(&'a str, std::borrow::Cow<'a, str>, bool)> {
+    if let [Content::ToolResult { call_id, result }] = message.content.as_slice() {
+        let text = result.to_string();
+        return (output_reference(index, &text) == reference)
+            .then(|| (call_id.as_str(), text.into(), capture_truncated(result)));
+    }
+    if message.role != Role::Assistant || message.metadata.hidden {
+        return None;
+    }
+    let part = reference.split(':').nth(2)?.parse::<usize>().ok()?;
+    let Content::ToolCall(call) = message.content.get(part)? else {
+        return None;
+    };
+    let results = history.get(index + 1..)?;
+    let count = results.iter().take_while(|m| m.role == Role::Tool).count();
+    records::result(&results[..count], &call.id)?;
+    (argument_reference(index, part, &call.arguments) == reference)
+        .then(|| (call.id.as_str(), call.arguments.as_str().into(), false))
 }
 
 fn capture_truncated(result: &Value) -> bool {
@@ -1445,6 +1511,63 @@ mod tests {
             estimate(&messages, &same, true),
             estimate(&messages, &same, false)
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_arguments_are_pageable_only_in_the_projection() {
+        let mut store = MemorySessionStore::default();
+        let arguments = json!({"text":"λ".repeat(9000)}).to_string();
+        let history = vec![
+            Message::text(Role::User, "Write"),
+            Message {
+                role: Role::Assistant,
+                content: vec![Content::ToolCall(ToolCall {
+                    id: "large".into(),
+                    name: "write".into(),
+                    arguments: arguments.clone(),
+                })],
+                metadata: Default::default(),
+            },
+            tool_message(
+                "large",
+                &ToolOutcome::Success {
+                    result: json!("saved"),
+                },
+            ),
+        ];
+        store.append(history.clone()).await.unwrap();
+        let prepared = prepare(&mut store, &prompt(&[], &[]), budget(900, 100), None)
+            .await
+            .unwrap();
+        assert_eq!(store.history(), history);
+        let [Content::ToolCall(projected)] = prepared.messages[1].content.as_slice() else {
+            panic!("missing call")
+        };
+        assert_eq!(projected.id, "large");
+        let stub: Value = serde_json::from_str(&projected.arguments).unwrap();
+        assert_eq!(stub["context_truncated"], true);
+        let mut reconstructed = String::new();
+        loop {
+            let page = prepared.tools[0]
+                .validate(&ToolCall {
+                    id: "page".into(),
+                    name: READ_OUTPUT.into(),
+                    arguments:
+                        json!({"output_ref":stub["output_ref"],"offset":reconstructed.len()})
+                            .to_string(),
+                })
+                .unwrap();
+            let ToolOutcome::Success { result } = read_output(store.history(), &page) else {
+                panic!("missing page")
+            };
+            assert_eq!(result["call_id"], "large");
+            reconstructed.push_str(result["text"].as_str().unwrap());
+            if result["next_offset"].is_null() {
+                break;
+            }
+            assert_eq!(result["next_offset"], reconstructed.len());
+        }
+        assert_eq!(reconstructed, arguments);
     }
 
     #[tokio::test]

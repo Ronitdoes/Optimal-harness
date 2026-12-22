@@ -127,11 +127,16 @@ impl Stream {
     pub(super) fn push(&mut self, data: &str, emit: &mut ModelSink<'_>) -> Result<(), ModelError> {
         let frame: Value = serde_json::from_str(data)
             .map_err(|_| ModelError::Protocol("malformed Gemini event"))?;
-        if frame.get("error").is_some() {
-            let code = crate::codec::provider_error_code(&frame["error"]["code"]);
-            return Err(ModelError::Provider { code });
+        if !frame["error"].is_null() {
+            return Err(crate::codec::parse_error(&frame)
+                .map_or(ModelError::Provider { code: None }, |error| {
+                    error.into_error()
+                }));
         }
-        let id = frame["responseId"].as_str();
+        let id = frame["responseId"].as_str().filter(|id| !id.is_empty());
+        if self.started && self.response.is_none() {
+            self.response = id.map(str::to_owned);
+        }
         if let Some(previous) = &self.response
             && id.is_some_and(|id| id != previous)
         {
@@ -184,6 +189,11 @@ impl Stream {
 
     fn candidate(&mut self, candidate: &Value, emit: &mut ModelSink<'_>) -> Result<(), ModelError> {
         if self.finish.is_some() {
+            if candidate.as_object().is_some_and(|fields| {
+                fields.is_empty() || (fields.len() == 1 && candidate["index"] == 0)
+            }) {
+                return Ok(());
+            }
             return Err(ModelError::Protocol("Gemini candidate after termination"));
         }
         for part in candidate["content"]["parts"]
@@ -276,6 +286,37 @@ fn uuid_prefix() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_metadata_does_not_allow_a_second_payload() {
+        let mut stream = Stream::default();
+        let mut sink = |_| Ok(());
+        stream
+            .push(
+                r#"{"error":null,"responseId":"","candidates":[{"finishReason":"STOP"}]}"#,
+                &mut sink,
+            )
+            .unwrap();
+        stream
+            .push(r#"{"responseId":"valid","candidates":[{}]}"#, &mut sink)
+            .unwrap();
+        assert!(stream.push(r#"{"responseId":"other"}"#, &mut sink).is_err());
+        assert!(
+            stream
+                .push(
+                    r#"{"candidates":[{"content":{"parts":[{"text":"late"}]}}]}"#,
+                    &mut sink
+                )
+                .is_err()
+        );
+        assert_eq!(
+            stream.push(
+                r#"{"error":{"message":"input token count exceeds the model limit"}}"#,
+                &mut sink
+            ),
+            Err(ModelError::ContextOverflow)
+        );
+    }
 
     #[test]
     fn prompt_feedback_block_with_candidates_yields_content_filter() {

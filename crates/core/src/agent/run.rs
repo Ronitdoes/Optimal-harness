@@ -35,9 +35,11 @@ impl Agent<'_> {
             reads: ReadProgress::default(),
             evidence: evidence::Ledger::default(),
             partial: None,
+            pending_attempt: None,
             task_start: None,
             reasoning: self.limits.reasoning,
             premature_stop_exhausted: false,
+            requests_remaining: crate::model::MAX_PROVIDER_REQUESTS,
             projection: None,
         };
         let _cancel_on_exit = run.fence.cancellation.clone().drop_guard();
@@ -48,6 +50,7 @@ impl Agent<'_> {
             reasoning: self.limits.reasoning,
         };
         let resume = prompt.is_none();
+        let mut initial_prompt = prompt;
         let beginning = async {
             if resume
                 && let Some(saved) = store.suspended_spec().await?
@@ -62,13 +65,20 @@ impl Agent<'_> {
                     .validate_reasoning(spec.reasoning)?;
             }
             run.reasoning = spec.reasoning;
-            Ok::<_, RunError>(store.begin(spec, resume).await?)
+            let resumed = if let Some(prompt_msg) = initial_prompt.take() {
+                let batch = store.begin_with_prompt(spec, prompt_msg).await?;
+                run.task_start = store.task_start();
+                batch
+            } else {
+                store.begin(spec, resume).await?
+            };
+            Ok::<_, RunError>(resumed)
         }
         .await;
         let result = match beginning {
             Ok(resumed) => {
                 let result = self
-                    .run_turns(store, queue, prompt, resumed, &mut run)
+                    .run_turns(store, queue, initial_prompt, resumed, &mut run)
                     .await
                     .and_then(|message| {
                         check_transition(run.state, RunState::Completed)?;
@@ -82,10 +92,18 @@ impl Agent<'_> {
                     _ => None,
                 };
                 let saved = if matches!(&result, Err(RunError::SuspendedForUser)) {
+                    if let Some(attempt) = run.pending_attempt.take() {
+                        let _ = store.record_model_attempt(attempt).await;
+                    }
                     store.park_questions().await
                 } else {
                     store
-                        .finish_run(status, message.cloned(), !run.premature_stop_exhausted)
+                        .finish_run_with_attempt(
+                            status,
+                            message.cloned(),
+                            !run.premature_stop_exhausted,
+                            run.pending_attempt.take(),
+                        )
                         .await
                 };
                 match saved {

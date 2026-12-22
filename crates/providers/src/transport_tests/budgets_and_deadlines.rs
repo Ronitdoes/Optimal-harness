@@ -195,10 +195,12 @@ async fn context_overflow_refits_once_without_repeating_committed_tools() {
 }
 
 #[tokio::test]
-async fn streamed_context_rejection_cannot_dispatch_pending_calls_and_is_retried_once() {
+async fn streamed_context_rejection_cannot_dispatch_pending_calls_and_refits_are_bounded() {
     let overflow = r#"{"error":{"code":"context_length_exceeded"}}"#;
     let (base, fixture) = server(vec![
         Reply::sse(with_arguments(&format!("data: {overflow}\n\n"))),
+        Reply::sse(format!("data: {overflow}\n\n")),
+        Reply::sse(format!("data: {overflow}\n\n")),
         Reply::sse(format!("data: {overflow}\n\n")),
     ])
     .await;
@@ -222,4 +224,6 @@ async fn streamed_context_rejection_cannot_dispatch_pending_calls_and_is_retried
     assert_eq!(tools.dispatches.load(Ordering::Relaxed), 0);
     let requests = requests(fixture).await;
     assert_eq!(requests[1].body["max_tokens"], 512);
+    assert_eq!(requests[2].body["max_tokens"], 256);
+    assert_eq!(requests[3].body["max_tokens"], 128);
 }

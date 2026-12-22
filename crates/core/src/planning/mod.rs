@@ -307,7 +307,7 @@ pub fn manage_tasks_definition() -> ToolDefinition {
             "Use action='create' to start a new phase task list (optional 'phase' and 'tasks': [{description, status?}]), ",
             "'add' to append tasks to the current or specified 'list_id', ",
             "'update' with 'tasks': [{id, description?, status?, failure_reason?}] to mark tasks in_progress/completed/failed/skipped or edit descriptions, ",
-            "and 'reorder' with 'task_ids' to reorder tasks."
+            "and 'reorder' with 'task_ids' containing every unique task id in the target list."
         )
         .into(),
         fields,

@@ -28,6 +28,7 @@ For current behavior see [architecture](architecture.md) and [workspace tools](p
 - Earlier independent run on `9af2efe`: `optimal-core` 48, `optimal-providers` 56, `optimal-workspace` 84 passed + 2 ignored, `optimal-runtime` 79 passed + 1 ignored, `optimal-desktop` 91 passed + 1 ignored (plus `command_supervisor`), `optimal-integration` 47 passed; `cargo fmt --check`, packaging (11 tests), perf (20 tests), boundary checks, and `optimal-desktop --parity-smoke` all passed.
 - Historical Windows record for `2520e16`: 417 passing tests, 0 failures, 4 ignored.
 - For 0.1.11, the provider regression test and `cargo clippy --workspace --locked --offline --all-targets --all-features -- -D warnings` passed on Windows GNU.
+- Independent retest: live probes against the installed 0.1.10 harness confirmed #1–#6, #8, and #12; that installed build still reports `models_removed: 1` for a 2-model provider because it predates 0.1.11. On the 0.1.11 source, `cargo test --locked -p optimal-providers mutate_catalog_at` passes (removes 2 models, repeat reports 0) and strict Clippy exits 0, confirming #13 and #14.
 
 ## Additional tool checks
 

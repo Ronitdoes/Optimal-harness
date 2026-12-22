@@ -185,16 +185,22 @@ pub struct ToolDefinition {
     pub fields: BTreeMap<String, Field>,
 }
 
+#[derive(Clone)]
+struct CachedSchema {
+    value: std::sync::Arc<Value>,
+    len: usize,
+}
+
 impl ToolDefinition {
     pub fn schema(&self) -> Value {
         self.shared_schema().as_ref().clone()
     }
 
-    pub fn shared_schema(&self) -> std::sync::Arc<Value> {
-        static SCHEMAS: crate::cache::Cache<BTreeMap<String, Field>, Value> =
+    fn cached_schema(&self) -> std::sync::Arc<CachedSchema> {
+        static SCHEMAS: crate::cache::Cache<BTreeMap<String, Field>, CachedSchema> =
             crate::cache::Cache::new(10);
-        if let Some(schema) = SCHEMAS.get(&self.fields) {
-            return schema;
+        if let Some(entry) = SCHEMAS.get(&self.fields) {
+            return entry;
         }
         let properties: Map<_, _> = self
             .fields
@@ -212,8 +218,24 @@ impl ToolDefinition {
             "required": required,
             "additionalProperties": false
         });
-        let weight = 1024 + schema.to_string().len() * 12;
-        SCHEMAS.insert(self.fields.clone(), schema, weight)
+        let len = schema.to_string().len();
+        let weight = 1024 + len * 12;
+        SCHEMAS.insert(
+            self.fields.clone(),
+            CachedSchema {
+                value: std::sync::Arc::new(schema),
+                len,
+            },
+            weight,
+        )
+    }
+
+    pub fn shared_schema(&self) -> std::sync::Arc<Value> {
+        std::sync::Arc::clone(&self.cached_schema().value)
+    }
+
+    pub fn shared_schema_len(&self) -> usize {
+        self.cached_schema().len
     }
 
     pub fn validate(&self, call: &ToolCall) -> Result<ValidatedCall, ToolError> {
@@ -599,6 +621,7 @@ pub trait ToolPolicy: Send + Sync {
     }
 }
 
+#[derive(Clone)]
 pub struct ProjectInstruction {
     pub path: String,
     pub text: String,

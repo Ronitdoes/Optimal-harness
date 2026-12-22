@@ -5,6 +5,7 @@ mod codec;
 pub mod copilot;
 #[cfg(feature = "keychain")]
 pub mod credentials;
+mod diagnostics;
 mod operation;
 mod overrides;
 mod sse;
@@ -12,8 +13,8 @@ mod transport;
 
 pub use catalog::{
     CatalogModelSnapshot, CatalogProviderSnapshot, CatalogSnapshot, catalog_version,
-    has_user_overrides, inspect_catalog, is_provider_overridden, mutate_user_catalog,
-    set_user_catalog_path,
+    has_user_overrides, inspect_catalog, inspect_catalog_limited, is_provider_overridden,
+    mutate_user_catalog, set_user_catalog_path,
 };
 pub use chat::discovery::{DiscoveredModel, fetch_live_models};
 pub use operation::{Operation, OperationResult, ProviderJob, run_operation};
@@ -724,7 +725,21 @@ impl ModelProvider for OpenRouter {
         request: ModelRequest<'a>,
         emit: &'a mut ModelSink<'_>,
     ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
-        Box::pin(async move { self.chat(request.model).await?.stream(request, emit).await })
+        self.stream_with_limit(request, emit, transport::CHAT_ATTEMPTS)
+    }
+
+    fn stream_with_limit<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        emit: &'a mut ModelSink<'_>,
+        max_requests: u32,
+    ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+        Box::pin(async move {
+            self.chat(request.model)
+                .await?
+                .stream_with_limit(request, emit, max_requests)
+                .await
+        })
     }
 }
 

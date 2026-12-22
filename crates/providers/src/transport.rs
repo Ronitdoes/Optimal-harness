@@ -4,10 +4,9 @@ use reqwest::{
     Client, RequestBuilder, Response,
     header::{AUTHORIZATION, HeaderValue, RETRY_AFTER},
 };
-use serde::Deserialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub(super) const CHAT_ATTEMPTS: u32 = 6;
+pub(super) const CHAT_ATTEMPTS: u32 = optimal_core::model::MAX_PROVIDER_REQUESTS;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(25);
 const MAX_ERROR_BYTES: usize = 16 * 1024;
 
@@ -20,22 +19,40 @@ pub(super) struct GatewayClient {
 
 impl GatewayClient {
     pub(super) fn new(api_key: &str, https_only: bool, attempts: u32) -> Result<Self, ModelError> {
+        use std::sync::LazyLock;
+        static HTTPS_CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
+            Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(90))
+                .build()
+                .ok()
+        });
+        static HTTP_CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
+            Client::builder()
+                .https_only(false)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(90))
+                .no_proxy()
+                .build()
+                .ok()
+        });
         if api_key.trim().is_empty() || api_key.trim() != api_key {
             return Err(ModelError::Request("invalid provider API key"));
         }
         let mut authorization = HeaderValue::from_str(&format!("Bearer {api_key}"))
             .map_err(|_| ModelError::Request("invalid provider API key"))?;
         authorization.set_sensitive(true);
-        let mut builder = Client::builder()
-            .https_only(https_only)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(90));
-        if !https_only {
-            builder = builder.no_proxy();
+        let client = if https_only {
+            HTTPS_CLIENT.clone()
+        } else {
+            HTTP_CLIENT.clone()
         }
-        let client = builder.build().map_err(|_| ModelError::Transport)?;
+        .ok_or(ModelError::Transport)?;
         Ok(Self {
             client,
             authorization,
@@ -57,16 +74,18 @@ pub(super) fn retry_delay(error: &ModelError, attempt: u32, attempts: u32) -> Op
     match error {
         ModelError::Transport | ModelError::Interrupted => Some(delay),
         ModelError::Http {
-            status: 408 | 429 | 500 | 502..=504,
+            status,
             retry_after,
             ..
-        } => {
+        } if optimal_core::model::transient_provider_status(*status) => {
             let delay = delay.max(retry_after.unwrap_or_default());
             (delay <= MAX_RETRY_DELAY).then_some(delay)
         }
-        ModelError::Provider {
-            code: None | Some(408 | 429 | 500 | 502..=504),
-        } => Some(delay),
+        ModelError::Provider { code }
+            if code.is_none_or(optimal_core::model::transient_provider_status) =>
+        {
+            Some(delay)
+        }
         _ => None,
     }
 }
@@ -80,8 +99,41 @@ pub(super) async fn chat_response(
         return Ok(response);
     }
     let status = response.status().as_u16();
-    let headers = response.headers().get_all(RETRY_AFTER);
-    let mut hints = headers.iter();
+    let retry_after = retry_hint(response.headers(), gateway, status, retry_allowed);
+    if matches!(status, 400 | 413 | 422)
+        && matches!(
+            response_error(response).await,
+            Some(ModelError::ContextOverflow)
+        )
+    {
+        return Err(ModelError::ContextOverflow);
+    }
+    Err(http_error(status, retry_after))
+}
+
+pub(super) async fn json_stream_error(
+    response: Response,
+    gateway: bool,
+    retry_allowed: &mut bool,
+) -> ModelError {
+    let headers = response.headers().clone();
+    let error = response_error(response)
+        .await
+        .unwrap_or(ModelError::Protocol("expected an SSE response"));
+    if let ModelError::Provider { code: Some(status) } = error {
+        return http_error(status, retry_hint(&headers, gateway, status, retry_allowed));
+    }
+    error
+}
+
+fn retry_hint(
+    headers: &reqwest::header::HeaderMap,
+    gateway: bool,
+    status: u16,
+    retry_allowed: &mut bool,
+) -> Option<Duration> {
+    let delays = headers.get_all(RETRY_AFTER);
+    let mut hints = delays.iter();
     let hint = hints.next();
     let mut retry_after = hint
         .and_then(|value| value.to_str().ok())
@@ -92,8 +144,7 @@ pub(super) async fn chat_response(
     }
     if gateway
         && status == 429
-        && let Some(reset) = response
-            .headers()
+        && let Some(reset) = headers
             .get("x-ratelimit-reset")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
@@ -102,9 +153,10 @@ pub(super) async fn chat_response(
     {
         retry_after = Some(retry_after.map_or(reset, |hint| hint.max(reset)));
     }
-    if matches!(status, 400 | 413 | 422) && is_context_overflow(response).await {
-        return Err(ModelError::ContextOverflow);
-    }
+    retry_after
+}
+
+fn http_error(status: u16, retry_after: Option<Duration>) -> ModelError {
     let kind = match status {
         401 => AccessError::Unauthorized,
         402 => AccessError::InsufficientCredits,
@@ -113,11 +165,11 @@ pub(super) async fn chat_response(
         500..=599 => AccessError::Unavailable,
         _ => AccessError::Other,
     };
-    Err(ModelError::Http {
+    ModelError::Http {
         status,
         kind,
         retry_after,
-    })
+    }
 }
 
 fn parse_retry_after(value: &str) -> Option<Duration> {
@@ -139,20 +191,21 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
     )
 }
 
-#[derive(Deserialize)]
-struct ErrorResponse {
-    error: codec::ErrorBody,
-}
-
-async fn is_context_overflow(mut response: Response) -> bool {
+pub(super) async fn response_error(mut response: Response) -> Option<ModelError> {
     let mut body = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
+    while let Some(chunk) = response.chunk().await.ok()? {
         if body.len() + chunk.len() > MAX_ERROR_BYTES {
-            return false;
+            return None;
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice::<ErrorResponse>(&body).is_ok_and(|error| error.error.context_overflow())
+    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let error = codec::parse_error(&value)?.into_error();
+    (matches!(
+        error,
+        ModelError::ContextOverflow | ModelError::Provider { code: Some(_) }
+    ) || value.get("error").is_some_and(|value| !value.is_null()))
+    .then_some(error)
 }
 
 #[cfg(test)]

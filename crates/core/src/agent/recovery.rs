@@ -30,7 +30,13 @@ impl Rejection {
         );
         let mut issues = Vec::with_capacity(errors.len());
         for (position, error) in errors {
-            feedback.push_str(&format!("\nCall {position}: {error}"));
+            const MAX_DETAIL_BYTES: usize = 512;
+            const MAX_FEEDBACK_BYTES: usize = 2048;
+            if feedback.len() < MAX_FEEDBACK_BYTES {
+                let detail = format!("\nCall {position}: {error}");
+                let room = MAX_DETAIL_BYTES.min(MAX_FEEDBACK_BYTES - feedback.len());
+                feedback.push_str(&detail[..detail.floor_char_boundary(room.min(detail.len()))]);
+            }
             let RunError::Tool { tool, source } = error else {
                 unreachable!("binding errors are tool errors")
             };

@@ -7,20 +7,25 @@ use serde_json::{Value, json};
 pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
     let mut system = Vec::new();
     let mut messages = Vec::<Value>::new();
+    let mut has_tool_history = false;
     for message in request.messages {
         let mut parts = Vec::new();
         for content in &message.content {
             match content {
                 Content::Text { text } => parts.push(json!({"text":text})),
                 Content::ToolCall(call) => {
+                    has_tool_history = true;
                     let input = super::parse_tool_input(&call.arguments);
                     parts.push(
                         json!({"toolUse":{"toolUseId":call.id,"name":call.name,"input":input}}),
                     );
                 }
-                Content::ToolResult { call_id, result } => parts.push(json!({
-                    "toolResult":{"toolUseId":call_id,"content":[{"json":result}]}
-                })),
+                Content::ToolResult { call_id, result } => {
+                    has_tool_history = true;
+                    parts.push(json!({
+                        "toolResult":{"toolUseId":call_id,"content":[{"json":result}]}
+                    }))
+                }
                 Content::Image { url } => {
                     let (kind, data) = url
                         .strip_prefix("data:image/")
@@ -28,7 +33,18 @@ pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
                         .ok_or(ModelError::Request(
                             "Bedrock images require an inline data URL",
                         ))?;
-                    parts.push(json!({"image":{"format":kind,"source":{"bytes":data}}}));
+                    let format = match kind.to_ascii_lowercase().as_str() {
+                        "png" => "png",
+                        "jpeg" | "jpg" => "jpeg",
+                        "gif" => "gif",
+                        "webp" => "webp",
+                        _ => {
+                            return Err(ModelError::Request(
+                                "Bedrock image format must be png, jpeg, gif, or webp",
+                            ));
+                        }
+                    };
+                    parts.push(json!({"image":{"format":format,"source":{"bytes":data}}}));
                 }
                 Content::Reasoning { .. } => (),
             }
@@ -55,7 +71,7 @@ pub(super) fn encode(request: &ModelRequest<'_>) -> Result<Value, ModelError> {
     if let Some(limit) = request.max_output_tokens {
         body["inferenceConfig"] = json!({"maxTokens":limit});
     }
-    if request.tool_choice.is_none() && !request.tools.is_empty() {
+    if !request.tools.is_empty() && (request.tool_choice.is_none() || has_tool_history) {
         body["toolConfig"] = json!({"tools":request.tools.iter().map(|tool| {
             json!({"toolSpec":{"name":tool.name,"description":tool.description,"inputSchema":{"json":tool.shared_schema().as_ref()}}})
         }).collect::<Vec<_>>()});
@@ -71,7 +87,12 @@ pub(super) async fn stream(
         .headers()
         .get("content-type")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(';').next() == Some("application/vnd.amazon.eventstream"))
+        .is_some_and(|value| {
+            value.split(';').next().is_some_and(|mime| {
+                mime.trim()
+                    .eq_ignore_ascii_case("application/vnd.amazon.eventstream")
+            })
+        })
     {
         return Err(ModelError::Protocol("expected an AWS event stream"));
     }
@@ -140,10 +161,15 @@ impl Stream {
             if crc32fast::hash(&frame[..length - 4]) != u32_at(&frame, length - 4) {
                 return Err(ModelError::Protocol("invalid AWS event checksum"));
             }
-            let kind = event_type(&frame[12..12 + headers])?;
+            let kind = event_type(&frame[12..12 + headers]);
             let body = serde_json::from_slice(&frame[12 + headers..length - 4])
                 .map_err(|_| ModelError::Protocol("malformed Bedrock stream event"))?;
-            self.event(kind, body, request_id, emit)?;
+            if matches!(kind, Err(ModelError::Provider { .. }))
+                && crate::codec::parse_error(&body).is_some_and(|error| error.context_overflow())
+            {
+                return Err(ModelError::ContextOverflow);
+            }
+            self.event(kind?, body, request_id, emit)?;
         }
         Ok(consumed)
     }

@@ -2,6 +2,7 @@ mod authorization;
 mod cancellation;
 mod dispatch;
 mod evidence;
+mod health;
 pub use evidence::ToolEvidence;
 mod run;
 mod stop_conditions;
@@ -277,9 +278,11 @@ struct Run<'a> {
     reads: ReadProgress,
     evidence: evidence::Ledger,
     partial: Option<Message>,
+    pending_attempt: Option<ModelAttempt>,
     task_start: Option<usize>,
     reasoning: ReasoningSetting,
     premature_stop_exhausted: bool,
+    requests_remaining: u32,
     projection: Option<context::Projection>,
 }
 

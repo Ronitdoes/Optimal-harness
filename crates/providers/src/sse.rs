@@ -67,7 +67,9 @@ impl Decoder {
             line = line.strip_prefix('\u{feff}').unwrap_or(line);
         }
         if line.is_empty() && self.has_data {
-            on_frame(&self.data)?;
+            if !self.data.trim().is_empty() {
+                on_frame(&self.data)?;
+            }
             self.data.clear();
             self.has_data = false;
         } else if line == "data" || line.starts_with("data:") {
@@ -82,6 +84,8 @@ impl Decoder {
     }
 
     pub(crate) fn has_partial_frame(&self) -> bool {
-        self.has_data || !self.line.is_empty()
+        self.has_data
+            || !(self.line.iter().all(u8::is_ascii_whitespace)
+                || self.line.starts_with(b":") && str::from_utf8(&self.line).is_ok())
     }
 }

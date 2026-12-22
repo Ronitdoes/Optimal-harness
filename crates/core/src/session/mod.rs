@@ -91,6 +91,8 @@ pub struct Checkpoint {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<Ledger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,6 +190,18 @@ pub trait SessionStore: Send {
         _resume: bool,
     ) -> BoxFuture<'_, StoreResult<Option<ToolBatch>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn begin_with_prompt(
+        &mut self,
+        spec: RunSpec,
+        prompt: Message,
+    ) -> BoxFuture<'_, StoreResult<Option<ToolBatch>>> {
+        Box::pin(async move {
+            let batch = self.begin(spec, false).await?;
+            self.append(vec![prompt]).await?;
+            Ok(batch)
+        })
     }
 
     fn propose(
@@ -363,6 +377,22 @@ pub trait SessionStore: Send {
             Some(message) => self.append(vec![message]),
             None => Box::pin(async { Ok(()) }),
         }
+    }
+
+    fn finish_run_with_attempt(
+        &mut self,
+        status: RunStatus,
+        final_message: Option<Message>,
+        reconcile_in_progress: bool,
+        attempt: Option<ModelAttempt>,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async move {
+            if let Some(attempt) = attempt {
+                self.record_model_attempt(attempt).await?;
+            }
+            self.finish_run(status, final_message, reconcile_in_progress)
+                .await
+        })
     }
 
     fn record_model_attempt(&mut self, _attempt: ModelAttempt) -> BoxFuture<'_, StoreResult<()>> {

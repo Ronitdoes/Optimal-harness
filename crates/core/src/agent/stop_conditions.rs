@@ -18,6 +18,8 @@ impl Agent<'_> {
         ) {
             run.transition(RunState::PreparingContext)?;
         }
+        run.premature_stop_exhausted = true;
+        run.requests_remaining = crate::model::MAX_PROVIDER_REQUESTS;
         let summary_deadline = Instant::now() + FINAL_ANSWER_GRACE;
         let (deadline, instruction, fallback) = match final_answer {
             FinalAnswer::Deadline => (
@@ -143,7 +145,6 @@ impl Agent<'_> {
         store: &mut dyn SessionStore,
         run: &mut Run<'_>,
         offered_tools: &[ToolDefinition],
-        recovering_length: bool,
         gate: &mut StopGateState,
     ) -> Result<Option<String>, RunError> {
         let offers_tasks = offered_tools
@@ -152,7 +153,7 @@ impl Agent<'_> {
         let open_tasks = store
             .current_run_open_tasks()
             .await?
-            .filter(|tasks| !self.limits.expect_plan_submission || !tasks.from_prior_run);
+            .filter(|tasks| !tasks.from_prior_run);
         let has_open_tasks = open_tasks.as_ref().is_some_and(|s| s.total() > 0);
         let missing_plan =
             self.limits.expect_plan_submission && store.current_run_has_plan().await? != Some(true);
@@ -180,21 +181,11 @@ impl Agent<'_> {
             return Ok(None);
         }
 
-        if self.limits.expect_plan_submission && (recovering_length || run.fence.expired()) {
-            return Err(RunError::IncompletePlan);
-        }
-        if recovering_length {
-            store
-                .record_premature_stop_gate(make_event(
-                    "accepted",
-                    "length_recovery",
-                    gate.consecutive_reminders,
-                    gate.total_reminders,
-                ))
-                .await?;
-            return Ok(None);
+        if run.fence.expired() && self.limits.expect_plan_submission {
+            return Err(RunError::Limit(WALL_TIME));
         }
         if run.fence.expired() {
+            run.premature_stop_exhausted = true;
             store
                 .record_premature_stop_gate(make_event(
                     "accepted",
@@ -206,6 +197,7 @@ impl Agent<'_> {
             return Ok(None);
         }
         if has_open_tasks && !offers_tasks {
+            run.premature_stop_exhausted = true;
             if self.limits.expect_plan_submission {
                 return Err(RunError::IncompletePlan);
             }
@@ -346,7 +338,7 @@ pub(super) fn premature_stop_instruction(summary: &OpenTaskSummary) -> String {
          Continue now: if your next step is an action, emit it as a tool call in your next response \
          instead of only announcing it. When a task is done, move it to a terminal status \
          (`completed`, `failed`, or `skipped`); if a task is blocked or no longer relevant, mark it \
-         `failed`/`skipped` with a reason or use `ask_user`. Only then give your final answer."
+         `failed`/`skipped` with a reason or use `ask_user`. Do not repeat your full answer; update the tasks with `manage_tasks` or briefly note why they remain open."
     )
 }
 
