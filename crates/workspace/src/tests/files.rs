@@ -426,13 +426,17 @@ async fn delete_directory_only_removes_empty_granted_directories() {
         tool(&read_only, "delete_directory", args.clone()).await,
         ToolOutcome::Denied
     );
-    for path in [".", "junction", "file.txt"] {
+    for path in [".", "junction"] {
         assert_eq!(
             tool(&run, "delete_directory", json!({"path": path})).await,
             ToolOutcome::Denied,
             "{path}"
         );
     }
+    assert_eq!(
+        tool(&run, "delete_directory", json!({"path": "file.txt"})).await,
+        Error::NotADirectory.tool_failure()
+    );
     assert_eq!(
         tool(&run, "delete_directory", json!({"path": "occupied"})).await,
         Error::DirectoryNotEmpty.tool_failure()
@@ -720,7 +724,17 @@ async fn list_revisions_returned_revisions_and_batch_file_ops_work() {
     fs::write(root.join("alpha.txt"), "one\ntwo\n").unwrap();
     fs::write(root.join("remove.txt"), "delete me\n").unwrap();
 
-    let run = workspace(root).start_run();
+    let run = Workspace::open(
+        root,
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            ..Default::default()
+        },
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
     let tracker = run.tracker();
 
     let listed = result(tool(&run, "list_files", json!({"include_revisions": true})).await);
@@ -786,7 +800,17 @@ async fn list_revisions_returned_revisions_and_batch_file_ops_work() {
 async fn parallel_writes_to_new_nested_directories_succeed() {
     let dir = scratch();
     let root = dir.path();
-    let run = workspace(root).start_run();
+    let run = Workspace::open(
+        root,
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            ..Default::default()
+        },
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
 
     let (a, b, c) = tokio::join!(
         tool(
@@ -829,7 +853,17 @@ async fn batch_noop_edit_reports_unchanged_and_success_outcome() {
     let scratch = scratch();
     let root = scratch.path();
     fs::write(root.join("note.txt"), "same\n").unwrap();
-    let run = workspace(root).start_run();
+    let run = Workspace::open(
+        root,
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            ..Default::default()
+        },
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
     let read = result(tool(&run, "read_file", json!({"path": "note.txt"})).await);
     let rev = read["revision"].as_str().unwrap();
     let outcome = tool(
@@ -852,5 +886,55 @@ async fn batch_noop_edit_reports_unchanged_and_success_outcome() {
             assert_eq!(result["results"][0]["status"], "unchanged");
         }
         other => panic!("expected Success for no-op batch edit, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn delete_directory_on_file_returns_not_a_directory_and_invalid_args_name_fields() {
+    use ToolFailureCode::*;
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::write(root.join("note.txt"), "hello\n").unwrap();
+    let run = Workspace::open(
+        root,
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            ..Default::default()
+        },
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
+
+    let del_file = tool(&run, "delete_directory", json!({"path": "note.txt"})).await;
+    assert_eq!(del_file, Error::NotADirectory.tool_failure());
+
+    let read = result(tool(&run, "read_file", json!({"path": "note.txt"})).await);
+    let rev = read["revision"].as_str().unwrap();
+
+    for (name, args, expected_substring) in [
+        (
+            "read_file",
+            json!({"path": "note.txt", "max_lines": 0}),
+            "max_lines",
+        ),
+        (
+            "edit_file",
+            json!({"path": "note.txt", "revision": rev, "old_text": "", "new_text": "x"}),
+            "old_text",
+        ),
+    ] {
+        let outcome = tool(&run, name, args).await;
+        match outcome {
+            ToolOutcome::Failed {
+                code: Some(InvalidArgument),
+                message,
+            } => assert!(
+                message.contains(expected_substring),
+                "expected '{expected_substring}' in message for {name}, got: {message}"
+            ),
+            other => panic!("expected InvalidArgument for {name}, got {other:?}"),
+        }
     }
 }

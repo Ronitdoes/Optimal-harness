@@ -38,7 +38,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         "on a fixed local NTFS drive with a revision for edits"
     };
     let read_help = format!(
-        "Read up to 2000 lines of a UTF-8 file {scope}. Serialized line entries have a 65536-byte budget per page, including JSON escaping and line metadata. By default a read returns a full page. start_line is one-based. byte_offset is a zero-based UTF-8 character boundary on that line after any BOM. fully_read covers this response only. If revision_changed is true, discard earlier pages. Continue with next_line and set byte_offset to next_byte_offset when present, or omit byte_offset for a new line."
+        "Read up to 2000 lines (max_lines: 1–2000) of a UTF-8 file {scope}. Serialized line entries have a 65536-byte budget per page, including JSON escaping and line metadata. By default a read returns a full page. start_line is one-based. byte_offset is a zero-based UTF-8 character boundary on that line after any BOM. fully_read covers this response only. If revision_changed is true, discard earlier pages. Continue with next_line and set byte_offset to next_byte_offset when present, or omit byte_offset for a new line."
     );
     let definitions: Vec<(&str, &str, Fields)> = vec![
         (
@@ -110,12 +110,12 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "batch_file_ops",
-            "Apply multiple revision-checked file operations (write, edit, delete) in one call under a single approval, returning per-file results and updated revisions.",
+            "Apply 1–64 revision-checked file operations (write, edit, delete) in one call under a single approval, returning per-file results and updated revisions.",
             &[("operations", ObjectArray(BATCH_OP_FIELDS), true)],
         ),
         (
             "execute_command",
-            "Run a live Windows command with the curated environment. Use command with cmd (default), powershell (Windows PowerShell) or pwsh (PowerShell 7 if installed). For other interpreters use shell=argv with program and args only. Use shell=powershell or shell=argv for non-ASCII literals (cmd may mangle non-ASCII text via Windows code-page conversion). Set timeout_seconds to 1–600 (default 240). The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately. For concurrent diagnostics use simple cmd built-ins (ver, dir /b) or shell=powershell directly (Get-Location, Get-ChildItem -Name, [Environment]::OSVersion.VersionString). Run external programs separately.",
+            "Run a live Windows command with the curated environment. Use command with cmd (default), powershell (Windows PowerShell) or pwsh (PowerShell 7 if installed). For other direct executables use shell=argv with program and args only (do not use argv with program=cmd and /c; use shell=cmd for cmd command strings). Use shell=powershell or shell=argv for non-ASCII literals (cmd may mangle non-ASCII text via Windows code-page conversion). Set timeout_seconds to 1–600 (default 240). The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately. For concurrent diagnostics use simple cmd built-ins (ver, dir /b) or shell=powershell directly (Get-Location, Get-ChildItem -Name, [Environment]::OSVersion.VersionString). Run external programs separately.",
             &[
                 ("command", Text, false),
                 ("path", Text, false),
@@ -172,7 +172,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "wait_for",
-            "Wait cleanly without shell polling loops. kind='port' waits for a TCP port (host?, port), kind='http' waits for an HTTP status (url, expected_status?), kind='sleep' waits duration_ms (<=30000). Optional session_id exits early with logs if that background process dies.",
+            "Wait cleanly without shell polling loops. kind='port' waits for a TCP port (host?, port 1–65535), kind='http' waits for an HTTP status (url, expected_status 100–599), kind='sleep' waits duration_ms (1–30000). Bounds: timeout_ms 100–120000 (default 30000), poll_interval_ms 50–5000 (default 200). Optional session_id exits early with logs if that background process dies.",
             &[
                 ("kind", Enum(WAIT_KINDS), true),
                 ("host", Text, false),
@@ -187,7 +187,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "http_request",
-            "Send an HTTP/HTTPS request directly without shell quoting issues. Supports method, url, headers (JSON object string), inline body or local body_file, timeout_seconds, and max_bytes.",
+            "Send an HTTP/HTTPS request directly without shell quoting issues. Supports method, url, headers (JSON object string), either inline body or local body_file (not both), timeout_seconds (1–120, default 30), and max_bytes (64–262144, default 49152).",
             &[
                 ("method", Enum(HTTP_METHODS), false),
                 ("url", Text, true),

@@ -128,6 +128,8 @@ enum Error {
     ShellCommandLimit { limit: usize },
     #[error("The workspace operation received an invalid argument.")]
     Invalid,
+    #[error("{0}")]
+    InvalidDetail(&'static str),
     #[error("timeout_seconds must be an integer between 1 and {max_seconds}.")]
     InvalidTimeout { max_seconds: u64 },
     #[error("Background session '{0}' was not found.")]
@@ -191,6 +193,7 @@ impl Error {
             ),
             Self::Io(_) => (Some(ScopeUnavailable), self.to_string()),
             Self::Invalid
+            | Self::InvalidDetail(_)
             | Self::InvalidRevision
             | Self::InvalidStartLine
             | Self::InvalidSearchPattern
@@ -256,6 +259,8 @@ struct WorkspaceInner {
     programs: WorkspacePrograms,
     definitions: Vec<ToolDefinition>,
     processes: ProcessRegistry,
+    agents_watch: view::search_index::AgentsWatch,
+    agents_cache: Mutex<Option<(Vec<String>, Vec<optimal_core::tools::ProjectInstruction>)>>,
 }
 
 pub trait BaselineRecorder: Send + Sync {

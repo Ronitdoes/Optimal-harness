@@ -396,7 +396,13 @@ pub(super) fn host_argv_search(
                 }
             }
         }
-        let wait = if read_any { 0 } else { 5 };
+        let wait = if read_any {
+            0
+        } else if out.is_empty() {
+            1
+        } else {
+            2
+        };
         match unsafe { WaitForSingleObject(process.as_raw_handle(), wait) } {
             WAIT_OBJECT_0 if !read_any && exit_code.is_some() => {
                 break if matches!(exit_code, Some(0 | 1)) && err_buf.is_empty() {
@@ -539,8 +545,21 @@ const ALLOWED_HOST_VARS: &[&str] = &[
 ];
 
 fn is_allowed_host_var(name: &OsStr) -> bool {
-    let upper = name.to_string_lossy().to_ascii_uppercase();
-    ALLOWED_HOST_VARS.binary_search(&upper.as_str()).is_ok()
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() > 32 {
+        return false;
+    }
+    let mut upper = [0u8; 32];
+    for (dst, &src) in upper.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_uppercase();
+    }
+    let Ok(key) = std::str::from_utf8(&upper[..bytes.len()]) else {
+        return false;
+    };
+    ALLOWED_HOST_VARS.binary_search(&key).is_ok()
 }
 
 fn set_var_case_insensitive(vars: &mut Vec<(OsString, OsString)>, key: &str, value: OsString) {

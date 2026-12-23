@@ -50,6 +50,8 @@ pub(crate) fn git(
                     programs: workspace.programs.clone(),
                     definitions: vec![],
                     processes: workspace.processes.clone(),
+                    agents_watch: super::search_index::AgentsWatch::new(),
+                    agents_cache: std::sync::Mutex::default(),
                 };
                 return if file.is_some() {
                     git(

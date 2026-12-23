@@ -81,6 +81,8 @@ impl Workspace {
             programs,
             definitions,
             processes,
+            agents_watch: view::search_index::AgentsWatch::new(),
+            agents_cache: Mutex::default(),
         })))
     }
 

@@ -1,6 +1,7 @@
 mod git;
 mod git_native;
 mod search;
+pub(in crate::windows) mod search_index;
 
 use super::{
     Error, Result, SubprocessDeadline, WorkspaceInner, check_cancel, files, output,

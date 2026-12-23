@@ -1,7 +1,7 @@
 use super::{
     DirIgnorePresence, Error, MAX_COPY_FILE, Relative, Result, SearchVisitor, SubprocessDeadline,
     VIEW_TIMEOUT, Walk, WorkspaceInner, build_directory, charge_copy, check_cancel, paths, runner,
-    walk_search,
+    search_index, walk_search,
 };
 use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
@@ -29,6 +29,7 @@ const DEFAULT_IN_FLIGHT_FILES: usize = 2048;
 const MAX_IN_FLIGHT_FILES: usize = 4096;
 const MAX_IN_FLIGHT_BATCHES: usize = 128;
 const DEFAULT_RG_MIN_FILES: usize = 64;
+const INPROCESS_INDEX_MAX_FILES: usize = 8_192;
 const EXTERNAL_STDOUT_LIMIT: usize = 256 * 1024;
 const SMALL_FILE: u64 = 64 * 1024;
 const GIT_SEARCH_ENV: &[(&str, &str)] = &[
@@ -185,7 +186,158 @@ pub(super) fn internal(
         std::env::var_os("OPTIMAL_FORCE_INPROCESS_SEARCH").is_some_and(|v| v == "1");
     let min_files =
         setting("OPTIMAL_RG_MIN_FILES", MAX_SEARCH_ENTRIES).unwrap_or(DEFAULT_RG_MIN_FILES);
-    if !filenames
+    let mut prescan_ran = false;
+    if !path.external() && !options.include_excluded {
+        let index_key = search_index::IndexKey::new(workspace.root.identity, path, options);
+        if let Some(cached) = search_index::get(&index_key) {
+            if filenames {
+                return run_indexed_filename(workspace, &cached.meta, &compiled, options, cancel);
+            }
+            if cached.content_complete
+                && let Some(text_arena) = cached.text_arena.as_deref()
+            {
+                return run_indexed_content(
+                    workspace,
+                    &cached.meta,
+                    text_arena,
+                    &compiled,
+                    options,
+                    cancel,
+                );
+            }
+            if !force_inprocess
+                && !filenames
+                && cached.meta.files.len() >= min_files
+                && cached.meta.files.len() <= INPROCESS_INDEX_MAX_FILES
+                && cached
+                    .meta
+                    .files
+                    .iter()
+                    .filter(|f| f.size <= SMALL_FILE)
+                    .map(|f| f.size)
+                    .sum::<u64>()
+                    <= search_index::INDEX_TEXT_BUDGET as u64
+            {
+                let prescan = search_index::FastWalkResult {
+                    files: cached
+                        .meta
+                        .files
+                        .iter()
+                        .map(|f| search_index::FastWalkFile {
+                            rel: f.path(&cached.meta.path_arena).to_owned(),
+                            size: f.size,
+                        })
+                        .collect(),
+                    entries: cached.meta.files.len(),
+                    skipped_reparse_entries: cached.meta.skipped_reparse_entries,
+                    excluded_skipped: cached.meta.excluded_skipped,
+                    lockfiles_skipped: cached.meta.lockfiles_skipped,
+                    skipped_large_file: cached.meta.skipped_large_file,
+                    has_dot_ignore: cached.meta.has_dot_ignore,
+                    has_dotenv_example: cached.meta.has_dotenv_example,
+                    nested_git_dirs: cached.meta.nested_git_dirs.clone(),
+                    entry_limit_hit: false,
+                };
+                let watcher = search_index::DirWatcher::start(workspace.root.path());
+                return run_and_index_content(
+                    workspace, prescan, watcher, index_key, &compiled, options, cancel,
+                );
+            }
+            if !force_inprocess
+                && cached.meta.files.len() > INPROCESS_INDEX_MAX_FILES
+                && cached.meta.files.len() >= min_files
+                && (workspace.programs.ripgrep.is_some()
+                    || (workspace.programs.git.is_some()
+                        && matches!(*compiled, Pattern::Literal(_))))
+                && let Ok(guard) = workspace.root.directory(path)
+                && let Some(result) = try_external_search_with_meta(
+                    workspace,
+                    path,
+                    &guard,
+                    pattern,
+                    &compiled,
+                    options,
+                    cancel,
+                    &cached.meta,
+                )?
+            {
+                return Ok(result);
+            }
+        }
+        if let Ok(guard) = workspace.root.directory(path) {
+            let mut root_ignored = false;
+            if path.text() != "." {
+                let mut rules = IgnoreRules::new(workspace);
+                let mut prefix = String::new();
+                for part in path.parts() {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(part);
+                    let anc = Relative::parse(&prefix)?;
+                    if rules.ignored(&anc, true)? {
+                        root_ignored = true;
+                        break;
+                    }
+                }
+            }
+            if root_ignored {
+                return Ok(excluded_root_json(true));
+            }
+            let watcher = search_index::DirWatcher::start(workspace.root.path());
+            let prescan = search_index::fast_walk_prescan(
+                workspace,
+                path,
+                &guard,
+                options,
+                MAX_SEARCH_ENTRIES,
+                &|| check_cancel(cancel),
+            )?;
+            prescan_ran = true;
+            if !prescan.entry_limit_hit {
+                if filenames {
+                    let meta = prescan.into_metadata();
+                    let result =
+                        run_indexed_filename(workspace, &meta, &compiled, options, cancel)?;
+                    if let Some(watcher) = watcher {
+                        search_index::insert(index_key, watcher, meta, None, false);
+                    }
+                    return Ok(result);
+                }
+                let total_bytes: u64 = prescan
+                    .files
+                    .iter()
+                    .filter(|f| f.size <= SMALL_FILE)
+                    .map(|f| f.size)
+                    .sum();
+                let use_inprocess_index = (force_inprocess || prescan.files.len() < min_files)
+                    && total_bytes <= search_index::INDEX_TEXT_BUDGET as u64
+                    && !prescan.files.is_empty();
+                if use_inprocess_index {
+                    return run_and_index_content(
+                        workspace, prescan, watcher, index_key, &compiled, options, cancel,
+                    );
+                }
+                let meta = prescan.into_metadata();
+                if !force_inprocess
+                    && meta.files.len() >= min_files
+                    && (workspace.programs.ripgrep.is_some()
+                        || (workspace.programs.git.is_some()
+                            && matches!(*compiled, Pattern::Literal(_))))
+                    && let Some(result) = try_external_search_with_meta(
+                        workspace, path, &guard, pattern, &compiled, options, cancel, &meta,
+                    )?
+                {
+                    if let Some(watcher) = watcher {
+                        search_index::insert(index_key, watcher, meta, None, false);
+                    }
+                    return Ok(result);
+                }
+            }
+        }
+    }
+    if !prescan_ran
+        && !filenames
         && !path.external()
         && !options.include_excluded
         && !force_inprocess
@@ -498,6 +650,691 @@ pub(in crate::windows) fn external_search_for_test(
     )
 }
 
+fn run_indexed_filename(
+    workspace: &WorkspaceInner,
+    meta: &search_index::WalkMetadata,
+    pattern: &Arc<Pattern>,
+    options: SearchOptions,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let mut search = Search::new(
+        workspace.root.clone(),
+        pattern.clone(),
+        options.max_matches,
+        BATCH_SIZE,
+        1,
+        cancel,
+    );
+    search.skipped_large_file = meta.skipped_large_file;
+    let mut parents = HashMap::new();
+    for file in &meta.files {
+        check_cancel(cancel)?;
+        let rel_text = file.path(&meta.path_arena);
+        if pattern.is_match(rel_text) {
+            let rel = Relative::parse(rel_text)?;
+            let _ = search_index::open_verified_cached_parent(&workspace.root, &mut parents, &rel)?;
+            search.push(rel_text.to_owned())?;
+            if search.hit_match_limit {
+                break;
+            }
+        }
+    }
+    finish_search_json(
+        Ok(()),
+        std::mem::take(&mut search.matches),
+        search.hit_match_limit,
+        search.skipped_large_file,
+        meta.skipped_reparse_entries,
+        meta.excluded_skipped,
+        meta.lockfiles_skipped,
+        options,
+    )
+}
+
+fn run_indexed_content(
+    workspace: &WorkspaceInner,
+    meta: &search_index::WalkMetadata,
+    text_arena: &[u8],
+    pattern: &Arc<Pattern>,
+    options: SearchOptions,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let mut search = Search::new(
+        workspace.root.clone(),
+        pattern.clone(),
+        options.max_matches,
+        BATCH_SIZE,
+        1,
+        cancel,
+    );
+    search.skipped_large_file = meta.skipped_large_file;
+    let mut parents = HashMap::new();
+    for file in &meta.files {
+        check_cancel(cancel)?;
+        let rel_text = file.path(&meta.path_arena);
+        if let Some(bytes) = file.text_bytes(text_arena) {
+            charge_copy(file.size, rel_text, &mut search.remaining)?;
+            let Some(text) = pattern.candidate(bytes) else {
+                continue;
+            };
+            let mut verified = false;
+            for (line_idx, line) in text.lines().enumerate() {
+                check_cancel(cancel)?;
+                if pattern.is_match(line) {
+                    if !verified {
+                        let rel = Relative::parse(rel_text)?;
+                        let _ = search_index::open_verified_cached_parent(
+                            &workspace.root,
+                            &mut parents,
+                            &rel,
+                        )?;
+                        verified = true;
+                    }
+                    let line = if line.len() > 600 {
+                        "[matching line exceeds the output width]"
+                    } else {
+                        line
+                    };
+                    search.push(format!("{rel_text}:{}:{line}", line_idx + 1))?;
+                    if search.hit_match_limit {
+                        break;
+                    }
+                }
+            }
+            if search.hit_match_limit {
+                break;
+            }
+        } else if file.text_start != search_index::TEXT_BINARY {
+            let rel = Relative::parse(rel_text)?;
+            let opened =
+                search_index::open_verified_cached_parent(&workspace.root, &mut parents, &rel)?;
+            search.file(&rel, opened)?;
+            if search.hit_match_limit {
+                break;
+            }
+        }
+    }
+    finish_search_json(
+        Ok(()),
+        std::mem::take(&mut search.matches),
+        search.hit_match_limit,
+        search.skipped_large_file,
+        meta.skipped_reparse_entries,
+        meta.excluded_skipped,
+        meta.lockfiles_skipped,
+        options,
+    )
+}
+
+fn run_and_index_content(
+    workspace: &WorkspaceInner,
+    prescan: search_index::FastWalkResult,
+    watcher: Option<search_index::DirWatcher>,
+    index_key: search_index::IndexKey,
+    pattern: &Arc<Pattern>,
+    options: SearchOptions,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    use rayon::prelude::*;
+
+    let workers = setting("OPTIMAL_SEARCH_WORKERS", 32).unwrap_or(16);
+    let pool = READERS.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .ok()
+    });
+    let (skipped_reparse_entries, excluded_skipped, lockfiles_skipped) = (
+        prescan.skipped_reparse_entries,
+        prescan.excluded_skipped,
+        prescan.lockfiles_skipped,
+    );
+    let mut meta = prescan.into_metadata();
+    let count = meta.files.len();
+    let mut parent_dirs: HashMap<&str, Arc<paths::Directory>> = HashMap::new();
+    let mut file_parents: Vec<(Arc<paths::Directory>, OsString)> = Vec::with_capacity(count);
+    for file in &meta.files {
+        let rel_text = file.path(&meta.path_arena);
+        let (parent_key, name) = rel_text.rsplit_once('/').unwrap_or((".", rel_text));
+        let dir = if let Some(cached) = parent_dirs.get(parent_key) {
+            cached.clone()
+        } else {
+            let opened = Arc::new(workspace.root.directory(&Relative::parse(parent_key)?)?);
+            parent_dirs.insert(parent_key, opened.clone());
+            opened
+        };
+        file_parents.push((dir, OsString::from(name)));
+    }
+    let can_cache_text = watcher.is_some();
+    struct ScanSlot {
+        size: u64,
+        cached_bytes: Option<Vec<u8>>,
+        binary_or_non_utf8: bool,
+        fallback: bool,
+        hits: Vec<(usize, String)>,
+        error: Option<Error>,
+    }
+    let scan_one = |buf: &mut Vec<u8>, idx: usize| -> ScanSlot {
+        if cancel.is_cancelled() {
+            return ScanSlot {
+                size: 0,
+                cached_bytes: None,
+                binary_or_non_utf8: false,
+                fallback: false,
+                hits: Vec::new(),
+                error: Some(Error::Cancelled),
+            };
+        }
+        let file_meta = &meta.files[idx];
+        let (dir, name) = &file_parents[idx];
+        if file_meta.size > SMALL_FILE {
+            return ScanSlot {
+                size: file_meta.size,
+                cached_bytes: None,
+                binary_or_non_utf8: false,
+                fallback: true,
+                hits: Vec::new(),
+                error: None,
+            };
+        }
+        let (file, actual_size) = match dir.open_child_file_shared(&workspace.root, name, false) {
+            Ok(opened) => opened,
+            Err(err) => {
+                return ScanSlot {
+                    size: 0,
+                    cached_bytes: None,
+                    binary_or_non_utf8: false,
+                    fallback: false,
+                    hits: Vec::new(),
+                    error: Some(err),
+                };
+            }
+        };
+        if actual_size > SMALL_FILE {
+            return ScanSlot {
+                size: actual_size,
+                cached_bytes: None,
+                binary_or_non_utf8: false,
+                fallback: true,
+                hits: Vec::new(),
+                error: None,
+            };
+        }
+        if actual_size == 0 {
+            return ScanSlot {
+                size: 0,
+                cached_bytes: can_cache_text.then(Vec::new),
+                binary_or_non_utf8: false,
+                fallback: false,
+                hits: Vec::new(),
+                error: None,
+            };
+        }
+        match paths::read_exact_into(&file, actual_size as usize, actual_size as usize, buf) {
+            Ok(true) => {}
+            Ok(false) => {
+                return ScanSlot {
+                    size: actual_size,
+                    cached_bytes: None,
+                    binary_or_non_utf8: false,
+                    fallback: true,
+                    hits: Vec::new(),
+                    error: None,
+                };
+            }
+            Err(err) => {
+                return ScanSlot {
+                    size: actual_size,
+                    cached_bytes: None,
+                    binary_or_non_utf8: false,
+                    fallback: false,
+                    hits: Vec::new(),
+                    error: Some(err),
+                };
+            }
+        }
+        let is_binary = memchr::memchr(0, buf).is_some();
+        let text_opt = if is_binary {
+            None
+        } else {
+            std::str::from_utf8(buf).ok()
+        };
+        let Some(text) = text_opt else {
+            return ScanSlot {
+                size: actual_size,
+                cached_bytes: None,
+                binary_or_non_utf8: true,
+                fallback: false,
+                hits: Vec::new(),
+                error: None,
+            };
+        };
+        let mut hits = Vec::new();
+        if pattern.candidate(buf).is_some() {
+            let mut verified = false;
+            for (line_idx, line) in text.lines().enumerate() {
+                if cancel.is_cancelled() {
+                    return ScanSlot {
+                        size: actual_size,
+                        cached_bytes: None,
+                        binary_or_non_utf8: false,
+                        fallback: false,
+                        hits: Vec::new(),
+                        error: Some(Error::Cancelled),
+                    };
+                }
+                if pattern.is_match(line) {
+                    if !verified {
+                        if let Err(err) = dir.verify_child_name(&file, name) {
+                            return ScanSlot {
+                                size: actual_size,
+                                cached_bytes: None,
+                                binary_or_non_utf8: false,
+                                fallback: false,
+                                hits: Vec::new(),
+                                error: Some(err),
+                            };
+                        }
+                        verified = true;
+                    }
+                    let line = if line.len() > 600 {
+                        "[matching line exceeds the output width]"
+                    } else {
+                        line
+                    };
+                    hits.push((line_idx + 1, line.to_owned()));
+                    if hits.len() > options.max_matches {
+                        break;
+                    }
+                }
+            }
+        }
+        ScanSlot {
+            size: actual_size,
+            cached_bytes: can_cache_text.then(|| buf.clone()),
+            binary_or_non_utf8: false,
+            fallback: false,
+            hits,
+            error: None,
+        }
+    };
+    let slots: Vec<ScanSlot> = match pool {
+        Some(pool) if count > 1 => pool.install(|| {
+            (0..count)
+                .into_par_iter()
+                .map_init(Vec::new, |buf, idx| scan_one(buf, idx))
+                .collect()
+        }),
+        _ => {
+            let mut buf = Vec::new();
+            (0..count).map(|idx| scan_one(&mut buf, idx)).collect()
+        }
+    };
+
+    let mut search = Search::new(
+        workspace.root.clone(),
+        pattern.clone(),
+        options.max_matches,
+        BATCH_SIZE,
+        1,
+        cancel,
+    );
+    search.skipped_large_file = meta.skipped_large_file;
+    let mut text_arena = can_cache_text.then(|| {
+        Vec::with_capacity(
+            meta.files
+                .iter()
+                .filter(|f| f.size <= SMALL_FILE)
+                .map(|f| f.size as usize)
+                .sum::<usize>()
+                .min(search_index::INDEX_TEXT_BUDGET),
+        )
+    });
+    let mut content_complete = can_cache_text;
+    let mut parents = HashMap::new();
+    let mut outcome = Ok(());
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let rel_text = meta.files[idx].path(&meta.path_arena).to_owned();
+        if let Some(err) = slot.error {
+            if !search.hit_match_limit {
+                outcome = Err(err);
+                content_complete = false;
+                break;
+            }
+            content_complete = false;
+            continue;
+        }
+        if slot.fallback {
+            content_complete = false;
+            if !search.hit_match_limit {
+                let rel = Relative::parse(&rel_text)?;
+                let opened =
+                    search_index::open_verified_cached_parent(&workspace.root, &mut parents, &rel)?;
+                if let Err(err) = search.file(&rel, opened) {
+                    outcome = Err(err);
+                    break;
+                }
+            }
+            continue;
+        }
+        if slot.binary_or_non_utf8 {
+            meta.files[idx].text_start = search_index::TEXT_BINARY;
+            meta.files[idx].text_len = 0;
+        } else if let Some(bytes) = slot.cached_bytes
+            && let Some(arena) = text_arena.as_mut()
+        {
+            if arena.len() + bytes.len() <= search_index::INDEX_TEXT_BUDGET
+                && let (Ok(start), Ok(len)) =
+                    (u32::try_from(arena.len()), u32::try_from(bytes.len()))
+            {
+                arena.extend_from_slice(&bytes);
+                meta.files[idx].text_start = start;
+                meta.files[idx].text_len = len;
+            } else {
+                content_complete = false;
+            }
+        }
+        if !search.hit_match_limit {
+            if let Err(err) = charge_copy(slot.size, &rel_text, &mut search.remaining) {
+                outcome = Err(err);
+                break;
+            }
+            for (line_no, line) in slot.hits {
+                if let Err(err) = search.push(format!("{rel_text}:{line_no}:{line}")) {
+                    outcome = Err(err);
+                    break;
+                }
+                if search.hit_match_limit {
+                    break;
+                }
+            }
+            if outcome.is_err() {
+                break;
+            }
+        }
+    }
+    if outcome.is_ok()
+        && let Some(watcher) = watcher
+    {
+        search_index::insert(
+            index_key,
+            watcher,
+            meta,
+            content_complete.then_some(text_arena).flatten(),
+            content_complete,
+        );
+    }
+    finish_search_json(
+        outcome,
+        std::mem::take(&mut search.matches),
+        search.hit_match_limit,
+        search.skipped_large_file,
+        skipped_reparse_entries,
+        excluded_skipped,
+        lockfiles_skipped,
+        options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_external_search_with_meta(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    guard: &paths::Directory,
+    pattern: &str,
+    compiled: &Arc<Pattern>,
+    options: SearchOptions,
+    cancel: &CancellationToken,
+    meta: &search_index::WalkMetadata,
+) -> Result<Option<Value>> {
+    let is_literal = matches!(**compiled, Pattern::Literal(_));
+    let use_rg =
+        workspace.programs.ripgrep.is_some() && (is_literal || rg_regex_compatible(pattern));
+    let use_git = !use_rg && workspace.programs.git.is_some() && is_literal;
+    if !use_rg && !use_git {
+        return Ok(None);
+    }
+    if use_rg && meta.has_dotenv_example {
+        return Ok(None);
+    }
+    if !use_rg && meta.has_dot_ignore {
+        return Ok(None);
+    }
+    let work = guard.command_path();
+    let workers = setting("OPTIMAL_SEARCH_WORKERS", 32).unwrap_or(16);
+    let base_prefix = if path.text() == "." { "" } else { path.text() };
+    let mut extra_storage: Vec<(&str, String)> = Vec::new();
+    let (program, args): (&Path, Vec<OsString>) = if use_rg {
+        let rg = workspace.programs.ripgrep.as_deref().expect("checked rg");
+        let mut args: Vec<OsString> = [
+            "--no-config",
+            "--no-follow",
+            "--hidden",
+            "--no-ignore-parent",
+            "--no-heading",
+            "--crlf",
+            "--files-with-matches",
+            "--null",
+            "--max-filesize",
+            "32M",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        args.push(OsString::from("--threads"));
+        args.push(OsString::from(workers.to_string()));
+        args.push(OsString::from(if options.case_sensitive {
+            "--case-sensitive"
+        } else {
+            "--ignore-case"
+        }));
+        if is_literal {
+            args.push(OsString::from("--fixed-strings"));
+        }
+        args.push(OsString::from("--iglob=!.env"));
+        args.push(OsString::from("--iglob=!.env.*"));
+        for dir in [
+            "target",
+            "node_modules",
+            ".next",
+            ".venv",
+            "__pycache__",
+            ".git",
+        ] {
+            args.push(OsString::from(format!("--iglob=!{dir}")));
+        }
+        if !options.include_lockfiles {
+            for lock in [
+                "Cargo.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "bun.lockb",
+            ] {
+                args.push(OsString::from(format!("--glob=!{lock}")));
+            }
+        }
+        for nested in &meta.nested_git_dirs {
+            let sub = if base_prefix.is_empty() {
+                nested.as_str()
+            } else if let Some(rest) = nested.strip_prefix(base_prefix) {
+                rest.strip_prefix('/').unwrap_or(rest)
+            } else {
+                continue;
+            };
+            if !sub.is_empty() && !sub.contains(['*', '?', '[', '{', '!']) {
+                args.push(OsString::from(format!("--glob=!{sub}")));
+                args.push(OsString::from(format!("--glob=!{sub}/**")));
+            }
+        }
+        args.push(OsString::from("-e"));
+        args.push(OsString::from(pattern));
+        args.push(OsString::from("--"));
+        args.push(OsString::from("."));
+        (rg, args)
+    } else {
+        for &(k, v) in GIT_SEARCH_ENV {
+            extra_storage.push((k, v.to_owned()));
+        }
+        if let Some(parent) = work.parent()
+            && let Some(parent_str) = parent.to_str()
+        {
+            extra_storage.push(("GIT_CEILING_DIRECTORIES", parent_str.to_owned()));
+        }
+        let git = workspace.programs.git.as_deref().expect("checked git");
+        let mut args: Vec<OsString> = [
+            "grep",
+            "--no-index",
+            "--no-color",
+            "--files-with-matches",
+            "-z",
+            "-I",
+            "--exclude-standard",
+            "--fixed-strings",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        args.push(OsString::from(format!("--threads={workers}")));
+        if !options.case_sensitive {
+            args.push(OsString::from("-i"));
+        }
+        args.push(OsString::from("-e"));
+        args.push(OsString::from(pattern));
+        args.push(OsString::from("--"));
+        args.push(OsString::from("."));
+        append_dotenv_negative_pathspecs(&mut args);
+        for dir in [
+            "target",
+            "node_modules",
+            ".next",
+            ".venv",
+            "__pycache__",
+            ".git",
+        ] {
+            args.push(OsString::from(format!(":(exclude,icase,glob)**/{dir}")));
+            args.push(OsString::from(format!(":(exclude,icase,glob)**/{dir}/**")));
+        }
+        if !options.include_lockfiles {
+            for lock in [
+                "Cargo.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "bun.lockb",
+            ] {
+                args.push(OsString::from(format!(":(exclude,glob)**/{lock}")));
+            }
+        }
+        for nested in &meta.nested_git_dirs {
+            let sub = if base_prefix.is_empty() {
+                nested.as_str()
+            } else if let Some(rest) = nested.strip_prefix(base_prefix) {
+                rest.strip_prefix('/').unwrap_or(rest)
+            } else {
+                continue;
+            };
+            if !sub.is_empty() {
+                args.push(OsString::from(format!(":(exclude,literal){sub}")));
+            }
+        }
+        (git, args)
+    };
+    let extra_refs: Vec<(&str, &str)> = extra_storage
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let deadline = SubprocessDeadline::new(cancel, VIEW_TIMEOUT);
+    let Some(stdout) = runner::host_argv_search(
+        &work,
+        program,
+        &args,
+        &extra_refs,
+        deadline,
+        EXTERNAL_STDOUT_LIMIT,
+        options.max_matches,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut rules = IgnoreRules::new(workspace);
+    let mut candidates = Vec::new();
+    for raw in stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(raw) else {
+            return Ok(None);
+        };
+        let norm = text.replace('\\', "/");
+        let norm = norm.strip_prefix("./").unwrap_or(&norm);
+        if norm.is_empty() {
+            continue;
+        }
+        let joined = if base_prefix.is_empty() {
+            norm.to_owned()
+        } else {
+            format!("{base_prefix}/{norm}")
+        };
+        let Ok(rel) = Relative::parse(&joined) else {
+            return Ok(None);
+        };
+        if !workspace.allows(&rel) {
+            continue;
+        }
+        if !options.include_lockfiles && is_lockfile(&rel) {
+            continue;
+        }
+        if rel.parts().any(build_directory) {
+            continue;
+        }
+        if meta.nested_git_dirs.iter().any(|dir| {
+            rel.text() == dir
+                || rel
+                    .text()
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        }) {
+            continue;
+        }
+        if rules.ignored(&rel, false)? {
+            continue;
+        }
+        candidates.push(rel);
+    }
+    candidates.sort_by(|a, b| a.text().cmp(b.text()));
+    let mut search = Search::new(
+        workspace.root.clone(),
+        compiled.clone(),
+        options.max_matches,
+        BATCH_SIZE,
+        1,
+        cancel,
+    );
+    search.skipped_large_file = meta.skipped_large_file;
+    let mut parents = HashMap::new();
+    for rel in candidates {
+        check_cancel(cancel)?;
+        let opened =
+            search_index::open_verified_cached_parent(&workspace.root, &mut parents, &rel)?;
+        search.file(&rel, opened)?;
+        if search.hit_match_limit {
+            break;
+        }
+    }
+    finish_search_json(
+        Ok(()),
+        std::mem::take(&mut search.matches),
+        search.hit_match_limit,
+        search.skipped_large_file,
+        meta.skipped_reparse_entries,
+        meta.excluded_skipped,
+        meta.lockfiles_skipped,
+        options,
+    )
+    .map(Some)
+}
+
 fn try_external_search(
     workspace: &WorkspaceInner,
     path: &Relative,
@@ -776,10 +1613,12 @@ fn try_external_search(
         cancel,
     );
     search.skipped_large_file = prescan.skipped_large_file;
+    let mut parents = HashMap::new();
     for rel in candidates {
         check_cancel(cancel)?;
-        let (_parent, file, size) = workspace.root.file_with_size(&rel)?;
-        search.file(&rel, (file, size))?;
+        let opened =
+            search_index::open_verified_cached_parent(&workspace.root, &mut parents, &rel)?;
+        search.file(&rel, opened)?;
         if search.hit_match_limit {
             break;
         }
@@ -1333,10 +2172,7 @@ impl<'a> Search<'a> {
             self.hit_match_limit = true;
             return Ok(());
         }
-        self.output_bytes += serde_json::to_string(&item)
-            .expect("serializable match")
-            .len()
-            + 1;
+        self.output_bytes += json_string_len(&item) + 1;
         if self.output_bytes > runner::OUTPUT_LIMIT {
             return Err(Error::OutputLimit {
                 operation: "Search",
@@ -1346,6 +2182,18 @@ impl<'a> Search<'a> {
         self.matches.push(item);
         Ok(())
     }
+}
+
+fn json_string_len(value: &str) -> usize {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+        + 2
 }
 
 pub(crate) struct IgnoreRules<'a> {
@@ -1378,7 +2226,32 @@ impl<'a> IgnoreRules<'a> {
         }
     }
 
-    fn seed_ancestors(&mut self, path: &Relative) -> Result<()> {
+    pub(super) fn load_and_seed_ancestors(&mut self, path: &Relative) -> Result<()> {
+        if path.text() == "." {
+            return Ok(());
+        }
+        let root_rules = Arc::new(read_rules(self.workspace, "")?);
+        if !root_rules.is_empty() {
+            self.active_stack.push((0, root_rules.clone()));
+        }
+        self.directories.insert(String::new(), root_rules);
+        let mut prefix = String::new();
+        let parts: Vec<_> = path.parts().collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let rules = Arc::new(read_rules(self.workspace, &prefix)?);
+            if !rules.is_empty() {
+                self.active_stack.push((prefix.len() + 1, rules.clone()));
+            }
+            self.directories.insert(prefix.clone(), rules);
+        }
+        Ok(())
+    }
+
+    pub(super) fn seed_ancestors(&mut self, path: &Relative) -> Result<()> {
         if path.text() == "." {
             return Ok(());
         }
@@ -1403,7 +2276,7 @@ impl<'a> IgnoreRules<'a> {
         Ok(())
     }
 
-    fn enter_directory(
+    pub(super) fn enter_directory(
         &mut self,
         path: &Relative,
         directory: &Arc<paths::Directory>,
@@ -1434,17 +2307,21 @@ impl<'a> IgnoreRules<'a> {
         Ok(())
     }
 
-    fn leave_directory(&mut self) {
+    pub(super) fn enter_empty_directory(&mut self, dir_key: &str) {
+        self.depth_frames.push(self.active_stack.len());
+        self.directories.entry(dir_key.into()).or_default();
+    }
+
+    pub(super) fn leave_directory(&mut self) {
         if let Some(prev_len) = self.depth_frames.pop() {
             self.active_stack.truncate(prev_len);
         }
     }
 
-    fn is_child_ignored(&self, path: &Relative, is_dir: bool) -> bool {
+    pub(super) fn is_path_ignored(&self, text: &str, is_dir: bool) -> bool {
         if self.active_stack.is_empty() {
             return false;
         }
-        let text = path.text();
         let basename = text.rsplit('/').next().unwrap_or(text);
         let mut ignored = false;
         for (boundary, rules) in &self.active_stack {
@@ -1461,6 +2338,10 @@ impl<'a> IgnoreRules<'a> {
             }
         }
         ignored
+    }
+
+    fn is_child_ignored(&self, path: &Relative, is_dir: bool) -> bool {
+        self.is_path_ignored(path.text(), is_dir)
     }
 
     pub(crate) fn ignored(&mut self, path: &Relative, is_dir: bool) -> Result<bool> {

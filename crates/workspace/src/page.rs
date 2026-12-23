@@ -51,7 +51,7 @@ pub(super) fn read(
         return Err(Error::InvalidStartLine);
     }
     if count == 0 {
-        return Err(Error::Invalid);
+        return Err(Error::InvalidDetail("max_lines must be at least 1."));
     }
     if count > READ_MAX_LINES {
         return Err(Error::ReadLineLimit {

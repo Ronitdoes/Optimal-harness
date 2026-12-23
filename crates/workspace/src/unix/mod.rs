@@ -81,6 +81,8 @@ enum Error {
     OutputUnavailable,
     #[error("Invalid workspace arguments.")]
     Invalid,
+    #[error("{0}")]
+    InvalidDetail(&'static str),
     #[error("timeout_seconds must be an integer between 1 and {max_seconds}.")]
     InvalidTimeout { max_seconds: u64 },
     #[error("Background session '{0}' was not found.")]

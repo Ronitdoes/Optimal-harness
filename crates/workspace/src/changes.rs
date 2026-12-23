@@ -18,11 +18,11 @@ pub(super) fn apply(text: &str, change: Change<'_>) -> Result<String> {
         ),
         Change::Edit { old, new } => {
             if old.is_empty() {
-                return Err(Error::Invalid);
+                return Err(Error::InvalidDetail("old_text must be non-empty."));
             }
             let old = line_endings(old.strip_prefix('\u{feff}').unwrap_or(old), source);
             if old.is_empty() {
-                return Err(Error::Invalid);
+                return Err(Error::InvalidDetail("old_text must be non-empty."));
             }
             let start = source.find(&old).ok_or(Error::EditTextNotFound)?;
             let after_first = start + old.chars().next().expect("old text is nonempty").len_utf8();

@@ -1,7 +1,6 @@
-use optimal_core::{
-    model::{BoxFuture, Content, Message, Role},
-    tools::ProjectInstruction,
-};
+use optimal_core::model::{Content, Message, Role};
+#[cfg(unix)]
+use optimal_core::{model::BoxFuture, tools::ProjectInstruction};
 use std::collections::BTreeSet;
 
 pub(crate) const MAX_FILE_BYTES: usize = 64 * 1024;
@@ -35,7 +34,7 @@ fn add_paths(paths: &mut BTreeSet<String>, raw: &str, directory: bool) {
     }
 }
 
-fn candidates(task: &[Message]) -> BTreeSet<String> {
+pub(crate) fn candidates(task: &[Message]) -> BTreeSet<String> {
     let mut paths = BTreeSet::from(["AGENTS.md".to_owned()]);
     for msg in task
         .first()
@@ -95,6 +94,7 @@ fn candidates(task: &[Message]) -> BTreeSet<String> {
     paths
 }
 
+#[cfg(unix)]
 pub(crate) fn load(
     task: &[Message],
     read: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static,

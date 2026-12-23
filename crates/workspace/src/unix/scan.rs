@@ -170,11 +170,29 @@ pub(super) fn search(
     if !(1..=1000).contains(&limit) || pattern.len() > 2048 {
         return Err(Error::Invalid);
     }
-    let regex = regex::RegexBuilder::new(pattern)
-        .size_limit(2 * 1024 * 1024)
-        .case_insensitive(!flag("case_sensitive", true))
-        .build()
-        .map_err(|_| Error::Invalid)?;
+    let case_sensitive = flag("case_sensitive", true);
+    let literal = (case_sensitive
+        && !pattern.is_empty()
+        && !pattern.contains([
+            '\\', '.', '^', '$', '|', '?', '*', '+', '(', ')', '[', ']', '{', '}',
+        ]))
+    .then(|| memchr::memmem::Finder::new(pattern.as_bytes()).into_owned());
+    let regex = if literal.is_none() {
+        Some(
+            regex::RegexBuilder::new(pattern)
+                .size_limit(2 * 1024 * 1024)
+                .case_insensitive(!case_sensitive)
+                .build()
+                .map_err(|_| Error::Invalid)?,
+        )
+    } else {
+        None
+    };
+    let is_match = |text: &str| match (&literal, &regex) {
+        (Some(finder), _) => finder.find(text.as_bytes()).is_some(),
+        (_, Some(re)) => re.is_match(text),
+        _ => false,
+    };
     let mut matches = Vec::new();
     let mut truncated = false;
     let mut skipped = false;
@@ -209,7 +227,7 @@ pub(super) fn search(
             return Ok(true);
         }
         if filename {
-            return Ok(!regex.is_match(name) || push(name.to_owned()));
+            return Ok(!is_match(name) || push(name.to_owned()));
         }
         let Ok((bytes, _)) = root.read(name, false, MAX_FILE) else {
             skipped = true;
@@ -219,12 +237,17 @@ pub(super) fn search(
             return Err(Error::Limit);
         }
         input -= bytes.len();
+        if let Some(finder) = &literal
+            && finder.find(&bytes).is_none()
+        {
+            return Ok(true);
+        }
         let Ok(text) = super::page::text(bytes) else {
             skipped = true;
             return Ok(true);
         };
         for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-            if regex.is_match(line) && !push(format!("{name}:{}:{line}", i + 1)) {
+            if is_match(line) && !push(format!("{name}:{}:{line}", i + 1)) {
                 return Ok(false);
             }
         }

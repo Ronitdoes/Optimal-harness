@@ -10,16 +10,28 @@ pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
     let timeout_ms = call
         .arguments()
         .get("timeout_ms")
-        .map_or(Ok(30_000u64), |v| v.as_u64().ok_or(Error::Invalid))?;
+        .map_or(Ok(30_000u64), |v| {
+            v.as_u64().ok_or(Error::InvalidDetail(
+                "timeout_ms must be an integer between 100 and 120000.",
+            ))
+        })?;
     if !(100..=120_000).contains(&timeout_ms) {
-        return Err(Error::Invalid);
+        return Err(Error::InvalidDetail(
+            "timeout_ms must be an integer between 100 and 120000.",
+        ));
     }
     let poll_interval_ms = call
         .arguments()
         .get("poll_interval_ms")
-        .map_or(Ok(200u64), |v| v.as_u64().ok_or(Error::Invalid))?;
+        .map_or(Ok(200u64), |v| {
+            v.as_u64().ok_or(Error::InvalidDetail(
+                "poll_interval_ms must be an integer between 50 and 5000.",
+            ))
+        })?;
     if !(50..=5_000).contains(&poll_interval_ms) {
-        return Err(Error::Invalid);
+        return Err(Error::InvalidDetail(
+            "poll_interval_ms must be an integer between 50 and 5000.",
+        ));
     }
     let session_id = string("session_id").map(str::to_owned);
     let target = match kind {
@@ -30,7 +42,9 @@ pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
                 .and_then(Value::as_u64)
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0)
-                .ok_or(Error::Invalid)?;
+                .ok_or(Error::InvalidDetail(
+                    "port must be an integer between 1 and 65535.",
+                ))?;
             let host = string("host").unwrap_or("127.0.0.1").to_owned();
             wait::WaitTarget::Port { host, port }
         }
@@ -44,7 +58,9 @@ pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
                         v.as_u64()
                             .and_then(|n| u16::try_from(n).ok())
                             .filter(|n| (100..=599).contains(n))
-                            .ok_or(Error::Invalid)
+                            .ok_or(Error::InvalidDetail(
+                                "expected_status must be an integer between 100 and 599.",
+                            ))
                     })?;
             wait::WaitTarget::Http {
                 url: url.to_owned(),
@@ -57,7 +73,9 @@ pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
                 .get("duration_ms")
                 .and_then(Value::as_u64)
                 .filter(|&ms| (1..=30_000).contains(&ms))
-                .ok_or(Error::Invalid)?;
+                .ok_or(Error::InvalidDetail(
+                    "duration_ms must be an integer between 1 and 30000.",
+                ))?;
             wait::WaitTarget::Sleep { duration_ms }
         }
         _ => return Err(Error::Invalid),
@@ -87,20 +105,29 @@ pub(super) fn http_params(call: &ValidatedCall) -> Result<(http::HttpRequest, Op
     let body_file = string("body_file");
     let body = string("body").map(|inline| inline.as_bytes().to_vec());
     if body.is_some() && body_file.is_some() {
-        return Err(Error::Invalid);
+        return Err(Error::InvalidDetail(
+            "Specify either body or body_file, not both.",
+        ));
     }
-    let timeout_secs = call
-        .arguments()
-        .get("timeout_seconds")
-        .map_or(Ok(http::DEFAULT_TIMEOUT_SECONDS), |v| {
-            v.as_u64().ok_or(Error::Invalid)
-        })?;
+    let timeout_secs =
+        call.arguments()
+            .get("timeout_seconds")
+            .map_or(Ok(http::DEFAULT_TIMEOUT_SECONDS), |v| {
+                v.as_u64().ok_or(Error::InvalidDetail(
+                    "timeout_seconds must be an integer between 1 and 120.",
+                ))
+            })?;
     if !(1..=http::MAX_TIMEOUT_SECONDS).contains(&timeout_secs) {
-        return Err(Error::Invalid);
+        return Err(Error::InvalidDetail(
+            "timeout_seconds must be an integer between 1 and 120.",
+        ));
     }
-    let max_bytes = number("max_bytes", http::DEFAULT_MAX_BYTES)?;
+    let max_bytes = number("max_bytes", http::DEFAULT_MAX_BYTES)
+        .map_err(|_| Error::InvalidDetail("max_bytes must be an integer between 64 and 262144."))?;
     if !(64..=http::MAX_HTTP_BYTES).contains(&max_bytes) {
-        return Err(Error::Invalid);
+        return Err(Error::InvalidDetail(
+            "max_bytes must be an integer between 64 and 262144.",
+        ));
     }
     Ok((
         http::HttpRequest {

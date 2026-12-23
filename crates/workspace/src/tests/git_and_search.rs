@@ -91,8 +91,8 @@ async fn live_search_invalidates_ignore_rules_and_preserves_literal_semantics() 
 async fn filename_search_only_opens_candidates_and_still_validates_explicit_files() {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     fs::write(root.join("visible.txt"), "visible").unwrap();
     fs::write(root.join("protected.txt"), "private").unwrap();
     fs::write(root.join("busy.bin"), "locked").unwrap();
@@ -126,8 +126,8 @@ async fn filename_search_only_opens_candidates_and_still_validates_explicit_file
 
 #[tokio::test]
 async fn filename_search_rejects_matching_hard_links_and_skips_unrelated_ones() {
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     fs::write(root.join("protected.txt"), "private").unwrap();
     fs::hard_link(root.join("protected.txt"), root.join("alias.txt")).unwrap();
     fs::write(root.join("visible.rs"), "visible").unwrap();
@@ -152,8 +152,8 @@ async fn filename_search_rejects_matching_hard_links_and_skips_unrelated_ones() 
 
 #[tokio::test]
 async fn filename_search_limits_count_only_matching_visible_files() {
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     for name in ["a.txt", "b.rs", "c.txt", "d.txt", "protected.txt"] {
         fs::write(root.join(name), "").unwrap();
     }
@@ -171,8 +171,8 @@ async fn filename_search_limits_count_only_matching_visible_files() {
 
 #[tokio::test]
 async fn search_preserves_order_and_limits_across_parallel_batches() {
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     for folder in ["a", "b"] {
         fs::create_dir(root.join(folder)).unwrap();
         for i in 0..67 {
@@ -634,8 +634,8 @@ async fn search_fallback_honors_ignore_rules_and_reports_copy_limits() {
 
 #[tokio::test]
 async fn search_caps_matches_skips_lockfiles_and_supports_case_insensitive_and_excluded_override() {
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     fs::create_dir_all(root.join("vendor/pkg")).unwrap();
     fs::write(root.join(".gitignore"), "/vendor/\n").unwrap();
     let many = (0..150)
@@ -734,8 +734,8 @@ async fn git_status_skips_gitignored_large_dirs_and_reparse_points() {
 
 #[tokio::test]
 async fn git_refreshes_missing_ignore_files_between_inspections() {
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     git(root, &["init", "-q"]);
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("src/example.txt"), "first").unwrap();
@@ -763,8 +763,8 @@ async fn git_refreshes_missing_ignore_files_between_inspections() {
 
 #[tokio::test]
 async fn native_git_handles_packed_objects_and_autocrlf() {
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     fs::create_dir(root.join("src")).unwrap();
     for i in 0..4 {
         fs::write(
@@ -803,8 +803,8 @@ async fn native_git_handles_packed_objects_and_autocrlf() {
 
 #[tokio::test]
 async fn external_search_fast_path_preserves_security_ignore_and_truncation_invariants() {
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     fs::write(root.join("a.txt"), "λ needle\r\n").unwrap();
     fs::write(root.join("b.txt"), "needle\n").unwrap();
     fs::write(root.join("bad.txt"), b"needle\xff").unwrap();
@@ -834,6 +834,8 @@ async fn external_search_fast_path_preserves_security_ignore_and_truncation_inva
             },
             definitions: vec![],
             processes: base_ws.0.processes.clone(),
+            agents_watch: crate::view::search_index::AgentsWatch::new(),
+            agents_cache: std::sync::Mutex::default(),
         };
         let found = crate::view::external_search_for_test(&git_only, &root_rel, "needle", opts)
             .unwrap()
@@ -885,8 +887,8 @@ async fn external_search_fast_path_preserves_security_ignore_and_truncation_inva
 
 #[tokio::test]
 async fn git_file_argument_symmetry_and_search_regex_validation_order() {
-    let scratch = scratch();
-    let root = scratch.path();
+    let temp = scratch();
+    let root = temp.path();
     git(root, &["init", "-q", "--object-format=sha1"]);
     git(root, &["config", "user.email", "qa@example.com"]);
     git(root, &["config", "user.name", "QA"]);
@@ -962,4 +964,142 @@ async fn git_file_argument_symmetry_and_search_regex_validation_order() {
     assert_eq!(ignored_root["truncation_reason"], "path_excluded");
     assert_eq!(ignored_root["coverage_complete"], false);
     assert_eq!(ignored_root["excluded_directories_skipped"], 1);
+}
+
+#[tokio::test]
+async fn scoped_git_status_and_diff_respect_ignored_ancestor_directories() {
+    let temp = scratch();
+    let root = temp.path();
+    git(root, &["init"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    fs::write(root.join(".gitignore"), "/target/\n").unwrap();
+    fs::write(root.join("tracked.txt"), "ok\n").unwrap();
+    fs::create_dir_all(root.join("target/qa-live")).unwrap();
+    fs::write(root.join("target/qa-live/lines.txt"), "ignored\n").unwrap();
+    git(root, &["add", ".gitignore", "tracked.txt"]);
+    git(root, &["commit", "-m", "initial"]);
+
+    let run = workspace(root).start_run();
+    for tool_name in ["git_status", "git_diff"] {
+        let dir_result = result(tool(&run, tool_name, json!({"path": "target/qa-live"})).await);
+        assert_eq!(
+            dir_result["porcelain"].as_str().unwrap_or(""),
+            "",
+            "expected empty porcelain for ignored ancestor in {tool_name}: {dir_result:?}"
+        );
+        let file_result =
+            result(tool(&run, tool_name, json!({"file": "target/qa-live/lines.txt"})).await);
+        assert_eq!(
+            file_result["porcelain"].as_str().unwrap_or(""),
+            "",
+            "expected empty porcelain for file under ignored ancestor in {tool_name}: {file_result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_index_invalidates_on_mutations_gitignore_and_protects_dotenv_and_hardlinks() {
+    let temp = scratch();
+    let root = temp.path();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("a.txt"), "TOKEN_ONE alpha\n").unwrap();
+    fs::write(root.join("sub/b.txt"), "TOKEN_ONE beta\n").unwrap();
+    fs::write(root.join(".env"), "TOKEN_ONE secret_env\n").unwrap();
+
+    let run = workspace(root).start_run();
+
+    let first = result(tool(&run, "search", json!({"pattern": "TOKEN_ONE"})).await);
+    assert_eq!(
+        first["matches"],
+        json!(["a.txt:1:TOKEN_ONE alpha", "sub/b.txt:1:TOKEN_ONE beta"])
+    );
+    let repeat = result(tool(&run, "search", json!({"pattern": "TOKEN_ONE"})).await);
+    assert_eq!(repeat["matches"], first["matches"]);
+
+    fs::write(root.join("c.txt"), "TOKEN_ONE gamma\n").unwrap();
+    let after_create = result(tool(&run, "search", json!({"pattern": "TOKEN_ONE"})).await);
+    assert_eq!(
+        after_create["matches"],
+        json!([
+            "a.txt:1:TOKEN_ONE alpha",
+            "c.txt:1:TOKEN_ONE gamma",
+            "sub/b.txt:1:TOKEN_ONE beta"
+        ])
+    );
+
+    fs::write(root.join("a.txt"), "TOKEN_ONE updated\n").unwrap();
+    let after_modify = result(tool(&run, "search", json!({"pattern": "TOKEN_ONE"})).await);
+    assert_eq!(
+        after_modify["matches"],
+        json!([
+            "a.txt:1:TOKEN_ONE updated",
+            "c.txt:1:TOKEN_ONE gamma",
+            "sub/b.txt:1:TOKEN_ONE beta"
+        ])
+    );
+
+    fs::rename(root.join("c.txt"), root.join("d.txt")).unwrap();
+    let after_rename = result(tool(&run, "search", json!({"pattern": "TOKEN_ONE"})).await);
+    assert_eq!(
+        after_rename["matches"],
+        json!([
+            "a.txt:1:TOKEN_ONE updated",
+            "d.txt:1:TOKEN_ONE gamma",
+            "sub/b.txt:1:TOKEN_ONE beta"
+        ])
+    );
+
+    let sub_initial = result(
+        tool(
+            &run,
+            "search",
+            json!({"path": "sub", "pattern": "TOKEN_ONE"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        sub_initial["matches"],
+        json!(["sub/b.txt:1:TOKEN_ONE beta"])
+    );
+
+    let capped = result(
+        tool(
+            &run,
+            "search",
+            json!({"pattern": "TOKEN_ONE", "max_matches": 1}),
+        )
+        .await,
+    );
+    assert_eq!(capped["matches"], json!(["a.txt:1:TOKEN_ONE updated"]));
+    assert_eq!(capped["truncated"], true);
+
+    fs::write(root.join(".gitignore"), "sub/b.txt\n").unwrap();
+    let sub_after_root_ignore = result(
+        tool(
+            &run,
+            "search",
+            json!({"path": "sub", "pattern": "TOKEN_ONE"}),
+        )
+        .await,
+    );
+    assert_eq!(sub_after_root_ignore["matches"], json!([]));
+
+    fs::remove_file(root.join("d.txt")).unwrap();
+    let after_delete = result(tool(&run, "search", json!({"pattern": "TOKEN_ONE"})).await);
+    assert_eq!(
+        after_delete["matches"],
+        json!(["a.txt:1:TOKEN_ONE updated"])
+    );
+
+    let outside_dir = scratch();
+    let outside = outside_dir.path().join("other.txt");
+    fs::write(&outside, "TOKEN_LINK\n").unwrap();
+    fs::hard_link(&outside, root.join("link.txt")).unwrap();
+    let link_outcome = tool(&run, "search", json!({"pattern": "TOKEN_LINK"})).await;
+    assert!(matches!(link_outcome, ToolOutcome::Denied));
+    fs::remove_file(root.join("link.txt")).unwrap();
+    drop(run);
+    drop(temp);
+    drop(outside_dir);
 }

@@ -13,7 +13,6 @@ use std::{
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::UNIX_EPOCH,
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -57,26 +56,39 @@ pub(super) fn try_git(
             .build()
             .ok()
     });
-    let read_config = || read_repo_config(workspace, &root_dir);
-    let attributes = || has_non_empty_gitattributes(workspace, &root_dir, path);
-    let read_head = || read_git_small_file(workspace, &git_rel("HEAD")?, 4096);
-    let index = || read_index(workspace);
-    let ((config, attrs), (head, index)) = match readers {
-        Some(pool) => pool.install(|| {
-            rayon::join(
-                || rayon::join(read_config, attributes),
-                || rayon::join(read_head, index),
-            )
-        }),
-        None => ((read_config(), attributes()), (read_head(), index())),
+    let dot_git_dir = workspace.root.directory(&Relative::parse(".git")?)?;
+    let read_dot_git = |name: &str, limit: usize| -> Result<Option<Vec<u8>>> {
+        match dot_git_dir.open_child_file_with_info(
+            &workspace.root,
+            std::ffi::OsStr::new(name),
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+            true,
+        ) {
+            Ok((file, info)) => {
+                let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+                if size as usize > limit {
+                    return Ok(None);
+                }
+                Ok(Some(paths::read_sized(&file, size, limit)?))
+            }
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(Vec::new())),
+            Err(Error::Denied | Error::IsADirectory) => Ok(None),
+            Err(e) => Err(e),
+        }
     };
-    let Some(config) = config? else {
+    let config = read_repo_config_from_bytes(read_dot_git("config", 64 * 1024)?)?;
+    let attrs = has_non_empty_gitattributes(workspace, &root_dir, path)?;
+    let head = read_dot_git("HEAD", 4096)?;
+    let index = read_index_from_dir(workspace, &dot_git_dir)?;
+    let Some(config) = config else {
         return Ok(None);
     };
-    if attrs? {
+    if attrs {
         return Ok(None);
     }
-    let Some(head_bytes) = head? else {
+    let Some(head_bytes) = head else {
         return Ok(None);
     };
     let Ok(head_str) = std::str::from_utf8(&head_bytes) else {
@@ -88,7 +100,7 @@ pub(super) fn try_git(
         HeadResolution::Unsupported => return Ok(None),
     };
 
-    let (index_entries, index_mtime_unix_sec) = match index? {
+    let (index_entries, index_mtime_unix_sec) = match index {
         Some(parsed) => parsed,
         None => return Ok(None),
     };
@@ -133,7 +145,13 @@ pub(super) fn try_git(
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .filter(|text| !text.is_empty())
             .map(CompiledExclude::compile);
-        if !collect_untracked(
+        if !is_path_or_ancestor_git_ignored(
+            workspace,
+            path,
+            true,
+            &mut ignore_rules,
+            compiled_exclude.as_ref(),
+        )? && !collect_untracked(
             workspace,
             path,
             start_dir,
@@ -161,7 +179,7 @@ pub(super) fn try_git(
                         .and_then(|bytes| std::str::from_utf8(bytes).ok())
                         .filter(|text| !text.is_empty())
                         .map(CompiledExclude::compile);
-                    let ignored = is_git_ignored(
+                    let ignored = is_path_or_ancestor_git_ignored(
                         workspace,
                         target_file,
                         false,
@@ -198,7 +216,9 @@ pub(super) fn try_git(
         let Ok(rel) = Relative::parse(rel_str) else {
             continue;
         };
-        if !workspace.allows(&rel) || !is_path_allowed(workspace, &work, &rel, &mut dir_cache) {
+        if !workspace.allows(&rel)
+            || !is_parent_dirs_allowed(workspace, &work, &rel, &mut dir_cache)
+        {
             continue;
         }
         if !matches!(head_mode, 0o100644 | 0o100755) {
@@ -221,7 +241,9 @@ pub(super) fn try_git(
         let Ok(rel) = Relative::parse(rel_str) else {
             continue;
         };
-        if !workspace.allows(&rel) || !is_path_allowed(workspace, &work, &rel, &mut dir_cache) {
+        if !workspace.allows(&rel)
+            || !is_parent_dirs_allowed(workspace, &work, &rel, &mut dir_cache)
+        {
             continue;
         }
         check_cancel(cancel)?;
@@ -308,7 +330,9 @@ pub(super) fn try_git(
         let Ok(rel) = Relative::parse(&rel_str) else {
             continue;
         };
-        if !workspace.allows(&rel) || !is_path_allowed(workspace, &work, &rel, &mut dir_cache) {
+        if !workspace.allows(&rel)
+            || !is_parent_dirs_allowed(workspace, &work, &rel, &mut dir_cache)
+        {
             continue;
         }
         porcelain_entries
@@ -480,6 +504,42 @@ fn is_simple_ascii_path(path: &str) -> bool {
         .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
 }
 
+fn is_parent_dirs_allowed(
+    workspace: &WorkspaceInner,
+    work: &Path,
+    rel: &Relative,
+    cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    if !workspace.allows(rel) {
+        return false;
+    }
+    let mut cur = work.to_owned();
+    let mut parts = rel.parts().peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        cur.push(part);
+        if let Some(&allowed) = cache.get(&cur) {
+            if !allowed {
+                return false;
+            }
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            let allowed = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && (!meta.is_dir() || !cur.join(".git").exists());
+            if meta.is_dir() {
+                cache.insert(cur.clone(), allowed);
+            }
+            if !allowed {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_path_allowed(
     workspace: &WorkspaceInner,
     work: &Path,
@@ -523,13 +583,9 @@ struct RepoConfig {
     autocrlf: AutoCrlf,
 }
 
-fn read_repo_config(
-    workspace: &WorkspaceInner,
-    _root_dir: &paths::Directory,
-) -> Result<Option<RepoConfig>> {
+fn read_repo_config_from_bytes(bytes: Option<Vec<u8>>) -> Result<Option<RepoConfig>> {
     let mut autocrlf = AutoCrlf::False;
-    let Some(bytes) = read_git_small_file(workspace, &Relative::parse(".git/config")?, 64 * 1024)?
-    else {
+    let Some(bytes) = bytes else {
         return Ok(None);
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -672,19 +728,28 @@ fn resolve_head(workspace: &WorkspaceInner, head: &str) -> Result<HeadResolution
     Ok(HeadResolution::Unsupported)
 }
 
-fn read_index(workspace: &WorkspaceInner) -> Result<Option<(BTreeMap<String, IndexEntry>, u32)>> {
-    let index_rel = Relative::parse(".git/index")?;
-    let (bytes, index_mtime_sec) = match workspace.root.file_with_size(&index_rel) {
-        Ok((_p, f, size)) => {
+fn read_index_from_dir(
+    workspace: &WorkspaceInner,
+    dot_git_dir: &paths::Directory,
+) -> Result<Option<(BTreeMap<String, IndexEntry>, u32)>> {
+    let (bytes, index_mtime_sec) = match dot_git_dir.open_child_file_with_info(
+        &workspace.root,
+        std::ffi::OsStr::new("index"),
+        windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+            | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+            | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+        true,
+    ) {
+        Ok((f, info)) => {
+            let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
             if size as usize > MAX_INDEX_BYTES {
                 return Ok(None);
             }
-            let modified = f
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as u32);
+            let win_100ns = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+                | u64::from(info.ftLastWriteTime.dwLowDateTime);
+            let modified = win_100ns
+                .checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)
+                .map_or(0, |d| (d / 10_000_000) as u32);
             (paths::read_sized(&f, size, MAX_INDEX_BYTES)?, modified)
         }
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -717,9 +782,13 @@ fn inspect_worktree_entry(
             *last_parent = Some((parent.to_owned(), pin));
         }
         let (_, pin) = last_parent.as_ref().expect("pinned parent");
-        paths::open_file_with_access(
-            &pin.path.join(name),
-            windows_sys::Win32::Foundation::GENERIC_READ,
+        pin.open_child_file_with_info(
+            &workspace.root,
+            std::ffi::OsStr::new(name),
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+            false,
         )
     })();
     let (file, info) = match opened {
@@ -758,17 +827,20 @@ fn inspect_worktree_entry(
     let raw_len = bytes.len();
     let normalized = normalize_worktree_bytes(bytes, autocrlf);
     if normalized.len() == raw_len {
-        return Ok(if raw_differs {
-            WorktreeState::Modified(normalized)
-        } else {
-            WorktreeState::Clean
-        });
+        if raw_differs {
+            let (_, pin) = last_parent.as_ref().expect("pinned parent");
+            pin.verify_child_name(&file, std::ffi::OsStr::new(name))?;
+            return Ok(WorktreeState::Modified(normalized));
+        }
+        return Ok(WorktreeState::Clean);
     }
-    Ok(if git_blob_oid(&normalized) == entry.oid {
-        WorktreeState::Unsupported
+    if git_blob_oid(&normalized) == entry.oid {
+        Ok(WorktreeState::Unsupported)
     } else {
-        WorktreeState::Modified(normalized)
-    })
+        let (_, pin) = last_parent.as_ref().expect("pinned parent");
+        pin.verify_child_name(&file, std::ffi::OsStr::new(name))?;
+        Ok(WorktreeState::Modified(normalized))
+    }
 }
 
 fn normalize_worktree_bytes(bytes: Vec<u8>, autocrlf: AutoCrlf) -> Vec<u8> {
@@ -948,6 +1020,36 @@ impl CompiledExclude {
         }
         ignored
     }
+}
+
+fn is_path_or_ancestor_git_ignored(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    is_dir: bool,
+    rules: &mut IgnoreRules<'_>,
+    extra_exclude: Option<&CompiledExclude>,
+) -> Result<bool> {
+    if path.text() == "." {
+        return Ok(false);
+    }
+    let parts: Vec<&str> = path.parts().collect();
+    let mut prefix = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        let current_is_dir = if index + 1 == parts.len() {
+            is_dir
+        } else {
+            true
+        };
+        let rel = Relative::parse(&prefix)?;
+        if is_git_ignored(workspace, &rel, current_is_dir, rules, extra_exclude)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_git_ignored(

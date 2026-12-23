@@ -1,6 +1,21 @@
 use super::*;
 use crate::operations::StepOutcome;
 
+fn edit_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .clamp(2, 16);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 fn call_path_key(workspace: &WorkspaceInner, call: &ValidatedCall) -> Option<String> {
     match call.name() {
         "edit_file" => call
@@ -38,25 +53,79 @@ impl ToolRegistry for WorkspaceRun {
         task: &[optimal_core::model::Message],
     ) -> optimal_core::model::BoxFuture<'static, Vec<optimal_core::tools::ProjectInstruction>> {
         let workspace = self.workspace.clone();
-        crate::instructions::load(task, move |name| {
-            let path = workspace.scoped(name).ok()?;
-            if path.external()
-                || !workspace.allows(&path)
-                || workspace.grant.protected_paths.iter().any(|protected| {
-                    workspace.root.resolve(protected).is_ok_and(|rule| {
-                        std::path::Path::new(name).ancestors().any(|parent| {
-                            parent
-                                .to_str()
-                                .is_some_and(|prefix| paths::same_name(prefix, rule.text()))
+        let mut sorted: Vec<String> = crate::instructions::candidates(task).into_iter().collect();
+        sorted.sort_by_key(|path| path.matches('/').count());
+        let was_clean = workspace.agents_watch.poll_clean(workspace.root.identity);
+        if was_clean
+            && let Ok(cache) = workspace.agents_cache.lock()
+            && let Some((cached_paths, cached_items)) = cache.as_ref()
+            && *cached_paths == sorted
+        {
+            return Box::pin(std::future::ready(cached_items.clone()));
+        }
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                if !was_clean {
+                    workspace
+                        .agents_watch
+                        .start(workspace.root.identity, workspace.root.path());
+                }
+                let mut seen = BTreeSet::new();
+                let mut items = Vec::new();
+                for path in &sorted {
+                    if !seen.insert(path.to_uppercase()) {
+                        continue;
+                    }
+                    let Ok(rel) = workspace.scoped(path) else {
+                        continue;
+                    };
+                    if rel.external()
+                        || !workspace.allows(&rel)
+                        || workspace.grant.protected_paths.iter().any(|protected| {
+                            workspace.root.resolve(protected).is_ok_and(|rule| {
+                                std::path::Path::new(path).ancestors().any(|parent| {
+                                    parent
+                                        .to_str()
+                                        .is_some_and(|prefix| paths::same_name(prefix, rule.text()))
+                                })
+                            })
                         })
-                    })
-                })
-            {
-                return None;
-            }
-            let (_parent, target) = workspace.root.read_target(&path).ok()?;
-            let file = paths::open_file(&target).ok()?;
-            paths::read(&file, crate::instructions::MAX_FILE_BYTES).ok()
+                    {
+                        continue;
+                    }
+                    let Ok((parent, target)) = workspace.root.read_target(&rel) else {
+                        continue;
+                    };
+                    let Some(name) = target.file_name() else {
+                        continue;
+                    };
+                    let Ok((file, _)) = parent.open_child_file(&workspace.root, name, true) else {
+                        continue;
+                    };
+                    let Ok(bytes) = paths::read(&file, crate::instructions::MAX_FILE_BYTES) else {
+                        continue;
+                    };
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
+                    let text = text.trim_start_matches('\u{feff}').trim();
+                    if text.is_empty() || text.contains('\0') {
+                        continue;
+                    }
+                    items.push(optimal_core::tools::ProjectInstruction {
+                        path: path.clone(),
+                        text: text.to_owned(),
+                    });
+                }
+                if workspace.agents_watch.poll_clean(workspace.root.identity)
+                    && let Ok(mut cache) = workspace.agents_cache.lock()
+                {
+                    *cache = Some((sorted, items.clone()));
+                }
+                items
+            })
+            .await
+            .unwrap_or_default()
         })
     }
 
@@ -142,28 +211,24 @@ impl ToolRegistry for WorkspaceRun {
                     return (outcomes, Vec::new(), Vec::new(), Vec::new(), worker);
                 }
                 let root = &workspace.root;
-                let staged_results: Vec<_> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = parsed_edits
-                        .iter()
-                        .map(|(idx, path, revision, change)| {
-                            let idx = *idx;
-                            let cancel = &cancel;
-                            scope.spawn(move || {
-                                (
-                                    idx,
-                                    path.text().to_owned(),
-                                    files::StagedEdit::prepare(
-                                        root, path, revision, *change, false, cancel,
-                                    ),
-                                )
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("staged edit worker"))
-                        .collect()
-                });
+                let edit_pool = edit_pool();
+                let stage_one =
+                    |(idx, path, revision, change): &(usize, Relative, &str, files::Change<'_>)| {
+                        (
+                            *idx,
+                            path.text().to_owned(),
+                            files::StagedEdit::prepare(
+                                root, path, revision, *change, false, &cancel,
+                            ),
+                        )
+                    };
+                let staged_results: Vec<_> = match edit_pool {
+                    Some(pool) if parsed_edits.len() > 1 => {
+                        use rayon::prelude::*;
+                        pool.install(|| parsed_edits.par_iter().map(stage_one).collect())
+                    }
+                    _ => parsed_edits.iter().map(stage_one).collect(),
+                };
                 let mut ready = Vec::new();
                 let mut baselines_to_record = Vec::new();
                 {
@@ -196,19 +261,21 @@ impl ToolRegistry for WorkspaceRun {
                         }
                     }
                 }
-                let sync_results: Vec<_> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = ready
-                        .iter()
-                        .map(|(_, item)| scope.spawn(move || item.backup_handle().sync_all()))
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join()
-                                .unwrap_or_else(|_| Err(io::Error::other("backup sync failed")))
+                let sync_results: Vec<_> = match edit_pool {
+                    Some(pool) if ready.len() > 1 => {
+                        use rayon::prelude::*;
+                        pool.install(|| {
+                            ready
+                                .par_iter()
+                                .map(|(_, item)| item.backup_handle().sync_all())
+                                .collect()
                         })
-                        .collect()
-                });
+                    }
+                    _ => ready
+                        .iter()
+                        .map(|(_, item)| item.backup_handle().sync_all())
+                        .collect(),
+                };
                 let mut synced = Vec::with_capacity(ready.len());
                 for ((idx, item), sync_res) in ready.into_iter().zip(sync_results) {
                     if let Err(io_err) = sync_res {
@@ -255,16 +322,21 @@ impl ToolRegistry for WorkspaceRun {
                 let workspace = self.workspace.clone();
                 let committed = tokio::task::spawn_blocking(move || {
                     let root = &workspace.root;
-                    let results: Vec<_> = std::thread::scope(|scope| {
-                        let handles: Vec<_> = synced_edits
+                    let results: Vec<_> = match edit_pool() {
+                        Some(pool) if synced_edits.len() > 1 => {
+                            use rayon::prelude::*;
+                            pool.install(|| {
+                                synced_edits
+                                    .into_par_iter()
+                                    .map(|item| item.commit_default(root))
+                                    .collect()
+                            })
+                        }
+                        _ => synced_edits
                             .into_iter()
-                            .map(|item| scope.spawn(move || item.commit_default(root)))
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().unwrap_or(Err(Error::Conflict)))
-                            .collect()
-                    });
+                            .map(|item| item.commit_default(root))
+                            .collect(),
+                    };
                     (results, worker)
                 })
                 .await;

@@ -106,7 +106,7 @@ impl Relative {
     }
 }
 
-fn safe_component(part: &str) -> bool {
+pub(super) fn safe_component(part: &str) -> bool {
     if part.is_empty()
         || part.ends_with(['.', ' '])
         || part
@@ -323,6 +323,10 @@ impl Root {
 
     pub(super) fn root_handle(&self) -> &File {
         self._ancestors.last().expect("root handle")
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
     }
 
     pub(super) fn directory(&self, path: &Relative) -> Result<Directory> {
@@ -843,16 +847,57 @@ impl Directory {
         name: &OsStr,
         verify_full_name: bool,
     ) -> Result<(File, u64)> {
+        self.open_child_file_with_share(root, name, FILE_SHARE_READ, verify_full_name)
+    }
+
+    pub(super) fn open_child_file_shared(
+        &self,
+        root: &Root,
+        name: &OsStr,
+        verify_full_name: bool,
+    ) -> Result<(File, u64)> {
+        self.open_child_file_with_share(
+            root,
+            name,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            verify_full_name,
+        )
+    }
+
+    pub(super) fn open_child_file_with_info(
+        &self,
+        root: &Root,
+        name: &OsStr,
+        share: u32,
+        verify_full_name: bool,
+    ) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
         optimal_core::perf::FILE_OPENS.add(1);
-        let file = open_child(
+        let file = match open_child(
             self.handle(root),
             name,
             GENERIC_READ,
-            FILE_SHARE_READ,
+            share,
             FILE_OPEN,
             FILE_NON_DIRECTORY_FILE,
             OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        )?;
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                if let Ok(meta) = fs::symlink_metadata(self.path.join(name)) {
+                    if std::os::windows::fs::MetadataExt::file_attributes(&meta)
+                        & FILE_ATTRIBUTE_REPARSE_POINT
+                        != 0
+                    {
+                        return Err(Error::Denied);
+                    }
+                    if meta.is_dir() {
+                        return Err(Error::IsADirectory);
+                    }
+                }
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let info = info(&file)?;
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
             return Err(Error::IsADirectory);
@@ -863,6 +908,17 @@ impl Directory {
         if verify_full_name || name.to_str().is_none_or(|s| s.contains('~')) {
             check_name(&file, &self.path.join(name))?;
         }
+        Ok((file, info))
+    }
+
+    fn open_child_file_with_share(
+        &self,
+        root: &Root,
+        name: &OsStr,
+        share: u32,
+        verify_full_name: bool,
+    ) -> Result<(File, u64)> {
+        let (file, info) = self.open_child_file_with_info(root, name, share, verify_full_name)?;
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
         Ok((file, size))
     }

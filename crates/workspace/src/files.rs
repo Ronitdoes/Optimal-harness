@@ -50,9 +50,14 @@ fn identity_and_stamp(
 
 impl Base {
     fn read(root: &Root, path: &Relative) -> Result<Self> {
-        let (_parent, target) = root.read_target(path)?;
-        let (file, info) =
-            paths::open_file_with_access(&target, windows_sys::Win32::Foundation::GENERIC_READ)?;
+        let (parent, target) = root.read_target(path)?;
+        let name = target.file_name().ok_or(Error::Denied)?;
+        let (file, info) = parent.open_child_file_with_info(
+            root,
+            name,
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+            true,
+        )?;
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
         let bytes = paths::read_sized(&file, size, MAX_FILE)?;
         Self::from_bytes(paths::identity(&file)?, info.ftLastWriteTime, bytes)

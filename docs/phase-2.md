@@ -97,6 +97,8 @@ Both `search` modes take a regular expression (case-sensitive by default; use `(
 Run diffs and undo include external edits made by file tools. Shell change detection scans the project directory only. A command can also change files elsewhere on the computer, so check its arguments before approving it.
 
 
+When a projected tool result or completed call carries `context_truncated` and an `output_ref`, use `read_tool_output` to page the saved JSON. Pass `next_offset` as the next UTF-8 byte offset. Each page accepts a `max_bytes` value from 4 to 2,048. A stale reference or offset inside a character fails validation.
+
 File reads accept up to 1 MiB of UTF-8, 2000 lines per page, and a 65,536-byte budget for serialized line entries including JSON escaping and line metadata. By default a read returns a full page. `start_line` is one-based. `byte_offset` counts UTF-8 bytes from the beginning of that line after any BOM and must land on a character boundary. Use the returned `next_line` and any `next_byte_offset` to continue a truncated page. A read beyond the last line reports `start_line_out_of_range`, and an invalid offset reports `invalid_byte_offset`.
 
 Failed tool outcomes include a message and, when applicable, a machine-readable `code`. A file passed to `list_files` reports `not_a_directory`. A targeted edit with absent `old_text` reports `edit_text_not_found`. For `revision_mismatch`, re-read the file. For `file_in_use`, close the conflicting application or handle, then re-read and retry. For `recovery_required`, preserve the current file and review the recovery record before making further changes. An unsupported device or network path produces a `denied` outcome. [Manual edit recovery](#manual-recovery)

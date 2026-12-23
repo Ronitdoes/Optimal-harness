@@ -260,7 +260,9 @@ impl<'a> Operation<'a> {
                         || string("revision").is_some()
                         || call.arguments().contains_key("propose")
                     {
-                        return Err(Error::Invalid);
+                        return Err(Error::InvalidDetail(
+                            "restore_deleted cannot be combined with content, revision, or propose.",
+                        ));
                     }
                     return Ok(Self::Restore(target));
                 }
@@ -274,7 +276,9 @@ impl<'a> Operation<'a> {
                         Ok(Self::Edit(target, revision, change))
                     }
                 } else if call.arguments().contains_key("propose") {
-                    Err(Error::Invalid)
+                    Err(Error::InvalidDetail(
+                        "propose requires a revision from read_file.",
+                    ))
                 } else {
                     Ok(Self::Create(target, contents))
                 }
@@ -309,7 +313,9 @@ impl<'a> Operation<'a> {
                     .and_then(Value::as_array)
                     .ok_or(Error::Invalid)?;
                 if items.is_empty() || items.len() > 64 {
-                    return Err(Error::Invalid);
+                    return Err(Error::InvalidDetail(
+                        "operations must contain between 1 and 64 items.",
+                    ));
                 }
                 let mut ops = Vec::with_capacity(items.len());
                 for item in items {
@@ -549,12 +555,7 @@ impl<'a> Operation<'a> {
                 Ok((StepOutcome::Done(result, !preview), None))
             }
             Self::DeleteDirectory(path) => {
-                let pending = root
-                    .delete_empty_directory(&path, cancel)
-                    .map_err(|error| match error {
-                        Error::NotADirectory => Error::Denied,
-                        error => error,
-                    })?;
+                let pending = root.delete_empty_directory(&path, cancel)?;
                 Ok((
                     StepOutcome::Done(
                         serde_json::json!({
