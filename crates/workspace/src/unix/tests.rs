@@ -272,14 +272,17 @@ fn git_reads_loose_and_packed_changes_without_running_project_commands() {
     }
     let (_other, sibling) = project();
     let repo = dir.path().canonicalize().unwrap();
-    let result = run(
-        &sibling,
-        "git_diff",
-        json!({"path":repo,"file":repo.join("file")}),
-    )
-    .unwrap();
+    let result = run(&sibling, "git_diff", json!({"file": repo.join("file")})).unwrap();
     assert!(result["unstaged"].as_str().unwrap().contains("+working"));
     assert!(!result.to_string().contains("other"));
+    assert!(
+        run(
+            &sibling,
+            "git_diff",
+            json!({"path":repo,"file":repo.join("file")}),
+        )
+        .is_err()
+    );
     disk::write(
         dir.path().join(".git/config"),
         "[core]\n fsmonitor = touch SHOULD_NOT_EXIST\n",

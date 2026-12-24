@@ -91,6 +91,31 @@ fn patch(out: &mut String, name: &str, old: Option<&str>, new: Option<&str>) -> 
     Ok(append(out, &format_git_patch_section(name, status, &body)))
 }
 
+fn inspect_external_file(
+    root: &Root,
+    name: &str,
+    diff: bool,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let (parent, local) = root.target(name)?;
+    if local == "." {
+        return Err(Error::Denied);
+    }
+    let full = parent.location().join(&local);
+    let mut dir = full.parent().ok_or(Error::Git)?.to_path_buf();
+    loop {
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            let tree = Root::pin(&dir)?;
+            let relative = full.strip_prefix(tree.location()).map_err(|_| Error::Git)?;
+            let relative = relative.to_str().ok_or(Error::Denied)?.replace('\\', "/");
+            return inspect(&tree, ".", Some(&relative), diff, cancel);
+        }
+        if !dir.pop() {
+            return Err(Error::Git);
+        }
+    }
+}
+
 pub(super) fn inspect(
     root: &Root,
     path: &str,
@@ -98,6 +123,11 @@ pub(super) fn inspect(
     diff: bool,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    if let Some(name) = file
+        && fs::external(name)
+    {
+        return inspect_external_file(root, name, diff, cancel);
+    }
     if fs::external(path) {
         let tree = root.directory_root(path)?;
         let relative = file.map(|name| tree.display_path(name)).transpose()?;

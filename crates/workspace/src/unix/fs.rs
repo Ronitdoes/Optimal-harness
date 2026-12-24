@@ -228,6 +228,10 @@ impl Root {
         self.path.to_string_lossy().into_owned()
     }
 
+    pub(super) fn location(&self) -> &Path {
+        self.path.as_ref()
+    }
+
     pub(super) fn open(&self, path: &str, directory: bool, git: bool) -> Result<File> {
         if !git && external(path) {
             let (base, local) = self.target(path)?;

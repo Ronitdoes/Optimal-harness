@@ -70,7 +70,7 @@ fn channel(pty: bool) -> io::Result<(File, File)> {
         return Ok((File::from(OwnedFd::from(a)), File::from(OwnedFd::from(b))));
     }
     let (mut master, mut slave) = (-1, -1);
-    let mut size = libc::winsize {
+    let size = libc::winsize {
         ws_col: 100,
         ws_row: 30,
         ws_xpixel: 0,
@@ -82,7 +82,7 @@ fn channel(pty: bool) -> io::Result<(File, File)> {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut size,
+            &size,
         ) != 0
         {
             return Err(io::Error::last_os_error());
