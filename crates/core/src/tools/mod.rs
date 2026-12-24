@@ -13,6 +13,7 @@ pub enum FieldType {
     Integer,
     Number,
     Boolean,
+    StringOrObject,
     Enum(&'static [&'static str]),
     StringArray,
     ObjectArray(&'static [(&'static str, FieldType, bool)]),
@@ -25,6 +26,7 @@ impl FieldType {
             Self::Integer => "integer",
             Self::Number => "number",
             Self::Boolean => "boolean",
+            Self::StringOrObject => "string or object",
             Self::Enum(_) => "string",
             Self::StringArray | Self::ObjectArray(_) => "array",
         }
@@ -35,6 +37,7 @@ impl FieldType {
             Self::String | Self::Integer | Self::Number | Self::Boolean => {
                 json!({ "type": self.json_type() })
             }
+            Self::StringOrObject => json!({ "type": ["string", "object"] }),
             Self::Enum(values) => json!({
                 "type": "string",
                 "enum": values,
@@ -99,6 +102,16 @@ impl FieldType {
             }
             Self::Boolean => {
                 if value.is_boolean() {
+                    Ok(())
+                } else {
+                    Err(ToolError::WrongType {
+                        name: diagnostic_name(name),
+                        expected: self.json_type(),
+                    })
+                }
+            }
+            Self::StringOrObject => {
+                if value.is_string() || value.is_object() {
                     Ok(())
                 } else {
                     Err(ToolError::WrongType {
@@ -645,6 +658,10 @@ pub trait ToolRegistry: Send + Sync {
         None
     }
 
+    fn mutation_path_keys(&self, _call: &ValidatedCall) -> Vec<String> {
+        Vec::new()
+    }
+
     fn execute<'a>(
         &'a self,
         call: &'a ValidatedCall,
@@ -764,5 +781,48 @@ mod tests {
             assert!(!text.contains(unsafe_key), "{text}");
             assert!(!text.contains(sentinel), "{text}");
         }
+    }
+
+    #[test]
+    fn string_or_object_fields_accept_strings_and_objects_only() {
+        let definition = ToolDefinition {
+            name: "headers_test".into(),
+            description: "Headers".into(),
+            fields: [(
+                "headers".into(),
+                Field {
+                    kind: FieldType::StringOrObject,
+                    required: true,
+                },
+            )]
+            .into(),
+        };
+        let schema = definition.schema();
+        assert_eq!(
+            schema["properties"]["headers"]["type"],
+            json!(["string", "object"])
+        );
+        for arguments in [
+            json!({"headers": "{\"X-Test\":\"1\"}"}),
+            json!({"headers": {"X-Test": "1"}}),
+        ] {
+            assert!(
+                definition
+                    .validate(&ToolCall {
+                        id: "c1".into(),
+                        name: "headers_test".into(),
+                        arguments: arguments.to_string(),
+                    })
+                    .is_ok()
+            );
+        }
+        let invalid = definition
+            .validate(&ToolCall {
+                id: "c2".into(),
+                name: "headers_test".into(),
+                arguments: json!({"headers": ["not", "headers"]}).to_string(),
+            })
+            .unwrap_err();
+        assert!(matches!(invalid, ToolError::WrongType { .. }));
     }
 }

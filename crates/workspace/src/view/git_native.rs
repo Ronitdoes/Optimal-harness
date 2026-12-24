@@ -324,10 +324,11 @@ pub(super) fn try_git(
     }
 
     for rel_str in untracked {
-        if !is_simple_ascii_path(&rel_str) {
+        let lookup = rel_str.strip_suffix('/').unwrap_or(&rel_str);
+        if !is_simple_ascii_path(lookup) {
             return Ok(None);
         }
-        let Ok(rel) = Relative::parse(&rel_str) else {
+        let Ok(rel) = Relative::parse(lookup) else {
             continue;
         };
         if !workspace.allows(&rel)
@@ -919,10 +920,13 @@ fn collect_untracked(
                 .join(entry.child.parts().next_back().unwrap_or(""));
             let has_nested_git = child_path.join(".git").exists();
             dir_cache.insert(child_path, !has_nested_git);
-            if has_nested_git {
+            if is_git_ignored(workspace, &entry.child, true, rules, extra_exclude)? {
                 continue;
             }
-            if is_git_ignored(workspace, &entry.child, true, rules, extra_exclude)? {
+            if has_nested_git {
+                if !index_entries.contains_key(entry.child.text()) {
+                    out.push(format!("{}/", entry.child.text()));
+                }
                 continue;
             }
             if !entry.child.text().is_ascii() {

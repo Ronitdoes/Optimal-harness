@@ -394,8 +394,9 @@ pub struct CatalogModelSnapshot {
 }
 
 const MAX_CATALOG_PROVIDERS: usize = 50;
-const MAX_CATALOG_QUERY_MODELS_PER_PROVIDER: usize = 10;
-const MAX_CATALOG_QUERY_MODELS_TOTAL: usize = 60;
+const MAX_CATALOG_QUERY_PROVIDERS: usize = 20;
+const MAX_CATALOG_QUERY_MODELS_PER_PROVIDER: usize = 5;
+const MAX_CATALOG_QUERY_MODELS_TOTAL: usize = 20;
 const DEFAULT_CATALOG_PROVIDER_MODELS: usize = 50;
 const MAX_CATALOG_PROVIDER_MODELS: usize = 200;
 
@@ -507,7 +508,12 @@ pub fn inspect_catalog_limited(
             continue;
         }
         total_providers += 1;
-        if providers.len() >= MAX_CATALOG_PROVIDERS {
+        let provider_limit = if provider_id.is_none() && filter.is_some() {
+            MAX_CATALOG_QUERY_PROVIDERS
+        } else {
+            MAX_CATALOG_PROVIDERS
+        };
+        if providers.len() >= provider_limit {
             truncated = true;
             continue;
         }
@@ -697,6 +703,7 @@ mod inspect_tests {
         let queried = inspect_catalog_limited(None, Some("openai"), None);
         let total_models: usize = queried.providers.iter().map(|p| p.models.len()).sum();
         assert!(total_models <= MAX_CATALOG_QUERY_MODELS_TOTAL);
+        assert!(queried.providers.len() <= MAX_CATALOG_QUERY_PROVIDERS);
         assert!(
             queried
                 .providers

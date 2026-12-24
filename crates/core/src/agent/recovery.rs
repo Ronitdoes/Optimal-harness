@@ -79,6 +79,8 @@ impl Recovery {
         } else {
             match batch.issues[0].0 {
                 CorrectionKind::Replay => "Duplicate action blocked",
+                CorrectionKind::Conflict => "Conflicting tool batch blocked",
+                CorrectionKind::Loop => "Repeated tool call blocked",
                 CorrectionKind::TaskList => "Task list required",
                 CorrectionKind::Plan => "Plan submission rejected",
                 CorrectionKind::Parse | CorrectionKind::InvalidCall => "Malformed tool call",

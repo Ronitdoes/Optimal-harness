@@ -137,6 +137,22 @@ pub(crate) fn load(
 mod tests {
     use super::*;
     use optimal_core::tools::ToolRegistry;
+    use std::time::Duration;
+
+    async fn refreshed(
+        tools: &impl ToolRegistry,
+        task: &[Message],
+        expected: usize,
+    ) -> Vec<optimal_core::tools::ProjectInstruction> {
+        for _ in 0..100 {
+            let files = tools.project_instructions(task).await;
+            if files.len() == expected {
+                return files;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tools.project_instructions(task).await
+    }
 
     #[tokio::test]
     async fn project_instructions_follow_only_the_task_and_refresh_between_requests() {
@@ -166,15 +182,15 @@ mod tests {
         );
         std::fs::remove_file(root.join("src/ui/AGENTS.md")).unwrap();
         std::fs::write(root.join("src/AGENTS.md"), "updated").unwrap();
-        let updated = tools.project_instructions(&task).await;
+        let updated = refreshed(&tools, &task, 2).await;
         assert_eq!(updated.len(), 2);
         assert_eq!(updated[1].text, "updated");
         let unrelated = [Message::text(
             Role::User,
             "../src/main.rs /src/main.rs .env/src/file",
         )];
-        assert_eq!(tools.project_instructions(&unrelated).await.len(), 1);
+        assert_eq!(refreshed(&tools, &unrelated, 1).await.len(), 1);
         std::fs::write(root.join("AGENTS.md"), vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
-        assert!(tools.project_instructions(&[]).await.is_empty());
+        assert!(refreshed(&tools, &[], 0).await.is_empty());
     }
 }

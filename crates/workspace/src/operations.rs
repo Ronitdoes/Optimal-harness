@@ -130,17 +130,27 @@ fn parse_shell_input<'a>(
         "powershell" => ShellKind::PowerShell,
         "pwsh" => ShellKind::Pwsh,
         "argv" => ShellKind::Argv,
-        _ => return Err(Error::Invalid),
+        _ => {
+            return Err(Error::InvalidDetail(
+                "shell must be cmd, powershell, pwsh, or argv.",
+            ));
+        }
     };
     let unicode_output = allow_unicode && flag("unicode_output");
     match kind {
         ShellKind::Cmd | ShellKind::PowerShell | ShellKind::Pwsh => {
-            let command = string("command").ok_or(Error::Invalid)?;
+            let command = string("command").ok_or(Error::InvalidDetail(
+                "command is required for cmd, powershell and pwsh shells.",
+            ))?;
             if command.is_empty() || command.contains('\0') {
-                return Err(Error::Invalid);
+                return Err(Error::InvalidDetail(
+                    "command must be non-empty and contain no NUL characters.",
+                ));
             }
             if string("program").is_some() || args.get("args").is_some() {
-                return Err(Error::Invalid);
+                return Err(Error::InvalidDetail(
+                    "program and args are only valid with shell=argv.",
+                ));
             }
             Ok(ShellInput {
                 kind,
@@ -152,21 +162,32 @@ fn parse_shell_input<'a>(
         }
         ShellKind::Argv => {
             if string("command").is_some() {
-                return Err(Error::Invalid);
+                return Err(Error::InvalidDetail(
+                    "command is not valid with shell=argv; use program and args.",
+                ));
             }
-            let program = string("program").ok_or(Error::Invalid)?;
+            let program = string("program")
+                .ok_or(Error::InvalidDetail("program is required for shell=argv."))?;
             if program.is_empty() || program.contains('\0') {
-                return Err(Error::Invalid);
+                return Err(Error::InvalidDetail(
+                    "program must be non-empty and contain no NUL characters.",
+                ));
             }
             let argv = match args.get("args") {
                 None => Vec::new(),
                 Some(val) => {
-                    let items = val.as_array().ok_or(Error::Invalid)?;
+                    let items = val.as_array().ok_or(Error::InvalidDetail(
+                        "args must be an array of strings without NUL characters.",
+                    ))?;
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
-                        let s = item.as_str().ok_or(Error::Invalid)?;
+                        let s = item.as_str().ok_or(Error::InvalidDetail(
+                            "args must be an array of strings without NUL characters.",
+                        ))?;
                         if s.contains('\0') {
-                            return Err(Error::Invalid);
+                            return Err(Error::InvalidDetail(
+                                "args must be an array of strings without NUL characters.",
+                            ));
                         }
                         out.push(s.to_owned());
                     }
@@ -234,16 +255,25 @@ impl<'a> Operation<'a> {
                     return Err(Error::EmptySearchPattern);
                 }
                 if pattern.len() > 2048 || pattern.contains('\0') {
-                    return Err(Error::Invalid);
+                    return Err(Error::InvalidDetail(
+                        "pattern must be at most 2048 bytes and contain no NUL characters.",
+                    ));
                 }
                 let filenames = match string("mode").unwrap_or("content") {
                     "content" => false,
                     "filename" => true,
-                    _ => return Err(Error::Invalid),
+                    _ => {
+                        return Err(Error::InvalidDetail("mode must be content or filename."));
+                    }
                 };
-                let max_matches = number("max_matches", view::DEFAULT_MAX_MATCHES)?;
+                let max_matches =
+                    number("max_matches", view::DEFAULT_MAX_MATCHES).map_err(|_| {
+                        Error::InvalidDetail("max_matches must be an integer between 1 and 1000.")
+                    })?;
                 if !(1..=view::MAX_SEARCH_MATCHES).contains(&max_matches) {
-                    return Err(Error::Invalid);
+                    return Err(Error::InvalidDetail(
+                        "max_matches must be an integer between 1 and 1000.",
+                    ));
                 }
                 let options = view::SearchOptions {
                     max_matches,
@@ -258,7 +288,7 @@ impl<'a> Operation<'a> {
                 if flag("restore_deleted") {
                     if string("content").is_some()
                         || string("revision").is_some()
-                        || call.arguments().contains_key("propose")
+                        || flag("propose")
                     {
                         return Err(Error::InvalidDetail(
                             "restore_deleted cannot be combined with content, revision, or propose.",
@@ -266,7 +296,9 @@ impl<'a> Operation<'a> {
                     }
                     return Ok(Self::Restore(target));
                 }
-                let contents = required("content")?;
+                let contents = string("content").ok_or(Error::InvalidDetail(
+                    "write_file requires content unless restore_deleted is true.",
+                ))?;
                 if string("revision").is_some() {
                     let revision = revision()?;
                     let change = files::Change::Replace(contents);
@@ -275,7 +307,7 @@ impl<'a> Operation<'a> {
                     } else {
                         Ok(Self::Edit(target, revision, change))
                     }
-                } else if call.arguments().contains_key("propose") {
+                } else if flag("propose") {
                     Err(Error::InvalidDetail(
                         "propose requires a revision from read_file.",
                     ))
@@ -302,7 +334,7 @@ impl<'a> Operation<'a> {
             "delete_directory" if workspace.grant.allow_write => {
                 let target = path()?;
                 if target.text() == "." || (target.external() && target.text().len() == 3) {
-                    return Err(Error::Denied);
+                    return Err(Error::UnsafePath);
                 }
                 Ok(Self::DeleteDirectory(target))
             }
@@ -311,31 +343,48 @@ impl<'a> Operation<'a> {
                     .arguments()
                     .get("operations")
                     .and_then(Value::as_array)
-                    .ok_or(Error::Invalid)?;
+                    .ok_or(Error::InvalidDetail(
+                        "operations must contain between 1 and 64 items.",
+                    ))?;
                 if items.is_empty() || items.len() > 64 {
                     return Err(Error::InvalidDetail(
                         "operations must contain between 1 and 64 items.",
                     ));
                 }
                 let mut ops = Vec::with_capacity(items.len());
-                for item in items {
-                    let obj = item.as_object().ok_or(Error::Invalid)?;
-                    let action = obj
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .ok_or(Error::Invalid)?;
-                    let op_path = workspace.scoped(
-                        obj.get("path")
-                            .and_then(Value::as_str)
-                            .ok_or(Error::Invalid)?,
-                    )?;
+                let mut seen_paths = BTreeSet::new();
+                for (position, item) in items.iter().enumerate() {
+                    let position = position + 1;
+                    let obj = item.as_object().ok_or_else(|| {
+                        Error::InvalidDetailOwned(format!(
+                            "batch_file_ops item {position} must be an object."
+                        ))
+                    })?;
+                    let action = obj.get("action").and_then(Value::as_str).ok_or_else(|| {
+                        Error::InvalidDetailOwned(format!(
+                            "batch_file_ops item {position} requires action write, edit, or delete."
+                        ))
+                    })?;
+                    let item_path = obj.get("path").and_then(Value::as_str).ok_or_else(|| {
+                        Error::InvalidDetailOwned(format!(
+                            "batch_file_ops item {position} ({action}) requires path."
+                        ))
+                    })?;
+                    let op_path = workspace.scoped(item_path)?;
+                    if !seen_paths.insert(op_path.key(&workspace.root)) {
+                        return Err(Error::InvalidDetailOwned(format!(
+                            "batch_file_ops item {position} duplicates path '{item_path}'; edit each path once and re-read between edits."
+                        )));
+                    }
                     let op_rev = obj.get("revision").and_then(Value::as_str);
                     match action {
                         "write" => {
-                            let content = obj
-                                .get("content")
-                                .and_then(Value::as_str)
-                                .ok_or(Error::Invalid)?;
+                            let content =
+                                obj.get("content").and_then(Value::as_str).ok_or_else(|| {
+                                    Error::InvalidDetailOwned(format!(
+                                        "batch_file_ops item {position} (write) requires content."
+                                    ))
+                                })?;
                             if let Some(rev) = op_rev {
                                 ops.push(BatchOp::Edit(
                                     op_path,
@@ -347,15 +396,24 @@ impl<'a> Operation<'a> {
                             }
                         }
                         "edit" => {
-                            let rev = parse_revision(op_rev.ok_or(Error::Invalid)?)?;
-                            let old = obj
-                                .get("old_text")
-                                .and_then(Value::as_str)
-                                .ok_or(Error::Invalid)?;
-                            let new = obj
-                                .get("new_text")
-                                .and_then(Value::as_str)
-                                .ok_or(Error::Invalid)?;
+                            let rev = op_rev.ok_or_else(|| {
+                                Error::InvalidDetailOwned(format!(
+                                    "batch_file_ops item {position} (edit) requires revision."
+                                ))
+                            })?;
+                            let rev = parse_revision(rev)?;
+                            let old =
+                                obj.get("old_text").and_then(Value::as_str).ok_or_else(|| {
+                                    Error::InvalidDetailOwned(format!(
+                                        "batch_file_ops item {position} (edit) requires old_text."
+                                    ))
+                                })?;
+                            let new =
+                                obj.get("new_text").and_then(Value::as_str).ok_or_else(|| {
+                                    Error::InvalidDetailOwned(format!(
+                                        "batch_file_ops item {position} (edit) requires new_text."
+                                    ))
+                                })?;
                             ops.push(BatchOp::Edit(
                                 op_path,
                                 rev,
@@ -363,10 +421,19 @@ impl<'a> Operation<'a> {
                             ));
                         }
                         "delete" => {
-                            let rev = parse_revision(op_rev.ok_or(Error::Invalid)?)?;
+                            let rev = op_rev.ok_or_else(|| {
+                                Error::InvalidDetailOwned(format!(
+                                    "batch_file_ops item {position} (delete) requires revision."
+                                ))
+                            })?;
+                            let rev = parse_revision(rev)?;
                             ops.push(BatchOp::Delete(op_path, rev));
                         }
-                        _ => return Err(Error::Invalid),
+                        _ => {
+                            return Err(Error::InvalidDetailOwned(format!(
+                                "batch_file_ops item {position} action must be write, edit, or delete."
+                            )));
+                        }
                     }
                 }
                 Ok(Self::Batch(ops))
@@ -383,19 +450,36 @@ impl<'a> Operation<'a> {
                     .map(|file| workspace.scoped(file))
                     .transpose()?;
                 if file.is_some() && string("path").is_some() {
-                    return Err(Error::Invalid);
+                    return Err(Error::InvalidDetail(
+                        "Specify either path or file, not both.",
+                    ));
                 }
                 Ok(Self::Git(folder()?, call.name() == "git_diff", file))
             }
-            "read_command_output" if workspace.grant.allow_shell => Ok(Self::CommandOutput(
-                required("output_ref")?,
-                output::Stream::parse(required("stream")?)?,
-                number("offset", 0)?,
-                number("max_bytes", output::MAX_PAGE)?,
-                string("pattern"),
-            )),
+            "read_command_output" if workspace.grant.allow_shell => {
+                let max_bytes = number("max_bytes", output::MAX_PAGE).map_err(|_| {
+                    Error::InvalidDetail("max_bytes must be an integer between 4 and 16384.")
+                })?;
+                if !(4..=output::MAX_PAGE).contains(&max_bytes) {
+                    return Err(Error::InvalidDetail(
+                        "max_bytes must be an integer between 4 and 16384.",
+                    ));
+                }
+                Ok(Self::CommandOutput(
+                    required("output_ref")?,
+                    output::Stream::parse(
+                        string("stream")
+                            .ok_or(Error::InvalidDetail("stream must be stdout or stderr."))?,
+                    )?,
+                    number("offset", 0)?,
+                    max_bytes,
+                    string("pattern"),
+                ))
+            }
             "bg_process" if workspace.grant.allow_shell => {
-                let action = required("action")?;
+                let action = string("action").ok_or(Error::InvalidDetail(
+                    "bg_process requires action start, list, logs, write, stop, or port_owner.",
+                ))?;
                 let op = match action {
                     "start" => BgOp::Start {
                         path: folder()?,
@@ -403,29 +487,46 @@ impl<'a> Operation<'a> {
                         pty: flag("pty"),
                     },
                     "list" => BgOp::List,
-                    "logs" => BgOp::Logs {
-                        session_id: required("session_id")?,
-                        stream: LogStream::parse(string("stream").unwrap_or("stdout"))?,
-                        offset: call
+                    "logs" => {
+                        let session_id = string("session_id").ok_or(Error::InvalidDetail(
+                            "bg_process action=logs requires session_id.",
+                        ))?;
+                        let offset = call
                             .arguments()
                             .get("offset")
                             .map(|v| {
-                                v.as_u64()
-                                    .and_then(|n| usize::try_from(n).ok())
-                                    .ok_or(Error::Invalid)
+                                v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(
+                                    Error::InvalidDetail("offset must be a non-negative integer."),
+                                )
                             })
-                            .transpose()?,
-                        max_bytes: number("max_bytes", processes::DEFAULT_LOG_BYTES)?,
-                        pattern: string("pattern"),
-                    },
-                    "write" => BgOp::Write {
-                        session_id: required("session_id")?,
-                        input: required("input")?,
-                        append_newline: bool_default("append_newline", true)?,
-                    },
-                    "stop" => BgOp::Stop {
-                        session_id: required("session_id")?,
-                    },
+                            .transpose()?;
+                        BgOp::Logs {
+                            session_id,
+                            stream: LogStream::parse(string("stream").unwrap_or("stdout"))?,
+                            offset,
+                            max_bytes: number("max_bytes", processes::DEFAULT_LOG_BYTES)?,
+                            pattern: string("pattern"),
+                        }
+                    }
+                    "write" => {
+                        let session_id = string("session_id").ok_or(Error::InvalidDetail(
+                            "bg_process action=write requires session_id.",
+                        ))?;
+                        let input = string("input").ok_or(Error::InvalidDetail(
+                            "bg_process action=write requires input.",
+                        ))?;
+                        BgOp::Write {
+                            session_id,
+                            input,
+                            append_newline: bool_default("append_newline", true)?,
+                        }
+                    }
+                    "stop" => {
+                        let session_id = string("session_id").ok_or(Error::InvalidDetail(
+                            "bg_process action=stop requires session_id.",
+                        ))?;
+                        BgOp::Stop { session_id }
+                    }
                     "port_owner" => {
                         let port = call
                             .arguments()
@@ -433,10 +534,16 @@ impl<'a> Operation<'a> {
                             .and_then(Value::as_u64)
                             .and_then(|p| u16::try_from(p).ok())
                             .filter(|&p| p > 0)
-                            .ok_or(Error::Invalid)?;
+                            .ok_or(Error::InvalidDetail(
+                                "bg_process action=port_owner requires port between 1 and 65535.",
+                            ))?;
                         BgOp::PortOwner { port }
                     }
-                    _ => return Err(Error::Invalid),
+                    _ => {
+                        return Err(Error::InvalidDetail(
+                            "bg_process action must be start, list, logs, write, stop, or port_owner.",
+                        ));
+                    }
                 };
                 Ok(Self::BgProcess(op))
             }
@@ -537,7 +644,9 @@ impl<'a> Operation<'a> {
                             .expect("workspace mutation state")
                             .last_deleted
                             .as_ref()
-                            .ok_or(Error::Invalid)?
+                            .ok_or(Error::InvalidDetail(
+                                "No file deletion is available to restore in this run.",
+                            ))?
                             .restore(root, &path, cancel)?,
                         true,
                     ),

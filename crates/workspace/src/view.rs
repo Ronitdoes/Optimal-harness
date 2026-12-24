@@ -35,6 +35,7 @@ pub(super) fn list(
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut skipped_reparse_entries = 0;
+    let mut skipped_hard_links = 0;
     let mut bytes = 0;
     for entry in fs::read_dir(&directory.path)? {
         check_cancel(cancel)?;
@@ -63,6 +64,10 @@ pub(super) fn list(
                     }
                     item
                 }
+                Err(Error::HardLink) => {
+                    skipped_hard_links += 1;
+                    continue;
+                }
                 Err(Error::Denied) => continue,
                 Err(error) => return Err(error),
             }
@@ -75,13 +80,22 @@ pub(super) fn list(
         entries.push(item);
     }
     entries.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
-    let mut result =
-        json!({ "entries": entries, "truncated": truncated || skipped_reparse_entries > 0 });
+    let mut result = json!({
+        "entries": entries,
+        "truncated": truncated || skipped_reparse_entries > 0 || skipped_hard_links > 0
+    });
     if skipped_reparse_entries > 0 {
         result["skipped_reparse_entries"] = json!(skipped_reparse_entries);
-        if !truncated {
-            result["truncation_reason"] = json!("reparse_points");
-        }
+    }
+    if skipped_hard_links > 0 {
+        result["skipped_hard_links"] = json!(skipped_hard_links);
+    }
+    if !truncated && (skipped_reparse_entries > 0 || skipped_hard_links > 0) {
+        result["truncation_reason"] = json!(if skipped_reparse_entries > 0 {
+            "reparse_points"
+        } else {
+            "hard_links"
+        });
     }
     Ok(result)
 }

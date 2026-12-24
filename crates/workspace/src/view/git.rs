@@ -18,6 +18,83 @@ fn captured_patch(output: &Captured) -> String {
     text
 }
 
+fn path_base(root: &paths::Root) -> String {
+    let mut text = root.display_name();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        text = stripped.to_owned();
+    }
+    text.replace('\\', "/")
+}
+
+fn finish_git(workspace: &WorkspaceInner, mut result: Value) -> Value {
+    result["path_base"] = json!(path_base(&workspace.root));
+    result["changes"] = json!(crate::git_changes::changes(
+        result["porcelain"].as_str().unwrap_or_default()
+    ));
+    result
+}
+
+fn local_workspace(workspace: &WorkspaceInner, root: paths::Root) -> WorkspaceInner {
+    WorkspaceInner {
+        root: Arc::new(root),
+        grant: workspace.grant.clone(),
+        programs: workspace.programs.clone(),
+        definitions: vec![],
+        processes: workspace.processes.clone(),
+        agents_watch: super::search_index::AgentsWatch::new(),
+        agents_cache: std::sync::Mutex::default(),
+    }
+}
+
+fn nested_repo(
+    workspace: &WorkspaceInner,
+    path: &Relative,
+    file: Option<&Relative>,
+) -> Result<Option<(WorkspaceInner, Relative, Option<Relative>)>> {
+    let target = file.unwrap_or(path);
+    if target.text() == "." || target.external() {
+        return Ok(None);
+    }
+    let start_text = if file.is_some() {
+        match target.text().rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => parent.to_owned(),
+            _ => return Ok(None),
+        }
+    } else {
+        path.text().to_owned()
+    };
+    let start_rel = Relative::parse(&start_text)?;
+    workspace.root.directory(&start_rel)?;
+    let mut parts: Vec<&str> = start_rel.parts().collect();
+    while !parts.is_empty() {
+        let prefix_text = parts.join("/");
+        let prefix = Relative::parse(&prefix_text)?;
+        let dir = workspace.root.directory(&prefix)?;
+        if fs::symlink_metadata(dir.path.join(".git")).is_ok() {
+            let root = paths::Root::open_verbatim(dir.path)?;
+            let local = local_workspace(workspace, root);
+            let relative_text = if target.text() == prefix_text {
+                ".".to_owned()
+            } else {
+                target
+                    .text()
+                    .strip_prefix(&format!("{prefix_text}/"))
+                    .unwrap_or(target.text())
+                    .to_owned()
+            };
+            let relative = Relative::parse(&relative_text)?;
+            let (local_path, local_file) = if file.is_some() {
+                (Relative::parse(".")?, Some(relative))
+            } else {
+                (relative, None)
+            };
+            return Ok(Some((local, local_path, local_file)));
+        }
+        parts.pop();
+    }
+    Ok(None)
+}
+
 pub(crate) fn git(
     workspace: &WorkspaceInner,
     path: &Relative,
@@ -26,7 +103,9 @@ pub(crate) fn git(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     if file.is_some_and(|file| file.text() == ".") {
-        return Err(Error::Invalid);
+        return Err(Error::InvalidDetail(
+            "file must name a file, not the project root.",
+        ));
     }
     let target = file.unwrap_or(path);
     if target.external() {
@@ -44,15 +123,7 @@ pub(crate) fn git(
                         .ok_or(Error::Denied)?
                         .trim_start_matches(r"\\?\"),
                 )?;
-                let local = WorkspaceInner {
-                    root: Arc::new(root),
-                    grant: workspace.grant.clone(),
-                    programs: workspace.programs.clone(),
-                    definitions: vec![],
-                    processes: workspace.processes.clone(),
-                    agents_watch: super::search_index::AgentsWatch::new(),
-                    agents_cache: std::sync::Mutex::default(),
-                };
+                let local = local_workspace(workspace, root);
                 return if file.is_some() {
                     git(
                         &local,
@@ -68,8 +139,11 @@ pub(crate) fn git(
             dir = dir.parent().ok_or(Error::Git)?;
         }
     }
+    if let Some((local, local_path, local_file)) = nested_repo(workspace, path, file)? {
+        return git(&local, &local_path, diff, local_file.as_ref(), cancel);
+    }
     if let Some(native) = super::git_native::try_git(workspace, path, diff, file, cancel)? {
-        return Ok(native);
+        return Ok(finish_git(workspace, native));
     }
     let program = workspace
         .programs
@@ -194,8 +268,10 @@ pub(crate) fn git(
                 return false;
             }
             let mut cur = work.clone();
-            for part in rel.parts() {
+            let mut parts = rel.parts().peekable();
+            while let Some(part) = parts.next() {
                 cur.push(part);
+                let is_final = parts.peek().is_none();
                 if let Some(allowed) = directories.get(&cur) {
                     if !*allowed {
                         return false;
@@ -204,7 +280,7 @@ pub(crate) fn git(
                 }
                 if let Ok(meta) = fs::symlink_metadata(&cur) {
                     let allowed = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                        && (!meta.is_dir() || !cur.join(".git").exists());
+                        && (!meta.is_dir() || !cur.join(".git").exists() || is_final);
                     if meta.is_dir() {
                         directories.insert(cur.clone(), allowed);
                     }
@@ -251,5 +327,5 @@ pub(crate) fn git(
     if result["truncated"] == true {
         result["git_capture"] = capture;
     }
-    Ok(result)
+    Ok(finish_git(workspace, result))
 }

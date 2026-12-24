@@ -157,6 +157,7 @@ fn excluded_root_json(gitignored: bool) -> Value {
     };
     json!({
         "matches": [],
+        "hits": [],
         "truncated": true,
         "truncation_reason": "path_excluded",
         "coverage_complete": false,
@@ -177,6 +178,7 @@ pub(super) fn internal(
     if !options.include_excluded && !path.external() && path.parts().any(build_directory) {
         return Ok(json!({
             "matches": [],
+            "hits": [],
             "truncated": true,
             "truncation_reason": "path_excluded",
             "scope_note": "This path is inside an excluded build directory. Set include_excluded: true to search it."
@@ -438,6 +440,41 @@ pub(super) fn internal(
     )
 }
 
+fn content_hit(item: &str) -> Option<(&str, usize, &str)> {
+    let bytes = item.as_bytes();
+    let mut start = 0;
+    while let Some(relative) = item[start..].find(':') {
+        let colon = start + relative;
+        let digits_start = colon + 1;
+        let mut end = digits_start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > digits_start
+            && bytes.get(end) == Some(&b':')
+            && let Ok(line) = item[digits_start..end].parse::<usize>()
+        {
+            return Some((&item[..colon], line, &item[end + 1..]));
+        }
+        start = colon + 1;
+    }
+    None
+}
+
+fn search_hits(matches: &[String]) -> Vec<Value> {
+    matches
+        .iter()
+        .map(|item| match content_hit(item) {
+            Some((path, line, text)) => json!({
+                "path": path,
+                "line": line,
+                "text": text,
+            }),
+            None => json!({ "path": item }),
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_search_json(
     result: Result<()>,
@@ -459,7 +496,8 @@ fn finish_search_json(
         Err(Error::OutputLimit { .. }) => (Some("output_limit"), None),
         Err(error) => return Err(error),
     };
-    let mut result = json!({ "matches": matches, "truncated": reason.is_some() });
+    let hits = search_hits(&matches);
+    let mut result = json!({ "matches": matches, "hits": hits, "truncated": reason.is_some() });
     if let Some(reason) = reason {
         result["truncation_reason"] = json!(reason);
     }

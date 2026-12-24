@@ -104,27 +104,48 @@ pub(super) fn execute(
     let old = before.map(|s| s.text.as_str());
     let mut mode = before.map_or(0o600, |s| s.mode);
     let restore = args.get("restore_deleted") == Some(&Value::Bool(true));
+    let propose_flag = args.get("propose") == Some(&Value::Bool(true));
     let after = if call.name() == "write_file" && !args.contains_key("revision") {
-        if before.is_some() {
-            return Err(Error::Exists);
-        }
-        if args.contains_key("propose") {
-            return Err(Error::Invalid);
-        }
         if restore {
-            if args.contains_key("content") {
-                return Err(Error::Invalid);
+            if args.get("content").and_then(Value::as_str).is_some()
+                || args.contains_key("revision")
+                || propose_flag
+            {
+                return Err(Error::InvalidDetail(
+                    "restore_deleted cannot be combined with content, revision, or propose.",
+                ));
+            }
+            if before.is_some() {
+                return Err(Error::Exists);
             }
             let last = records
                 .iter()
                 .rev()
                 .find(|r| r.path == label)
                 .filter(|r| r.after.is_none())
-                .ok_or(Error::Invalid)?;
+                .ok_or(Error::InvalidDetail(
+                    "No file deletion is available to restore in this run.",
+                ))?;
             mode = last.mode;
             Some(page::text(last.before.clone().ok_or(Error::Invalid)?)?)
         } else {
-            Some(field("content")?.to_owned())
+            if propose_flag {
+                return Err(Error::InvalidDetail(
+                    "propose requires a revision from read_file.",
+                ));
+            }
+            if before.is_some() {
+                return Err(Error::Exists);
+            }
+            Some(
+                field("content")
+                    .map_err(|_| {
+                        Error::InvalidDetail(
+                            "write_file requires content unless restore_deleted is true.",
+                        )
+                    })?
+                    .to_owned(),
+            )
         }
     } else {
         let base = before.ok_or(Error::Stale)?;
@@ -132,13 +153,19 @@ pub(super) fn execute(
             return Err(Error::Stale);
         }
         if restore {
-            return Err(Error::Invalid);
+            return Err(Error::InvalidDetail(
+                "restore_deleted cannot be combined with content, revision, or propose.",
+            ));
         }
         match call.name() {
             "delete_file" => None,
             "write_file" => Some(changes::apply(
                 &base.text,
-                Change::Replace(field("content")?),
+                Change::Replace(field("content").map_err(|_| {
+                    Error::InvalidDetail(
+                        "write_file requires content unless restore_deleted is true.",
+                    )
+                })?),
             )?),
             "edit_file" | "propose_edit" => Some(changes::apply(
                 &base.text,
@@ -412,17 +439,41 @@ fn batch(
         .and_then(Value::as_array)
         .ok_or(Error::Invalid)?;
     if items.is_empty() || items.len() > 64 {
-        return Err(Error::Invalid);
+        return Err(Error::InvalidDetail(
+            "operations must contain between 1 and 64 items.",
+        ));
     }
     let tools = crate::definitions::enabled(true, false);
     let mut calls = Vec::with_capacity(items.len());
-    for item in items {
-        let mut args = item.as_object().ok_or(Error::Invalid)?.clone();
+    let mut seen_paths = std::collections::BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let position = index + 1;
+        let mut args = item
+            .as_object()
+            .ok_or_else(|| {
+                Error::InvalidDetailOwned(format!(
+                    "batch_file_ops item {position} must be an object."
+                ))
+            })?
+            .clone();
+        let item_path = args.get("path").and_then(Value::as_str).ok_or_else(|| {
+            Error::InvalidDetailOwned(format!("batch_file_ops item {position} requires path."))
+        })?;
+        let key = item_path.replace('\\', "/");
+        if !seen_paths.insert(key) {
+            return Err(Error::InvalidDetailOwned(format!(
+                "batch_file_ops item {position} duplicates path '{item_path}'; edit each path once and re-read between edits."
+            )));
+        }
         let name = match args.remove("action").as_ref().and_then(Value::as_str) {
             Some("write") => "write_file",
             Some("edit") => "edit_file",
             Some("delete") => "delete_file",
-            _ => return Err(Error::Invalid),
+            _ => {
+                return Err(Error::InvalidDetailOwned(format!(
+                    "batch_file_ops item {position} action must be write, edit, or delete."
+                )));
+            }
         };
         let def = tools
             .iter()
@@ -434,7 +485,11 @@ fn batch(
                 name: name.into(),
                 arguments: Value::Object(args).to_string(),
             })
-            .map_err(|_| Error::Invalid)?;
+            .map_err(|error| {
+                Error::InvalidDetailOwned(format!(
+                    "batch_file_ops item {position} ({name}) {error}"
+                ))
+            })?;
         if op.targets_dotenv() {
             return Err(Error::Denied);
         }

@@ -17,34 +17,52 @@ fn edit_pool() -> Option<&'static rayon::ThreadPool> {
 }
 
 fn call_path_key(workspace: &WorkspaceInner, call: &ValidatedCall) -> Option<String> {
-    match call.name() {
-        "edit_file" => call
-            .arguments()
-            .get("path")
+    let path_key = |value: Option<&Value>| {
+        value
             .and_then(Value::as_str)
             .and_then(|raw| workspace.scoped(raw).ok())
-            .map(|rel| rel.key(&workspace.root)),
+            .map(|rel| rel.key(&workspace.root))
+    };
+    match call.name() {
+        "edit_file" | "delete_file" | "delete_directory" => path_key(call.arguments().get("path")),
         "write_file" => {
             let args = call.arguments();
             let propose = args
                 .get("propose")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let restore = args
-                .get("restore_deleted")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if propose || restore {
+            if propose {
                 None
             } else {
-                args.get("path")
-                    .and_then(Value::as_str)
-                    .and_then(|raw| workspace.scoped(raw).ok())
-                    .map(|rel| rel.key(&workspace.root))
+                path_key(args.get("path"))
             }
         }
         _ => None,
     }
+}
+
+fn mutation_path_keys(workspace: &WorkspaceInner, call: &ValidatedCall) -> Vec<String> {
+    if call.name() == "batch_file_ops" {
+        let mut keys = BTreeSet::new();
+        for item in call
+            .arguments()
+            .get("operations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(key) = item
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|raw| workspace.scoped(raw).ok())
+                .map(|rel| rel.key(&workspace.root))
+            {
+                keys.insert(key);
+            }
+        }
+        return keys.into_iter().collect();
+    }
+    call_path_key(workspace, call).into_iter().collect()
 }
 
 impl ToolRegistry for WorkspaceRun {
@@ -147,6 +165,10 @@ impl ToolRegistry for WorkspaceRun {
 
     fn exclusive_path_key(&self, call: &ValidatedCall) -> Option<String> {
         call_path_key(&self.workspace, call)
+    }
+
+    fn mutation_path_keys(&self, call: &ValidatedCall) -> Vec<String> {
+        mutation_path_keys(&self.workspace, call)
     }
 
     fn execute_batch_edits<'a>(
@@ -559,13 +581,29 @@ impl WorkspaceRun {
                     };
                     let sink: Option<optimal_core::tools::ToolOutputSink<'_>> =
                         output_tx.as_ref().map(|_| &sink_fn as _);
-                    let (outcome, edit_baseline) = operation.run_with_baseline(
+                    let invalidates_instructions = matches!(
+                        &operation,
+                        Operation::Create(..)
+                            | Operation::Restore(..)
+                            | Operation::Edit(..)
+                            | Operation::Delete(..)
+                            | Operation::DeleteDirectory(..)
+                            | Operation::Batch(..)
+                            | Operation::Shell(..)
+                    );
+                    let result = operation.run_with_baseline(
                         &sync_workspace,
                         &mutation,
                         capture_edit_baseline,
                         sink,
                         &sync_cancel,
-                    )?;
+                    );
+                    if invalidates_instructions
+                        && let Ok(mut cache) = sync_workspace.agents_cache.lock()
+                    {
+                        *cache = None;
+                    }
+                    let (outcome, edit_baseline) = result?;
                     if let Some((path_text, bytes)) = edit_baseline
                         && let Some(entry) = mutation
                             .lock()
@@ -634,7 +672,6 @@ impl WorkspaceRun {
                         Err(err) => err.tool_failure(),
                     }
                 }
-                Ok(Err(Error::Denied)) => ToolOutcome::Denied,
                 Ok(Err(Error::Cancelled)) => ToolOutcome::Interrupted { result: None },
                 Ok(Err(Error::CommandInterrupted(result))) => ToolOutcome::Interrupted {
                     result: Some(result),

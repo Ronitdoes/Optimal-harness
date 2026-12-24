@@ -51,7 +51,7 @@ fn field(kind: FieldType, required: bool) -> Field {
 fn inspect_definition() -> ToolDefinition {
     ToolDefinition {
         name: INSPECT_CATALOG.into(),
-        description: "Inspect the live provider and model catalog (bundled plus user overrides). Pass provider to list chat models for one provider (default limit 50, max 200), or query to search providers and models (up to 50 providers, 10 models per provider, 60 total). Without provider or query, returns up to 50 provider summaries without model arrays.".into(),
+        description: "Inspect the live provider and model catalog (bundled plus user overrides). Pass provider to list chat models for one provider (default limit 50, max 200), or query to search providers and models (up to 20 providers, 5 models per provider, 20 total). Without provider or query, returns up to 50 provider summaries without model arrays.".into(),
         fields: BTreeMap::from([
             ("provider".into(), field(FieldType::String, false)),
             ("query".into(), field(FieldType::String, false)),
@@ -164,6 +164,10 @@ impl ToolPolicy for CatalogTools {
 }
 
 impl ToolRegistry for CatalogTools {
+    fn mutation_path_keys(&self, call: &ValidatedCall) -> Vec<String> {
+        self.existing.mutation_path_keys(call)
+    }
+
     fn project_instructions(
         &self,
         task: &[optimal_core::model::Message],
@@ -211,21 +215,38 @@ impl ToolRegistry for CatalogTools {
         let changes = self.changes.clone();
         let planning = self.planning;
         Box::pin(async move {
-            let result = match name.as_str() {
-                INSPECT_CATALOG => run_inspect(&args).await,
-                FETCH_PROVIDER_MODELS => run_fetch(&args).await,
-                UPDATE_CATALOG if planning => {
-                    return ToolOutcome::Denied;
-                }
-                UPDATE_CATALOG => run_update(&args, &changes).await,
-                _ => return ToolOutcome::Denied,
-            };
-            match result {
-                Ok(value) => ToolOutcome::Success { result: value },
-                Err(error) => ToolOutcome::Failed {
-                    message: error.to_string(),
-                    code: Some(optimal_core::tools::ToolFailureCode::InvalidArgument),
+            let failure =
+                |message: String, code: optimal_core::tools::ToolFailureCode| ToolOutcome::Failed {
+                    message,
+                    code: Some(code),
+                };
+            match name.as_str() {
+                INSPECT_CATALOG => match run_inspect(&args).await {
+                    Ok(value) => ToolOutcome::Success { result: value },
+                    Err(error) => failure(
+                        error.to_string(),
+                        optimal_core::tools::ToolFailureCode::InvalidArgument,
+                    ),
                 },
+                FETCH_PROVIDER_MODELS => match run_fetch(&args).await {
+                    Ok(value) => ToolOutcome::Success { result: value },
+                    Err(FetchToolError::Invalid(message)) => failure(
+                        message,
+                        optimal_core::tools::ToolFailureCode::InvalidArgument,
+                    ),
+                    Err(FetchToolError::Http(message)) => {
+                        failure(message, optimal_core::tools::ToolFailureCode::HttpFailed)
+                    }
+                },
+                UPDATE_CATALOG if planning => ToolOutcome::Denied,
+                UPDATE_CATALOG => match run_update(&args, &changes).await {
+                    Ok(value) => ToolOutcome::Success { result: value },
+                    Err(error) => failure(
+                        error.to_string(),
+                        optimal_core::tools::ToolFailureCode::InvalidArgument,
+                    ),
+                },
+                _ => ToolOutcome::Denied,
             }
         })
     }
@@ -255,11 +276,25 @@ async fn run_inspect(args: &serde_json::Map<String, Value>) -> anyhow::Result<Va
     Ok(serde_json::to_value(snapshot)?)
 }
 
-async fn run_fetch(args: &serde_json::Map<String, Value>) -> anyhow::Result<Value> {
+enum FetchToolError {
+    Invalid(String),
+    Http(String),
+}
+
+async fn run_fetch(
+    args: &serde_json::Map<String, Value>,
+) -> std::result::Result<Value, FetchToolError> {
     let provider_id = opt_string(args, "provider_id")
-        .ok_or_else(|| anyhow::anyhow!("provider_id is required"))?;
+        .ok_or_else(|| FetchToolError::Invalid("provider_id is required".into()))?;
     let base_url = opt_string(args, "base_url");
-    let models = optimal_providers::fetch_live_models(&provider_id, base_url.as_deref()).await?;
+    let models = optimal_providers::fetch_live_models(&provider_id, base_url.as_deref())
+        .await
+        .map_err(|error| match error {
+            optimal_providers::FetchModelsError::InvalidEndpoint(message) => {
+                FetchToolError::Invalid(message)
+            }
+            optimal_providers::FetchModelsError::Request(message) => FetchToolError::Http(message),
+        })?;
     Ok(json!({
         "provider_id": provider_id,
         "count": models.len(),
@@ -501,5 +536,52 @@ mod tests {
             .is_err()
         );
         assert!(parse_mutation(json!({"action": "reset_all"}).as_object().unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn fetch_reports_typed_request_and_endpoint_failures() {
+        let (tx, _rx) = tokio::sync::watch::channel(());
+        let tools = with_catalog_tools(Box::new(EmptyTools), false, tx, false);
+        let definition = tools
+            .definitions()
+            .iter()
+            .find(|definition| definition.name == FETCH_PROVIDER_MODELS)
+            .unwrap();
+        let call = definition
+            .validate(&optimal_core::model::ToolCall {
+                id: "fetch-1".into(),
+                name: FETCH_PROVIDER_MODELS.into(),
+                arguments: json!({
+                    "provider_id": "qa-refused",
+                    "base_url": "http://127.0.0.1:1"
+                })
+                .to_string(),
+            })
+            .unwrap();
+        match tools.execute(&call, &CancellationToken::new()).await {
+            ToolOutcome::Failed {
+                code: Some(optimal_core::tools::ToolFailureCode::HttpFailed),
+                message,
+            } => assert!(message.contains("could not reach"), "{message}"),
+            other => panic!("expected HttpFailed, got {other:?}"),
+        }
+        let call = definition
+            .validate(&optimal_core::model::ToolCall {
+                id: "fetch-2".into(),
+                name: FETCH_PROVIDER_MODELS.into(),
+                arguments: json!({
+                    "provider_id": "qa-invalid",
+                    "base_url": "not a url"
+                })
+                .to_string(),
+            })
+            .unwrap();
+        match tools.execute(&call, &CancellationToken::new()).await {
+            ToolOutcome::Failed {
+                code: Some(optimal_core::tools::ToolFailureCode::InvalidArgument),
+                message,
+            } => assert!(message.contains("invalid provider endpoint"), "{message}"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
     }
 }

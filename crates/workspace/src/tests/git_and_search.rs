@@ -71,6 +71,10 @@ async fn live_search_invalidates_ignore_rules_and_preserves_literal_semantics() 
     fs::write(root.join(".ignore"), "b.txt\n").unwrap();
     let literal = result(tool(&run, "search", query.clone()).await);
     assert_eq!(literal["matches"], json!(["a.txt:1:λ needle"]));
+    assert_eq!(
+        literal["hits"],
+        json!([{"path": "a.txt", "line": 1, "text": "λ needle"}])
+    );
     let regex = result(tool(&run, "search", json!({"pattern":"(?:needle)"})).await);
     assert_eq!(literal, regex);
     let visible = result(tool(&alternate, "search", query.clone()).await);
@@ -111,6 +115,10 @@ async fn filename_search_only_opens_candidates_and_still_validates_explicit_file
         .await,
     );
     assert_eq!(names["matches"], json!(["protected.txt", "visible.txt"]));
+    assert_eq!(
+        names["hits"],
+        json!([{"path": "protected.txt"}, {"path": "visible.txt"}])
+    );
     assert_eq!(names["truncated"], false);
     for args in [
         json!({"mode":"filename","pattern":"busy"}),
@@ -146,7 +154,14 @@ async fn filename_search_rejects_matching_hard_links_and_skips_unrelated_ones() 
         json!({"mode":"filename","pattern":"missing","path":"alias.txt"}),
         json!({"pattern":"private"}),
     ] {
-        assert_eq!(tool(&run, "search", args).await, ToolOutcome::Denied);
+        assert!(matches!(
+            tool(&run, "search", args).await,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::PermissionDenied),
+                message,
+                ..
+            } if !message.is_empty()
+        ));
     }
 }
 
@@ -535,10 +550,9 @@ async fn large_generated_tree_does_not_block_scoped_search_shell_or_git() {
     assert_eq!(output["exit_code"], 0);
     assert_eq!(output["stdout"].as_str().unwrap().trim(), "hi");
     let status = result(tool(&run, "git_status", json!({})).await);
-    assert_eq!(
-        status["porcelain"].as_str().unwrap().trim(),
-        "M src/main.rs"
-    );
+    let porcelain = status["porcelain"].as_str().unwrap();
+    assert!(porcelain.contains("M src/main.rs"), "{porcelain}");
+    assert!(porcelain.contains("?? references/nested/"), "{porcelain}");
     assert!(status["excluded_directories"].is_array());
     let root_search = result(tool(&run, "search", json!({"pattern": "visible_marker"})).await);
     assert_eq!(
@@ -846,7 +860,7 @@ async fn external_search_fast_path_preserves_security_ignore_and_truncation_inva
         );
         fs::hard_link(root.join("a.txt"), root.join("alias.txt")).unwrap();
         let denied = crate::view::external_search_for_test(&git_only, &root_rel, "needle", opts);
-        assert!(matches!(denied, Err(Error::Denied)), "{denied:?}");
+        assert!(matches!(denied, Err(Error::HardLink)), "{denied:?}");
         fs::remove_file(root.join("alias.txt")).unwrap();
         fs::write(root.join(".ignore"), "b.txt\n").unwrap();
         assert!(
@@ -870,7 +884,7 @@ async fn external_search_fast_path_preserves_security_ignore_and_truncation_inva
         assert_eq!(found2["matches"], json!(["b.txt:1:needle"]));
         fs::hard_link(root.join("b.txt"), root.join("alias.txt")).unwrap();
         let denied = crate::view::external_search_for_test(&base_ws.0, &root_rel, "needle", opts);
-        assert!(matches!(denied, Err(Error::Denied)), "{denied:?}");
+        assert!(matches!(denied, Err(Error::HardLink)), "{denied:?}");
         fs::remove_file(root.join("alias.txt")).unwrap();
         fs::remove_file(root.join(".ignore")).unwrap();
         let limited = crate::view::SearchOptions {
@@ -999,6 +1013,87 @@ async fn scoped_git_status_and_diff_respect_ignored_ancestor_directories() {
 }
 
 #[tokio::test]
+async fn git_views_report_nested_repositories_and_scope_explicit_paths() {
+    let scratch = scratch();
+    let root = scratch.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("tracked.txt"), "ok\n").unwrap();
+    git(root, &["add", "tracked.txt"]);
+    git(root, &["commit", "-qm", "initial"]);
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    fs::write(nested.join("tracked.txt"), "inner\n").unwrap();
+    git(&nested, &["add", "tracked.txt"]);
+    git(&nested, &["commit", "-qm", "inner"]);
+    fs::write(nested.join("untracked.txt"), "nested\n").unwrap();
+
+    let run = workspace(root).start_run();
+    let root_status = result(tool(&run, "git_status", json!({})).await);
+    assert_eq!(
+        root_status["porcelain"].as_str().unwrap_or(""),
+        "?? nested/\n"
+    );
+
+    let nested_status = result(tool(&run, "git_status", json!({"path": "nested"})).await);
+    assert_eq!(
+        nested_status["porcelain"].as_str().unwrap_or(""),
+        "?? untracked.txt\n"
+    );
+    assert_eq!(
+        root_status["changes"],
+        json!([{
+            "path": "nested/",
+            "status": "untracked",
+            "index": "?",
+            "worktree": "?",
+            "staged": false,
+            "unstaged": false,
+            "untracked": true
+        }])
+    );
+    assert_eq!(nested_status["changes"][0]["path"], "untracked.txt");
+    let expected_root = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let root_base = root_status["path_base"]
+        .as_str()
+        .unwrap()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let nested_base = nested_status["path_base"]
+        .as_str()
+        .unwrap()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    assert_eq!(root_base, expected_root);
+    assert_eq!(nested_base, format!("{expected_root}/nested"));
+
+    let file_status =
+        result(tool(&run, "git_status", json!({"file": "nested/untracked.txt"})).await);
+    assert_eq!(
+        file_status["porcelain"].as_str().unwrap_or(""),
+        "?? untracked.txt\n"
+    );
+
+    let nested_diff = result(tool(&run, "git_diff", json!({"file": "nested/untracked.txt"})).await);
+    assert_eq!(
+        nested_diff["porcelain"].as_str().unwrap_or(""),
+        "?? untracked.txt\n"
+    );
+
+    let missing = tool(&run, "git_status", json!({"file": "nested/missing.txt"})).await;
+    assert!(matches!(
+        missing,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::NotFound),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
 async fn search_index_invalidates_on_mutations_gitignore_and_protects_dotenv_and_hardlinks() {
     let temp = scratch();
     let root = temp.path();
@@ -1097,7 +1192,14 @@ async fn search_index_invalidates_on_mutations_gitignore_and_protects_dotenv_and
     fs::write(&outside, "TOKEN_LINK\n").unwrap();
     fs::hard_link(&outside, root.join("link.txt")).unwrap();
     let link_outcome = tool(&run, "search", json!({"pattern": "TOKEN_LINK"})).await;
-    assert!(matches!(link_outcome, ToolOutcome::Denied));
+    assert!(matches!(
+        link_outcome,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            message,
+            ..
+        } if message.contains("hard links")
+    ));
     fs::remove_file(root.join("link.txt")).unwrap();
     drop(run);
     drop(temp);

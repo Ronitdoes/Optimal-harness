@@ -180,12 +180,12 @@ impl Root {
                 return Err(Error::Denied);
             };
             let Prefix::Disk(letter) = p.kind() else {
-                return Err(Error::Denied);
+                return Err(Error::UnsafePath);
             };
             PathBuf::from(format!(r"\\?\{}:\", letter as char))
         } else {
             if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
-                return Err(Error::Denied);
+                return Err(Error::UnsafePath);
             }
             self.path.clone()
         };
@@ -193,25 +193,25 @@ impl Root {
             match component {
                 Component::ParentDir => {
                     if !absolute.pop() {
-                        return Err(Error::Denied);
+                        return Err(Error::UnsafePath);
                     }
                 }
                 Component::Normal(name) if name.to_str().is_some_and(safe_component) => {
                     absolute.push(name)
                 }
-                Component::Normal(_) => return Err(Error::Denied),
+                Component::Normal(_) => return Err(Error::UnsafePath),
                 _ => {}
             }
         }
         if absolute.as_os_str().encode_wide().count() > 32760 {
-            return Err(Error::Denied);
+            return Err(Error::UnsafePath);
         }
         if let Some(local) = self.relative_name(&absolute)? {
             return Ok(Relative(local));
         }
-        let text = absolute.to_str().ok_or(Error::Denied)?;
+        let text = absolute.to_str().ok_or(Error::UnsafePath)?;
         if unsafe { GetDriveTypeW(wide(&text[..7]).as_ptr()) } != DRIVE_FIXED {
-            return Err(Error::Denied);
+            return Err(Error::UnsafePath);
         }
         Ok(Relative(text[4..].replace('\\', "/")))
     }
@@ -882,6 +882,16 @@ impl Directory {
             OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         ) {
             Ok(file) => file,
+            Err(error)
+                if error.raw_os_error().is_some_and(|code| {
+                    matches!(
+                        code as u32,
+                        ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DELETE_PENDING
+                    )
+                }) =>
+            {
+                return Err(Error::FileInUse);
+            }
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 if let Ok(meta) = fs::symlink_metadata(self.path.join(name)) {
                     if std::os::windows::fs::MetadataExt::file_attributes(&meta)
@@ -902,8 +912,11 @@ impl Directory {
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
             return Err(Error::IsADirectory);
         }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(Error::Denied);
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(Error::HardLink);
         }
         if verify_full_name || name.to_str().is_none_or(|s| s.contains('~')) {
             check_name(&file, &self.path.join(name))?;
@@ -982,6 +995,16 @@ pub(super) fn open_file_with_access(
         .open(path)
     {
         Ok(file) => file,
+        Err(error)
+            if error.raw_os_error().is_some_and(|code| {
+                matches!(
+                    code as u32,
+                    ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DELETE_PENDING
+                )
+            }) =>
+        {
+            return Err(Error::FileInUse);
+        }
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             if let Ok(meta) = fs::symlink_metadata(path) {
                 if std::os::windows::fs::MetadataExt::file_attributes(&meta)
@@ -1007,8 +1030,11 @@ fn validate_file(file: &File, path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION>
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         return Err(Error::IsADirectory);
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(Error::Denied);
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(Error::HardLink);
     }
     check_name(file, path)?;
     Ok(info)

@@ -207,6 +207,7 @@ impl Agent<'_> {
                 recovering_length = false;
                 length_recovery_used = false;
                 run.partial = None;
+                run.repeats.reset();
                 verification_warned = false;
                 empty_stop_retries_used = 0;
                 consecutive_transient_retries = 0;
@@ -488,6 +489,13 @@ impl Agent<'_> {
                             continue;
                         }
                     };
+                    if let Some(message) = validation::same_path_conflict(self.tools, &calls) {
+                        if let Some(attempt) = defer_attempt.take() {
+                            store.record_model_attempt(attempt).await?;
+                        }
+                        rejection = Some(Rejection::batch(CorrectionKind::Conflict, message));
+                        continue;
+                    }
                     if self.limits.expect_task_list
                         && store.current_run_has_task_list().await? == Some(false)
                         && !(calls.len() == 1
@@ -567,6 +575,30 @@ impl Agent<'_> {
                         if let Some(attempt) = defer_attempt.take() {
                             store.record_model_attempt(attempt).await?;
                         }
+                        continue;
+                    }
+                    if let Some(message) = validation::duplicate_calls_in_batch(&calls) {
+                        if let Some(attempt) = defer_attempt.take() {
+                            store.record_model_attempt(attempt).await?;
+                        }
+                        rejection = Some(Rejection::batch(CorrectionKind::Loop, message));
+                        continue;
+                    }
+                    let repeat_count = run.repeats.observe(validation::repeat_signature(&calls));
+                    if repeat_count >= MAX_IDENTICAL_TOOL_BATCHES {
+                        if let Some(attempt) = defer_attempt.take() {
+                            store.record_model_attempt(attempt).await?;
+                        }
+                        return Err(RunError::Limit(TOOL_LOOP_LIMIT));
+                    }
+                    if repeat_count >= 2 {
+                        if let Some(attempt) = defer_attempt.take() {
+                            store.record_model_attempt(attempt).await?;
+                        }
+                        rejection = Some(Rejection::batch(
+                            CorrectionKind::Loop,
+                            "You already made this exact tool call in the previous batch. No calls were executed. Reuse the previous result or choose a different action.".into(),
+                        ));
                         continue;
                     }
                     let can_pre_authorize = store.is_durable()
@@ -1248,5 +1280,148 @@ mod transient_retry_tests {
             .await;
         assert_eq!(report.state, RunState::Cancelled);
         assert_eq!(provider.call_count(), 1);
+    }
+
+    struct ProbeTools {
+        definitions: Vec<ToolDefinition>,
+    }
+
+    impl ToolRegistry for ProbeTools {
+        fn definitions(&self) -> &[ToolDefinition] {
+            &self.definitions
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _call: &'a ValidatedCall,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, ToolOutcome> {
+            Box::pin(async {
+                ToolOutcome::Success {
+                    result: serde_json::json!({"ok": true}),
+                }
+            })
+        }
+    }
+
+    struct AllowAll;
+
+    impl ToolPolicy for AllowAll {
+        fn authorize<'a>(&'a self, _call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
+            Box::pin(async { Decision::Allow })
+        }
+    }
+
+    struct LoopProvider {
+        caps: ModelCapabilities,
+        calls: Mutex<usize>,
+    }
+
+    impl ModelProvider for LoopProvider {
+        fn name(&self) -> &str {
+            "loop-fixture"
+        }
+
+        fn capabilities(&self, _model: &str) -> Option<&ModelCapabilities> {
+            Some(&self.caps)
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: ModelRequest<'a>,
+            emit: &'a mut ModelSink<'_>,
+        ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+            Box::pin(async move {
+                let number = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                emit(ModelEvent::Started { request_id: None })?;
+                emit(ModelEvent::ToolCallStarted {
+                    index: 0,
+                    id: format!("loop-{number}"),
+                    name: "manage_tasks".into(),
+                })?;
+                emit(ModelEvent::ToolArgumentsDelta {
+                    index: 0,
+                    delta: r#"{"action":"create","tasks":[{"description":"probe"}]}"#.into(),
+                })?;
+                Ok(FinishReason::ToolCalls)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_tool_batches_warn_and_then_stop_the_run() {
+        let provider = LoopProvider {
+            caps: ModelCapabilities {
+                id: "loop-model".into(),
+                supports_tools: true,
+                supports_reasoning: false,
+                reasoning: None,
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                context_tokens: None,
+                max_input_tokens: None,
+                max_output_tokens: None,
+            },
+            calls: Mutex::new(0),
+        };
+        let tools = ProbeTools {
+            definitions: vec![ToolDefinition {
+                name: "manage_tasks".into(),
+                description: String::new(),
+                fields: [
+                    (
+                        "action".into(),
+                        crate::tools::Field {
+                            kind: crate::tools::FieldType::String,
+                            required: true,
+                        },
+                    ),
+                    (
+                        "tasks".into(),
+                        crate::tools::Field {
+                            kind: crate::tools::FieldType::ObjectArray(&[(
+                                "description",
+                                crate::tools::FieldType::String,
+                                true,
+                            )]),
+                            required: true,
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            }],
+        };
+        let policy = AllowAll;
+        let agent = make_agent(&provider, &tools, &policy);
+        let mut store = MemorySessionStore::default();
+        let (_, mut queue) = RunQueue::new();
+        let cancel = CancellationToken::new();
+        let mut notices = Vec::new();
+        let report = agent
+            .run(
+                &mut store,
+                &mut queue,
+                Some("probe repeatedly".into()),
+                &cancel,
+                |event| {
+                    if let RunEvent::ToolBatchRejected { notice } = event {
+                        notices.push(notice.to_owned());
+                    }
+                },
+            )
+            .await;
+        assert!(matches!(
+            report.result,
+            Err(RunError::Limit(TOOL_LOOP_LIMIT))
+        ));
+        assert_eq!(*provider.calls.lock().unwrap(), 3);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("Repeated tool call blocked"));
+        assert_eq!(report.evidence.len(), 1);
     }
 }

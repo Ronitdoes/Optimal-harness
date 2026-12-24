@@ -386,3 +386,124 @@ async fn futures_wait(run: &WorkspaceRun, batched_flush: bool) -> Vec<ToolOutcom
     let (a, b, c, d) = tokio::join!(f(0), f(1), f(2), f(3));
     vec![a, b, c, d]
 }
+
+#[tokio::test]
+async fn duplicate_batch_paths_and_same_path_batches_are_rejected_before_execution() {
+    let directory = scratch();
+    let target = directory.path().join("note.txt");
+    fs::write(&target, "original\n").unwrap();
+    let run = workspace(directory.path()).start_run();
+    let read = result(tool(&run, "read_file", json!({"path":"note.txt"})).await);
+    let batch = tool(
+        &run,
+        "batch_file_ops",
+        json!({
+            "operations": [
+                {
+                    "action": "edit",
+                    "path": "note.txt",
+                    "revision": read["revision"],
+                    "old_text": "original",
+                    "new_text": "first"
+                },
+                {
+                    "action": "edit",
+                    "path": "./note.txt",
+                    "revision": read["revision"],
+                    "old_text": "original",
+                    "new_text": "second"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            &batch,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::InvalidArgument),
+                message,
+                ..
+            } if message.contains("item 2 duplicates path")
+        ),
+        "{batch:?}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
+
+    let script = Script::new(vec![
+        (
+            "edit_file",
+            json!({
+                "path": "note.txt",
+                "revision": read["revision"],
+                "old_text": "original",
+                "new_text": "first"
+            }),
+        ),
+        (
+            "edit_file",
+            json!({
+                "path": "note.txt",
+                "revision": read["revision"],
+                "old_text": "original",
+                "new_text": "second"
+            }),
+        ),
+    ]);
+    let mut store = MemorySessionStore::default();
+    let (_, mut queue) = RunQueue::new();
+    let mut notices = Vec::new();
+    let report = script
+        .agent(&run, &run)
+        .run(
+            &mut store,
+            &mut queue,
+            Some("Edit the same path twice".into()),
+            &CancellationToken::new(),
+            |event| {
+                if let RunEvent::ToolBatchRejected { notice } = event {
+                    notices.push(notice.to_owned());
+                }
+            },
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("Conflicting tool batch blocked"),
+        "{notices:?}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
+}
+
+#[tokio::test]
+async fn ambiguous_edit_reports_occurrence_count() {
+    let directory = scratch();
+    let target = directory.path().join("note.txt");
+    fs::write(&target, "same\nsame\n").unwrap();
+    let run = workspace(directory.path()).start_run();
+    let read = result(tool(&run, "read_file", json!({"path":"note.txt"})).await);
+    let outcome = tool(
+        &run,
+        "edit_file",
+        json!({
+            "path": "note.txt",
+            "revision": read["revision"],
+            "old_text": "same",
+            "new_text": "changed"
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            &outcome,
+            ToolOutcome::Failed {
+                code: Some(ToolFailureCode::AmbiguousEdit),
+                message,
+                ..
+            } if message.contains("2 times")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "same\nsame\n");
+}

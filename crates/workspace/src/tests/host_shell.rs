@@ -92,6 +92,36 @@ async fn diagnostics_share_the_workspace_without_claiming_shell_changes() {
 }
 
 #[tokio::test]
+async fn powershell_preserves_native_exit_codes_with_stderr_and_pipelines() {
+    let directory = scratch();
+    let run = workspace(directory.path()).start_run();
+    let ok = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "shell": "powershell",
+                "command": "cmd /c \"echo stderr-marker 1>&2 & exit /b 0\" 2>&1 | Select-Object -Last 1"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(ok["exit_code"], 0, "{ok}");
+    let failed = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "shell": "powershell",
+                "command": "cmd /c \"echo fail-marker 1>&2 & exit /b 7\""
+            }),
+        )
+        .await,
+    );
+    assert_eq!(failed["exit_code"], 7, "{failed}");
+}
+
+#[tokio::test]
 async fn shell_selectors_are_canonical_before_approval_and_execution() {
     let directory = scratch();
     let run = workspace(directory.path()).start_run();
@@ -138,15 +168,17 @@ async fn shell_selectors_are_canonical_before_approval_and_execution() {
         ));
     }
     for (shell, command) in cases {
-        let output = result(
-            tool(
-                &run,
-                "execute_command",
-                json!({"shell":shell, "command":command}),
-            )
-            .await,
-        );
-        assert_eq!(output["exit_code"], 0, "{output}");
+        let outcome = tool(
+            &run,
+            "execute_command",
+            json!({"shell":shell, "command":command}),
+        )
+        .await;
+        let output = match outcome {
+            ToolOutcome::Success { result } | ToolOutcome::Applied { result } => result,
+            other => panic!("{shell} {command}: {other:?}"),
+        };
+        assert_eq!(output["exit_code"], 0, "{shell} {command}: {output}");
         assert_eq!(output["stdout"].as_str().unwrap().trim(), "selector_ok");
     }
 }

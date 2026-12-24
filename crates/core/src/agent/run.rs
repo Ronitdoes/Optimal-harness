@@ -33,6 +33,7 @@ impl Agent<'_> {
             emit: &mut emit,
             fence: RunFence::new(cancellation, self.limits.wall_time),
             reads: ReadProgress::default(),
+            repeats: RepeatGuard::default(),
             evidence: evidence::Ledger::default(),
             partial: None,
             pending_attempt: None,

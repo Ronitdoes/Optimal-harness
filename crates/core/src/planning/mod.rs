@@ -391,29 +391,32 @@ pub fn parse_task_command(call: &ValidatedCall) -> Result<TaskCommand, String> {
                 return Err("action 'update' requires at least one task update".into());
             }
             let mut updates = Vec::with_capacity(items.len());
-            for item in items {
+            for (index, item) in items.iter().enumerate() {
+                let position = index + 1;
                 let obj = item
                     .as_object()
-                    .ok_or_else(|| "each entry in `tasks` must be an object".to_owned())?;
+                    .ok_or_else(|| format!("task update {position} must be an object"))?;
                 let id = obj
                     .get("id")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "each task update requires a non-empty `id`".to_owned())?
+                    .ok_or_else(|| format!("task update {position} requires a non-empty `id`"))?
                     .to_owned();
                 let description = optional_description(obj.get("description"))?;
                 let status = obj
                     .get("status")
                     .and_then(Value::as_str)
                     .map(|s| {
-                        TaskStatus::parse(s).ok_or_else(|| format!("invalid task status `{s}`"))
+                        TaskStatus::parse(s).ok_or_else(|| {
+                            format!("task update {position} has invalid status `{s}`")
+                        })
                     })
                     .transpose()?;
                 let failure_reason = optional_non_empty(obj.get("failure_reason"))?;
                 if description.is_none() && status.is_none() && failure_reason.is_none() {
                     return Err(format!(
-                        "task update for `{id}` must specify `description`, `status`, or `failure_reason`"
+                        "task update {position} for `{id}` must specify `description`, `status`, or `failure_reason`"
                     ));
                 }
                 updates.push(TaskPatch {
@@ -739,16 +742,16 @@ fn parse_task_specs(items: &[Value]) -> Result<Vec<TaskSpec>, String> {
         return Err(format!("task list exceeds {MAX_TASKS_PER_LIST} items"));
     }
     let mut specs = Vec::with_capacity(items.len());
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        let position = index + 1;
         let obj = item
             .as_object()
-            .ok_or_else(|| "each task entry must be an object".to_owned())?;
+            .ok_or_else(|| format!("task {position} must be an object"))?;
         let description = optional_description(obj.get("description"))?
-            .ok_or_else(|| "each task requires a non-empty `description`".to_owned())?;
+            .ok_or_else(|| format!("task {position} requires a non-empty `description`"))?;
         let status = match obj.get("status").and_then(Value::as_str) {
-            Some(raw) => {
-                TaskStatus::parse(raw).ok_or_else(|| format!("invalid task status `{raw}`"))?
-            }
+            Some(raw) => TaskStatus::parse(raw)
+                .ok_or_else(|| format!("task {position} has invalid status `{raw}`"))?,
             None => TaskStatus::Pending,
         };
         let failure_reason = optional_non_empty(obj.get("failure_reason"))?;

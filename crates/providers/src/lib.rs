@@ -16,7 +16,7 @@ pub use catalog::{
     has_user_overrides, inspect_catalog, inspect_catalog_limited, is_provider_overridden,
     mutate_user_catalog, set_user_catalog_path,
 };
-pub use chat::discovery::{DiscoveredModel, fetch_live_models};
+pub use chat::discovery::{DiscoveredModel, FetchModelsError, fetch_live_models};
 pub use operation::{Operation, OperationResult, ProviderJob, run_operation};
 #[cfg(feature = "service")]
 pub use operation::{generate_image, write_output};

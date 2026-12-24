@@ -645,6 +645,34 @@ async fn cross_run_open_tasks_fallback_non_masking_and_gate_events_in_sqlite() {
     assert_eq!(cleared.total(), 0);
     assert!(!cleared.from_prior_run);
 
+    let added = store
+        .apply_task_command(TaskCommand::Add {
+            list_id: None,
+            tasks: vec![TaskSpec {
+                description: "Added without list_id".into(),
+                status: TaskStatus::Pending,
+                failure_reason: None,
+            }],
+        })
+        .await
+        .expect("add without list_id targets the previous list");
+    assert_eq!(added.tasks.len(), 3);
+    let reversed: Vec<String> = added
+        .tasks
+        .iter()
+        .rev()
+        .map(|task| task.id.clone())
+        .collect();
+    let reordered = store
+        .apply_task_command(TaskCommand::Reorder {
+            list_id: None,
+            task_ids: reversed.clone(),
+        })
+        .await
+        .expect("reorder without list_id targets the previous list");
+    let actual: Vec<String> = reordered.tasks.iter().map(|task| task.id.clone()).collect();
+    assert_eq!(actual, reversed);
+
     let events = db.replay(SESSION, 0).await.unwrap();
     assert!(events.iter().any(|e| {
         e.kind == "premature_stop_gate"

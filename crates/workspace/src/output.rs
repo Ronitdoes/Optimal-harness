@@ -90,7 +90,7 @@ impl Stream {
         match name {
             "stdout" => Ok(Self::Stdout),
             "stderr" => Ok(Self::Stderr),
-            _ => Err(Error::Invalid),
+            _ => Err(Error::InvalidDetail("stream must be stdout or stderr.")),
         }
     }
 }

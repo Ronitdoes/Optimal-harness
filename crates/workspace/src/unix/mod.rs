@@ -45,18 +45,24 @@ enum Error {
         "Use a regular local file or directory. Links, special files and reserved paths are unavailable."
     )]
     Denied,
+    #[error("The file has multiple hard links and cannot be accessed through the workspace tools.")]
+    HardLink,
     #[error("Choose a local APFS project on macOS or an ext filesystem with mount IDs on Linux.")]
     Unsupported,
     #[error("The file or project is busy. Try again after other writes finish.")]
     Busy,
     #[error("The destination already exists. Read its revision before editing.")]
     Exists,
-    #[error("The revision is stale. Read the file again.")]
+    #[error(
+        "The revision is stale. Read the file again and use the returned revision. Do not batch multiple edits to the same path."
+    )]
     Stale,
     #[error("old_text was not found.")]
     EditTextNotFound,
-    #[error("old_text matches more than once.")]
-    AmbiguousEdit,
+    #[error(
+        "old_text occurs {0} times in the file. Include more surrounding context to make it unique."
+    )]
+    AmbiguousEdit(usize),
     #[error(
         "Changes require an owned, writable file without special mode bits or extended attributes."
     )]
@@ -83,6 +89,8 @@ enum Error {
     Invalid,
     #[error("{0}")]
     InvalidDetail(&'static str),
+    #[error("{0}")]
+    InvalidDetailOwned(String),
     #[error("timeout_seconds must be an integer between 1 and {max_seconds}.")]
     InvalidTimeout { max_seconds: u64 },
     #[error("Background session '{0}' was not found.")]
@@ -116,14 +124,14 @@ impl Error {
     fn outcome(self) -> ToolOutcome {
         use ToolFailureCode as Code;
         let code = match &self {
-            Self::Denied | Self::Metadata => Code::PermissionDenied,
+            Self::Denied | Self::HardLink | Self::Metadata => Code::PermissionDenied,
             Self::Cancelled => return ToolOutcome::Interrupted { result: None },
             Self::Recovery(_) => Code::RecoveryRequired,
             Self::Busy => Code::FileInUse,
             Self::Exists => Code::DestinationExists,
             Self::Stale => Code::RevisionMismatch,
             Self::EditTextNotFound => Code::EditTextNotFound,
-            Self::AmbiguousEdit => Code::AmbiguousEdit,
+            Self::AmbiguousEdit(_) => Code::AmbiguousEdit,
             Self::Changed => Code::Conflict,
             Self::WaitTimeout(_) => Code::CommandTimeout,
             Self::HttpFailed(_) => Code::HttpFailed,
@@ -265,6 +273,47 @@ impl ToolPolicy for Workspace {
 }
 
 impl ToolRegistry for Workspace {
+    fn mutation_path_keys(&self, call: &ValidatedCall) -> Vec<String> {
+        let path_key = |value: Option<&Value>| {
+            value.and_then(Value::as_str).map(|path| {
+                let normalized = path.replace('\\', "/");
+                normalized
+                    .strip_prefix("./")
+                    .unwrap_or(&normalized)
+                    .to_owned()
+            })
+        };
+        if call.name() == "batch_file_ops" {
+            let keys: std::collections::BTreeSet<String> = call
+                .arguments()
+                .get("operations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| path_key(item.get("path")))
+                .collect();
+            return keys.into_iter().collect();
+        }
+        match call.name() {
+            "edit_file" | "delete_file" | "delete_directory" => {
+                path_key(call.arguments().get("path")).into_iter().collect()
+            }
+            "write_file" => {
+                let propose = call
+                    .arguments()
+                    .get("propose")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if propose {
+                    Vec::new()
+                } else {
+                    path_key(call.arguments().get("path")).into_iter().collect()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn project_instructions(
         &self,
         task: &[optimal_core::model::Message],
@@ -315,6 +364,35 @@ impl ToolRegistry for Workspace {
             }
             let (root, call, token) = (self.root.clone(), call.clone(), cancel.clone());
             if call.name() == "execute_command" {
+                let args = call.arguments();
+                let command = args.get("command").and_then(Value::as_str);
+                let program = args.get("program").and_then(Value::as_str);
+                let invalid = if let Some(command) = command {
+                    if command.is_empty() || command.contains('\0') {
+                        Some(Error::InvalidDetail(
+                            "command must be non-empty and contain no NUL characters.",
+                        ))
+                    } else if program.is_some() {
+                        Some(Error::InvalidDetail(
+                            "Specify either command or program, not both.",
+                        ))
+                    } else {
+                        None
+                    }
+                } else if let Some(program) = program {
+                    if program.is_empty() || program.contains('\0') {
+                        Some(Error::InvalidDetail(
+                            "program must be non-empty and contain no NUL characters.",
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(Error::InvalidDetail("command or program is required."))
+                };
+                if let Some(error) = invalid {
+                    return error.outcome();
+                }
                 let start = std::time::Instant::now();
                 let args = call.arguments();
                 let path = args
@@ -393,17 +471,64 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
     let args = call.arguments();
     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
     match call.name() {
-        "read_file" => page::read(
-            path,
-            || {
-                let (bytes, meta) = root.read(path, false, MAX_FILE)?;
-                let revision = revision(&meta, &bytes);
-                Ok((page::text(bytes)?, revision))
-            },
-            number(call, "start_line", 1)?,
-            number(call, "max_lines", page::READ_MAX_LINES)?,
-            number(call, "byte_offset", 0)?,
-        ),
+        "read_file" => {
+            let start = number(call, "start_line", 1)?;
+            let count = number(call, "max_lines", page::READ_MAX_LINES)?;
+            let offset = number(call, "byte_offset", 0)?;
+            if start == 0 {
+                return Err(Error::InvalidStartLine);
+            }
+            if count == 0 {
+                return Err(Error::InvalidDetail("max_lines must be at least 1."));
+            }
+            if count > page::READ_MAX_LINES {
+                return Err(Error::ReadLineLimit {
+                    limit: page::READ_MAX_LINES,
+                });
+            }
+            let file = root.open(path, false, false)?;
+            let meta = file.metadata()?;
+            use std::os::unix::fs::MetadataExt;
+            if meta.len() > MAX_FILE as u64 {
+                use sha2::{Digest, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(meta.dev().to_be_bytes());
+                hasher.update(meta.ino().to_be_bytes());
+                hasher.update(meta.ctime().to_be_bytes());
+                hasher.update(meta.ctime_nsec().to_be_bytes());
+                let value = page::read_stream(
+                    path,
+                    &mut &file,
+                    meta.len(),
+                    start,
+                    count,
+                    offset,
+                    &mut hasher,
+                )?;
+                let after = file.metadata()?;
+                if after.nlink() != 1
+                    || after.ctime() != meta.ctime()
+                    || after.ctime_nsec() != meta.ctime_nsec()
+                    || after.len() != meta.len()
+                {
+                    return Err(Error::Changed);
+                }
+                Ok(value)
+            } else {
+                drop(file);
+                page::read(
+                    path,
+                    || {
+                        let (bytes, meta) = root.read(path, false, MAX_FILE)?;
+                        let revision = revision(&meta, &bytes);
+                        Ok((page::text(bytes)?, revision))
+                    },
+                    start,
+                    count,
+                    offset,
+                )
+            }
+        }
         "list_files" => scan::list(
             root,
             path,
@@ -411,13 +536,20 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
             cancel,
         ),
         "search" => scan::search(root, path, call, cancel),
-        "git_status" | "git_diff" => git::inspect(
-            root,
-            path,
-            args.get("file").and_then(Value::as_str),
-            call.name() == "git_diff",
-            cancel,
-        ),
+        "git_status" | "git_diff" => {
+            if args.get("path").is_some() && args.get("file").is_some() {
+                return Err(Error::InvalidDetail(
+                    "Specify either path or file, not both.",
+                ));
+            }
+            git::inspect(
+                root,
+                path,
+                args.get("file").and_then(Value::as_str),
+                call.name() == "git_diff",
+                cancel,
+            )
+        }
         _ => Err(Error::Denied),
     }
 }
@@ -446,13 +578,27 @@ impl Workspace {
                 }
                 http::execute(request, cancel).await
             }
-            "read_command_output" => self.history.lock().map_err(|_| Error::Busy)?.page(
-                text("output_ref").ok_or(Error::Invalid)?,
-                output::Stream::parse(text("stream").ok_or(Error::Invalid)?)?,
-                number(call, "offset", 0)?,
-                number(call, "max_bytes", output::MAX_PAGE)?,
-                text("pattern"),
-            ),
+            "read_command_output" => {
+                let max_bytes = number(call, "max_bytes", output::MAX_PAGE).map_err(|_| {
+                    Error::InvalidDetail("max_bytes must be an integer between 4 and 16384.")
+                })?;
+                if !(4..=output::MAX_PAGE).contains(&max_bytes) {
+                    return Err(Error::InvalidDetail(
+                        "max_bytes must be an integer between 4 and 16384.",
+                    ));
+                }
+                let stream = output::Stream::parse(
+                    text("stream")
+                        .ok_or(Error::InvalidDetail("stream must be stdout or stderr."))?,
+                )?;
+                self.history.lock().map_err(|_| Error::Busy)?.page(
+                    text("output_ref").ok_or(Error::InvalidDetail("output_ref is required."))?,
+                    stream,
+                    number(call, "offset", 0)?,
+                    max_bytes,
+                    text("pattern"),
+                )
+            }
             "bg_process" => {
                 let (registry, root, call, cancel) = (
                     self.processes.clone(),

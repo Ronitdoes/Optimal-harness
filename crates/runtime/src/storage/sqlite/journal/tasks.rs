@@ -123,7 +123,7 @@ pub(in crate::storage::sqlite) fn apply_task_command(
             list_id
         }
         TaskCommand::Add { list_id, tasks } => {
-            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref(), false)?;
+            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref(), true)?;
             let current = load_task_list_tx(&tx, run.branch, &list_id)?;
             if current.tasks.len() + tasks.len() > MAX_TASKS_PER_LIST {
                 return Err(error("task list exceeds maximum item count"));
@@ -167,11 +167,17 @@ pub(in crate::storage::sqlite) fn apply_task_command(
                  WHERE branch_id = ?5 AND list_id = ?6 AND id = ?7",
             )?;
             for patch in updates {
-                let existing = current
-                    .tasks
-                    .iter()
-                    .find(|t| t.id == patch.id)
-                    .ok_or_else(|| error("task id was not found in the active task list"))?;
+                let existing =
+                    current
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == patch.id)
+                        .ok_or_else(|| {
+                            error(&format!(
+                                "task id `{}` was not found in the active task list",
+                                patch.id
+                            ))
+                        })?;
                 let description = patch
                     .description
                     .unwrap_or_else(|| existing.description.clone());
@@ -201,7 +207,7 @@ pub(in crate::storage::sqlite) fn apply_task_command(
             list_id
         }
         TaskCommand::Reorder { list_id, task_ids } => {
-            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref(), false)?;
+            let list_id = resolve_target_list_id(&tx, run, list_id.as_deref(), true)?;
             let current = load_task_list_tx(&tx, run.branch, &list_id)?;
             let unique: std::collections::HashSet<&str> =
                 task_ids.iter().map(String::as_str).collect();

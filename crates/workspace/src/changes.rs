@@ -25,9 +25,9 @@ pub(super) fn apply(text: &str, change: Change<'_>) -> Result<String> {
                 return Err(Error::InvalidDetail("old_text must be non-empty."));
             }
             let start = source.find(&old).ok_or(Error::EditTextNotFound)?;
-            let after_first = start + old.chars().next().expect("old text is nonempty").len_utf8();
-            if source[after_first..].contains(&old) {
-                return Err(Error::AmbiguousEdit);
+            let occurrences = source.match_indices(&old).count();
+            if occurrences > 1 {
+                return Err(Error::AmbiguousEdit(occurrences));
             }
             let end = start + old.len();
             let style = if old.contains('\n') { &old } else { source };

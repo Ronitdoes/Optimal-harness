@@ -252,30 +252,44 @@ async fn workspace_paths_reject_links_junctions_and_streams() {
         "junction/secret.txt",
         "ordinary.txt:stream",
     ] {
-        assert_eq!(
-            tool(&run, "read_file", json!({"path":path})).await,
-            ToolOutcome::Denied,
+        assert!(
+            matches!(
+                tool(&run, "read_file", json!({"path": path})).await,
+                ToolOutcome::Failed {
+                    code: Some(ToolFailureCode::PermissionDenied),
+                    message,
+                    ..
+                } if !message.is_empty()
+            ),
             "{path}"
         );
     }
-    assert_eq!(
+    assert!(matches!(
         tool(
             &run,
             "write_file",
             json!({"path":"junction/new.txt", "content":"blocked"})
         )
         .await,
-        ToolOutcome::Denied
-    );
-    assert_eq!(
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            message,
+            ..
+        } if !message.is_empty()
+    ));
+    assert!(matches!(
         tool(
             &run,
             "execute_command",
             json!({"path":"junction","command":"dir /a"})
         )
         .await,
-        ToolOutcome::Denied
-    );
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            message,
+            ..
+        } if !message.is_empty()
+    ));
     assert!(!outside.join("new.txt").exists());
 }
 

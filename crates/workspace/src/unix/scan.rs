@@ -19,6 +19,7 @@ fn directory(parent: &std::fs::File, name: &str) -> Result<bool> {
     match FileType::from_raw_mode(meta.st_mode) {
         FileType::Directory => Ok(true),
         FileType::RegularFile if meta.st_nlink == 1 => Ok(false),
+        FileType::RegularFile => Err(Error::HardLink),
         _ => Err(Error::Denied),
     }
 }
@@ -33,6 +34,7 @@ pub(super) fn list(
     let mut remaining = fs::MAX_ENTRIES;
     let mut entries = Vec::new();
     let mut truncated = false;
+    let mut skipped_hard_links = 0;
     let mut budget = 256 * 1024;
     for name in fs::names(&dir, &mut remaining)? {
         if cancel.is_cancelled() {
@@ -41,8 +43,13 @@ pub(super) fn list(
         if !fs::visible(&name) {
             continue;
         }
-        let Ok(is_dir) = directory(&dir, &name) else {
-            continue;
+        let is_dir = match directory(&dir, &name) {
+            Ok(is_dir) => is_dir,
+            Err(Error::HardLink) => {
+                skipped_hard_links += 1;
+                continue;
+            }
+            Err(_) => continue,
         };
         let child = join(path, &name);
         if root.open(&child, is_dir, false).is_err() {
@@ -63,7 +70,17 @@ pub(super) fn list(
         budget -= cost;
         entries.push(item);
     }
-    Ok(json!({"entries":entries,"truncated":truncated}))
+    let mut result = json!({
+        "entries": entries,
+        "truncated": truncated || skipped_hard_links > 0
+    });
+    if skipped_hard_links > 0 {
+        result["skipped_hard_links"] = json!(skipped_hard_links);
+        if !truncated {
+            result["truncation_reason"] = json!("hard_links");
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn walk(
@@ -164,11 +181,19 @@ pub(super) fn search(
     {
         "filename" => true,
         "content" => false,
-        _ => return Err(Error::Invalid),
+        _ => return Err(Error::InvalidDetail("mode must be content or filename.")),
     };
-    let limit = number(call, "max_matches", 100)?;
-    if !(1..=1000).contains(&limit) || pattern.len() > 2048 {
-        return Err(Error::Invalid);
+    let limit = number(call, "max_matches", 100)
+        .map_err(|_| Error::InvalidDetail("max_matches must be an integer between 1 and 1000."))?;
+    if !(1..=1000).contains(&limit) {
+        return Err(Error::InvalidDetail(
+            "max_matches must be an integer between 1 and 1000.",
+        ));
+    }
+    if pattern.len() > 2048 {
+        return Err(Error::InvalidDetail(
+            "pattern must be at most 2048 bytes and contain no NUL characters.",
+        ));
     }
     let case_sensitive = flag("case_sensitive", true);
     let literal = (case_sensitive
@@ -194,11 +219,12 @@ pub(super) fn search(
         _ => false,
     };
     let mut matches = Vec::new();
+    let mut hits = Vec::new();
     let mut truncated = false;
     let mut skipped = false;
     let mut output = 256 * 1024;
     let mut input = 64 * 1024 * 1024;
-    let mut push = |s: String| {
+    let mut push = |s: String, hit: Value| {
         let cost = json!(s).to_string().len() + 1;
         if matches.len() == limit || cost > output {
             truncated = true;
@@ -206,6 +232,7 @@ pub(super) fn search(
         }
         output -= cost;
         matches.push(s);
+        hits.push(hit);
         true
     };
     let mut visit = |name: &str| -> Result<bool> {
@@ -227,7 +254,7 @@ pub(super) fn search(
             return Ok(true);
         }
         if filename {
-            return Ok(!is_match(name) || push(name.to_owned()));
+            return Ok(!is_match(name) || push(name.to_owned(), json!({"path": name})));
         }
         let Ok((bytes, _)) = root.read(name, false, MAX_FILE) else {
             skipped = true;
@@ -247,7 +274,13 @@ pub(super) fn search(
             return Ok(true);
         };
         for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-            if is_match(line) && !push(format!("{name}:{}:{line}", i + 1)) {
+            let line_number = i + 1;
+            if is_match(line)
+                && !push(
+                    format!("{name}:{line_number}:{line}"),
+                    json!({"path": name, "line": line_number, "text": line}),
+                )
+            {
                 return Ok(false);
             }
         }
@@ -265,6 +298,6 @@ pub(super) fn search(
         )?
     };
     Ok(
-        json!({"matches":matches,"truncated":truncated,"coverage_complete":complete && !skipped,"max_matches":limit}),
+        json!({"matches":matches,"hits":hits,"truncated":truncated,"coverage_complete":complete && !skipped,"max_matches":limit}),
     )
 }

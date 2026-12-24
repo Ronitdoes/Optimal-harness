@@ -508,6 +508,10 @@ impl ToolRegistry for HarnessTools {
         self.existing.exclusive_path_key(call)
     }
 
+    fn mutation_path_keys(&self, call: &ValidatedCall) -> Vec<String> {
+        self.existing.mutation_path_keys(call)
+    }
+
     fn definitions(&self) -> &[ToolDefinition] {
         &self.definitions
     }
@@ -654,6 +658,10 @@ impl ToolRegistry for MediaTools {
 
     fn exclusive_path_key(&self, call: &ValidatedCall) -> Option<String> {
         self.existing.exclusive_path_key(call)
+    }
+
+    fn mutation_path_keys(&self, call: &ValidatedCall) -> Vec<String> {
+        self.existing.mutation_path_keys(call)
     }
 
     fn execute_batch_edits<'a>(

@@ -62,6 +62,35 @@ const EMPTY_STOP_INSTRUCTION: &str = concat!(
     "Continue with the required tool call(s) or provide a complete text response."
 );
 const WALL_TIME_WARNING: &str = "The run reached its time limit before a final answer was available. Send a follow-up to resume from the saved conversation.";
+const MAX_IDENTICAL_TOOL_BATCHES: usize = 3;
+const TOOL_LOOP_LIMIT: &str = "tool_call_loop";
+
+#[derive(Default)]
+struct RepeatGuard {
+    signature: Option<Vec<String>>,
+    count: usize,
+}
+
+impl RepeatGuard {
+    fn observe(&mut self, signature: Option<Vec<String>>) -> usize {
+        let Some(signature) = signature else {
+            self.signature = None;
+            self.count = 0;
+            return 0;
+        };
+        if self.signature.as_ref() == Some(&signature) {
+            self.count += 1;
+        } else {
+            self.signature = Some(signature);
+            self.count = 1;
+        }
+        self.count
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 enum FinalAnswer {
     Deadline,
@@ -276,6 +305,7 @@ struct Run<'a> {
     emit: &'a mut (dyn FnMut(RunEvent<'_>) + Send),
     fence: RunFence,
     reads: ReadProgress,
+    repeats: RepeatGuard,
     evidence: evidence::Ledger,
     partial: Option<Message>,
     pending_attempt: Option<ModelAttempt>,

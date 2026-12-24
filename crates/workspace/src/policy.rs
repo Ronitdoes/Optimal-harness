@@ -7,6 +7,9 @@ impl ToolPolicy for WorkspaceRun {
                 Operation::parse(&self.workspace, call),
                 Ok(_)
                     | Err(Error::Invalid
+                        | Error::UnsafePath
+                        | Error::InvalidDetail(_)
+                        | Error::InvalidDetailOwned(_)
                         | Error::EmptySearchPattern
                         | Error::InvalidRevision
                         | Error::InvalidStartLine

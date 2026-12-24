@@ -426,13 +426,22 @@ async fn delete_directory_only_removes_empty_granted_directories() {
         tool(&read_only, "delete_directory", args.clone()).await,
         ToolOutcome::Denied
     );
-    for path in [".", "junction"] {
-        assert_eq!(
-            tool(&run, "delete_directory", json!({"path": path})).await,
-            ToolOutcome::Denied,
-            "{path}"
-        );
-    }
+    assert!(matches!(
+        tool(&run, "delete_directory", json!({"path": "."})).await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            message,
+            ..
+        } if message.contains("not allowed")
+    ));
+    assert!(matches!(
+        tool(&run, "delete_directory", json!({"path": "junction"})).await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            message,
+            ..
+        } if message.contains("not allowed")
+    ));
     assert_eq!(
         tool(&run, "delete_directory", json!({"path": "file.txt"})).await,
         Error::NotADirectory.tool_failure()
@@ -723,6 +732,7 @@ async fn list_revisions_returned_revisions_and_batch_file_ops_work() {
     let root = scratch.path();
     fs::write(root.join("alpha.txt"), "one\ntwo\n").unwrap();
     fs::write(root.join("remove.txt"), "delete me\n").unwrap();
+    fs::write(root.join("delta.txt"), "three\n").unwrap();
 
     let run = Workspace::open(
         root,
@@ -757,7 +767,7 @@ async fn list_revisions_returned_revisions_and_batch_file_ops_work() {
                     {"action": "write", "path": "beta.txt", "content": "created in batch\n"},
                     {"action": "edit", "path": "alpha.txt", "revision": alpha_rev, "old_text": "two", "new_text": "TWO"},
                     {"action": "delete", "path": "remove.txt", "revision": remove_rev},
-                    {"action": "edit", "path": "alpha.txt", "revision": "0".repeat(64), "old_text": "one", "new_text": "ONE"},
+                    {"action": "edit", "path": "delta.txt", "revision": "0".repeat(64), "old_text": "three", "new_text": "THREE"},
                 ]
             }),
         )
@@ -937,4 +947,282 @@ async fn delete_directory_on_file_returns_not_a_directory_and_invalid_args_name_
             other => panic!("expected InvalidArgument for {name}, got {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn detailed_validation_errors_reach_the_caller() {
+    use ToolFailureCode::InvalidArgument;
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::write(root.join("note.txt"), "hello\n").unwrap();
+    fs::create_dir(root.join("folder")).unwrap();
+    let run = Workspace::open(
+        root,
+        WorkspaceGrant {
+            allow_write: true,
+            allow_shell: true,
+            ..Default::default()
+        },
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
+    for (name, args, needle) in [
+        (
+            "batch_file_ops",
+            json!({"operations": []}),
+            "between 1 and 64",
+        ),
+        (
+            "wait_for",
+            json!({"kind": "sleep", "duration_ms": 0}),
+            "duration_ms",
+        ),
+        (
+            "wait_for",
+            json!({"kind": "port", "port": 70000}),
+            "port must be",
+        ),
+        (
+            "http_request",
+            json!({"url": "ftp://127.0.0.1/x"}),
+            "http://",
+        ),
+        (
+            "http_request",
+            json!({"url": "http://127.0.0.1:1", "headers": "not-json"}),
+            "headers",
+        ),
+        (
+            "write_file",
+            json!({"path": "propose.txt", "content": "x", "propose": true}),
+            "propose requires",
+        ),
+        (
+            "search",
+            json!({"pattern": "x", "max_matches": 0}),
+            "max_matches",
+        ),
+        (
+            "read_command_output",
+            json!({"output_ref": "x", "stream": "stdout", "max_bytes": 3}),
+            "max_bytes",
+        ),
+        ("execute_command", json!({"command": ""}), "non-empty"),
+        (
+            "git_status",
+            json!({"path": ".", "file": "note.txt"}),
+            "path or file",
+        ),
+        (
+            "write_file",
+            json!({"path": "restore.txt", "restore_deleted": true}),
+            "No file deletion",
+        ),
+        (
+            "write_file",
+            json!({"path": "missing-content.txt"}),
+            "write_file requires content",
+        ),
+        (
+            "wait_for",
+            json!({"kind": "http"}),
+            "kind=http requires url",
+        ),
+        (
+            "bg_process",
+            json!({"action": "logs"}),
+            "action=logs requires session_id",
+        ),
+        (
+            "bg_process",
+            json!({"action": "write"}),
+            "action=write requires session_id",
+        ),
+        (
+            "bg_process",
+            json!({"action": "write", "session_id": "x"}),
+            "action=write requires input",
+        ),
+        (
+            "bg_process",
+            json!({"action": "stop"}),
+            "action=stop requires session_id",
+        ),
+        (
+            "bg_process",
+            json!({"action": "port_owner"}),
+            "action=port_owner requires port",
+        ),
+        (
+            "batch_file_ops",
+            json!({"operations": [
+                {"action": "write", "path": "batch-ok.txt", "content": "ok"},
+                {"action": "edit", "path": "note.txt"}
+            ]}),
+            "item 2 (edit) requires revision",
+        ),
+    ] {
+        match tool(&run, name, args).await {
+            ToolOutcome::Failed {
+                code: Some(InvalidArgument),
+                message,
+            } => assert!(message.contains(needle), "{name}: {message}"),
+            other => panic!("expected detailed InvalidArgument for {name}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "folder", "content": "x"})
+        )
+        .await,
+        Error::IsADirectory.tool_failure()
+    );
+    let created = result(
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "normal.txt", "content": "ok\n", "propose": false}),
+        )
+        .await,
+    );
+    assert_eq!(created["edit"], "applied");
+    assert_eq!(fs::read_to_string(root.join("normal.txt")).unwrap(), "ok\n");
+}
+
+#[tokio::test]
+async fn list_reports_hard_links_and_rejections_carry_details() {
+    use ToolFailureCode::PermissionDenied;
+    let scratch = scratch();
+    let root = scratch.path();
+    fs::write(root.join("hard.txt"), "data\n").unwrap();
+    fs::hard_link(root.join("hard.txt"), root.join("alias.txt")).unwrap();
+    let run = Workspace::open(
+        root,
+        WorkspaceGrant::default(),
+        WorkspacePrograms::default(),
+    )
+    .unwrap()
+    .start_run();
+    let listed = result(tool(&run, "list_files", json!({})).await);
+    assert_eq!(listed["entries"], json!([]));
+    assert_eq!(listed["skipped_hard_links"], 2);
+    assert_eq!(listed["truncated"], true);
+    assert_eq!(listed["truncation_reason"], "hard_links");
+    for (name, args) in [
+        ("read_file", json!({"path": "hard.txt"})),
+        ("search", json!({"mode": "filename", "pattern": "hard"})),
+    ] {
+        match tool(&run, name, args).await {
+            ToolOutcome::Failed {
+                code: Some(PermissionDenied),
+                message,
+            } => assert!(message.contains("hard links"), "{message}"),
+            other => panic!("expected PermissionDenied for {name}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_of_locked_file_reports_file_in_use() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let scratch = scratch();
+    let root = scratch.path();
+    let path = root.join("locked.txt");
+    fs::write(&path, "locked\n").unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let run = workspace(root).start_run();
+    assert_eq!(
+        tool(&run, "read_file", json!({"path": "locked.txt"})).await,
+        Error::FileInUse.tool_failure()
+    );
+    drop(lock);
+    let read = result(tool(&run, "read_file", json!({"path": "locked.txt"})).await);
+    assert_eq!(read["lines"][0]["text"], "locked");
+}
+
+#[tokio::test]
+async fn read_file_pages_files_over_the_single_read_limit() {
+    use std::fmt::Write as _;
+    let scratch = scratch();
+    let root = scratch.path();
+    let mut contents = String::new();
+    for i in 1..=150_000 {
+        writeln!(contents, "line {i}").unwrap();
+    }
+    assert!(contents.len() > paths::MAX_FILE);
+    fs::write(root.join("large.txt"), &contents).unwrap();
+    let mut invalid = vec![b'a'; paths::MAX_FILE + 8];
+    invalid[paths::MAX_FILE + 7] = 0xFF;
+    fs::write(root.join("large-binary.txt"), &invalid).unwrap();
+    let run = workspace(root).start_run();
+    let first = result(
+        tool(
+            &run,
+            "read_file",
+            json!({"path": "large.txt", "max_lines": 2}),
+        )
+        .await,
+    );
+    assert_eq!(first["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(first["lines"][0]["number"], 1);
+    assert_eq!(first["lines"][0]["text"], "line 1");
+    assert_eq!(first["lines"][1]["text"], "line 2");
+    assert_eq!(first["next_line"], 3);
+    assert_eq!(first["next"], json!({"start_line": 3, "byte_offset": 0}));
+    assert_eq!(first["truncated"], true);
+    let revision = first["revision"].as_str().unwrap().to_owned();
+    assert_eq!(revision.len(), 64);
+    let last = result(
+        tool(
+            &run,
+            "read_file",
+            json!({"path": "large.txt", "start_line": 150000, "max_lines": 1}),
+        )
+        .await,
+    );
+    assert_eq!(last["lines"][0]["number"], 150000);
+    assert_eq!(last["lines"][0]["text"], "line 150000");
+    assert_eq!(last["revision"].as_str(), Some(revision.as_str()));
+    assert_eq!(last["truncated"], false);
+    assert!(matches!(
+        tool(
+            &run,
+            "read_file",
+            json!({"path": "large.txt", "start_line": 150001}),
+        )
+        .await,
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::StartLineOutOfRange),
+            ..
+        }
+    ));
+    match tool(
+        &run,
+        "read_file",
+        json!({"path": "large-binary.txt", "max_lines": 1}),
+    )
+    .await
+    {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::InvalidArgument),
+            message,
+        } => assert!(message.contains("not UTF-8"), "{message}"),
+        other => panic!("expected invalid UTF-8 failure, got {other:?}"),
+    }
+    let listed = result(tool(&run, "list_files", json!({"include_revisions": true})).await);
+    let entry = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "large.txt")
+        .unwrap();
+    assert_eq!(entry["revision"].as_str(), Some(revision.as_str()));
 }

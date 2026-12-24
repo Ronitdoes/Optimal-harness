@@ -14,27 +14,12 @@ The desktop uses [Zed GPUI 0.3.0](https://github.com/zed-industries/gpui/tree/fe
 
 ```powershell
 rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
-$env:RUSTUP_TOOLCHAIN = '1.100.0-x86_64-pc-windows-gnu'
-
-$env:RUSTFLAGS = '-C link-self-contained=yes'
-$env:CARGO_PROFILE_DEV_DEBUG = '0'
-
-if ((gcc.exe -print-file-name=libktmw32.a) -eq 'libktmw32.a') {
-    $imports = New-Item -ItemType Directory -Force -Path target/phase0-imports
-    Push-Location $imports.FullName
-    try {
-        gendef.exe "$env:SystemRoot/System32/ktmw32.dll"
-        if ($LASTEXITCODE -ne 0) { throw 'gendef failed' }
-        dlltool.exe --dllname ktmw32.dll --input-def ktmw32.def --output-lib libktmw32.a
-        if ($LASTEXITCODE -ne 0) { throw 'dlltool failed' }
-    } finally {
-        Pop-Location
-    }
-    $env:LIBRARY_PATH = $imports.FullName
-}
+. .\scripts\windows-dev-env.ps1
 cargo build --locked -p optimal-desktop
 cargo run -p optimal-desktop --locked -- --smoke
 ```
+
+[`scripts/windows-dev-env.ps1`](../scripts/windows-dev-env.ps1) sets `RUSTUP_TOOLCHAIN`, `RUSTFLAGS` and `CARGO_PROFILE_DEV_DEBUG`. It locates the Windows SDK x64 `fxc.exe` for `GPUI_FXC_PATH`, generates `target/phase0-imports/libktmw32.a` with `gendef.exe` and `dlltool.exe` when GCC cannot find it, and sets `CC_x86_64_unknown_linux_gnu` and `AR_x86_64_unknown_linux_gnu` when gcc and ar are available for the Linux compile check. Dot-source the script so the variables remain in the current shell.
 
 Run the desktop command without `--smoke` to keep the window open. Click **Check responsiveness** while progress is streaming. Smoke mode verifies that the window renders multiple times while receiving events, checks the final sequence and exits automatically. Use a Windows session with a display and a working Direct3D driver. For the installed release build, see [Phase 5](phase-5.md#build-and-install).
 

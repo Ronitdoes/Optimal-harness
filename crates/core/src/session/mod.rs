@@ -129,6 +129,8 @@ pub enum CorrectionKind {
     TaskList,
     Plan,
     Replay,
+    Conflict,
+    Loop,
 }
 
 #[derive(Debug, Clone, Serialize)]

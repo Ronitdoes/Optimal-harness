@@ -214,8 +214,10 @@ pub(super) fn inspect(
             }
         }
     }
+    let change_list = crate::git_changes::changes(&porcelain);
     let mut result = json!({"porcelain":porcelain,"truncated":truncated,"coverage_complete":complete && !truncated,
-        "excluded_directories":[], "scope_note":"Raw file comparison. Untracked paths use project search exclusions. Git filters and attributes are not applied."});
+        "excluded_directories":[], "path_base":root.display_root(), "changes":change_list,
+        "scope_note":"Raw file comparison. Untracked paths use project search exclusions. Git filters and attributes are not applied."});
     if diff {
         result["staged"] = staged.into();
         result["unstaged"] = unstaged.into();

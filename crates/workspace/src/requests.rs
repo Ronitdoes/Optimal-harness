@@ -5,8 +5,7 @@ use std::time::Duration;
 
 pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
     let string = |name: &str| call.arguments().get(name).and_then(Value::as_str);
-    let required = |name: &str| string(name).ok_or(Error::Invalid);
-    let kind = required("kind")?;
+    let kind = string("kind").ok_or(Error::InvalidDetail("kind must be port, http, or sleep."))?;
     let timeout_ms = call
         .arguments()
         .get("timeout_ms")
@@ -49,7 +48,7 @@ pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
             wait::WaitTarget::Port { host, port }
         }
         "http" => {
-            let url = required("url")?;
+            let url = string("url").ok_or(Error::InvalidDetail("kind=http requires url."))?;
             http::HttpRequest::parse_url(url)?;
             let expected_status =
                 call.arguments()
@@ -78,7 +77,9 @@ pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
                 ))?;
             wait::WaitTarget::Sleep { duration_ms }
         }
-        _ => return Err(Error::Invalid),
+        _ => {
+            return Err(Error::InvalidDetail("kind must be port, http, or sleep."));
+        }
     };
     Ok(wait::WaitParams {
         target,
@@ -90,7 +91,6 @@ pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
 
 pub(super) fn http_params(call: &ValidatedCall) -> Result<(http::HttpRequest, Option<&str>)> {
     let string = |name: &str| call.arguments().get(name).and_then(Value::as_str);
-    let required = |name: &str| string(name).ok_or(Error::Invalid);
     let number = |name: &str, default: usize| {
         call.arguments().get(name).map_or(Ok(default), |value| {
             value
@@ -100,8 +100,10 @@ pub(super) fn http_params(call: &ValidatedCall) -> Result<(http::HttpRequest, Op
         })
     };
     let method = http::HttpRequest::parse_method(string("method").unwrap_or("GET"))?;
-    let url = http::HttpRequest::parse_url(required("url")?)?;
-    let headers = http::HttpRequest::parse_headers(string("headers"))?;
+    let url = http::HttpRequest::parse_url(
+        string("url").ok_or(Error::InvalidDetail("url is required."))?,
+    )?;
+    let headers = http::HttpRequest::parse_headers_value(call.arguments().get("headers"))?;
     let body_file = string("body_file");
     let body = string("body").map(|inline| inline.as_bytes().to_vec());
     if body.is_some() && body_file.is_some() {

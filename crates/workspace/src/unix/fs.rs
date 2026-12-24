@@ -224,6 +224,10 @@ impl Root {
             .map_err(|_| Error::Denied)
     }
 
+    pub(super) fn display_root(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+
     pub(super) fn open(&self, path: &str, directory: bool, git: bool) -> Result<File> {
         if !git && external(path) {
             let (base, local) = self.target(path)?;
@@ -245,19 +249,26 @@ impl Root {
             }
             let before = fs::statat(&file, name, AtFlags::SYMLINK_NOFOLLOW)?;
             let kind = FileType::from_raw_mode(before.st_mode);
-            if (dir && kind != FileType::Directory)
-                || (!dir && (kind != FileType::RegularFile || before.st_nlink != 1))
-            {
+            if dir && kind != FileType::Directory {
                 return Err(Error::Denied);
+            }
+            if !dir && kind != FileType::RegularFile {
+                return Err(Error::Denied);
+            }
+            if !dir && before.st_nlink != 1 {
+                return Err(Error::HardLink);
             }
             file = fs::openat(&file, name, flags(dir), Mode::empty())?.into();
             let meta = file.metadata()?;
             if meta.dev() != self.device
                 || meta.ino() != before.st_ino as u64
-                || (!dir && (!meta.is_file() || meta.nlink() != 1))
+                || (!dir && !meta.is_file())
                 || mount(&file)? != self.mount
             {
                 return Err(Error::Denied);
+            }
+            if !dir && meta.nlink() != 1 {
+                return Err(Error::HardLink);
             }
             exact_name(&file, name)?;
         }

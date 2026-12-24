@@ -176,21 +176,35 @@ impl<'a> ShellInvocation<'a> {
                 let _ = extra;
                 Ok((cmd, Vec::new(), staged))
             }
-            Self::PowerShell { script, pwsh } => Ok((
-                if *pwsh {
-                    path_env
+            Self::PowerShell { script, pwsh } => {
+                let exe = if *pwsh {
+                    let exe = path_env
                         .into_iter()
                         .flat_map(env::split_paths)
                         .filter(|dir| dir.is_absolute() && dir != work)
                         .map(|dir| dir.join("pwsh.exe"))
                         .find(|exe| exe.is_file())
-                        .ok_or(Error::ProgramUnavailable)?
+                        .ok_or(Error::ProgramUnavailable)?;
+                    resolve_app_alias(exe)
                 } else {
                     powershell_executable(path_env, script)?
-                },
-                powershell_args(script),
-                None,
-            )),
+                };
+                let args = powershell_args(script);
+                if is_windowsapps_path(&exe) {
+                    let mut batch = String::from("@echo off\r\n\"");
+                    batch.push_str(&exe.to_string_lossy());
+                    batch.push('"');
+                    for arg in &args {
+                        batch.push(' ');
+                        batch.push_str(&arg.to_string_lossy());
+                    }
+                    batch.push_str("\r\n");
+                    let staged = stage_cmd_script(&batch, script_dir)?;
+                    Ok((system32()?.join("cmd.exe"), Vec::new(), Some(staged)))
+                } else {
+                    Ok((exe, args, None))
+                }
+            }
             Self::Argv { program, args } => Ok((
                 resolve_program(program, work, path_env)?,
                 args.iter().map(OsString::from).collect(),
@@ -215,7 +229,8 @@ fn powershell_args(script: &str) -> Vec<OsString> {
          $OutputEncoding = [Console]::OutputEncoding\r\n\
          $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\r\n\
          $ProgressPreference = 'SilentlyContinue'\r\n\
-         {script}"
+         {script}\r\n\
+         if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
     );
     let mut bytes = Vec::with_capacity(wrapped.len() * 2);
     for unit in wrapped.encode_utf16() {
@@ -271,21 +286,63 @@ pub(super) fn resolve_program(
         let direct = dir.join(program);
         if has_ext {
             if direct.is_file() {
-                return Ok(direct);
+                return Ok(resolve_app_alias(direct));
             }
         } else {
             for ext in &exts {
                 let with_ext = dir.join(format!("{program}{ext}"));
                 if with_ext.is_file() {
-                    return Ok(with_ext);
+                    return Ok(resolve_app_alias(with_ext));
                 }
             }
             if direct.is_file() {
-                return Ok(direct);
+                return Ok(resolve_app_alias(direct));
             }
         }
     }
     Err(Error::ProgramUnavailable)
+}
+
+fn is_windowsapps_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("\\windowsapps\\")
+}
+
+fn resolve_app_alias(path: PathBuf) -> PathBuf {
+    if !is_windowsapps_path(&path) {
+        return path;
+    }
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return path;
+    };
+    if !name.eq_ignore_ascii_case("pwsh.exe") {
+        return path;
+    }
+    let Some(module_path) = env::var_os("PSModulePath") else {
+        return path;
+    };
+    for module_dir in env::split_paths(&module_path) {
+        if !module_dir.is_absolute() {
+            continue;
+        }
+        for ancestor in module_dir.ancestors() {
+            let Some(folder) = ancestor.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            if folder
+                .to_ascii_lowercase()
+                .starts_with("microsoft.powershell_")
+            {
+                let exe = ancestor.join("pwsh.exe");
+                if exe.is_file() {
+                    return exe;
+                }
+                break;
+            }
+        }
+    }
+    path
 }
 
 pub(super) fn self_termination_note(command: &str, code: Option<u32>) -> Option<&'static str> {
@@ -446,6 +503,9 @@ pub(super) fn host_invocation(
             Arguments::Cmd(cmd_path, *unicode)
         }
         (ShellInvocation::Cmd { command, unicode }, None) => Arguments::Cmd(command, *unicode),
+        (ShellInvocation::PowerShell { .. }, Some((cmd_path, _))) => {
+            Arguments::Cmd(cmd_path, false)
+        }
         (ShellInvocation::PowerShell { .. } | ShellInvocation::Argv { .. }, _) => {
             Arguments::Argv(&argv)
         }
@@ -473,6 +533,13 @@ fn prepare_cmd_script(
         script.push_str(line);
         script.push_str("\r\n");
     }
+    Ok(Some(stage_cmd_script(&script, script_dir)?))
+}
+
+fn stage_cmd_script(
+    script: &str,
+    script_dir: Option<&Path>,
+) -> Result<(String, tempfile::TempPath)> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("optimal-cmd-").suffix(".cmd");
     let mut file = match script_dir {
@@ -483,7 +550,7 @@ fn prepare_cmd_script(
     file.flush()?;
     let path = file.into_temp_path();
     let quoted = format!("\"{}\"", path.display());
-    Ok(Some((quoted, path)))
+    Ok((quoted, path))
 }
 
 const ALLOWED_HOST_VARS: &[&str] = &[
@@ -746,6 +813,7 @@ impl Process<'_> {
         startup.StartupInfo.hStdError = inherited[2];
         startup.lpAttributeList = attributes.raw();
         let mut process = PROCESS_INFORMATION::default();
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
         check(unsafe {
             CreateProcessW(
                 wide(program).as_ptr(),
@@ -753,15 +821,21 @@ impl Process<'_> {
                 null(),
                 null(),
                 1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                flags,
                 self.environment.as_ptr().cast(),
                 wide(self.work).as_ptr(),
                 &startup.StartupInfo,
                 &mut process,
             )
         })
-        .map_err(Error::Runner)?;
-        let _thread = owned(process.hThread)?;
+        .map_err(|error| {
+            Error::Runner(io::Error::new(
+                error.kind(),
+                format!("CreateProcessW: {error}"),
+            ))
+        })?;
+        let thread = owned(process.hThread)?;
+        drop(thread);
         Ok(owned(process.hProcess)?)
     }
 }

@@ -50,15 +50,25 @@ pub fn argv_command_line(program: &Path, args: &[std::ffi::OsString]) -> io::Res
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
-    #[error("Invalid local path or operation denied by the current permissions.")]
+    #[error(
+        "The workspace path or operation is not allowed: links, alternate data streams, reserved names and restricted paths are rejected."
+    )]
     Denied,
+    #[error(
+        "The workspace path or operation is not allowed: links, alternate data streams, reserved names and restricted paths are rejected."
+    )]
+    UnsafePath,
+    #[error("The file has multiple hard links and cannot be accessed through the workspace tools.")]
+    HardLink,
     #[error("The workspace changed while the operation was in progress.")]
     Conflict,
     #[error(
         "The destination already exists. Read the file first to obtain its revision before overwriting."
     )]
     DestinationExists,
-    #[error("The file revision is stale. Read the file again and use the returned revision.")]
+    #[error(
+        "The file revision is stale. Read the file again and use the returned revision. Do not batch multiple edits to the same path."
+    )]
     RevisionMismatch,
     #[error("The revision must be the 64-character hexadecimal value returned by read_file.")]
     InvalidRevision,
@@ -89,7 +99,7 @@ enum Error {
     },
     #[error("Another run is still using the requested file or workspace. No change was made.")]
     Busy,
-    #[error("The command runner could not start on Windows.")]
+    #[error("The command runner could not start on Windows: {0}")]
     Runner(#[source] io::Error),
     #[error(
         "Process cleanup could not be confirmed. End this run and check for surviving child processes. The workspace stays locked until Windows confirms they have exited."
@@ -130,6 +140,8 @@ enum Error {
     Invalid,
     #[error("{0}")]
     InvalidDetail(&'static str),
+    #[error("{0}")]
+    InvalidDetailOwned(String),
     #[error("timeout_seconds must be an integer between 1 and {max_seconds}.")]
     InvalidTimeout { max_seconds: u64 },
     #[error("Background session '{0}' was not found.")]
@@ -144,8 +156,10 @@ enum Error {
     OutputUnavailable,
     #[error("The file is not UTF-8 text.")]
     Text,
-    #[error("The old text occurs more than once.")]
-    AmbiguousEdit,
+    #[error(
+        "The old_text occurs {0} times in the file. Include more surrounding context to make it unique."
+    )]
+    AmbiguousEdit(usize),
     #[error("The command exceeded its time limit.")]
     Timeout,
     #[error("HTTP request failed: {0}")]
@@ -187,6 +201,7 @@ impl Error {
             Self::Io(error) if error.kind() == io::ErrorKind::NotFound => {
                 (Some(NotFound), "Workspace path was not found.".into())
             }
+            Self::HardLink => (Some(PermissionDenied), self.to_string()),
             Self::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => (
                 Some(PermissionDenied),
                 "The filesystem denied access to the workspace path.".into(),
@@ -194,6 +209,7 @@ impl Error {
             Self::Io(_) => (Some(ScopeUnavailable), self.to_string()),
             Self::Invalid
             | Self::InvalidDetail(_)
+            | Self::InvalidDetailOwned(_)
             | Self::InvalidRevision
             | Self::InvalidStartLine
             | Self::InvalidSearchPattern
@@ -201,7 +217,7 @@ impl Error {
             | Self::Text => (Some(InvalidArgument), self.to_string()),
             Self::RevisionMismatch => (Some(RevisionMismatch), self.to_string()),
             Self::EditTextNotFound => (Some(EditTextNotFound), self.to_string()),
-            Self::AmbiguousEdit => (Some(AmbiguousEdit), self.to_string()),
+            Self::AmbiguousEdit(_) => (Some(AmbiguousEdit), self.to_string()),
             Self::Conflict => (Some(Conflict), self.to_string()),
             Self::DestinationExists => (Some(DestinationExists), self.to_string()),
             Self::NotADirectory => (Some(NotADirectory), self.to_string()),
@@ -234,9 +250,8 @@ impl Error {
             | Self::OutputLimit { .. }
             | Self::CommandLineLimit { .. }
             | Self::ShellCommandLimit { .. } => (Some(LimitExceeded), self.to_string()),
-            Self::Denied | Self::Cancelled | Self::CommandInterrupted(_) => {
-                (None, self.to_string())
-            }
+            Self::Denied | Self::UnsafePath => (Some(PermissionDenied), self.to_string()),
+            Self::Cancelled | Self::CommandInterrupted(_) => (None, self.to_string()),
         };
         ToolOutcome::Failed { message, code }
     }

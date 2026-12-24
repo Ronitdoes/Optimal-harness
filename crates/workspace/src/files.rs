@@ -98,6 +98,44 @@ pub(super) fn read(
     count: usize,
     offset: usize,
 ) -> Result<Value> {
+    if start == 0 {
+        return Err(Error::InvalidStartLine);
+    }
+    if count == 0 {
+        return Err(Error::InvalidDetail("max_lines must be at least 1."));
+    }
+    if count > page::READ_MAX_LINES {
+        return Err(Error::ReadLineLimit {
+            limit: page::READ_MAX_LINES,
+        });
+    }
+    let (parent, target) = root.read_target(path)?;
+    let name = target.file_name().ok_or(Error::Denied)?;
+    let (file, info) = parent.open_child_file_with_info(
+        root,
+        name,
+        windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+        true,
+    )?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    if size > MAX_FILE as u64 {
+        let stamp = info.ftLastWriteTime;
+        let identity = paths::identity(&file)?;
+        let mut hasher = Sha256::new();
+        hasher.update(identity.bytes());
+        hasher.update(stamp.dwHighDateTime.to_le_bytes());
+        hasher.update(stamp.dwLowDateTime.to_le_bytes());
+        return page::read_stream(
+            path.text(),
+            &mut &file,
+            size,
+            start,
+            count,
+            offset,
+            &mut hasher,
+        );
+    }
+    drop(file);
     page::read(
         path.text(),
         || {
@@ -111,6 +149,27 @@ pub(super) fn read(
 }
 
 pub(super) fn file_revision(root: &Root, path: &Relative) -> Option<String> {
+    let (parent, target) = root.read_target(path).ok()?;
+    let name = target.file_name()?;
+    let (file, info) = parent
+        .open_child_file_with_info(
+            root,
+            name,
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+            true,
+        )
+        .ok()?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    if size > MAX_FILE as u64 {
+        let stamp = info.ftLastWriteTime;
+        let identity = paths::identity(&file).ok()?;
+        let mut hasher = Sha256::new();
+        hasher.update(identity.bytes());
+        hasher.update(stamp.dwHighDateTime.to_le_bytes());
+        hasher.update(stamp.dwLowDateTime.to_le_bytes());
+        let value = page::read_stream(path.text(), &mut &file, size, 1, 1, 0, &mut hasher).ok()?;
+        return value["revision"].as_str().map(str::to_owned);
+    }
     Base::read(root, path).ok().map(|base| base.revision)
 }
 
@@ -120,6 +179,9 @@ pub(super) fn create(
     contents: &str,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    if root.directory(path).is_ok() {
+        return Err(Error::IsADirectory);
+    }
     let proposed = diff(path.text(), None, contents)?;
     let revision = publish_new(root, path, contents, cancel)?;
     Ok(json!({

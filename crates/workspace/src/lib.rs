@@ -1,6 +1,7 @@
 mod contention;
 mod definitions;
 mod diagnostics;
+mod git_changes;
 mod instructions;
 pub fn tool_definitions() -> Vec<optimal_core::tools::ToolDefinition> {
     definitions::definitions()

@@ -199,11 +199,12 @@ Use Rust 1.100.0, the checked-in lockfile and Python 3.11 or later for package v
 Follow the [Windows toolchain guide](docs/phase-0.md#reproduce-on-windows-x64) for GNU Rust and the Windows SDK shader compiler. The [installer](docs/phase-5.md#build-and-install) requires Inno Setup 7.1.1.
 
 ```powershell
-$env:RUSTUP_TOOLCHAIN = '1.100.0-x86_64-pc-windows-gnu'
-$env:RUSTFLAGS = '-C link-self-contained=yes'
+. .\scripts\windows-dev-env.ps1
 cargo build --locked --release -p optimal-desktop
 .\packaging\build-windows.ps1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe'
 ```
+
+The helper script sets the GNU Rust toolchain, linker flags and shader compiler path described in the [Windows toolchain guide](docs/phase-0.md#reproduce-on-windows-x64).
 
 ### macOS and Ubuntu
 

@@ -26,17 +26,35 @@ pub struct DiscoveredModel {
     pub description: Option<String>,
 }
 
+#[derive(Debug)]
+pub enum FetchModelsError {
+    InvalidEndpoint(String),
+    Request(String),
+}
+
+impl std::fmt::Display for FetchModelsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidEndpoint(message) | Self::Request(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for FetchModelsError {}
+
 pub async fn fetch_live_models(
     provider_id: &str,
     base_url_override: Option<&str>,
-) -> Result<Vec<DiscoveredModel>> {
+) -> std::result::Result<Vec<DiscoveredModel>, FetchModelsError> {
+    let invalid = |error: anyhow::Error| FetchModelsError::InvalidEndpoint(error.to_string());
+    let request_error = |error: anyhow::Error| FetchModelsError::Request(error.to_string());
     let resolved_base = match base_url_override {
         Some(url) => url.to_owned(),
         None => {
             if let Some(local) = local_base(provider_id) {
                 local.to_owned()
             } else {
-                let definition = provider(provider_id)?;
+                let definition = provider(provider_id).map_err(invalid)?;
                 definition
                     .models
                     .values()
@@ -46,25 +64,40 @@ pub async fn fetch_live_models(
                     })
                     .with_context(|| {
                         format!("provider {provider_id} has no configured base URL; pass base_url")
-                    })?
+                    })
+                    .map_err(invalid)?
             }
         }
     };
-    let base = base_url(provider_id, &resolved_base)?;
+    let base = base_url(provider_id, &resolved_base).map_err(invalid)?;
     let key = provider_key(provider_id).await.ok().flatten();
-    let request = client(&base)?
-        .get(endpoint(&base, &["models"])?)
+    let request = client(&base)
+        .map_err(|error| FetchModelsError::Request(error.to_string()))?
+        .get(
+            endpoint(&base, &["models"])
+                .map_err(|error| FetchModelsError::InvalidEndpoint(error.to_string()))?,
+        )
         .timeout(Duration::from_secs(15));
-    let response = authenticate(request, "authorization", key.as_deref())?
+    let response = authenticate(request, "authorization", key.as_deref())
+        .map_err(|error| FetchModelsError::Request(error.to_string()))?
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("could not reach {provider_id} models endpoint"))?;
-    let body: Value = crate::read_json(checked(response).await?).await?;
+        .map_err(|_| {
+            FetchModelsError::Request(format!("could not reach {provider_id} models endpoint"))
+        })?;
+    let body: Value = crate::read_json(
+        checked(response)
+            .await
+            .map_err(|error| FetchModelsError::Request(error.to_string()))?,
+    )
+    .await
+    .map_err(|error| FetchModelsError::Request(error.to_string()))?;
     let items = body["data"]
         .as_array()
         .or_else(|| body["models"].as_array())
         .or_else(|| body.as_array())
-        .context("unexpected models response shape (expected data array)")?;
+        .context("unexpected models response shape (expected data array)")
+        .map_err(request_error)?;
     Ok(items
         .iter()
         .filter_map(|entry| {

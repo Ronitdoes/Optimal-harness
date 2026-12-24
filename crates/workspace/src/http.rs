@@ -25,24 +25,50 @@ pub(super) struct HttpRequest {
 
 impl HttpRequest {
     pub(super) fn parse_headers(raw: Option<&str>) -> Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
         let Some(raw) = raw else {
-            return Ok(headers);
+            return Ok(HeaderMap::new());
         };
-        let obj: Map<String, Value> = serde_json::from_str(raw).map_err(|_| Error::Invalid)?;
+        let obj: Map<String, Value> = serde_json::from_str(raw).map_err(|_| {
+            Error::InvalidDetail("headers must be a JSON object with string values.")
+        })?;
+        Self::parse_header_map(obj)
+    }
+
+    pub(super) fn parse_headers_value(raw: Option<&Value>) -> Result<HeaderMap> {
+        match raw {
+            None => Ok(HeaderMap::new()),
+            Some(Value::String(text)) => Self::parse_headers(Some(text)),
+            Some(Value::Object(obj)) => Self::parse_header_map(obj.clone()),
+            Some(_) => Err(Error::InvalidDetail(
+                "headers must be a JSON object or a JSON object string with string values.",
+            )),
+        }
+    }
+
+    fn parse_header_map(obj: Map<String, Value>) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
         for (name, val) in obj {
-            let text = val.as_str().ok_or(Error::Invalid)?;
-            let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::Invalid)?;
-            let value = HeaderValue::from_str(text).map_err(|_| Error::Invalid)?;
+            let text = val.as_str().ok_or(Error::InvalidDetail(
+                "headers must be a JSON object with string values.",
+            ))?;
+            let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                Error::InvalidDetail("headers must contain valid HTTP header names and values.")
+            })?;
+            let value = HeaderValue::from_str(text).map_err(|_| {
+                Error::InvalidDetail("headers must contain valid HTTP header names and values.")
+            })?;
             headers.insert(key, value);
         }
         Ok(headers)
     }
 
     pub(super) fn parse_url(raw: &str) -> Result<Url> {
-        let url = Url::parse(raw).map_err(|_| Error::Invalid)?;
+        let url = Url::parse(raw)
+            .map_err(|_| Error::InvalidDetail("url must be a valid http:// or https:// URL."))?;
         if !matches!(url.scheme(), "http" | "https") {
-            return Err(Error::Invalid);
+            return Err(Error::InvalidDetail(
+                "url must be a valid http:// or https:// URL.",
+            ));
         }
         Ok(url)
     }
@@ -55,7 +81,9 @@ impl HttpRequest {
             "PATCH" => Ok(Method::PATCH),
             "DELETE" => Ok(Method::DELETE),
             "HEAD" => Ok(Method::HEAD),
-            _ => Err(Error::Invalid),
+            _ => Err(Error::InvalidDetail(
+                "method must be GET, POST, PUT, PATCH, DELETE, or HEAD.",
+            )),
         }
     }
 
@@ -151,6 +179,18 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn accepts_header_objects_json_strings_and_rejects_other_shapes() {
+        let object = json!({"X-Test": "1"});
+        let headers = HttpRequest::parse_headers_value(Some(&object)).unwrap();
+        assert_eq!(headers.get("x-test").unwrap(), "1");
+        let text = Value::String("{\"X-Other\":\"2\"}".into());
+        let headers = HttpRequest::parse_headers_value(Some(&text)).unwrap();
+        assert_eq!(headers.get("x-other").unwrap(), "2");
+        assert!(HttpRequest::parse_headers_value(Some(&json!(["bad"]))).is_err());
+        assert!(HttpRequest::parse_headers_value(Some(&json!({"X-Test": 1}))).is_err());
+    }
 
     #[tokio::test]
     async fn preserves_repeated_response_headers_and_single_string_headers() {
