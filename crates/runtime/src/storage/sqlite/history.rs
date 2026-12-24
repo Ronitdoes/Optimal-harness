@@ -485,16 +485,48 @@ fn run_completions(
     let completed_ids: Vec<i64> = active_by_run.keys().copied().collect();
     let completed_json = serde_json::to_string(&completed_ids)?;
     let mut msg_stmt = db.prepare_cached(
-        "WITH completed(run_id, final_id) AS (
-             SELECT r.id, (
-                 SELECT e.id
+        "WITH completed(run_id, exhausted) AS (
+             SELECT r.id, EXISTS(
+                 SELECT 1
                  FROM events e INDEXED BY events_by_run_kind_seq
-                 WHERE e.run_id = r.id AND e.kind = 'message'
-                   AND json_extract(e.payload, '$.role') = 'assistant'
-                 ORDER BY e.sequence DESC LIMIT 1
+                 WHERE e.run_id = r.id AND e.kind = 'premature_stop_gate'
+                   AND json_extract(e.payload, '$.action') = 'accepted'
+                   AND json_extract(e.payload, '$.reason') = 'budget_exhausted'
              )
              FROM runs r
              WHERE r.id IN (SELECT value FROM json_each(?1))
+         ),
+         chosen(run_id, final_id) AS (
+             SELECT c.run_id,
+                 CASE WHEN c.exhausted THEN COALESCE(
+                     (
+                         SELECT e.id
+                         FROM events e INDEXED BY events_by_run_kind_seq
+                         WHERE e.run_id = c.run_id AND e.kind = 'message'
+                           AND json_extract(e.payload, '$.role') = 'assistant'
+                           AND e.sequence > COALESCE((
+                               SELECT MAX(p.sequence)
+                               FROM events p INDEXED BY events_by_run_kind_seq
+                               WHERE p.run_id = c.run_id AND p.kind = 'message'
+                                 AND json_extract(p.payload, '$.role') IN ('user', 'tool')
+                           ), -1)
+                         ORDER BY e.sequence ASC LIMIT 1
+                     ),
+                     (
+                         SELECT e.id
+                         FROM events e INDEXED BY events_by_run_kind_seq
+                         WHERE e.run_id = c.run_id AND e.kind = 'message'
+                           AND json_extract(e.payload, '$.role') = 'assistant'
+                         ORDER BY e.sequence DESC LIMIT 1
+                     )
+                 ) ELSE (
+                     SELECT e.id
+                     FROM events e INDEXED BY events_by_run_kind_seq
+                     WHERE e.run_id = c.run_id AND e.kind = 'message'
+                       AND json_extract(e.payload, '$.role') = 'assistant'
+                     ORDER BY e.sequence DESC LIMIT 1
+                 ) END
+             FROM completed c
          )
          SELECT
              c.run_id,
@@ -503,10 +535,10 @@ fn run_completions(
                  SELECT 1
                  FROM events e INDEXED BY events_by_run_kind_seq
                  WHERE e.run_id = c.run_id AND e.kind = 'message'
-                   AND e.id != c.final_id
+                   AND e.sequence < (SELECT fe.sequence FROM events fe WHERE fe.id = c.final_id)
                    AND json_extract(e.payload, '$.role') != 'user'
              ) ELSE 0 END
-         FROM completed c",
+         FROM chosen c",
     )?;
 
     let mut reasoning_event_to_run: std::collections::BTreeMap<i64, i64> =
@@ -598,16 +630,51 @@ fn run_completion(db: &Connection, run_id: i64) -> Result<Option<RunCompletion>>
         }
     }
 
-    let final_event_id: Option<i64> = db
+    let gate_exhausted: bool = db
         .prepare_cached(
-            "SELECT id
-             FROM events INDEXED BY events_by_run_kind_seq
-             WHERE run_id=?1 AND kind='message'
-               AND json_extract(payload, '$.role') = 'assistant'
-             ORDER BY sequence DESC LIMIT 1",
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM events INDEXED BY events_by_run_kind_seq
+                 WHERE run_id=?1 AND kind='premature_stop_gate'
+                   AND json_extract(payload, '$.action') = 'accepted'
+                   AND json_extract(payload, '$.reason') = 'budget_exhausted'
+             )",
+        )?
+        .query_row([run_id], |row| row.get(0))?;
+
+    let final_event_id: Option<i64> = if gate_exhausted {
+        db.prepare_cached(
+            "SELECT e.id
+             FROM events e INDEXED BY events_by_run_kind_seq
+             WHERE e.run_id=?1 AND e.kind='message'
+               AND json_extract(e.payload, '$.role') = 'assistant'
+               AND e.sequence > COALESCE((
+                   SELECT MAX(p.sequence)
+                   FROM events p INDEXED BY events_by_run_kind_seq
+                   WHERE p.run_id=?1 AND p.kind='message'
+                     AND json_extract(p.payload, '$.role') IN ('user', 'tool')
+               ), -1)
+             ORDER BY e.sequence ASC LIMIT 1",
         )?
         .query_row([run_id], |row| row.get(0))
-        .optional()?;
+        .optional()?
+    } else {
+        None
+    };
+
+    let final_event_id = match final_event_id {
+        Some(id) => Some(id),
+        None => db
+            .prepare_cached(
+                "SELECT id
+                 FROM events INDEXED BY events_by_run_kind_seq
+                 WHERE run_id=?1 AND kind='message'
+                   AND json_extract(payload, '$.role') = 'assistant'
+                 ORDER BY sequence DESC LIMIT 1",
+            )?
+            .query_row([run_id], |row| row.get(0))
+            .optional()?,
+    };
 
     let has_intermediate = match final_event_id {
         Some(final_id) => {
@@ -617,7 +684,7 @@ fn run_completion(db: &Connection, run_id: i64) -> Result<Option<RunCompletion>>
                          SELECT 1
                          FROM events INDEXED BY events_by_run_kind_seq
                          WHERE run_id=?1 AND kind='message'
-                           AND id != ?2
+                           AND sequence < (SELECT sequence FROM events WHERE id = ?2)
                            AND json_extract(payload, '$.role') != 'user'
                      )",
                 )?

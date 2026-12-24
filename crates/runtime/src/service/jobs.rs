@@ -5,6 +5,39 @@ pub(super) enum Resume {
     Approval(i64),
 }
 
+struct RunCleanup {
+    service: Service,
+    key: SessionKey,
+    armed: bool,
+}
+
+impl Drop for RunCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut live = self
+            .service
+            .live
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(branch) = live.branches.get_mut(&self.key) {
+            if let Some(controls) = branch.controls.take() {
+                controls.cancellation.cancel();
+            }
+            branch.preview = None;
+            branch.activity.active = false;
+            branch.activity.active_tools.clear();
+            branch.activity.state = Some(RunState::Failed);
+            branch.activity.status = Some(
+                "The run stopped unexpectedly. Inspect any outstanding operations before retrying."
+                    .into(),
+            );
+            self.service.changes.send_replace(());
+        }
+    }
+}
+
 impl Service {
     pub(super) async fn start(&self, key: SessionKey, input: Start) -> Result<()> {
         self.start_job(key, input, None).await
@@ -141,7 +174,13 @@ impl Service {
             terminal_state: None,
             _slot: slot,
         };
+        let cleanup = RunCleanup {
+            service: service.clone(),
+            key: job.key.clone(),
+            armed: true,
+        };
         self.runs.spawn(async move {
+            let mut cleanup = cleanup;
             let result = service.run(&mut job).await;
             let _change = service.session_changes.lock().await;
             let mut live = service.live.lock().expect("service live state");
@@ -154,7 +193,7 @@ impl Service {
                 live.activity.state = Some(state);
             }
             if let Err(error) = result {
-                if live.activity.state == Some(RunState::Idle) {
+                if job.terminal_state.is_none() {
                     live.activity.state = Some(if job.cancellation.is_cancelled() {
                         RunState::Cancelled
                     } else {
@@ -166,6 +205,7 @@ impl Service {
                 }
                 live.activity.status = Some(error.to_string());
             }
+            cleanup.armed = false;
             service.changes.send_replace(());
             drop(job);
         });
@@ -174,4 +214,47 @@ impl Service {
             .context("the service stopped before accepting the run")?
             .map_err(anyhow::Error::msg)
     }
+}
+
+#[tokio::test]
+async fn dropped_run_releases_controls_and_marks_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::new(
+        Database::open(dir.path().join("cleanup.db")).await.unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    let key = SessionKey {
+        session: "cleanup".into(),
+        branch: "main".into(),
+    };
+    let cancellation = CancellationToken::new();
+    let (input, _queue) = RunQueue::new();
+    {
+        let mut live = service.live.lock().unwrap();
+        let branch = live.branches.entry(key.clone()).or_default();
+        branch.activity.active = true;
+        branch.controls = Some(Controls {
+            cancellation: cancellation.clone(),
+            input,
+        });
+    }
+    let guard = RunCleanup {
+        service: service.clone(),
+        key: key.clone(),
+        armed: true,
+    };
+    let panic = tokio::spawn(async move {
+        let _guard = guard;
+        panic!("fixture")
+    })
+    .await;
+    assert!(panic.unwrap_err().is_panic());
+    assert!(cancellation.is_cancelled());
+    let live = service.live.lock().unwrap();
+    let branch = &live.branches[&key];
+    assert!(!branch.activity.active);
+    assert!(branch.controls.is_none());
+    assert_eq!(branch.activity.state, Some(RunState::Failed));
 }

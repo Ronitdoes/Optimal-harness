@@ -779,6 +779,7 @@ mod tests {
                 provider_requests: 1,
                 provider_retries: 0,
                 outcome: Some(optimal_core::model::ModelAttemptOutcome::Finished),
+                degeneration_reason: None,
                 setup_breakdown: Some(ContextSetupSnapshot {
                     tools: vec![ContextSetupItem {
                         detail: None,

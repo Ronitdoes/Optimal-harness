@@ -1,11 +1,15 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn row_keys(&self) -> Vec<RowKey> {
-        let mut keys: Vec<_> = self
-            .conversation_rows
-            .iter()
-            .map(|row| match *row {
+    fn row_key_count(&self) -> usize {
+        self.conversation_rows.len()
+            + self.visible_local_prompt_count()
+            + usize::from(self.has_response_tail())
+    }
+
+    fn row_key_at(&self, index: usize) -> Option<RowKey> {
+        if let Some(row) = self.conversation_rows.get(index) {
+            return Some(match *row {
                 ConversationRow::TurnSummary { run_id, .. } => RowKey::Turn(run_id),
                 ConversationRow::CheckpointSummary { run_id, .. } => RowKey::Checkpoint(run_id),
                 ConversationRow::Message(item) => RowKey::Message(self.transcript.items[item].id),
@@ -20,23 +24,31 @@ impl Desktop {
                     RowKey::TaskList(self.transcript.task_lists[list].created_sequence)
                 }
                 ConversationRow::QuestionCard { id, .. } => RowKey::Question(id),
-            })
-            .collect();
-        keys.extend(
-            self.local_prompts
-                .iter()
-                .take(self.visible_local_prompt_count())
-                .map(|item| RowKey::Message(item.id)),
-        );
-        if self.has_response_tail() {
-            keys.push(
+            });
+        }
+        let local_index = index - self.conversation_rows.len();
+        let visible_local = self.visible_local_prompt_count();
+        if local_index < visible_local {
+            return self
+                .local_prompts
+                .get(local_index)
+                .map(|item| RowKey::Message(item.id));
+        }
+        if local_index == visible_local && self.has_response_tail() {
+            return Some(
                 self.transcript
                     .preview
                     .as_ref()
                     .map_or(RowKey::Tail, |preview| RowKey::Message(preview.id)),
             );
         }
-        keys
+        None
+    }
+
+    pub(super) fn row_keys(&self) -> Vec<RowKey> {
+        (0..self.row_key_count())
+            .filter_map(|index| self.row_key_at(index))
+            .collect()
     }
 
     pub(super) fn row_sequence(&self, row: ConversationRow) -> i64 {
@@ -66,11 +78,7 @@ impl Desktop {
         let position = self.list.logical_scroll_top();
         let row = self.conversation_rows.get(position.item_ix).copied();
         let anchor = (!following && position.item_ix < self.list.item_count()).then(|| Anchor {
-            key: self
-                .row_keys()
-                .get(position.item_ix)
-                .copied()
-                .unwrap_or(RowKey::Tail),
+            key: self.row_key_at(position.item_ix).unwrap_or(RowKey::Tail),
             sequence: row
                 .map(|row| self.row_sequence(row))
                 .or(self.history.newest)
@@ -215,8 +223,12 @@ impl Desktop {
     }
 
     pub(crate) fn remeasure_message(&self, id: i64) {
-        if let Some(index) = self.row_keys().iter().position(|key| {
-            matches!(*key, RowKey::Message(row_id) | RowKey::ActivityItem(row_id) if row_id == id)
+        let count = self.row_key_count();
+        if let Some(index) = (0..count).position(|index| {
+            matches!(
+                self.row_key_at(index),
+                Some(RowKey::Message(row_id) | RowKey::ActivityItem(row_id)) if row_id == id
+            )
         }) {
             self.list.remeasure_items(index..index + 1);
         }
@@ -237,7 +249,7 @@ impl Desktop {
     pub(crate) fn toggle_live_command(&mut self, call_id: String) {
         self.toggle_command_id(call_id);
         if self.has_response_tail() {
-            let tail = self.row_keys().len().saturating_sub(1);
+            let tail = self.row_key_count().saturating_sub(1);
             self.list.remeasure_items(tail..tail + 1);
         }
     }

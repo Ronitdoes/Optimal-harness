@@ -68,3 +68,4 @@ optimal-runtime = { path = "crates/runtime", default-features = false }
 [profile.release]
 lto = "thin"
 codegen-units = 4
+strip = "symbols"

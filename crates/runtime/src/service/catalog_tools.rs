@@ -51,10 +51,11 @@ fn field(kind: FieldType, required: bool) -> Field {
 fn inspect_definition() -> ToolDefinition {
     ToolDefinition {
         name: INSPECT_CATALOG.into(),
-        description: "Inspect the live provider and model catalog (bundled plus user overrides). Pass provider to list all chat models for one provider, or query to search providers and models.".into(),
+        description: "Inspect the live provider and model catalog (bundled plus user overrides). Pass provider to list chat models for one provider (default limit 50, max 200), or query to search providers and models (up to 50 providers, 10 models per provider, 60 total). Without provider or query, returns up to 50 provider summaries without model arrays.".into(),
         fields: BTreeMap::from([
             ("provider".into(), field(FieldType::String, false)),
             ("query".into(), field(FieldType::String, false)),
+            ("limit".into(), field(FieldType::Integer, false)),
         ]),
     }
 }
@@ -223,7 +224,7 @@ impl ToolRegistry for CatalogTools {
                 Ok(value) => ToolOutcome::Success { result: value },
                 Err(error) => ToolOutcome::Failed {
                     message: error.to_string(),
-                    code: None,
+                    code: Some(optimal_core::tools::ToolFailureCode::InvalidArgument),
                 },
             }
         })
@@ -237,8 +238,18 @@ impl ToolRegistry for CatalogTools {
 async fn run_inspect(args: &serde_json::Map<String, Value>) -> anyhow::Result<Value> {
     let provider = opt_string(args, "provider");
     let query = opt_string(args, "query");
+    let limit = args
+        .get("limit")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| (1..=200).contains(&n))
+                .ok_or_else(|| anyhow::anyhow!("limit must be an integer between 1 and 200"))
+        })
+        .transpose()?;
     let snapshot = tokio::task::spawn_blocking(move || {
-        optimal_providers::inspect_catalog(provider.as_deref(), query.as_deref())
+        optimal_providers::inspect_catalog_limited(provider.as_deref(), query.as_deref(), limit)
     })
     .await?;
     Ok(serde_json::to_value(snapshot)?)

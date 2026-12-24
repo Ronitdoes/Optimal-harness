@@ -116,7 +116,7 @@ For scripts, see the [authenticated local API](docs/automation.md#local-scripts)
 ## Honest trade-offs
 
 - Shell commands run as your user — Optimal tracks project file undo, not arbitrary shell side effects.
-- File tools can read outside the selected folder (within OS permissions and `.env` rules).
+- File tools can read, write, and delete outside the selected folder (within OS permissions and `.env` rules).
 - Windows installers are unsigned and macOS disk images are not notarized.
 
 ## Install and connect
@@ -176,7 +176,7 @@ untouched, select **Read only**.
 
 *The offline demo pauses before writing a file. You can check the destination and contents before choosing Allow or Deny.*
 
-Selecting a project sets the working directory. **File tools can read local files outside it without a folder prompt.** Their contents can reach the model and remain in history. Operating system permissions and protected-file checks still apply. Use local NTFS on Windows, APFS on macOS or ext4 on Ubuntu. The app can refuse links, special files and unsafe replacements.
+Selecting a project sets the working directory. **File tools can read, write, and delete local files outside it without a folder prompt.** Their contents can reach the model and remain in history. Operating system permissions and protected-file checks still apply. Use local NTFS on Windows, APFS on macOS or ext4 on Ubuntu. The app can refuse links, special files and unsafe replacements.
 
 Shell commands run as your user. They can change live files outside the project, and file undo cannot reverse shell effects. Scheduled workflows inherit the saved conversation’s permissions.
 

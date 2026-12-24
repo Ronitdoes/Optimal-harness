@@ -52,9 +52,13 @@ pub(crate) struct Markdown {
 }
 
 impl Markdown {
-    pub(crate) fn new(source: &str, scope: impl Into<SharedString>, row: RowMeasurement) -> Self {
+    pub(crate) fn new(
+        source: impl Into<SharedString>,
+        scope: impl Into<SharedString>,
+        row: RowMeasurement,
+    ) -> Self {
         Self {
-            source: source.to_owned().into(),
+            source: source.into(),
             scope: scope.into(),
             row,
             role: MarkdownRole::Assistant,
@@ -79,6 +83,7 @@ impl IntoElement for Markdown {
 struct Display {
     initialized: bool,
     source: SharedString,
+    has_cr: bool,
     document: Option<Document>,
     segments: Vec<PreparedSegment>,
     synced_visible: Option<usize>,
@@ -108,11 +113,17 @@ impl Display {
         let source_changed = !self.initialized || self.source != *source;
         if source_changed {
             let old_source = self.source.clone();
-            let append = self.initialized
-                && !old_source.is_empty()
+            let tail_has_cr = self.initialized
+                && !self.has_cr
                 && source.len() > old_source.len()
                 && source.starts_with(old_source.as_str())
-                && !source.contains('\r');
+                && source[old_source.len()..].contains('\r');
+            let append = self.initialized
+                && !old_source.is_empty()
+                && !self.has_cr
+                && !tail_has_cr
+                && source.len() > old_source.len()
+                && source.starts_with(old_source.as_str());
             let mut reset_segments = !self.initialized;
             let mut definitions_changed = false;
             let mut next_document = None;
@@ -125,6 +136,7 @@ impl Display {
             }
             if next_document.is_none() {
                 next_document = Document::parse(source);
+                self.has_cr = tail_has_cr || source.contains('\r');
                 reset_segments = true;
             }
             self.document = next_document;

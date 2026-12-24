@@ -107,6 +107,7 @@ pub struct Database {
     worker: Arc<Worker>,
     path: PathBuf,
     question_updates: Arc<tokio::sync::Notify>,
+    fresh: bool,
 }
 
 struct Worker {
@@ -258,9 +259,10 @@ impl Database {
             .name("optimal-sqlite".into())
             .spawn(move || {
                 let init =
-                    (|| -> Result<(Connection, PathBuf, Arc<File>, i64, journal::Projection)> {
-                        let resolved = database_path(&path, true)?;
-                        let (mut db, fresh) = connect_with_freshness(&resolved, true)?;
+                    (|| -> Result<(Connection, PathBuf, Arc<File>, i64, journal::Projection, bool)> {
+                        let (resolved, created_fresh) = database_path_with_freshness(&path, true)?;
+                        let (mut db, fresh) =
+                            connect_with_freshness_hint(&resolved, true, created_fresh)?;
                         let lease = Arc::new(Self::take_owner_sync(&resolved)?);
                         let worker_lease = Arc::clone(&lease);
                         let _guard = worker_lease;
@@ -271,12 +273,12 @@ impl Database {
                             fresh,
                             true,
                         )?;
-                        Ok((db, resolved, lease, branch_id, projection))
+                        Ok((db, resolved, lease, branch_id, projection, fresh))
                     })();
                 match init {
-                    Ok((mut db, resolved, lease, branch_id, projection)) => {
+                    Ok((mut db, resolved, lease, branch_id, projection, fresh)) => {
                         if ready
-                            .send(Ok((resolved, lease, branch_id, projection)))
+                            .send(Ok((resolved, lease, branch_id, projection, fresh)))
                             .is_ok()
                         {
                             while let Some(job) = worker.blocking_recv() {
@@ -297,7 +299,7 @@ impl Database {
             jobs: Some(jobs),
             thread: Some(thread),
         });
-        let (resolved, lease, branch_id, projection) = response
+        let (resolved, lease, branch_id, projection, fresh) = response
             .await
             .map_err(|_| error("SQLite worker stopped"))??;
         let database = Self {
@@ -306,6 +308,7 @@ impl Database {
             question_updates: Arc::default(),
             path: resolved,
             approval_updates: tokio::sync::watch::channel(()).0,
+            fresh,
         };
         let store = SqliteSessionStore {
             database: database.clone(),
@@ -336,11 +339,16 @@ impl Database {
         let thread = thread::Builder::new()
             .name("optimal-sqlite".into())
             .spawn(move || {
-                let db = database_path(&path, create)
-                    .and_then(|path| Ok((connect(&path, create)?, path)));
+                let db = database_path_with_freshness(&path, create).and_then(
+                    |(path, created_fresh)| {
+                        let (conn, fresh) =
+                            connect_with_freshness_hint(&path, create, created_fresh)?;
+                        Ok((conn, path, fresh))
+                    },
+                );
                 match db {
-                    Ok((mut db, path)) => {
-                        if ready.send(Ok(path)).is_ok() {
+                    Ok((mut db, path, fresh)) => {
+                        if ready.send(Ok((path, fresh))).is_ok() {
                             while let Some(job) = worker.blocking_recv() {
                                 job(&mut db);
                             }
@@ -359,7 +367,7 @@ impl Database {
             jobs: Some(jobs),
             thread: Some(thread),
         });
-        let path = response
+        let (path, fresh) = response
             .await
             .map_err(|_| error("SQLite worker stopped"))??;
         Ok(Self {
@@ -368,7 +376,12 @@ impl Database {
             question_updates: Arc::default(),
             path,
             approval_updates: tokio::sync::watch::channel(()).0,
+            fresh,
         })
+    }
+
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
     }
 
     async fn work<T: Send + 'static>(
@@ -461,7 +474,8 @@ impl Database {
         validate_name(session)?;
         validate_name(branch)?;
         let lease = Arc::new(self.take_owner().await?);
-        self.attach_with_lease(session, branch, lease, true).await
+        self.attach_with_lease(session, branch, lease, true, true)
+            .await
     }
 
     #[cfg(feature = "service")]
@@ -481,7 +495,19 @@ impl Database {
         branch: &str,
         lease: Arc<File>,
     ) -> Result<SqliteSessionStore> {
-        self.attach_with_lease(session, branch, lease, false).await
+        self.attach_with_lease(session, branch, lease, false, true)
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn attach_service_lazy(
+        &self,
+        session: &str,
+        branch: &str,
+        lease: Arc<File>,
+    ) -> Result<SqliteSessionStore> {
+        self.attach_with_lease(session, branch, lease, false, false)
+            .await
     }
 
     async fn attach_with_lease(
@@ -490,13 +516,14 @@ impl Database {
         branch: &str,
         lease: Arc<File>,
         recover_all: bool,
+        load_projection: bool,
     ) -> Result<SqliteSessionStore> {
         let worker_lease = Arc::clone(&lease);
         let (session, name) = (session.to_owned(), branch.to_owned());
         let (branch, projection) = self
             .work(move |db| {
                 let _lease = worker_lease;
-                attach_session_on_worker(db, &session, &name, false, recover_all)
+                attach_session_on_worker(db, &session, &name, !load_projection, recover_all)
             })
             .await?;
         Ok(SqliteSessionStore {
@@ -1055,6 +1082,32 @@ impl SessionStore for SqliteSessionStore {
         })
     }
 
+    fn begin_with_prompt(
+        &mut self,
+        spec: RunSpec,
+        prompt: Message,
+    ) -> BoxFuture<'_, StoreResult<Option<ToolBatch>>> {
+        store_future(async move {
+            if self.run.is_some() {
+                return Err(error("this branch already has an active run"));
+            }
+            let branch = self.branch;
+            let plan_id = self.plan_id.clone();
+            let (run, batch, projection) = self
+                .work(move |db| {
+                    journal::begin_with_prompt(db, branch, spec, plan_id.as_deref(), prompt)
+                })
+                .await?;
+            self.run = Some(run);
+            self.last_run = Some(run);
+            if let Some(observer) = &self.run_observer {
+                observer.store(run, Ordering::Release);
+            }
+            self.projection = projection;
+            Ok(batch)
+        })
+    }
+
     fn propose(
         &mut self,
         assistant: Message,
@@ -1183,7 +1236,8 @@ impl SessionStore for SqliteSessionStore {
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 if self
-                    .work(move |db| journal::question_answered(db, run, id))
+                    .database
+                    .read_work(move |db| journal::question_answered(db, run, id))
                     .await?
                 {
                     return Ok(());
@@ -1217,15 +1271,32 @@ impl SessionStore for SqliteSessionStore {
         final_message: Option<Message>,
         reconcile_in_progress: bool,
     ) -> BoxFuture<'_, StoreResult<()>> {
+        self.finish_run_with_attempt(status, final_message, reconcile_in_progress, None)
+    }
+
+    fn finish_run_with_attempt(
+        &mut self,
+        status: RunStatus,
+        final_message: Option<Message>,
+        reconcile_in_progress: bool,
+        attempt: Option<ModelAttempt>,
+    ) -> BoxFuture<'_, StoreResult<()>> {
         store_future(async move {
             let run = self.run()?;
-            let projection = self
+            let appended = self
                 .work(move |db| {
-                    journal::finish(db, run, status, final_message, reconcile_in_progress)
+                    journal::finish(
+                        db,
+                        run,
+                        status,
+                        final_message,
+                        reconcile_in_progress,
+                        attempt,
+                    )
                 })
                 .await?;
             self.run = None;
-            self.projection = projection;
+            self.projection.history.extend(appended);
             Ok(())
         })
     }
@@ -1341,9 +1412,9 @@ impl SessionStore for SqliteSessionStore {
     }
 }
 
-fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
+fn database_path_with_freshness(path: &Path, create: bool) -> Result<(PathBuf, bool)> {
     match std::fs::canonicalize(path) {
-        Ok(path) => Ok(path),
+        Ok(path) => Ok((path, false)),
         Err(reason) if reason.kind() == std::io::ErrorKind::NotFound && create => {
             let name = path
                 .file_name()
@@ -1355,8 +1426,10 @@ fn database_path(path: &Path, create: bool) -> Result<PathBuf> {
             let resolved = std::fs::canonicalize(parent)
                 .map_err(|_| error("could not resolve the database directory"))?
                 .join(name);
-            stage_new_database(&resolved)?;
-            std::fs::canonicalize(resolved).map_err(|_| error("could not resolve the new database"))
+            let created = stage_new_database_checked(&resolved)?;
+            let canonical = std::fs::canonicalize(resolved)
+                .map_err(|_| error("could not resolve the new database"))?;
+            Ok((canonical, created))
         }
         Err(_) => Err(error("could not resolve the database path")),
     }
@@ -1370,7 +1443,12 @@ fn create_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn stage_new_database(path: &Path) -> Result<()> {
+    stage_new_database_checked(path).map(drop)
+}
+
+fn stage_new_database_checked(path: &Path) -> Result<bool> {
     let parent = path
         .parent()
         .ok_or_else(|| error("missing database directory"))?;
@@ -1393,8 +1471,8 @@ fn stage_new_database(path: &Path) -> Result<()> {
         .sync_all()
         .map_err(|_| error("could not flush the new database"))?;
     match staged.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Ok(_) => Ok(true),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(_) => Err(error("could not publish the new database")),
     }
 }
@@ -1432,11 +1510,16 @@ fn attach_session_on_worker(
     Ok((branch, projection))
 }
 
+#[cfg(any(test, feature = "service"))]
 fn connect(path: &Path, create: bool) -> Result<Connection> {
-    connect_with_freshness(path, create).map(|(db, _)| db)
+    connect_with_freshness_hint(path, create, false).map(|(db, _)| db)
 }
 
-fn connect_with_freshness(path: &Path, create: bool) -> Result<(Connection, bool)> {
+fn connect_with_freshness_hint(
+    path: &Path,
+    create: bool,
+    created_fresh: bool,
+) -> Result<(Connection, bool)> {
     let flags = if create {
         OpenFlags::default()
     } else {
@@ -1445,6 +1528,17 @@ fn connect_with_freshness(path: &Path, create: bool) -> Result<(Connection, bool
     let mut db = Connection::open_with_flags(path, flags)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    if created_fresh {
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-65536;
+             PRAGMA mmap_size=268435456;
+             PRAGMA wal_autocheckpoint=2048;",
+        )?;
+        return Ok((db, true));
+    }
     let initial_version =
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
     let initial_app = db.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?;

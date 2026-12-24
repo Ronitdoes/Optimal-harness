@@ -144,6 +144,8 @@ impl Connection {
                 optimal_providers::configuration_error()
             })
         });
+        let auto_dir = directory.clone();
+        let automation = tokio::task::spawn_blocking(move || Automation::load(&auto_dir));
         let database = Database::open(directory.join("sessions.sqlite"))
             .await
             .inspect_err(|_| {
@@ -158,7 +160,7 @@ impl Connection {
         if let Some(catalog) = catalog {
             let _ = catalog.await?;
         }
-        let automation = Automation::load(&directory)?;
+        let automation = automation.await??;
         let _ = log.record(Event::Ready);
         let host = Arc::new(Host {
             service,

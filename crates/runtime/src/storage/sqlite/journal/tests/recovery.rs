@@ -444,6 +444,7 @@ async fn coalesced_propose_and_close_never_auto_approve_manual_calls_and_keep_se
                 provider_requests: 1,
                 provider_retries: 0,
                 outcome: Some(optimal_core::model::ModelAttemptOutcome::Finished),
+                degeneration_reason: None,
                 setup_breakdown: None,
             }),
             Some(vec![Decision::Allow]),

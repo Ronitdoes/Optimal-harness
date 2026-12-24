@@ -147,10 +147,17 @@ impl Service {
         let tools = backend::with_harness_tools(tools, planning, revision.clone());
         let tools =
             catalog_tools::with_catalog_tools(tools, planning, self.changes.clone(), self.demo);
-        let mut store = self
-            .database
-            .attach_service(&key.session, &key.branch, Arc::clone(lease))
-            .await?
+        let needs_history_before_begin = matches!(input, Start::Retry);
+        let store = if needs_history_before_begin {
+            self.database
+                .attach_service(&key.session, &key.branch, Arc::clone(lease))
+                .await?
+        } else {
+            self.database
+                .attach_service_lazy(&key.session, &key.branch, Arc::clone(lease))
+                .await?
+        };
+        let mut store = store
             .with_previews()
             .with_run_observer(run_id_slot)
             .with_plan(execute_plan.as_ref().map(|plan| plan.id.clone()));
@@ -368,6 +375,7 @@ impl Service {
                 }
             })
             .await;
+        *terminal_state = Some(result.state);
         #[cfg(feature = "workspace")]
         if !planning && let (Some(tracker), Some(run_id)) = (tracker, store.last_run_id()) {
             let execution_status = match &result.result {
@@ -415,7 +423,6 @@ impl Service {
         }
         #[cfg(not(feature = "workspace"))]
         let _ = (tracker, store.last_run_id(), may_have_prior_baselines);
-        *terminal_state = Some(result.state);
         if result.state == RunState::WaitingForUser {
             return Ok(());
         }

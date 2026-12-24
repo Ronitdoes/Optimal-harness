@@ -274,3 +274,149 @@ async fn changed_arguments_invalidate_the_exact_approval() {
     );
     assert!(!events.iter().any(|event| event.kind == "dispatch_claimed"));
 }
+
+#[tokio::test]
+async fn failed_second_claim_rolls_back_first_claim_and_start() {
+    let scratch = crate::test_scratch();
+    let (db, mut store) = setup(&scratch.path().join("rollback.sqlite")).await;
+    store.begin(spec(), false).await.unwrap();
+    let batch = store
+        .propose(assistant_call(), vec![bound("exact.txt")])
+        .await
+        .unwrap();
+    let id = batch.calls[0].approval_id.unwrap();
+    db.resolve(id, Decision::Allow).await.unwrap();
+    assert!(
+        store
+            .claim_and_start_batch(vec![(id, bound("exact.txt")), (id, bound("exact.txt"))])
+            .await
+            .is_err()
+    );
+    assert!(
+        !db.replay(SESSION, 0)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "dispatch_claimed" || event.kind == "dispatch_started")
+    );
+    store
+        .call(id, bound("exact.txt"), CallUpdate::Claim)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mismatch_rolls_back_earlier_claim_and_only_invalidates_binding() {
+    let scratch = crate::test_scratch();
+    let (db, mut store) = setup(&scratch.path().join("mismatch.sqlite")).await;
+    store.begin(spec(), false).await.unwrap();
+    let batch = store
+        .propose(assistant_call(), vec![bound("exact.txt")])
+        .await
+        .unwrap();
+    let id = batch.calls[0].approval_id.unwrap();
+    db.resolve(id, Decision::Allow).await.unwrap();
+    assert!(
+        store
+            .claim_and_start_batch(vec![(id, bound("exact.txt")), (id, bound("changed.txt"))])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .call(id, bound("exact.txt"), CallUpdate::Inspect)
+            .await
+            .unwrap(),
+        CallState::Invalidated
+    );
+    let events = db.replay(SESSION, 0).await.unwrap();
+    assert!(!events.iter().any(|event| event.kind == "dispatch_claimed"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "approval_invalidated")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sqlite_event_failure_rolls_back_decision_and_receipt() {
+    let scratch = crate::test_scratch();
+    let (db, mut store) = setup(&scratch.path().join("injected.sqlite")).await;
+    store.begin(spec(), false).await.unwrap();
+    let mut call = bound("exact.txt");
+    call.manual = false;
+    let batch = store
+        .propose(assistant_call(), vec![call.clone()])
+        .await
+        .unwrap();
+    let id = batch.calls[0].approval_id.unwrap();
+    db.work(|db| {
+        db.execute_batch("CREATE TEMP TRIGGER fail_decision BEFORE INSERT ON events WHEN NEW.kind='approval_resolved' BEGIN SELECT RAISE(ABORT,'fixture'); END;")?;
+        Ok(())
+    }).await.unwrap();
+    assert!(
+        store
+            .decide_calls(vec![(id, call.clone(), Decision::Allow)])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .call(id, call.clone(), CallUpdate::Inspect)
+            .await
+            .unwrap(),
+        CallState::Pending
+    );
+    db.work(|db|{
+        db.execute_batch("DROP TRIGGER fail_decision;
+        CREATE TEMP TRIGGER fail_record BEFORE INSERT ON events WHEN NEW.kind='tool_recorded' BEGIN SELECT RAISE(ABORT,'fixture'); END;")?;
+        Ok(())
+    }).await.unwrap();
+    store
+        .decide_calls(vec![(id, call.clone(), Decision::Allow)])
+        .await
+        .unwrap();
+    store.claim_and_start(id, call.clone()).await.unwrap();
+    let entry = || ToolRecordEntry {
+        approval_id: Some(id),
+        bound: call.clone(),
+        outcome: outcome(),
+        context_omitted: false,
+        dispatch: None,
+    };
+    assert!(store.record_batch(vec![entry()]).await.is_err());
+    assert!(
+        store
+            .record_and_close_batch(vec![entry()], vec![])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .call(id, call.clone(), CallUpdate::Inspect)
+            .await
+            .unwrap(),
+        CallState::Started
+    );
+    db.work(|db| {
+        db.execute_batch("DROP TRIGGER fail_record")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    store
+        .record_and_close_batch(vec![entry()], vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        db.replay(SESSION, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "tool_recorded")
+            .count(),
+        1
+    );
+}

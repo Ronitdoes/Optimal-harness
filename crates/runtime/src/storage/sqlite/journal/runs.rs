@@ -302,6 +302,64 @@ pub(in crate::storage::sqlite) fn begin(
     Ok((id, None, projection))
 }
 
+pub(in crate::storage::sqlite) fn begin_with_prompt(
+    db: &mut Connection,
+    branch: i64,
+    spec: RunSpec,
+    plan_id: Option<&str>,
+    prompt: Message,
+) -> Result<Beginning> {
+    let tx = immediate(db)?;
+    let previous = tx
+        .prepare_cached(
+            "SELECT id,status FROM runs WHERE branch_id=?
+        ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([branch], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .optional()?;
+    if let Some((id, state)) = previous {
+        if state == "active" {
+            return Err(error("this branch already has an active run"));
+        }
+        if state == "waiting" {
+            let run = Run { id, branch };
+            end(&tx, run, RunStatus::Cancelled, None, true)?;
+        }
+    }
+    let id = tx
+        .prepare_cached("INSERT INTO runs(branch_id,spec,status) VALUES (?1,?2,'active')")?
+        .insert(params![branch, serde_json::to_string(&spec)?])?;
+    if let Some(plan_id) = plan_id {
+        tx.prepare_cached("INSERT OR REPLACE INTO run_plans(run_id, plan_id) VALUES (?1, ?2)")?
+            .execute(params![id, plan_id])?;
+    }
+    let mut projection = load_branch(&tx, branch)?;
+    projection.task_start = Some(projection.history.len());
+    let run = Run { id, branch };
+    #[derive(Serialize)]
+    struct RunStartedPayload<'a> {
+        #[serde(flatten)]
+        spec: &'a RunSpec,
+        task_start: Option<usize>,
+    }
+    let mut events = EventBatch::open(&tx, run)?;
+    events.push(
+        &tx,
+        "run_started",
+        &RunStartedPayload {
+            spec: &spec,
+            task_start: projection.task_start,
+        },
+    )?;
+    messages_in_batch(&tx, &mut events, std::slice::from_ref(&prompt))?;
+    events.finish(&tx)?;
+    projection.history.push(prompt);
+    tx.commit()?;
+    Ok((id, None, projection))
+}
+
 pub(in crate::storage::sqlite) fn append(
     db: &mut Connection,
     id: i64,

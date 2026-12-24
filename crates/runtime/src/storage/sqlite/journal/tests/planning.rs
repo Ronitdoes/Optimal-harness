@@ -77,6 +77,9 @@ async fn planning_state_persists_across_reopen_isolates_turns_and_forks_and_dele
         .await
         .unwrap();
     assert_eq!(rejected_fork.status, PlanStatus::Rejected);
+    let inherited = db.latest_run_spec(&sk("forked")).await.unwrap().unwrap();
+    assert_eq!(inherited.model, spec().model);
+    assert_eq!(inherited.scope, spec().scope);
     assert_eq!(
         rejected_fork.feedback.as_deref(),
         Some("Not needed on fork")

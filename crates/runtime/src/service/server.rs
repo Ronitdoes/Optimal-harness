@@ -43,7 +43,9 @@ impl Service {
     }
 
     pub async fn new(database: Database, demo: bool) -> Result<Self> {
-        database.recover().await?;
+        if !database.is_fresh() {
+            database.recover().await?;
+        }
         Ok(Self {
             database,
             demo,

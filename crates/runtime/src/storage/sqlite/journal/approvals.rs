@@ -112,24 +112,33 @@ fn resolve_impl(
     let tx = immediate(db)?;
     let row = tx
         .prepare_cached(
-            "SELECT a.run_id,c.manual,c.state,a.closed,c.binding,c.outcome
-        FROM tool_calls c JOIN batches a ON a.id=c.batch_id WHERE c.id=?",
+            "SELECT a.run_id,r.branch_id,r.status,c.manual,c.state,a.closed,c.binding,c.outcome,p.decision
+        FROM tool_calls c
+        JOIN batches a ON a.id=c.batch_id
+        JOIN runs r ON r.id=a.run_id
+        LEFT JOIN permissions p ON p.approval_id=c.id
+        WHERE c.id=?",
         )?
         .query_row([id], |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, bool>(1)?,
+                Run {
+                    id: row.get(0)?,
+                    branch: row.get(1)?,
+                },
                 row.get::<_, String>(2)?,
                 row.get::<_, bool>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
+                row.get::<_, bool>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })
         .optional()?
         .ok_or_else(|| error("approval was not found"))?;
-    let (run, status) = get_run(&tx, row.0)?;
-    if !row.1
-        || row.2 == "invalidated"
+    let (run, status, manual, state_text, closed, binding, outcome, existing) = row;
+    if !manual
+        || state_text == "invalidated"
         || matches!(
             status.as_str(),
             "cancelled" | "interrupted" | "failed" | "limit_reached"
@@ -138,7 +147,7 @@ fn resolve_impl(
         return Err(error("the approval is stale"));
     }
     if let Some(expected_bound) = expected {
-        let parsed = from_row(id, row.4, row.2.clone(), row.5)?;
+        let parsed = from_row(id, binding, state_text.clone(), outcome)?;
         if &parsed.bound != expected_bound {
             if matches!(parsed.state, CallState::Pending | CallState::Approved) {
                 change(&tx, run, id, "invalidated", "approval_invalidated")?;
@@ -147,17 +156,14 @@ fn resolve_impl(
             return Err(error("operation no longer matches its approval binding"));
         }
     }
-    let existing = tx
-        .prepare_cached("SELECT decision FROM permissions WHERE approval_id=?")?
-        .query_row([id], |row| row.get::<_, String>(0))
-        .optional()?;
     let (recorded, state) = if let Some(value) = existing {
         if value == "allow" {
             (Decision::Allow, CallState::Approved)
         } else {
             (Decision::Deny, CallState::Denied)
         }
-    } else if row.2 == "pending" && !row.3 && matches!(status.as_str(), "active" | "waiting") {
+    } else if state_text == "pending" && !closed && matches!(status.as_str(), "active" | "waiting")
+    {
         let state = decide(&tx, run, id, decision)?;
         (decision, state)
     } else {
@@ -215,14 +221,50 @@ fn try_inspect_read_only(
     Ok(None)
 }
 
-pub(super) fn update_in_batch(
-    tx: &Transaction<'_>,
-    run: Run,
-    events: &mut EventBatch,
-    id: i64,
-    bound: &BoundCall,
-    update: CallUpdate,
-) -> Result<CallState> {
+enum UpdateError {
+    Storage(StorageError),
+    Mismatch(i64),
+}
+
+impl From<StorageError> for UpdateError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+type UpdateResult<T> = std::result::Result<T, UpdateError>;
+
+fn apply_updates<T>(
+    db: &mut Connection,
+    run_id: i64,
+    apply: impl FnOnce(&Transaction<'_>, Run, &mut EventBatch) -> UpdateResult<T>,
+) -> Result<T> {
+    let tx = immediate(db)?;
+    let run = active(&tx, run_id)?;
+    let mut events = EventBatch::open(&tx, run)?;
+    tx.execute_batch("SAVEPOINT call_updates")?;
+    match apply(&tx, run, &mut events) {
+        Ok(result) => {
+            events.finish(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        }
+        Err(UpdateError::Storage(error)) => Err(error),
+        Err(UpdateError::Mismatch(id)) => {
+            tx.execute_batch("ROLLBACK TO call_updates")?;
+            if matches!(
+                current_call(&tx, run, id)?.state,
+                CallState::Pending | CallState::Approved
+            ) {
+                change(&tx, run, id, "invalidated", "approval_invalidated")?;
+                tx.commit()?;
+            }
+            Err(error("operation no longer matches its approval binding"))
+        }
+    }
+}
+
+fn current_call(tx: &Transaction<'_>, run: Run, id: i64) -> Result<StoredCall> {
     let row = tx
         .prepare_cached(
             "SELECT c.binding,c.state,c.outcome FROM tool_calls c JOIN batches a
@@ -233,12 +275,20 @@ pub(super) fn update_in_batch(
         })
         .optional()?
         .ok_or_else(|| error("operation does not belong to the current batch"))?;
-    let call = from_row(id, row.0, row.1, row.2)?;
+    from_row(id, row.0, row.1, row.2)
+}
+
+fn update_in_batch(
+    tx: &Transaction<'_>,
+    run: Run,
+    events: &mut EventBatch,
+    id: i64,
+    bound: &BoundCall,
+    update: CallUpdate,
+) -> UpdateResult<CallState> {
+    let call = current_call(tx, run, id)?;
     if &call.bound != bound {
-        if matches!(call.state, CallState::Pending | CallState::Approved) {
-            change_in_batch(tx, events, id, "invalidated", "approval_invalidated")?;
-        }
-        return Err(error("operation no longer matches its approval binding"));
+        return Err(UpdateError::Mismatch(id));
     }
     let state = match (update, call.state) {
         (CallUpdate::Inspect, state) => state,
@@ -281,22 +331,9 @@ pub(super) fn update_in_batch(
                 outcome
             })
         }
-        _ => return Err(error("invalid or already performed dispatch transition")),
+        _ => return Err(error("invalid or already performed dispatch transition").into()),
     };
     Ok(state)
-}
-
-fn update_in_tx(
-    tx: &Transaction<'_>,
-    run: Run,
-    id: i64,
-    bound: &BoundCall,
-    update: CallUpdate,
-) -> Result<CallState> {
-    let mut events = EventBatch::open(tx, run)?;
-    let state = update_in_batch(tx, run, &mut events, id, bound, update);
-    events.finish(tx)?;
-    state
 }
 
 pub(in crate::storage::sqlite) fn update(
@@ -311,11 +348,9 @@ pub(in crate::storage::sqlite) fn update(
     {
         return Ok(state);
     }
-    let tx = immediate(db)?;
-    let run = active(&tx, run_id)?;
-    let res = update_in_tx(&tx, run, id, &bound, update);
-    tx.commit()?;
-    res
+    apply_updates(db, run_id, |tx, run, events| {
+        update_in_batch(tx, run, events, id, &bound, update)
+    })
 }
 
 pub(in crate::storage::sqlite) fn inspect_batch(
@@ -336,24 +371,16 @@ pub(in crate::storage::sqlite) fn inspect_batch(
     if !needs_write {
         return Ok(results.into_iter().map(Option::unwrap).collect());
     }
-    let tx = immediate(db)?;
-    let run = active(&tx, run_id)?;
-    let mut out = Vec::with_capacity(calls.len());
-    for ((id, bound), cached) in calls.into_iter().zip(results) {
-        if let Some(state) = cached {
-            out.push(state);
-        } else {
-            match update_in_tx(&tx, run, id, &bound, CallUpdate::Inspect) {
-                Ok(state) => out.push(state),
-                Err(err) => {
-                    tx.commit()?;
-                    return Err(err);
-                }
-            }
-        }
-    }
-    tx.commit()?;
-    Ok(out)
+    apply_updates(db, run_id, |tx, run, events| {
+        calls
+            .into_iter()
+            .zip(results)
+            .map(|((id, bound), cached)| match cached {
+                Some(state) => Ok(state),
+                None => update_in_batch(tx, run, events, id, &bound, CallUpdate::Inspect),
+            })
+            .collect()
+    })
 }
 
 pub(in crate::storage::sqlite) fn decide_batch(
@@ -361,45 +388,20 @@ pub(in crate::storage::sqlite) fn decide_batch(
     run_id: i64,
     decisions: Vec<(i64, BoundCall, Decision)>,
 ) -> Result<Vec<CallState>> {
-    let tx = immediate(db)?;
-    let run = active(&tx, run_id)?;
-    let mut events = EventBatch::open(&tx, run)?;
-    let mut out = Vec::with_capacity(decisions.len());
-    for (id, bound, decision) in decisions {
-        let res = update_in_batch(
-            &tx,
-            run,
-            &mut events,
-            id,
-            &bound,
-            CallUpdate::Decide(decision),
-        );
-        let state = match res {
-            Ok(state) => state,
-            Err(err) => {
-                events.finish(&tx)?;
-                tx.commit()?;
-                return Err(err);
-            }
-        };
-        let state = if state == CallState::Approved && decision == Decision::Deny {
-            let res = update_in_batch(&tx, run, &mut events, id, &bound, CallUpdate::Invalidate);
-            match res {
-                Ok(state) => state,
-                Err(err) => {
-                    events.finish(&tx)?;
-                    tx.commit()?;
-                    return Err(err);
+    apply_updates(db, run_id, |tx, run, events| {
+        decisions
+            .into_iter()
+            .map(|(id, bound, decision)| {
+                let state =
+                    update_in_batch(tx, run, events, id, &bound, CallUpdate::Decide(decision))?;
+                if state == CallState::Approved && decision == Decision::Deny {
+                    update_in_batch(tx, run, events, id, &bound, CallUpdate::Invalidate)
+                } else {
+                    Ok(state)
                 }
-            }
-        } else {
-            state
-        };
-        out.push(state);
-    }
-    events.finish(&tx)?;
-    tx.commit()?;
-    Ok(out)
+            })
+            .collect()
+    })
 }
 
 pub(in crate::storage::sqlite) fn claim_and_start_batch(
@@ -407,24 +409,13 @@ pub(in crate::storage::sqlite) fn claim_and_start_batch(
     run_id: i64,
     calls: Vec<(i64, BoundCall)>,
 ) -> Result<()> {
-    let tx = immediate(db)?;
-    let run = active(&tx, run_id)?;
-    let mut events = EventBatch::open(&tx, run)?;
-    for (id, bound) in calls {
-        if let Err(err) = update_in_batch(&tx, run, &mut events, id, &bound, CallUpdate::Claim) {
-            events.finish(&tx)?;
-            tx.commit()?;
-            return Err(err);
+    apply_updates(db, run_id, |tx, run, events| {
+        for (id, bound) in calls {
+            update_in_batch(tx, run, events, id, &bound, CallUpdate::Claim)?;
+            change_in_batch(tx, events, id, "started", "dispatch_started")?;
         }
-        if let Err(err) = change_in_batch(&tx, &mut events, id, "started", "dispatch_started") {
-            events.finish(&tx)?;
-            tx.commit()?;
-            return Err(err);
-        }
-    }
-    events.finish(&tx)?;
-    tx.commit()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(in crate::storage::sqlite) fn record_batch(
@@ -432,33 +423,35 @@ pub(in crate::storage::sqlite) fn record_batch(
     run_id: i64,
     entries: Vec<ToolRecordEntry>,
 ) -> Result<()> {
-    let tx = immediate(db)?;
-    let run = active(&tx, run_id)?;
-    let mut events = EventBatch::open(&tx, run)?;
+    apply_updates(db, run_id, |tx, run, events| {
+        record_entries(tx, run, events, entries)
+    })
+}
+
+fn record_entries(
+    tx: &Transaction<'_>,
+    run: Run,
+    events: &mut EventBatch,
+    entries: Vec<ToolRecordEntry>,
+) -> UpdateResult<()> {
     for entry in entries {
-        if let Some(id) = entry.approval_id
-            && let Err(err) = update_in_batch(
-                &tx,
+        if let Some(id) = entry.approval_id {
+            update_in_batch(
+                tx,
                 run,
-                &mut events,
+                events,
                 id,
                 &entry.bound,
                 CallUpdate::Record {
                     outcome: entry.outcome,
                     context_omitted: entry.context_omitted,
                 },
-            )
-        {
-            events.finish(&tx)?;
-            tx.commit()?;
-            return Err(err);
+            )?;
         }
         if let Some(dispatch) = entry.dispatch {
-            events.push(&tx, "tool_dispatch", &dispatch)?;
+            events.push(tx, "tool_dispatch", &dispatch)?;
         }
     }
-    events.finish(&tx)?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -545,13 +538,8 @@ pub(super) fn record_in_batch(
 
 pub(in crate::storage::sqlite) fn artifact(db: &Connection, bytes: &[u8]) -> Result<String> {
     let digest = format!("{:x}", Sha256::digest(bytes));
-    let exists: bool = db
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM artifacts WHERE digest=?1)")?
-        .query_row([&digest], |row| row.get(0))?;
-    if !exists {
-        db.prepare_cached("INSERT OR IGNORE INTO artifacts(digest,bytes) VALUES (?1,?2)")?
-            .execute(params![&digest, bytes])?;
-    }
+    db.prepare_cached("INSERT OR IGNORE INTO artifacts(digest,bytes) VALUES (?1,?2)")?
+        .execute(params![&digest, bytes])?;
     Ok(digest)
 }
 
@@ -601,38 +589,14 @@ pub(in crate::storage::sqlite) fn record_and_close_batch(
     run_id: i64,
     entries: Vec<ToolRecordEntry>,
 ) -> Result<Vec<Message>> {
-    let tx = immediate(db)?;
-    let run = active(&tx, run_id)?;
-    let mut events = EventBatch::open(&tx, run)?;
-    for entry in entries {
-        if let Some(id) = entry.approval_id
-            && let Err(err) = update_in_batch(
-                &tx,
-                run,
-                &mut events,
-                id,
-                &entry.bound,
-                CallUpdate::Record {
-                    outcome: entry.outcome,
-                    context_omitted: entry.context_omitted,
-                },
-            )
-        {
-            events.finish(&tx)?;
-            tx.commit()?;
-            return Err(err);
+    apply_updates(db, run_id, |tx, run, events| {
+        record_entries(tx, run, events, entries)?;
+        let transcript = close_current_in_batch(tx, run, events, false)?;
+        if transcript.is_empty() {
+            return Err(error("there is no open tool batch").into());
         }
-        if let Some(dispatch) = entry.dispatch {
-            events.push(&tx, "tool_dispatch", &dispatch)?;
-        }
-    }
-    let transcript = close_current_in_batch(&tx, run, &mut events, false)?;
-    if transcript.is_empty() {
-        return Err(error("there is no open tool batch"));
-    }
-    events.finish(&tx)?;
-    tx.commit()?;
-    Ok(transcript)
+        Ok(transcript)
+    })
 }
 
 pub(in crate::storage::sqlite) fn close(db: &mut Connection, id: i64) -> Result<Vec<Message>> {
@@ -652,7 +616,7 @@ pub(super) fn end(
     status: RunStatus,
     final_message: Option<Message>,
     reconcile_in_progress: bool,
-) -> Result<()> {
+) -> Result<Vec<Message>> {
     let pending = {
         let mut query = db.prepare_cached(
             "SELECT card FROM user_questions WHERE run_id=? AND status='pending'",
@@ -667,10 +631,11 @@ pub(super) fn end(
         card.completed_at_ms = Some(optimal_core::planning::now_millis());
         question_state(db, run, &card, "cancelled")?;
     }
-    close_current(db, run, true)?;
+    let mut appended = close_current(db, run, true)?;
     reconcile_planning_on_end(db, run, status, reconcile_in_progress)?;
     if let Some(message) = final_message {
-        messages(db, run, &[message])?;
+        messages(db, run, std::slice::from_ref(&message))?;
+        appended.push(message);
     }
     let label = match status {
         RunStatus::Completed => "completed",
@@ -682,7 +647,7 @@ pub(super) fn end(
     db.prepare_cached("UPDATE runs SET status=?1 WHERE id=?2")?
         .execute(params![label, run.id])?;
     event(db, run, "run_finished", &status)?;
-    Ok(())
+    Ok(appended)
 }
 
 pub(in crate::storage::sqlite) fn finish(
@@ -691,7 +656,8 @@ pub(in crate::storage::sqlite) fn finish(
     status: RunStatus,
     final_message: Option<Message>,
     reconcile_in_progress: bool,
-) -> Result<Projection> {
+    attempt: Option<ModelAttempt>,
+) -> Result<Vec<Message>> {
     let valid = match (status, &final_message) {
         (RunStatus::Completed, Some(msg)) => msg.role == Role::Assistant,
         (RunStatus::Completed, None) => false,
@@ -709,8 +675,10 @@ pub(in crate::storage::sqlite) fn finish(
     if final_message.is_some() && open_batch(&tx, run)?.is_some() {
         return Err(error("cannot complete a run with an open tool batch"));
     }
-    end(&tx, run, status, final_message, reconcile_in_progress)?;
-    let projection = load_branch(&tx, run.branch)?;
+    if let Some(attempt) = attempt {
+        event(&tx, run, "model_attempt", &attempt)?;
+    }
+    let appended = end(&tx, run, status, final_message, reconcile_in_progress)?;
     tx.commit()?;
-    Ok(projection)
+    Ok(appended)
 }

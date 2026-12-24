@@ -249,18 +249,22 @@ pub(in crate::storage::sqlite) fn resolve_plan(
         ));
     }
 
-    let local_run_id: i64 = tx
+    let local_run_id = match tx
         .prepare_cached("SELECT id FROM runs WHERE branch_id = ?1 ORDER BY id DESC LIMIT 1")?
-        .query_row([branch], |row| row.get(0))
+        .query_row([branch], |row| row.get::<_, i64>(0))
         .optional()?
-        .unwrap_or_else(|| {
+    {
+        Some(id) => id,
+        None => {
+            let inherited = latest_run_spec(&tx, &key.session, &key.branch)?
+                .ok_or_else(|| error("the fork has no inherited run specification"))?;
             tx.query_row(
-                "INSERT INTO runs(branch_id,spec,status) VALUES (?1,'{}','completed') RETURNING id",
-                [branch],
+                "INSERT INTO runs(branch_id,spec,status) VALUES (?1,?2,'completed') RETURNING id",
+                params![branch, serde_json::to_string(&inherited)?],
                 |row| row.get(0),
-            )
-            .expect("synthetic completed run for forked plan resolution")
-        });
+            )?
+        }
+    };
 
     let (_, seq) = branch_session_and_next_sequence(&tx, branch)?;
     let now = now_millis();
