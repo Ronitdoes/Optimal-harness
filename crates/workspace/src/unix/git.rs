@@ -70,6 +70,7 @@ fn change<T: PartialEq>(old: Option<T>, new: Option<T>) -> char {
 }
 
 const CAP: usize = 256 * 1024;
+const MAX_EXCLUDED_DIRECTORIES: usize = 256;
 fn append(out: &mut String, value: &str) -> bool {
     if out.len() + value.len() > CAP {
         return false;
@@ -95,6 +96,7 @@ fn inspect_external_file(
     root: &Root,
     name: &str,
     diff: bool,
+    options: &crate::git_changes::GitOptions,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let (parent, local) = root.target(name)?;
@@ -108,7 +110,7 @@ fn inspect_external_file(
             let tree = Root::pin(&dir)?;
             let relative = full.strip_prefix(tree.location()).map_err(|_| Error::Git)?;
             let relative = relative.to_str().ok_or(Error::Denied)?.replace('\\', "/");
-            return inspect(&tree, ".", Some(&relative), diff, cancel);
+            return inspect(&tree, ".", Some(&relative), diff, options, cancel);
         }
         if !dir.pop() {
             return Err(Error::Git);
@@ -116,22 +118,87 @@ fn inspect_external_file(
     }
 }
 
+fn nested_repo(
+    root: &Root,
+    path: &str,
+    file: Option<&str>,
+) -> Result<Option<(Root, String, Option<String>)>> {
+    let target = file.unwrap_or(path);
+    if target == "." || fs::external(target) {
+        return Ok(None);
+    }
+    let start = if file.is_some() {
+        match target.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => parent,
+            _ => return Ok(None),
+        }
+    } else {
+        path
+    };
+    let mut parts: Vec<&str> = start.split('/').filter(|part| !part.is_empty()).collect();
+    while !parts.is_empty() {
+        let prefix = parts.join("/");
+        let dir = match root.open(&prefix, true, false) {
+            Ok(dir) => dir,
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                parts.pop();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if rustix::fs::statat(&dir, ".git", rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            let local = Root::pin(&root.location().join(&prefix))?;
+            let relative = if target == prefix {
+                ".".to_owned()
+            } else {
+                target
+                    .strip_prefix(&format!("{prefix}/"))
+                    .unwrap_or(target)
+                    .to_owned()
+            };
+            return Ok(Some(if file.is_some() {
+                (local, ".".to_owned(), Some(relative))
+            } else {
+                (local, relative, None)
+            }));
+        }
+        parts.pop();
+    }
+    Ok(None)
+}
+
 pub(super) fn inspect(
     root: &Root,
     path: &str,
     file: Option<&str>,
     diff: bool,
+    options: &crate::git_changes::GitOptions,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     if let Some(name) = file
         && fs::external(name)
     {
-        return inspect_external_file(root, name, diff, cancel);
+        return inspect_external_file(root, name, diff, options, cancel);
     }
     if fs::external(path) {
         let tree = root.directory_root(path)?;
         let relative = file.map(|name| tree.display_path(name)).transpose()?;
-        return inspect(&tree, ".", relative.as_deref(), diff, cancel);
+        return inspect(&tree, ".", relative.as_deref(), diff, options, cancel);
+    }
+    if let Some((local, local_path, local_file)) = nested_repo(root, path, file)? {
+        return inspect(
+            &local,
+            &local_path,
+            local_file.as_deref(),
+            diff,
+            options,
+            cancel,
+        );
+    }
+    if options.range.is_some() {
+        return Err(Error::InvalidDetail(
+            "range is not supported by the raw Unix git inspector.",
+        ));
     }
     root.open(path, true, false)?;
     let scope =
@@ -155,6 +222,8 @@ pub(super) fn inspect(
         .cloned()
         .collect();
     let mut complete = true;
+    let mut excluded_dirs = BTreeSet::<String>::new();
+    let mut nested_repos = BTreeSet::<String>::new();
     if let Some(file) = file {
         match root.open(file, false, false) {
             Ok(_) => {
@@ -170,10 +239,31 @@ pub(super) fn inspect(
             Err(_) => {}
         }
     } else {
-        complete = scan::walk(root, path, false, cancel, &mut |name| {
+        let mut on_file = |name: &str| {
             paths.insert(name.to_owned());
             Ok(true)
-        })?;
+        };
+        let mut on_nested = |name: &str| {
+            if !head.contains_key(name) && !index.contains_key(name) {
+                nested_repos.insert(name.to_owned());
+            }
+            Ok(true)
+        };
+        let mut on_excluded = |name: &str| {
+            if excluded_dirs.len() < MAX_EXCLUDED_DIRECTORIES && !name.is_empty() && name != ".git"
+            {
+                excluded_dirs.insert(name.to_owned());
+            }
+        };
+        let mut callbacks = scan::GitWalk {
+            files: &mut on_file,
+            nested_repos: &mut on_nested,
+            excluded_dirs: &mut on_excluded,
+        };
+        complete = scan::walk_git(root, path, cancel, &mut callbacks)?;
+        for name in &nested_repos {
+            paths.insert(format!("{name}/"));
+        }
     }
 
     let (mut porcelain, mut staged, mut unstaged) = (String::new(), String::new(), String::new());
@@ -182,6 +272,15 @@ pub(super) fn inspect(
     for name in paths {
         if cancel.is_cancelled() {
             return Err(Error::Changed);
+        }
+        if let Some(dir_name) = name.strip_suffix('/')
+            && nested_repos.contains(dir_name)
+        {
+            if !append(&mut porcelain, &format!("?? {name}\n")) {
+                truncated = true;
+                break;
+            }
+            continue;
         }
         let old = head.get(&name).copied();
         let entry = index.get(&name);
@@ -244,13 +343,14 @@ pub(super) fn inspect(
             }
         }
     }
-    let change_list = crate::git_changes::changes(&porcelain);
+    let excluded_directories: Vec<String> = excluded_dirs.into_iter().collect();
     let mut result = json!({"porcelain":porcelain,"truncated":truncated,"coverage_complete":complete && !truncated,
-        "excluded_directories":[], "path_base":root.display_root(), "changes":change_list,
+        "excluded_directories":excluded_directories, "path_base":root.display_root(),
         "scope_note":"Raw file comparison. Untracked paths use project search exclusions. Git filters and attributes are not applied."});
     if diff {
         result["staged"] = staged.into();
         result["unstaged"] = unstaged.into();
     }
+    crate::git_changes::apply_options(&mut result, &porcelain, diff, file.is_some(), options);
     Ok(result)
 }

@@ -29,14 +29,15 @@ pub(super) fn list(
     workspace: &WorkspaceInner,
     path: &Relative,
     include_revisions: bool,
+    offset: usize,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let directory = workspace.root.directory(path)?;
-    let mut entries = Vec::new();
-    let mut truncated = false;
+    let mut rules = (!path.external()).then(|| IgnoreRules::new(workspace));
+    let mut collected = Vec::new();
+    let mut hit_cap = false;
     let mut skipped_reparse_entries = 0;
     let mut skipped_hard_links = 0;
-    let mut bytes = 0;
     for entry in fs::read_dir(&directory.path)? {
         check_cancel(cancel)?;
         let entry = entry?;
@@ -50,40 +51,81 @@ pub(super) fn list(
             skipped_reparse_entries += 1;
             continue;
         }
-        let item = if entry.file_type()?.is_dir() {
+        let is_dir = entry.file_type()?.is_dir();
+        if collected.len() == MAX_ENTRIES {
+            hit_cap = true;
+            break;
+        }
+        collected.push((entry, child, is_dir));
+    }
+    collected.sort_by(|left, right| left.1.text().cmp(right.1.text()));
+    let mut items = Vec::with_capacity(collected.len());
+    for (entry, child, is_dir) in collected {
+        check_cancel(cancel)?;
+        if is_dir {
             workspace.root.directory(&child)?;
-            json!({ "path": child.text(), "kind": "directory" })
+            let mut item = json!({ "path": child.text(), "kind": "directory" });
+            let excluded = child.parts().next_back().is_some_and(build_directory)
+                || rules
+                    .as_mut()
+                    .and_then(|r| r.ignored(&child, true).ok())
+                    .unwrap_or(false);
+            if excluded {
+                item["excluded_from_default_search"] = json!(true);
+            }
+            items.push(item);
         } else {
             match paths::validate_listing(&entry.path()) {
                 Ok(_) => {
                     let mut item = json!({ "path": child.text(), "kind": "file" });
-                    if include_revisions
-                        && let Some(revision) = files::file_revision(&workspace.root, &child)
+                    if rules
+                        .as_mut()
+                        .and_then(|r| r.ignored(&child, false).ok())
+                        .unwrap_or(false)
                     {
-                        item["revision"] = json!(revision);
+                        item["excluded_from_default_search"] = json!(true);
                     }
-                    item
+                    items.push(item);
                 }
                 Err(Error::HardLink) => {
                     skipped_hard_links += 1;
-                    continue;
                 }
-                Err(Error::Denied) => continue,
+                Err(Error::Denied) => {}
                 Err(error) => return Err(error),
             }
-        };
+        }
+    }
+    let total_entries = items.len();
+    let mut entries = Vec::new();
+    let mut truncated = hit_cap;
+    let mut bytes = 0;
+    for mut item in items.into_iter().skip(offset) {
+        check_cancel(cancel)?;
+        if include_revisions
+            && item["kind"] == "file"
+            && let Some(text) = item["path"].as_str()
+            && let Ok(child) = Relative::parse(text)
+            && let Some(revision) = files::file_revision(&workspace.root, &child)
+        {
+            item["revision"] = json!(revision);
+        }
         bytes += item.to_string().len() + 1;
-        if bytes > 16 * 1024 || entries.len() == MAX_ENTRIES {
+        if bytes > 16 * 1024 {
             truncated = true;
             break;
         }
         entries.push(item);
     }
-    entries.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    let next_offset =
+        (truncated && offset + entries.len() < total_entries).then_some(offset + entries.len());
     let mut result = json!({
         "entries": entries,
+        "total_entries": total_entries,
         "truncated": truncated || skipped_reparse_entries > 0 || skipped_hard_links > 0
     });
+    if let Some(next_offset) = next_offset {
+        result["next_offset"] = json!(next_offset);
+    }
     if skipped_reparse_entries > 0 {
         result["skipped_reparse_entries"] = json!(skipped_reparse_entries);
     }
@@ -301,6 +343,7 @@ pub(super) fn search(
 #[derive(Default, Clone, Copy)]
 pub(super) struct ShellOptions {
     pub(super) timeout: Option<Duration>,
+    pub(super) raw_stderr: bool,
 }
 
 pub(super) fn shell(
@@ -313,6 +356,8 @@ pub(super) fn shell(
 ) -> Result<output::Command> {
     let summary = invocation.summary();
     let unicode = matches!(invocation, ShellInvocation::Cmd { unicode: true, .. });
+    let is_powershell = matches!(invocation, ShellInvocation::PowerShell { .. });
+    let is_cmd = matches!(invocation, ShellInvocation::Cmd { .. });
     let directory = workspace.root.directory(path)?;
     let cwd = directory.command_path();
     let timeout = options.timeout.unwrap_or(HOST_SHELL_TIMEOUT);
@@ -327,6 +372,9 @@ pub(super) fn shell(
     Ok(output::Command::new(
         output,
         unicode,
+        is_powershell,
+        options.raw_stderr,
+        is_cmd,
         path.clone(),
         &summary,
     ))

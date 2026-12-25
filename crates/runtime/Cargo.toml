@@ -7,14 +7,14 @@ publish = false
 
 [features]
 desktop = ["service", "workspace", "optimal-workspace/desktop"]
-default = ["persistence", "workspace"]
+default = ["persistence"]
 persistence = ["dep:rusqlite", "dep:tempfile"]
-service = ["persistence", "dep:libc", "dep:rustix", "tokio/fs", "optimal-providers/service", "optimal-providers/keychain", "optimal-workspace?/service"]
-workspace = ["optimal-workspace/persistence"]
+service = ["persistence", "dep:anyhow", "dep:base64", "dep:libc", "dep:rustix", "tokio/fs", "optimal-providers/service", "optimal-providers/keychain", "optimal-workspace?/service"]
+workspace = ["service", "optimal-workspace/persistence"]
 
 [dependencies]
-base64.workspace = true
-anyhow.workspace = true
+base64 = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
 optimal-core.workspace = true
 optimal-providers = { workspace = true, optional = true }
 optimal-workspace = { workspace = true, optional = true }

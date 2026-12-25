@@ -211,6 +211,35 @@ impl ProcessRegistry {
         }
         Ok(None)
     }
+
+    pub(super) fn snapshot_log_match(
+        &self,
+        id: &str,
+        stream: &str,
+        regex: &regex::Regex,
+    ) -> Result<(Option<Option<u32>>, Vec<String>, String)> {
+        let mut jobs = self.0.lock().map_err(|_| Error::Busy)?;
+        let job = jobs
+            .sessions
+            .get_mut(id)
+            .ok_or_else(|| Error::SessionNotFound(id.to_owned()))?;
+        job.refresh()?;
+        let text = job.text(stream)?;
+        let mut matches = Vec::new();
+        let mut bytes = 0usize;
+        for (idx, line) in text.lines().enumerate() {
+            if regex.is_match(line) {
+                let entry = format!("{}:{line}", idx + 1);
+                bytes += entry.len() + 1;
+                if bytes > 4096 {
+                    break;
+                }
+                matches.push(entry);
+            }
+        }
+        let tail = text[text.ceil_char_boundary(text.len().saturating_sub(2048))..].to_owned();
+        Ok((job.exit, matches, tail))
+    }
     pub(super) fn handle(
         &self,
         root: &Root,
@@ -271,9 +300,13 @@ impl ProcessRegistry {
                         .collect();
                     return Ok(json!({"sessions":sessions}));
                 }
-                let port = u16::try_from(number(call, "port", 0)?).map_err(|_| Error::Invalid)?;
+                let port = u16::try_from(number(call, "port", 0)?).map_err(|_| {
+                    Error::InvalidDetail("port must be an integer between 1 and 65535.")
+                })?;
                 if port == 0 {
-                    return Err(Error::Invalid);
+                    return Err(Error::InvalidDetail(
+                        "port must be an integer between 1 and 65535.",
+                    ));
                 }
                 let owners: Vec<_> = ports
                     .iter()
@@ -308,7 +341,9 @@ impl ProcessRegistry {
             "logs" => {
                 let stream = args["stream"].as_str().unwrap_or("combined");
                 if !matches!(stream, "combined" | "stdout" | "stderr") {
-                    return Err(Error::Invalid);
+                    return Err(Error::InvalidDetail(
+                        "stream must be stdout, stderr, or combined.",
+                    ));
                 }
                 let content = job.text(stream)?;
                 let limit = number(call, "max_bytes", 8192)?.clamp(4, 32768);
@@ -317,14 +352,16 @@ impl ProcessRegistry {
                     "offset",
                     content.ceil_char_boundary(content.len().saturating_sub(limit)),
                 )?;
-                if !content.is_char_boundary(start) {
-                    return Err(Error::Invalid);
+                if start > content.len() || !content.is_char_boundary(start) {
+                    return Err(Error::InvalidDetail(
+                        "offset must be a valid UTF-8 byte boundary within the retained log.",
+                    ));
                 }
                 let end = content.floor_char_boundary(start.saturating_add(limit));
                 let mut result = json!({"session_id":id,"text":&content[start..end],"next_offset":end,"total_bytes":content.len()});
                 if let Ok(pattern) = text("pattern") {
-                    let regex =
-                        regex::Regex::new(pattern).map_err(|_| Error::InvalidSearchPattern)?;
+                    let regex = regex::Regex::new(pattern)
+                        .map_err(|err| Error::InvalidSearchPattern(err.to_string()))?;
                     result["matches"] = json!(
                         content[start..end]
                             .lines()
@@ -340,7 +377,9 @@ impl ProcessRegistry {
                 reply["stopped"] = true.into();
                 Ok(reply)
             }
-            _ => Err(Error::Invalid),
+            _ => Err(Error::InvalidDetail(
+                "action must be start, list, logs, write, stop, or port_owner.",
+            )),
         }
     }
 }

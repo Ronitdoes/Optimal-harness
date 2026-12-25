@@ -58,6 +58,16 @@ async fn revision_checked_delete_previews_rejects_stale_and_restores_exact_bytes
     assert_eq!(preview["bytes"], contents.len());
     assert!(preview.get("content").is_none());
     assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
+    let definition = run
+        .definitions()
+        .iter()
+        .find(|definition| definition.name == "delete_file")
+        .unwrap();
+    assert!(
+        definition.description.contains("omit preview"),
+        "{}",
+        definition.description
+    );
 
     args["preview"] = json!(false);
     let ToolOutcome::Applied { result: deleted } = tool(&run, "delete_file", args.clone()).await
@@ -432,7 +442,7 @@ async fn delete_directory_only_removes_empty_granted_directories() {
             code: Some(ToolFailureCode::PermissionDenied),
             message,
             ..
-        } if message.contains("not allowed")
+        } if message.contains("workspace root")
     ));
     assert!(matches!(
         tool(&run, "delete_directory", json!({"path": "junction"})).await,
@@ -554,7 +564,7 @@ async fn oversized_utf8_line_has_a_forward_continuation() {
                 &run,
                 "read_file",
                 json!({
-                    "path": "long.txt", "start_line": 1, "max_lines": 1, "byte_offset": offset,
+                    "path": "long.txt", "start_line": 1, "max_lines": 1, "byte_offset": offset, "max_line_chars": 65536,
                 }),
             )
             .await,
@@ -1176,8 +1186,10 @@ async fn read_file_pages_files_over_the_single_read_limit() {
     assert_eq!(first["lines"][0]["text"], "line 1");
     assert_eq!(first["lines"][1]["text"], "line 2");
     assert_eq!(first["next_line"], 3);
-    assert_eq!(first["next"], json!({"start_line": 3, "byte_offset": 0}));
+    assert!(first.get("next").is_none());
     assert_eq!(first["truncated"], true);
+    assert_eq!(first["reached_eof"], false);
+    assert_eq!(first["truncation_reason"], "line_limit");
     let revision = first["revision"].as_str().unwrap().to_owned();
     assert_eq!(revision.len(), 64);
     let last = result(
@@ -1225,4 +1237,155 @@ async fn read_file_pages_files_over_the_single_read_limit() {
         .find(|entry| entry["path"] == "large.txt")
         .unwrap();
     assert_eq!(entry["revision"].as_str(), Some(revision.as_str()));
+}
+
+#[tokio::test]
+async fn read_file_clips_long_lines_by_default_and_pages_losslessly() {
+    let dir = scratch();
+    let line = "é".repeat(5000);
+    fs::write(dir.path().join("wide.txt"), format!("{line}\nend\n")).unwrap();
+    let run = workspace(dir.path()).start_run();
+    let first = result(tool(&run, "read_file", json!({"path": "wide.txt"})).await);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["reached_eof"], false);
+    assert_eq!(first["truncation_reason"], "line_width");
+    assert_eq!(first["lines"][0]["line_truncated"], true);
+    assert_eq!(first["lines"][0]["remaining_chars"], 3000);
+    assert!(first.get("next").is_none());
+    let mut collected = first["lines"][0]["text"].as_str().unwrap().to_owned();
+    assert_eq!(collected.chars().count(), 2000);
+    let mut offset = first["next_byte_offset"].as_u64().unwrap();
+    loop {
+        let page = result(
+            tool(
+                &run,
+                "read_file",
+                json!({"path": "wide.txt", "start_line": 1, "byte_offset": offset}),
+            )
+            .await,
+        );
+        collected.push_str(page["lines"][0]["text"].as_str().unwrap());
+        if page["next_byte_offset"].is_null() {
+            assert_eq!(page["reached_eof"], true);
+            break;
+        }
+        offset = page["next_byte_offset"].as_u64().unwrap();
+    }
+    assert_eq!(collected, line);
+}
+
+#[tokio::test]
+async fn delete_file_handles_binary_files_and_restores_exact_bytes() {
+    let dir = scratch();
+    let raw = [0u8, 159, 146, 150, 255, 1, 2, 3];
+    let path = dir.path().join("bin.dat");
+    fs::write(&path, raw).unwrap();
+    let run = workspace(dir.path()).start_run();
+    let listed = result(tool(&run, "list_files", json!({"include_revisions": true})).await);
+    let rev = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == "bin.dat")
+        .unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let preview = result(
+        tool(
+            &run,
+            "delete_file",
+            json!({"path": "bin.dat", "revision": rev, "preview": true}),
+        )
+        .await,
+    );
+    assert_eq!(preview["deleted"], false);
+    assert_eq!(preview["binary"], true);
+    assert_eq!(preview["bytes"], raw.len());
+    assert!(preview.get("content").is_none());
+    assert!(path.exists());
+    let ToolOutcome::Applied { result: deleted } = tool(
+        &run,
+        "delete_file",
+        json!({"path": "bin.dat", "revision": rev}),
+    )
+    .await
+    else {
+        panic!("expected binary delete to apply");
+    };
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["binary"], true);
+    assert!(deleted.get("content").is_none());
+    assert!(!path.exists());
+    let restored = result(
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "bin.dat", "restore_deleted": true}),
+        )
+        .await,
+    );
+    assert_eq!(restored["restored"], true);
+    assert_eq!(fs::read(&path).unwrap(), raw);
+}
+
+#[tokio::test]
+async fn batch_validation_and_path_errors_report_specific_reasons() {
+    let dir = scratch();
+    let run = workspace(dir.path()).start_run();
+    let bad_batch = tool(
+        &run,
+        "batch_file_ops",
+        json!({
+            "operations": [
+                {"action": "write", "path": "a.txt", "content": "1"},
+                {"action": "write", "path": "a.txt", "content": "2"},
+                {"action": "edit", "path": "b.txt"}
+            ]
+        }),
+    )
+    .await;
+    match bad_batch {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::InvalidArgument),
+            message,
+        } => {
+            assert!(message.contains("item 2"), "{message}");
+            assert!(message.contains("duplicates path"), "{message}");
+            assert!(message.contains("item 3"), "{message}");
+        }
+        other => panic!("expected multi-error batch failure: {other:?}"),
+    }
+    assert!(!dir.path().join("a.txt").exists());
+    match tool(&run, "read_file", json!({"path": "missing-file.txt"})).await {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::NotFound),
+            message,
+        } => assert!(message.contains("missing-file.txt"), "{message}"),
+        other => panic!("expected missing path error: {other:?}"),
+    }
+    match tool(&run, "read_file", json!({"path": "CON.txt"})).await {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            message,
+        } => assert!(
+            message.contains("reserved Windows device name"),
+            "{message}"
+        ),
+        other => panic!("expected reserved name error: {other:?}"),
+    }
+    match tool(&run, "read_file", json!({"path": "file:ads"})).await {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            message,
+        } => assert!(message.contains("Alternate data streams"), "{message}"),
+        other => panic!("expected ADS error: {other:?}"),
+    }
+    match tool(&run, "delete_directory", json!({"path": "."})).await {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::PermissionDenied),
+            message,
+        } => assert!(message.contains("workspace root"), "{message}"),
+        other => panic!("expected root delete error: {other:?}"),
+    }
 }

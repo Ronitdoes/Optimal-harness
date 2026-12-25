@@ -164,6 +164,7 @@ impl<'a> ShellInvocation<'a> {
         work: &Path,
         path_env: Option<&OsStr>,
         script_dir: Option<&Path>,
+        interactive: bool,
     ) -> Result<ResolvedInvocation> {
         match self {
             Self::Cmd { command, .. } => {
@@ -189,7 +190,7 @@ impl<'a> ShellInvocation<'a> {
                 } else {
                     powershell_executable(path_env, script)?
                 };
-                let args = powershell_args(script);
+                let args = powershell_args(script, interactive);
                 if is_windowsapps_path(&exe) {
                     let mut batch = String::from("@echo off\r\n\"");
                     batch.push_str(&exe.to_string_lossy());
@@ -222,7 +223,7 @@ fn powershell_executable(path_env: Option<&OsStr>, script: &str) -> Result<PathB
     resolve_program("powershell.exe", Path::new("."), path_env)
 }
 
-fn powershell_args(script: &str) -> Vec<OsString> {
+fn powershell_args(script: &str, interactive: bool) -> Vec<OsString> {
     use base64::Engine;
     let wrapped = format!(
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n\
@@ -237,15 +238,17 @@ fn powershell_args(script: &str) -> Vec<OsString> {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    vec![
-        "-NoLogo".into(),
-        "-NoProfile".into(),
-        "-NonInteractive".into(),
+    let mut args: Vec<OsString> = vec!["-NoLogo".into(), "-NoProfile".into()];
+    if !interactive {
+        args.push("-NonInteractive".into());
+    }
+    args.extend([
         "-ExecutionPolicy".into(),
         "Bypass".into(),
         "-EncodedCommand".into(),
         encoded.into(),
-    ]
+    ]);
+    args
 }
 
 pub(super) fn resolve_program(
@@ -497,7 +500,7 @@ pub(super) fn host_invocation(
         .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
         .map(|(_, value)| value.clone());
     let environment = sorted_environment_block(vars);
-    let (program, argv, staged) = invocation.resolve(work, path_val.as_deref(), None)?;
+    let (program, argv, staged) = invocation.resolve(work, path_val.as_deref(), None, false)?;
     let arguments = match (&invocation, &staged) {
         (ShellInvocation::Cmd { unicode, .. }, Some((cmd_path, _))) => {
             Arguments::Cmd(cmd_path, *unicode)
@@ -780,9 +783,13 @@ impl Process<'_> {
         captured.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         captured.timeout_seconds = deadline.timeout.as_secs();
         if captured.stop.is_some() {
-            let remaining = limit - captured.stdout.len() - captured.stderr.len();
-            let read = drain(&stdout, &mut captured.stdout, remaining)?;
-            drain(&stderr, &mut captured.stderr, remaining - read)?;
+            drain_all(
+                &stdout,
+                &stderr,
+                &mut captured.stdout,
+                &mut captured.stderr,
+                limit,
+            )?;
         }
         Ok(captured)
     }
@@ -1116,7 +1123,6 @@ fn capture(
                 Error::Cancelled => CommandStop::Cancelled,
                 _ => CommandStop::Timeout,
             });
-            captured.truncated = true;
             captured.code = None;
             return Ok(captured);
         }
@@ -1156,6 +1162,24 @@ fn capture(
             }
             WAIT_TIMEOUT => (),
             _ => return Err(io::Error::last_os_error().into()),
+        }
+    }
+}
+
+fn drain_all(
+    stdout: &OwnedHandle,
+    stderr: &OwnedHandle,
+    out: &mut Vec<u8>,
+    err: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<()> {
+    loop {
+        let remaining = limit.saturating_sub(out.len() + err.len());
+        let out_read = drain(stdout, out, remaining)?;
+        let remaining = limit.saturating_sub(out.len() + err.len());
+        let err_read = drain(stderr, err, remaining)?;
+        if out_read == 0 && err_read == 0 {
+            return Ok(());
         }
     }
 }

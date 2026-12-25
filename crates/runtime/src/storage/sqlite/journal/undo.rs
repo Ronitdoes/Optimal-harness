@@ -547,3 +547,177 @@ pub(in crate::storage::sqlite) fn record_runs_undone(
     tx.commit()?;
     Ok(())
 }
+
+#[cfg(feature = "service")]
+struct RevertTarget {
+    branch_id: i64,
+    session_id: i64,
+    rewind_from_seq: i64,
+    rewind_head: Option<i64>,
+    prompt_text: String,
+}
+
+#[cfg(feature = "service")]
+struct RevertMessageRow {
+    branch_id: i64,
+    session_id: i64,
+    msg_seq: i64,
+    msg_parent: Option<i64>,
+    run_id: Option<i64>,
+    payload: String,
+}
+
+#[cfg(feature = "service")]
+fn resolve_revert_target(db: &Connection, key: &SessionKey, event_id: i64) -> Result<RevertTarget> {
+    let row = db
+        .prepare_cached(
+            "SELECT b.id, b.session_id, e.sequence, e.parent_id, e.run_id, e.payload
+             FROM sessions s
+             JOIN branches b ON b.session_id = s.id
+             JOIN desktop_history_events h ON h.branch_id = b.id
+             JOIN events e ON e.id = h.event_id
+             WHERE s.name = ?1 AND b.name = ?2 AND e.id = ?3 AND e.kind = 'message'",
+        )?
+        .query_row(params![key.session, key.branch, event_id], |row| {
+            Ok(RevertMessageRow {
+                branch_id: row.get(0)?,
+                session_id: row.get(1)?,
+                msg_seq: row.get(2)?,
+                msg_parent: row.get(3)?,
+                run_id: row.get(4)?,
+                payload: row.get(5)?,
+            })
+        })
+        .optional()?;
+    let Some(RevertMessageRow {
+        branch_id,
+        session_id,
+        msg_seq,
+        msg_parent,
+        run_id,
+        payload,
+    }) = row
+    else {
+        return Err(error("message was not found on this branch"));
+    };
+    let message: Message = serde_json::from_str(&payload)?;
+    if message.role != Role::User {
+        return Err(error("only user messages can be reverted"));
+    }
+    let text_parts = if message.metadata.attachments.is_empty() {
+        message.content.len()
+    } else {
+        1
+    };
+    let prompt_text = message
+        .content
+        .iter()
+        .take(text_parts)
+        .filter_map(|part| match part {
+            optimal_core::model::Content::Text { text } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (rewind_from_seq, rewind_head) = if let Some(run_id) = run_id {
+        let first: Option<(i64, Option<i64>)> = db
+            .prepare_cached(
+                "SELECT sequence, parent_id
+                 FROM events
+                 WHERE run_id = ?1 AND session_id = ?2
+                 ORDER BY sequence ASC
+                 LIMIT 1",
+            )?
+            .query_row(params![run_id, session_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        first.unwrap_or((msg_seq, msg_parent))
+    } else {
+        (msg_seq, msg_parent)
+    };
+    Ok(RevertTarget {
+        branch_id,
+        session_id,
+        rewind_from_seq,
+        rewind_head,
+        prompt_text,
+    })
+}
+
+#[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn load_revert_message_plan(
+    db: &Connection,
+    key: &SessionKey,
+    event_id: i64,
+) -> Result<RevertMessagePlan> {
+    let target = resolve_revert_target(db, key, event_id)?;
+    let earliest_checkpoint_run: Option<i64> = db
+        .prepare_cached(
+            "SELECT run_id
+             FROM run_checkpoints
+             WHERE branch_id = ?1 AND undone = 0 AND created_sequence >= ?2
+             ORDER BY created_sequence ASC
+             LIMIT 1",
+        )?
+        .query_row(params![target.branch_id, target.rewind_from_seq], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let undo_plan = match earliest_checkpoint_run {
+        Some(checkpoint_run_id) => Some(load_run_undo_plan(db, key, checkpoint_run_id)?),
+        None => None,
+    };
+    Ok(RevertMessagePlan {
+        target_event_id: event_id,
+        prompt_text: target.prompt_text,
+        undo_plan,
+    })
+}
+
+#[cfg(feature = "service")]
+pub(in crate::storage::sqlite) fn rewind_branch_to_event(
+    db: &mut Connection,
+    key: &SessionKey,
+    event_id: i64,
+) -> Result<(String, i64)> {
+    let tx = immediate(db)?;
+    let target = resolve_revert_target(&tx, key, event_id)?;
+    let active_run: bool = tx
+        .prepare_cached("SELECT 1 FROM runs WHERE branch_id = ?1 AND status = 'active' LIMIT 1")?
+        .exists([target.branch_id])?;
+    if active_run {
+        return Err(error("stop the active run before reverting a message"));
+    }
+    tx.prepare_cached("UPDATE branches SET head = ?1, rewound = 1 WHERE id = ?2")?
+        .execute(params![target.rewind_head, target.branch_id])?;
+    tx.prepare_cached(
+        "UPDATE runs SET status = 'cancelled'
+         WHERE branch_id = ?1
+           AND status IN ('waiting', 'active')
+           AND id IN (
+               SELECT DISTINCT run_id FROM events
+               WHERE session_id = ?2 AND run_id IS NOT NULL AND sequence >= ?3
+           )",
+    )?
+    .execute(params![
+        target.branch_id,
+        target.session_id,
+        target.rewind_from_seq
+    ])?;
+    for statement in [
+        "DELETE FROM desktop_history_events WHERE branch_id = ?1 AND sequence >= ?2",
+        "DELETE FROM user_questions WHERE branch_id = ?1 AND sequence >= ?2",
+        "DELETE FROM task_lists WHERE branch_id = ?1 AND created_sequence >= ?2",
+        "DELETE FROM implementation_plans WHERE branch_id = ?1 AND created_sequence >= ?2",
+        "DELETE FROM run_checkpoints WHERE branch_id = ?1 AND created_sequence >= ?2",
+    ] {
+        tx.prepare_cached(statement)?
+            .execute(params![target.branch_id, target.rewind_from_seq])?;
+    }
+    let through: i64 = tx
+        .prepare_cached("SELECT next_sequence - 1 FROM sessions WHERE id = ?1")?
+        .query_row([target.session_id], |row| row.get(0))?;
+    tx.commit()?;
+    Ok((target.prompt_text, through))
+}

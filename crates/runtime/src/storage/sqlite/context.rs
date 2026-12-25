@@ -23,19 +23,26 @@ fn category_index(category: ContextCategory) -> usize {
     }
 }
 
-type BranchRow = (i64, i64, i64, Option<i64>);
+type BranchRow = (i64, i64, i64, i64, Option<i64>);
 
 fn find_branch(db: &Connection, key: &SessionKey) -> Result<Option<BranchRow>> {
     Ok(db
         .prepare_cached(
             "SELECT b.id, b.session_id,
                     (SELECT COUNT(*) FROM branches b2 WHERE b2.session_id = b.session_id),
+                    b.rewound,
                     b.head
              FROM branches b JOIN sessions s ON s.id = b.session_id
              WHERE s.name = ?1 AND b.name = ?2",
         )?
         .query_row(params![key.session, key.branch], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
         })
         .optional()?)
 }
@@ -180,7 +187,8 @@ impl Database {
 }
 
 fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextSnapshot>> {
-    let Some((branch_id, session_id, branch_count, head_opt)) = find_branch(db, key)? else {
+    let Some((branch_id, session_id, branch_count, rewound, head_opt)) = find_branch(db, key)?
+    else {
         return Ok(None);
     };
     let Some(head_id) = head_opt else {
@@ -244,7 +252,7 @@ fn compute_snapshot(db: &Connection, key: &SessionKey) -> Result<Option<ContextS
             Ok(())
         };
 
-    if branch_count == 1 {
+    if branch_count == 1 && rewound == 0 {
         let mut stmt = db.prepare_cached(
             "SELECT sequence, run_id, kind, payload FROM events
              WHERE session_id = ?1

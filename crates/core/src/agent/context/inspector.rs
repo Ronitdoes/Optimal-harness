@@ -56,13 +56,25 @@ impl ContextCategory {
 
 pub fn classify_tool(name: &str) -> ContextCategory {
     match name {
-        "execute_command" | "read_command_output" | "bg_process" | "wait_for" => {
-            ContextCategory::Shell
-        }
-        "read_file" | "list_files" | "search" | "write_file" | "propose_edit" | "edit_file"
-        | "delete_file" | "delete_directory" | "batch_file_ops" | "git_status" | "git_diff" => {
-            ContextCategory::Files
-        }
+        "execute_command"
+        | "read_command_output"
+        | "bg_process"
+        | "wait_for"
+        | crate::planning::PLAN_SCRATCH_RUN => ContextCategory::Shell,
+        "read_file"
+        | "list_files"
+        | "search"
+        | "write_file"
+        | "propose_edit"
+        | "edit_file"
+        | "delete_file"
+        | "delete_directory"
+        | "batch_file_ops"
+        | "git_status"
+        | "git_diff"
+        | crate::planning::PLAN_SCRATCH_WRITE
+        | crate::planning::PLAN_SCRATCH_READ
+        | crate::planning::PLAN_SCRATCH_LIST => ContextCategory::Files,
         "http_request" | "generate_image" | "generate_video" => ContextCategory::HttpMedia,
         "manage_tasks" | "submit_plan" | "ask_user" => ContextCategory::Planning,
         READ_OUTPUT | records::READ | records::SEARCH => ContextCategory::Notices,
@@ -114,7 +126,10 @@ fn instruction_label(index: usize, message: &Message) -> String {
         text.lines().next().unwrap_or_default().to_owned()
     } else if text == super::PROJECT_POLICY {
         "Project guidance policy".into()
-    } else if text.starts_with("Write one short, user-facing sentence") {
+    } else if text.starts_with("For multi-step tasks, use `manage_tasks`")
+        || text.starts_with("Create a task list with `manage_tasks`")
+        || text.starts_with("Write one short, user-facing sentence")
+    {
         "Agent guidance".into()
     } else if text.contains("plan_submission") || text.contains("# Planning") || index == 0 {
         if message.role == Role::System && text.len() > 80 {
@@ -528,7 +543,7 @@ mod tests {
     #[test]
     fn estimate_setup_matches_context_fixed_cost() {
         let instructions = vec![
-            Message::text(Role::System, "Write one short, user-facing sentence."),
+            Message::text(Role::System, "Create a task list with `manage_tasks`."),
             Message::text(
                 Role::System,
                 "Local paths may be workspace-relative or absolute.",

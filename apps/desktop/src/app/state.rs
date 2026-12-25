@@ -20,10 +20,14 @@ pub(crate) enum Reply {
     RunDiffArtifact(SessionKey, i64, String),
     UndoPreview(SessionKey, i64),
     UndoRun(SessionKey, i64),
+    RevertPreview(SessionKey, i64),
+    RevertMessage(SessionKey, i64),
     ResolvePlan(SessionKey, String),
     AnswerQuestions(SessionKey, i64),
     PlanArtifact(SessionKey, String, String),
     ContextSnapshot(SessionKey, u64),
+    Suggestion(SessionKey, i64, u64),
+    CancelSuggestion,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,7 +43,7 @@ pub(crate) enum ConversationRow {
         first: usize,
         #[allow(dead_code)]
         end: usize,
-        duration_ms: u64,
+        duration_ms: Option<u64>,
         #[allow(dead_code)]
         final_event_id: Option<i64>,
         expanded: bool,
@@ -225,6 +229,7 @@ pub(crate) struct Desktop {
     pub(crate) status_shimmer: Entity<view::ShimmerText>,
     pub(crate) drafting_shimmer: Entity<view::ShimmerText>,
     pub(crate) thinking_shimmer: Entity<view::ShimmerText>,
+    pub(crate) working_shimmer: Entity<view::ShimmerText>,
     pub(crate) live_tool_shimmers: HashMap<String, Entity<view::ShimmerText>>,
     pub(crate) task_spinner: Entity<planning::TaskSpinner>,
     pub(crate) focus: FocusScopes,
@@ -263,6 +268,7 @@ pub(crate) struct Desktop {
     pub(crate) expanded_run_summaries: BTreeSet<i64>,
     pub(crate) run_summary_scroll: scroll::PaneScroll,
     pub(crate) undoing_run: Option<i64>,
+    pub(crate) reverting_message: Option<i64>,
     pub(crate) diff_preview: Option<run_summary::DiffPreview>,
     pub(crate) plan_preview: Option<planning::PlanPreview>,
     pub(crate) context_preview: Option<context_view::ContextViewState>,
@@ -274,6 +280,11 @@ pub(crate) struct Desktop {
     pub(crate) terminal_height: f32,
     pub(crate) terminal: Option<Entity<terminal::TerminalPane>>,
     pub(crate) notice: Option<String>,
+    pub(crate) composer_preferences: composer::preferences::ComposerPreferences,
+    pub(crate) suggestion: composer::suggestion::SuggestionState,
+    pub(crate) suggestion_dismissed_run: Option<(SessionKey, i64)>,
+    pub(crate) next_suggestion_request_id: u64,
+    pub(crate) suggestion_placeholder_dirty: bool,
     pub(crate) smoke: Option<Smoke>,
     pub(crate) smoke_started: bool,
     pub(crate) preview_renders: usize,

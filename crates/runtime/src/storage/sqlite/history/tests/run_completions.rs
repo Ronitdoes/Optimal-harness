@@ -269,3 +269,90 @@ async fn run_completion_promotes_substantive_answer_before_budget_exhausted_stop
             && matches!(frame, Some(Frame::RunTiming { run_id, info }) if *run_id == run_exhausted && info.final_event_id == Some(real_answer_id))
     }));
 }
+
+#[tokio::test]
+async fn rescued_gate_followed_only_by_manage_tasks_promotes_substantive_answer() {
+    let scratch = crate::test_scratch();
+    let db = Database::open(scratch.path().join("rescued-gate.sqlite"))
+        .await
+        .unwrap();
+    let session_key = key("rescued-gate", "main");
+    let (run1, answer_id) = db
+        .work(|db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO sessions(name,next_sequence) VALUES ('rescued-gate',10)",
+                [],
+            )?;
+            let session = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO branches(session_id,name) VALUES (?1,'main')",
+                [session],
+            )?;
+            let branch = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO runs(branch_id,spec,status) VALUES (?1,'{\"model\":\"m\"}','completed')",
+                [branch],
+            )?;
+            let run1 = tx.last_insert_rowid();
+            let mut report = Message::text(Role::Assistant, "Full report.");
+            report.metadata.finish_reason = Some(optimal_core::model::FinishReason::Stop);
+            let manage_call = Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolCall(optimal_core::model::ToolCall {
+                    id: "t1".into(),
+                    name: optimal_core::planning::MANAGE_TASKS_TOOL.into(),
+                    arguments: r#"{"action":"update"}"#.into(),
+                })],
+            };
+            let manage_result = optimal_core::session::tool_message(
+                "t1",
+                &optimal_core::tools::ToolOutcome::Success {
+                    result: serde_json::json!({"ok": true}),
+                },
+            );
+            tx.execute(
+                "INSERT INTO events(session_id,run_id,parent_id,sequence,kind,payload,created_at) VALUES
+                 (?1,?2,NULL,1,'run_started','{}','2026-12-25T10:00:00.000Z'),
+                 (?1,?2,1,2,'message',?3,'2026-12-25T10:00:01.000Z'),
+                 (?1,?2,2,3,'premature_stop_gate','{\"action\":\"rescued\",\"reason\":\"open_tasks_current_run\"}','2026-12-25T10:00:05.000Z'),
+                 (?1,?2,3,4,'message',?4,'2026-12-25T10:00:05.001Z'),
+                 (?1,?2,4,5,'message',?5,'2026-12-25T10:00:06.000Z'),
+                 (?1,?2,5,6,'message',?6,'2026-12-25T10:00:06.001Z'),
+                 (?1,?2,6,7,'message',?7,'2026-12-25T10:00:07.000Z'),
+                 (?1,?2,7,8,'run_finished','\"completed\"','2026-12-25T10:00:07.001Z')",
+                params![
+                    session,
+                    run1,
+                    serde_json::to_string(&Message::text(Role::User, "recheck"))?,
+                    serde_json::to_string(&report)?,
+                    serde_json::to_string(&manage_call)?,
+                    serde_json::to_string(&manage_result)?,
+                    serde_json::to_string(&Message::text(Role::Assistant, "Done."))?,
+                ],
+            )?;
+            let answer_id: i64 = tx.query_row(
+                "SELECT id FROM events WHERE session_id=?1 AND sequence=4",
+                [session],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE branches SET head=(SELECT id FROM events WHERE session_id=?1 AND sequence=8) WHERE id=?2",
+                params![session, branch],
+            )?;
+            tx.commit()?;
+            Ok((run1, answer_id))
+        })
+        .await
+        .unwrap();
+
+    let page = db
+        .history(session_key.clone(), HistoryCursor::Latest, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    let info = page.runs.get(&run1).expect("run1 completion");
+    assert_eq!(info.final_event_id, Some(answer_id));
+    assert!(info.has_intermediate);
+}

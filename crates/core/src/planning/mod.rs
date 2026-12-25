@@ -9,6 +9,10 @@ use std::{
 pub const MANAGE_TASKS_TOOL: &str = "manage_tasks";
 pub const SUBMIT_PLAN_TOOL: &str = "submit_plan";
 pub const FINISH_DISCUSSION: &str = "finish_discussion";
+pub const PLAN_SCRATCH_WRITE: &str = "plan_scratch_write";
+pub const PLAN_SCRATCH_READ: &str = "plan_scratch_read";
+pub const PLAN_SCRATCH_LIST: &str = "plan_scratch_list";
+pub const PLAN_SCRATCH_RUN: &str = "plan_scratch_run";
 
 pub fn discussion_definition() -> ToolDefinition {
     ToolDefinition {
@@ -31,6 +35,10 @@ pub fn plan_tool_allowed(name: &str) -> bool {
             | "search_compacted_history"
             | "inspect_catalog"
             | "fetch_provider_models"
+            | PLAN_SCRATCH_WRITE
+            | PLAN_SCRATCH_READ
+            | PLAN_SCRATCH_LIST
+            | PLAN_SCRATCH_RUN
             | MANAGE_TASKS_TOOL
             | SUBMIT_PLAN_TOOL
             | FINISH_DISCUSSION
@@ -1019,5 +1027,30 @@ mod tests {
             extract_streaming_plan_title("{\"content\":\"## Plan\"}"),
             None
         );
+    }
+
+    #[test]
+    fn plan_mode_allows_scratch_tools_and_keeps_project_mutations_blocked() {
+        for allowed in [
+            PLAN_SCRATCH_WRITE,
+            PLAN_SCRATCH_READ,
+            PLAN_SCRATCH_LIST,
+            PLAN_SCRATCH_RUN,
+        ] {
+            assert!(plan_tool_allowed(allowed), "{allowed}");
+        }
+        for blocked in [
+            "write_file",
+            "edit_file",
+            "delete_file",
+            "delete_directory",
+            "batch_file_ops",
+            "execute_command",
+            "bg_process",
+            "wait_for",
+            "http_request",
+        ] {
+            assert!(!plan_tool_allowed(blocked), "{blocked}");
+        }
     }
 }

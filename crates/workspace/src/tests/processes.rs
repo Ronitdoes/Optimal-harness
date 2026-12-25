@@ -418,3 +418,147 @@ async fn http_request_unreachable_port_returns_http_failed_and_bg_process_infers
     );
     assert!(started["session_id"].as_str().is_some(), "{started}");
 }
+
+#[tokio::test]
+async fn pty_powershell_accepts_read_host_input_and_wait_for_log_match_and_exit() {
+    let dir = scratch();
+    let root = dir.path();
+    let run = workspace(root).start_run();
+
+    let started = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({
+                "action": "start",
+                "shell": "powershell",
+                "pty": true,
+                "command": "Write-Output 'PROMPT_READY'; $v = Read-Host; Write-Output \"GOT:$v\""
+            }),
+        )
+        .await,
+    );
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["pty"], true);
+
+    let prompted = result(
+        tool(
+            &run,
+            "wait_for",
+            json!({
+                "kind": "log_match",
+                "session_id": session_id,
+                "pattern": "PROMPT_READY",
+                "timeout_ms": 10_000,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(prompted["matched"], true, "{prompted}");
+
+    let _ = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({
+                "action": "write",
+                "session_id": session_id,
+                "input": "interactive-ok",
+            }),
+        )
+        .await,
+    );
+
+    let echoed = result(
+        tool(
+            &run,
+            "wait_for",
+            json!({
+                "kind": "log_match",
+                "session_id": session_id,
+                "pattern": "GOT:interactive-ok",
+                "timeout_ms": 10_000,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(echoed["matched"], true, "{echoed}");
+
+    let exited = result(
+        tool(
+            &run,
+            "wait_for",
+            json!({
+                "kind": "process_exit",
+                "session_id": session_id,
+                "timeout_ms": 10_000,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(exited["exited"], true, "{exited}");
+    assert_eq!(exited["exit_code"], 0, "{exited}");
+}
+
+#[tokio::test]
+async fn bg_process_decodes_powershell_clixml_and_reports_specific_log_errors() {
+    let dir = scratch();
+    let run = workspace(dir.path()).start_run();
+    let started = result(
+        tool(
+            &run,
+            "bg_process",
+            json!({
+                "action": "start",
+                "shell": "powershell",
+                "command": "Get-Item 'missing-bg-fixture-file'"
+            }),
+        )
+        .await,
+    );
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    let exited = result(
+        tool(
+            &run,
+            "wait_for",
+            json!({
+                "kind": "process_exit",
+                "session_id": session_id,
+                "timeout_ms": 10_000,
+            }),
+        )
+        .await,
+    );
+    let logs = exited["logs"].as_str().unwrap_or("");
+    assert!(!logs.contains("CLIXML"), "{exited}");
+    assert!(!logs.contains("_x000D_"), "{exited}");
+
+    let bad_max = tool(
+        &run,
+        "bg_process",
+        json!({
+            "action": "logs",
+            "session_id": session_id,
+            "max_bytes": 0,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&bad_max, ToolOutcome::Failed { message, .. } if message.contains("max_bytes")),
+        "{bad_max:?}"
+    );
+    let bad_offset = tool(
+        &run,
+        "bg_process",
+        json!({
+            "action": "logs",
+            "session_id": session_id,
+            "offset": 999_999,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&bad_offset, ToolOutcome::Failed { message, .. } if message.contains("offset")),
+        "{bad_offset:?}"
+    );
+}

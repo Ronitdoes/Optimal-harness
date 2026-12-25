@@ -70,9 +70,17 @@ impl Service {
                 self.database
                     .delete_session_with_lease(&session, lease)
                     .await?;
+                plan_scratch::remove_session_scratch(self.database.path(), &session);
                 #[cfg(feature = "workspace")]
                 let removed_registries: Vec<_> = {
                     let mut live = self.live.lock().expect("service live state");
+                    for (key, branch) in &mut live.branches {
+                        if key.session == session
+                            && let Some(suggestion) = branch.in_flight_suggestion.take()
+                        {
+                            suggestion.cancellation.cancel();
+                        }
+                    }
                     live.branches.retain(|key, _| key.session != session);
                     let keys: Vec<_> = live
                         .process_registries
@@ -89,11 +97,17 @@ impl Service {
                     registry.shutdown_all();
                 }
                 #[cfg(not(feature = "workspace"))]
-                self.live
-                    .lock()
-                    .expect("service live state")
-                    .branches
-                    .retain(|key, _| key.session != session);
+                {
+                    let mut live = self.live.lock().expect("service live state");
+                    for (key, branch) in &mut live.branches {
+                        if key.session == session
+                            && let Some(suggestion) = branch.in_flight_suggestion.take()
+                        {
+                            suggestion.cancellation.cancel();
+                        }
+                    }
+                    live.branches.retain(|key, _| key.session != session);
+                }
             }
             Request::Start { key, input } => self.start(key, input).await?,
             Request::ResumeQuestionRun { key, run_id } => {
@@ -109,13 +123,17 @@ impl Service {
                 .await?;
             }
             Request::Stop { key } => {
-                let cancellation = self
-                    .live
-                    .lock()
-                    .expect("service live state")
-                    .controls(&key)
-                    .ok()
-                    .map(|control| control.cancellation.clone());
+                let cancellation = {
+                    let mut live = self.live.lock().expect("service live state");
+                    if let Some(branch) = live.branches.get_mut(&key)
+                        && let Some(suggestion) = branch.in_flight_suggestion.take()
+                    {
+                        suggestion.cancellation.cancel();
+                    }
+                    live.controls(&key)
+                        .ok()
+                        .map(|control| control.cancellation.clone())
+                };
                 if let Some(cancellation) = cancellation {
                     cancellation.cancel();
                 } else {
@@ -458,6 +476,119 @@ impl Service {
                     reverted_run_ids: plan.reverted_run_ids,
                 });
             }
+            Request::RevertPreview { key, event_id } => {
+                let busy = {
+                    let live = self.live.lock().expect("service live state");
+                    live.branches
+                        .values()
+                        .any(|branch| branch.controls.is_some())
+                };
+                ensure!(
+                    !busy,
+                    "Finish or stop active agent runs before reverting a message."
+                );
+                let plan = self
+                    .database
+                    .load_revert_message_plan(key, event_id)
+                    .await?;
+                let (turns, files, conflicts) = if let Some(undo_plan) = plan.undo_plan {
+                    let mut conflicts = undo_plan.chain_conflicts;
+                    let disk_conflicts = backend::preview_undo_run(
+                        &undo_plan.config,
+                        self.database.path(),
+                        &undo_plan.items,
+                    )
+                    .await?;
+                    for conflict in disk_conflicts {
+                        if !conflicts
+                            .iter()
+                            .any(|existing| existing.path == conflict.path)
+                        {
+                            conflicts.push(conflict);
+                        }
+                    }
+                    let files = undo_plan
+                        .items
+                        .into_iter()
+                        .map(|item| wire::UndoFileAction {
+                            path: item.path,
+                            old_path: item.old_path,
+                            action: item.action,
+                            added: item.added,
+                            removed: item.removed,
+                            snapshot_omitted: item.snapshot_omitted,
+                        })
+                        .collect();
+                    (undo_plan.turns, files, conflicts)
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
+                return Ok(Frame::RevertPreview {
+                    preview: wire::RevertPreview {
+                        target_event_id: plan.target_event_id,
+                        prompt_text: plan.prompt_text,
+                        turns,
+                        files,
+                        conflicts,
+                    },
+                });
+            }
+            Request::RevertMessage {
+                key,
+                event_id,
+                undo_files,
+            } => {
+                {
+                    let mut live = self.live.lock().expect("service live state");
+                    ensure!(
+                        live.branches
+                            .values()
+                            .all(|branch| branch.controls.is_none()),
+                        "Stop the active run before reverting a message."
+                    );
+                    if let Some(branch) = live.branches.get_mut(&key)
+                        && let Some(suggestion) = branch.in_flight_suggestion.take()
+                    {
+                        suggestion.cancellation.cancel();
+                    }
+                }
+                if undo_files {
+                    let plan = self
+                        .database
+                        .load_revert_message_plan(key.clone(), event_id)
+                        .await?;
+                    if let Some(undo_plan) = plan.undo_plan {
+                        if let Some(first) = undo_plan.chain_conflicts.first() {
+                            anyhow::bail!("Cannot undo '{}': {}", first.path, first.reason);
+                        }
+                        backend::undo_run(
+                            &undo_plan.config,
+                            self.database.path(),
+                            &undo_plan.items,
+                        )
+                        .await?;
+                    }
+                }
+                let (prompt_text, through) = self
+                    .database
+                    .rewind_branch_to_event(key.clone(), event_id)
+                    .await?;
+                {
+                    let mut live = self.live.lock().expect("service live state");
+                    let branch = live.branches.entry(key.clone()).or_default();
+                    branch.rewind_epoch = branch.rewind_epoch.wrapping_add(1);
+                    branch.activity.last_finished_run = None;
+                    branch.suggestion_consumed_run = None;
+                    branch.preview = None;
+                }
+                self.changes.send_replace(());
+                return Ok(Frame::MessageReverted {
+                    key,
+                    event_id,
+                    prompt_text,
+                    through,
+                });
+            }
             Request::ResolvePlan {
                 key,
                 plan_id,
@@ -513,6 +644,20 @@ impl Service {
                     }
                     optimal_core::planning::PlanAction::Reject { .. } => {}
                 }
+            }
+            Request::RequestSuggestion {
+                key,
+                run_id,
+                request_id,
+            } => {
+                return self.request_suggestion(key, run_id, request_id).await;
+            }
+            Request::CancelSuggestion {
+                key,
+                run_id,
+                request_id,
+            } => {
+                self.cancel_suggestion(&key, run_id, request_id);
             }
             Request::Handshake
             | Request::Subscribe { .. }
@@ -571,6 +716,8 @@ fn populate_tool_details(snapshot: &mut wire::ContextSnapshot) {
     defs.push(optimal_core::planning::discussion_definition());
     defs.push(optimal_core::questions::definition());
     defs.extend(optimal_core::agent::context_tool_definitions());
+    #[cfg(feature = "workspace")]
+    defs.extend(plan_scratch::definitions());
     defs.extend(catalog_tools::definitions());
 
     let by_name: std::collections::BTreeMap<&str, &optimal_core::tools::ToolDefinition> =

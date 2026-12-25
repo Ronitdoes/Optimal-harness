@@ -106,14 +106,18 @@ impl Relative {
     }
 }
 
-pub(super) fn safe_component(part: &str) -> bool {
-    if part.is_empty()
-        || part.ends_with(['.', ' '])
-        || part
-            .chars()
-            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+pub(super) fn check_component(part: &str) -> Result<()> {
+    if part.is_empty() || part.ends_with(['.', ' ']) {
+        return Err(Error::UnsafePath);
+    }
+    if part.contains(':') {
+        return Err(Error::AlternateDataStream);
+    }
+    if part
+        .chars()
+        .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
     {
-        return false;
+        return Err(Error::UnsafePath);
     }
     let stem = part.split('.').next().unwrap_or_default().trim_end();
     let bytes = stem.as_bytes();
@@ -125,16 +129,21 @@ pub(super) fn safe_component(part: &str) -> bool {
             || stem.eq_ignore_ascii_case("CONIN$")
             || stem.eq_ignore_ascii_case("CONOUT$")
         {
-            return false;
+            return Err(Error::ReservedDeviceName(part.to_owned()));
         }
         if bytes.len() >= 4
             && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+            && (bytes.len() == 4 && bytes[3].is_ascii_digit()
+                || bytes.len() == 5 && matches!(&bytes[3..], [0xc2, 0xb9 | 0xb2 | 0xb3]))
         {
-            return !(bytes.len() == 4 && bytes[3].is_ascii_digit()
-                || bytes.len() == 5 && matches!(&bytes[3..], [0xc2, 0xb9 | 0xb2 | 0xb3]));
+            return Err(Error::ReservedDeviceName(part.to_owned()));
         }
     }
-    true
+    Ok(())
+}
+
+pub(super) fn safe_component(part: &str) -> bool {
+    check_component(part).is_ok()
 }
 
 fn same_wide(left: &[u16], right: &[u16]) -> bool {
@@ -196,10 +205,13 @@ impl Root {
                         return Err(Error::UnsafePath);
                     }
                 }
-                Component::Normal(name) if name.to_str().is_some_and(safe_component) => {
-                    absolute.push(name)
-                }
-                Component::Normal(_) => return Err(Error::UnsafePath),
+                Component::Normal(name) => match name.to_str() {
+                    Some(text) => {
+                        check_component(text)?;
+                        absolute.push(name);
+                    }
+                    None => return Err(Error::UnsafePath),
+                },
                 _ => {}
             }
         }

@@ -25,12 +25,31 @@ impl Service {
         let mut ticks = time::interval(Duration::from_millis(500));
         ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut prior: Option<(Activity, Option<Preview>)> = None;
+        let mut last_rewind_epoch = self
+            .live
+            .lock()
+            .expect("service live state")
+            .branches
+            .get(&key)
+            .map_or(0, |branch| branch.rewind_epoch);
         let mut last_catalog_version = optimal_providers::catalog_version();
         loop {
             tokio::select! {
                 _ = reader.read_u8() => return Ok(()),
                 _ = ticks.tick() => (),
                 _ = changes.changed() => (),
+            }
+            let current_rewind_epoch = self
+                .live
+                .lock()
+                .expect("service live state")
+                .branches
+                .get(&key)
+                .map_or(0, |branch| branch.rewind_epoch);
+            if current_rewind_epoch != last_rewind_epoch {
+                last_rewind_epoch = current_rewind_epoch;
+                prior = None;
+                after = -1;
             }
             let current_catalog_version = optimal_providers::catalog_version();
             if current_catalog_version != last_catalog_version {

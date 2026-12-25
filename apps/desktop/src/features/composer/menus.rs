@@ -138,6 +138,9 @@ impl Desktop {
 
     pub(crate) fn prompt_changed(&mut self, text: &str, cx: &mut Context<Self>) {
         self.draft_has_text = !text.trim().is_empty();
+        if !text.is_empty() {
+            self.clear_suggestion_without_window(cx);
+        }
         if !self.inline_file_tags.is_empty() {
             let present: std::collections::HashSet<String> = self
                 .fields
@@ -178,7 +181,7 @@ impl Desktop {
         key: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if key.modifiers.number_of_modifiers() == 0 && self.attachment_menu_open(window, cx) {
             let text = self.fields.prompt.read(cx).value().to_string();
             let count = self.at_menu_count(&text, cx);
@@ -188,32 +191,33 @@ impl Desktop {
                         self.at_selection = (self.at_selection + count - 1) % count;
                         cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "down" => {
                         self.at_selection = (self.at_selection + 1) % count;
                         cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     "tab" => {
                         if self.accept_selected_at_item(window, cx) {
                             cx.stop_propagation();
+                            return true;
                         }
-                        return;
+                        return true;
                     }
                     "escape" => {
                         self.attachment_menu_dismissed = true;
                         cx.stop_propagation();
                         cx.notify();
-                        return;
+                        return true;
                     }
                     _ => {}
                 }
             }
         }
         let Some(selected) = self.slash_selection else {
-            return;
+            return false;
         };
         if key.modifiers.number_of_modifiers() != 0
             || !self
@@ -223,13 +227,13 @@ impl Desktop {
                 .focus_handle(cx)
                 .is_focused(window)
         {
-            return;
+            return false;
         }
         let text = self.fields.prompt.read(cx).value().to_string();
         let cursor = self.slash_cursor(&text, cx);
         let count = SlashCommand::matching(&text, cursor).count();
         if count == 0 {
-            return;
+            return false;
         }
         if key.key == "tab"
             && let Some(command) = SlashCommand::matching(&text, cursor).nth(selected)
@@ -237,16 +241,17 @@ impl Desktop {
             if self.complete_slash_command(command, &text, cursor, window, cx) {
                 cx.stop_propagation();
             }
-            return;
+            return true;
         }
         self.slash_selection = match key.key.as_str() {
             "up" => Some((selected + count - 1) % count),
             "down" => Some((selected + 1) % count),
             "escape" => None,
-            _ => return,
+            _ => return false,
         };
         cx.stop_propagation();
         cx.notify();
+        true
     }
 
     fn complete_slash_command(

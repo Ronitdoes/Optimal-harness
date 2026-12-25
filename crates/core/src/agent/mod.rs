@@ -6,6 +6,7 @@ mod health;
 pub use evidence::ToolEvidence;
 mod run;
 mod stop_conditions;
+pub mod suggestion;
 mod transitions;
 mod turns;
 mod validation;
@@ -132,6 +133,10 @@ pub enum ModelOutcome {
 #[derive(Debug, Clone, Copy)]
 pub enum RunEvent<'a> {
     State(RunState),
+    Compacting {
+        chunk: usize,
+        total: usize,
+    },
     TextDelta(&'a str),
     ReasoningDelta(&'a str),
     PreviewStarted {
@@ -229,6 +234,7 @@ pub struct RunLimits {
     pub wall_time: Duration,
     pub expect_plan_submission: bool,
     pub expect_task_list: bool,
+    pub expect_task_list_before_tools: bool,
 }
 
 impl Default for RunLimits {
@@ -239,6 +245,7 @@ impl Default for RunLimits {
             wall_time: Duration::MAX,
             expect_plan_submission: false,
             expect_task_list: false,
+            expect_task_list_before_tools: false,
         }
     }
 }

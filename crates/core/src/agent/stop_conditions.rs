@@ -230,7 +230,7 @@ impl Agent<'_> {
             } else {
                 (
                     "missing_execution_task_list",
-                    missing_task_list_instruction(),
+                    missing_task_list_instruction(true, self.limits.expect_plan_submission),
                 )
             };
             store
@@ -346,11 +346,25 @@ pub(super) fn missing_plan_instruction() -> String {
     "Plan mode is still active. Submit an actionable request with submit_plan (awaiting_approval), use ask_user for a material blocker, or finish_discussion when offered for a purely informational question.".into()
 }
 
-pub(super) fn missing_task_list_instruction() -> String {
-    concat!(
-        "The approved plan needs an execution task list before work starts. ",
-        "Call `manage_tasks` (`action: \"create\"`) now to create the execution task list and begin ",
-        "executing the plan with tool calls."
-    )
-    .into()
+pub(super) fn missing_task_list_instruction(plan_execution: bool, planning: bool) -> String {
+    if plan_execution {
+        concat!(
+            "The approved plan needs an execution task list before work starts. ",
+            "Call `manage_tasks` (`action: \"create\"`) now to create the execution task list ",
+            "and begin executing the plan with tool calls."
+        )
+        .into()
+    } else if planning {
+        concat!(
+            "Create an investigation task list before calling inspection tools. ",
+            "Include `manage_tasks` (`action: \"create\"`) in your next response."
+        )
+        .into()
+    } else {
+        concat!(
+            "Create a task list before calling work tools. ",
+            "Include `manage_tasks` (`action: \"create\"`) in your next response."
+        )
+        .into()
+    }
 }

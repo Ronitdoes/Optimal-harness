@@ -85,6 +85,16 @@ impl Desktop {
                     self.apply_undo_run_reply(&key, run_id, *result);
                 }
             }
+            Update::Reply(Reply::RevertPreview(key, event_id), result) => {
+                self.handle_revert_preview_reply(&key, event_id, *result, window, cx);
+            }
+            Update::Reply(Reply::RevertMessage(key, event_id), result) => {
+                if !self
+                    .handle_background_reply(&Reply::RevertMessage(key.clone(), event_id), &result)
+                {
+                    self.apply_message_reverted_reply(&key, event_id, *result, window, cx);
+                }
+            }
             Update::Reply(Reply::ResolvePlan(key, plan_id), result) => {
                 self.apply_resolve_plan_reply(&key, &plan_id, *result);
             }
@@ -97,6 +107,10 @@ impl Desktop {
             Update::Reply(Reply::ContextSnapshot(key, seq), result) => {
                 self.apply_context_snapshot(&key, seq, *result);
             }
+            Update::Reply(Reply::Suggestion(key, run_id, request_id), result) => {
+                self.apply_suggestion_reply(key, run_id, request_id, *result, window, cx);
+            }
+            Update::Reply(Reply::CancelSuggestion, _) => {}
             Update::Disconnected(epoch, message) if epoch == self.generation => {
                 if self.smoke.is_some() {
                     eprintln!("{message}");
@@ -131,22 +145,37 @@ impl Desktop {
                 }
                 frame => {
                     let rows_before = self.conversation_rows.len();
+                    let was_connected = self.connected;
+                    let was_active = self.transcript.activity.active;
+                    let is_window_start = matches!(&frame, Frame::WindowStart { .. });
                     match self.apply_feed_frame(frame) {
                         Ok(()) => {
+                            let is_active = self.transcript.activity.active;
+                            if is_active
+                                || !self.transcript.pending.is_empty()
+                                || self.has_pending_questions()
+                                || self.has_awaiting_plan()
+                            {
+                                self.clear_suggestion(window, cx);
+                            } else if was_connected
+                                && !is_window_start
+                                && was_active
+                                && !is_active
+                                && let Some(finished) = self.transcript.activity.last_finished_run
+                                && let Some(selected) = self.selected.clone()
+                            {
+                                self.maybe_request_suggestion(selected, finished, window, cx);
+                            }
                             if let Some(selected) = self.selected.clone() {
                                 let running = self.is_session_running(&selected);
                                 self.sync_session_active(&selected, running);
                             }
-                            if let Some(summary) = &self.transcript.latest_run_summary {
-                                if summary.undone
-                                    && self
-                                        .diff_preview
-                                        .as_ref()
-                                        .is_some_and(|preview| preview.run_id == summary.run_id)
-                                {
-                                    self.close_run_diff_preview();
-                                }
-                            } else if self.transcript.activity.active && self.diff_preview.is_some()
+                            if let Some(preview) = &self.diff_preview
+                                && run_summary::should_close_diff_preview(
+                                    preview.run_id,
+                                    &self.transcript.run_summaries,
+                                    self.transcript.latest_run_summary.as_ref(),
+                                )
                             {
                                 self.close_run_diff_preview();
                             }
@@ -517,6 +546,7 @@ impl Desktop {
             }
             _ => (),
         }
+        self.sync_suggestion_placeholder(window, cx);
     }
 
     pub(crate) fn apply_catalog_updated(&mut self, cx: &mut Context<Self>) {

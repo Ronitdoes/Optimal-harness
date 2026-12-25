@@ -5,8 +5,10 @@ pub(crate) fn permission_menu() -> impl Iterator<Item = (Permissions, &'static s
         .map(|option| (option.mode, option.title))
 }
 mod model_popover;
+pub(crate) mod preferences;
 mod render;
 mod ripple;
+pub(crate) mod suggestion;
 #[cfg(test)]
 mod tests;
 

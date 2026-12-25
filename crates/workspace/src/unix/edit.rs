@@ -98,55 +98,138 @@ pub(super) fn execute(
         rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::REMOVEDIR)?;
         return Ok(json!({"edit":"applied","path":label,"deleted":true}));
     }
+    if call.name() == "delete_file" {
+        let mut records = tracker.0.lock().map_err(|_| Error::Busy)?;
+        let current = super::publish::RawSnapshot::load(root, path)?.ok_or(Error::Stale)?;
+        if field("revision")? != current.revision {
+            return Err(Error::Stale);
+        }
+        let text = std::str::from_utf8(&current.bytes)
+            .ok()
+            .filter(|s| !s.contains('\0'));
+        let mut result = json!({
+            "path": label,
+            "revision": current.revision,
+            "deleted": false,
+            "bytes": current.bytes.len(),
+            "sha256": hash(&current.bytes),
+        });
+        if let Some(old_text) = text {
+            let patch = consolidated_unified_diff(Some(path), None, Some(old_text), None);
+            if patch.len() > 65536 {
+                return Err(Error::Limit);
+            }
+            result["diff"] = patch.into();
+        } else {
+            result["binary"] = json!(true);
+        }
+        if proposed {
+            result["edit"] = "unapplied".into();
+            return Ok(result);
+        }
+        if records
+            .iter()
+            .map(|r| r.before.as_ref().map_or(0, Vec::len) + r.after.as_ref().map_or(0, Vec::len))
+            .sum::<usize>()
+            + current.bytes.len()
+            > 32 * MAX_FILE
+        {
+            return Err(Error::Limit);
+        }
+        if let Some(last) = records.iter().rev().find(|r| r.path == label)
+            && last.after.as_deref() != Some(current.bytes.as_slice())
+        {
+            return Err(Error::Changed);
+        }
+        let published =
+            Update::publish_raw(root, path, Some(&current), None, current.mode, cancel)?;
+        result["edit"] = "applied".into();
+        result["recovery"] = published.recovery.into();
+        result["deleted"] = true.into();
+        if let Some(old_text) = text {
+            result["content"] = json!(old_text);
+        }
+        records.push(EditRecord {
+            path: label,
+            root: identity(root),
+            before: Some(current.bytes),
+            after: None,
+            mode: current.mode,
+        });
+        return Ok(result);
+    }
     let mut records = tracker.0.lock().map_err(|_| Error::Busy)?;
+    let restore = args.get("restore_deleted") == Some(&Value::Bool(true));
+    if call.name() == "write_file" && restore && !args.contains_key("revision") {
+        let propose_flag = args.get("propose") == Some(&Value::Bool(true));
+        if args.get("content").and_then(Value::as_str).is_some()
+            || args.contains_key("revision")
+            || propose_flag
+        {
+            return Err(Error::InvalidDetail(
+                "restore_deleted cannot be combined with content, revision, or propose.",
+            ));
+        }
+        if super::publish::RawSnapshot::load(root, path)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let last = records
+            .iter()
+            .rev()
+            .find(|r| r.path == label)
+            .filter(|r| r.after.is_none())
+            .ok_or(Error::InvalidDetail(
+                "No file deletion is available to restore in this run.",
+            ))?;
+        let restored_bytes = last.before.clone().ok_or(Error::InvalidDetail(
+            "No file deletion bytes are available to restore in this run.",
+        ))?;
+        let mode = last.mode;
+        let published = Update::publish_raw(root, path, None, Some(&restored_bytes), mode, cancel)?;
+        let revision = published
+            .current
+            .as_ref()
+            .map(|c| c.revision.clone())
+            .unwrap_or_default();
+        let result = json!({
+            "path": label,
+            "edit": "applied",
+            "restored": true,
+            "revision": revision,
+            "recovery": published.recovery,
+        });
+        records.push(EditRecord {
+            path: label,
+            root: identity(root),
+            before: None,
+            after: Some(restored_bytes),
+            mode,
+        });
+        return Ok(result);
+    }
     let current = Snapshot::load(root, path)?;
     let before = current.as_ref();
     let old = before.map(|s| s.text.as_str());
-    let mut mode = before.map_or(0o600, |s| s.mode);
-    let restore = args.get("restore_deleted") == Some(&Value::Bool(true));
+    let mode = before.map_or(0o600, |s| s.mode);
     let propose_flag = args.get("propose") == Some(&Value::Bool(true));
     let after = if call.name() == "write_file" && !args.contains_key("revision") {
-        if restore {
-            if args.get("content").and_then(Value::as_str).is_some()
-                || args.contains_key("revision")
-                || propose_flag
-            {
-                return Err(Error::InvalidDetail(
-                    "restore_deleted cannot be combined with content, revision, or propose.",
-                ));
-            }
-            if before.is_some() {
-                return Err(Error::Exists);
-            }
-            let last = records
-                .iter()
-                .rev()
-                .find(|r| r.path == label)
-                .filter(|r| r.after.is_none())
-                .ok_or(Error::InvalidDetail(
-                    "No file deletion is available to restore in this run.",
-                ))?;
-            mode = last.mode;
-            Some(page::text(last.before.clone().ok_or(Error::Invalid)?)?)
-        } else {
-            if propose_flag {
-                return Err(Error::InvalidDetail(
-                    "propose requires a revision from read_file.",
-                ));
-            }
-            if before.is_some() {
-                return Err(Error::Exists);
-            }
-            Some(
-                field("content")
-                    .map_err(|_| {
-                        Error::InvalidDetail(
-                            "write_file requires content unless restore_deleted is true.",
-                        )
-                    })?
-                    .to_owned(),
-            )
+        if propose_flag {
+            return Err(Error::InvalidDetail(
+                "propose requires a revision from read_file.",
+            ));
         }
+        if before.is_some() {
+            return Err(Error::Exists);
+        }
+        Some(
+            field("content")
+                .map_err(|_| {
+                    Error::InvalidDetail(
+                        "write_file requires content unless restore_deleted is true.",
+                    )
+                })?
+                .to_owned(),
+        )
     } else {
         let base = before.ok_or(Error::Stale)?;
         if field("revision")? != base.revision {
@@ -446,54 +529,60 @@ fn batch(
     let tools = crate::definitions::enabled(true, false);
     let mut calls = Vec::with_capacity(items.len());
     let mut seen_paths = std::collections::BTreeSet::new();
+    let mut errors = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let position = index + 1;
-        let mut args = item
-            .as_object()
-            .ok_or_else(|| {
-                Error::InvalidDetailOwned(format!(
-                    "batch_file_ops item {position} must be an object."
-                ))
-            })?
-            .clone();
-        let item_path = args.get("path").and_then(Value::as_str).ok_or_else(|| {
-            Error::InvalidDetailOwned(format!("batch_file_ops item {position} requires path."))
-        })?;
+        let Some(mut args) = item.as_object().cloned() else {
+            errors.push(format!("batch_file_ops item {position} must be an object."));
+            continue;
+        };
+        let Some(item_path) = args.get("path").and_then(Value::as_str).map(str::to_owned) else {
+            errors.push(format!("batch_file_ops item {position} requires path."));
+            continue;
+        };
         let key = item_path.replace('\\', "/");
         if !seen_paths.insert(key) {
-            return Err(Error::InvalidDetailOwned(format!(
+            errors.push(format!(
                 "batch_file_ops item {position} duplicates path '{item_path}'; edit each path once and re-read between edits."
-            )));
+            ));
+            continue;
         }
         let name = match args.remove("action").as_ref().and_then(Value::as_str) {
             Some("write") => "write_file",
             Some("edit") => "edit_file",
             Some("delete") => "delete_file",
             _ => {
-                return Err(Error::InvalidDetailOwned(format!(
+                errors.push(format!(
                     "batch_file_ops item {position} action must be write, edit, or delete."
-                )));
+                ));
+                continue;
             }
         };
         let def = tools
             .iter()
             .find(|d| d.name == name)
             .ok_or(Error::Invalid)?;
-        let op = def
-            .validate(&ToolCall {
-                id: "batch".into(),
-                name: name.into(),
-                arguments: Value::Object(args).to_string(),
-            })
-            .map_err(|error| {
-                Error::InvalidDetailOwned(format!(
-                    "batch_file_ops item {position} ({name}) {error}"
-                ))
-            })?;
+        let op = match def.validate(&ToolCall {
+            id: "batch".into(),
+            name: name.into(),
+            arguments: Value::Object(args).to_string(),
+        }) {
+            Ok(op) => op,
+            Err(error) => {
+                errors.push(format!("batch_file_ops item {position} ({name}) {error}"));
+                continue;
+            }
+        };
         if op.targets_dotenv() {
-            return Err(Error::Denied);
+            errors.push(format!(
+                "batch_file_ops item {position} ({name}) targets a protected .env file."
+            ));
+            continue;
         }
         calls.push(op);
+    }
+    if !errors.is_empty() {
+        return Err(Error::InvalidDetailOwned(errors.join(" ")));
     }
     let mut applied_count = 0usize;
     let mut unchanged_count = 0usize;

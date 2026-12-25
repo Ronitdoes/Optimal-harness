@@ -28,15 +28,16 @@ pub(super) fn list(
     root: &Root,
     path: &str,
     revisions: bool,
+    offset: usize,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let dir = root.open(path, true, false)?;
     let mut remaining = fs::MAX_ENTRIES;
-    let mut entries = Vec::new();
-    let mut truncated = false;
+    let mut names = fs::names(&dir, &mut remaining)?;
+    names.sort();
+    let mut collected = Vec::new();
     let mut skipped_hard_links = 0;
-    let mut budget = 256 * 1024;
-    for name in fs::names(&dir, &mut remaining)? {
+    for name in names {
         if cancel.is_cancelled() {
             return Err(Error::Changed);
         }
@@ -55,7 +56,25 @@ pub(super) fn list(
         if root.open(&child, is_dir, false).is_err() {
             continue;
         }
+        collected.push((name, child, is_dir));
+    }
+    let total_entries = collected.len();
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut budget = 256 * 1024;
+    for (name, child, is_dir) in collected.into_iter().skip(offset) {
+        if cancel.is_cancelled() {
+            return Err(Error::Changed);
+        }
         let mut item = json!({"path":child, "kind":if is_dir { "directory" } else { "file" }});
+        if is_dir
+            && matches!(
+                name.as_str(),
+                "target" | "node_modules" | ".next" | ".venv" | "__pycache__"
+            )
+        {
+            item["excluded_from_default_search"] = json!(true);
+        }
         if revisions
             && !is_dir
             && let Ok((bytes, meta)) = root.read(&child, false, MAX_FILE)
@@ -70,10 +89,16 @@ pub(super) fn list(
         budget -= cost;
         entries.push(item);
     }
+    let next_offset =
+        (truncated && offset + entries.len() < total_entries).then_some(offset + entries.len());
     let mut result = json!({
         "entries": entries,
+        "total_entries": total_entries,
         "truncated": truncated || skipped_hard_links > 0
     });
+    if let Some(next_offset) = next_offset {
+        result["next_offset"] = json!(next_offset);
+    }
     if skipped_hard_links > 0 {
         result["skipped_hard_links"] = json!(skipped_hard_links);
         if !truncated {
@@ -83,12 +108,48 @@ pub(super) fn list(
     Ok(result)
 }
 
+pub(super) struct GitWalk<'a> {
+    pub(super) files: &'a mut dyn FnMut(&str) -> Result<bool>,
+    pub(super) nested_repos: &'a mut dyn FnMut(&str) -> Result<bool>,
+    pub(super) excluded_dirs: &'a mut dyn FnMut(&str),
+}
+
 pub(super) fn walk(
     root: &Root,
     start: &str,
     include: bool,
     cancel: &CancellationToken,
     visit: &mut impl FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
+    walk_inner(root, start, include, cancel, visit, None)
+}
+
+pub(super) fn walk_git(
+    root: &Root,
+    start: &str,
+    cancel: &CancellationToken,
+    callbacks: &mut GitWalk<'_>,
+) -> Result<bool> {
+    let mut nested = |path: &str| (callbacks.nested_repos)(path);
+    let mut excluded = |path: &str| (callbacks.excluded_dirs)(path);
+    let mut files = |path: &str| (callbacks.files)(path);
+    walk_inner(
+        root,
+        start,
+        false,
+        cancel,
+        &mut files,
+        Some((&mut nested, &mut excluded)),
+    )
+}
+
+fn walk_inner(
+    root: &Root,
+    start: &str,
+    include: bool,
+    cancel: &CancellationToken,
+    visit: &mut impl FnMut(&str) -> Result<bool>,
+    mut git: Option<(&mut dyn FnMut(&str) -> Result<bool>, &mut dyn FnMut(&str))>,
 ) -> Result<bool> {
     let mut remaining = fs::MAX_ENTRIES;
     let mut stack = vec![(
@@ -117,17 +178,32 @@ pub(super) fn walk(
             if cancel.is_cancelled() {
                 return Err(Error::Changed);
             }
+            let child = join(&path, &name);
             if !fs::visible(&name) {
                 if name != ".git" {
                     complete = false;
+                    if let Some((_, excluded_dirs)) = git.as_mut()
+                        && let Ok(meta) = statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+                        && matches!(
+                            FileType::from_raw_mode(meta.st_mode),
+                            FileType::Directory | FileType::Symlink
+                        )
+                    {
+                        excluded_dirs(&child);
+                    }
                 }
                 continue;
             }
             let Ok(is_dir) = directory(&dir, &name) else {
                 complete = false;
+                if let Some((_, excluded_dirs)) = git.as_mut()
+                    && let Ok(meta) = statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+                    && FileType::from_raw_mode(meta.st_mode) == FileType::Symlink
+                {
+                    excluded_dirs(&child);
+                }
                 continue;
             };
-            let child = join(&path, &name);
             if !include
                 && (rules
                     .iter()
@@ -142,15 +218,27 @@ pub(super) fn walk(
                         )))
             {
                 complete = false;
+                if is_dir && let Some((_, excluded_dirs)) = git.as_mut() {
+                    excluded_dirs(&child);
+                }
                 continue;
             }
             let Ok(opened) = root.open(&child, is_dir, false) else {
                 complete = false;
+                if is_dir && let Some((_, excluded_dirs)) = git.as_mut() {
+                    excluded_dirs(&child);
+                }
                 continue;
             };
             if is_dir {
                 if !include && statat(&opened, ".git", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
-                    complete = false;
+                    if let Some((nested_repos, _)) = git.as_mut() {
+                        if !nested_repos(&child)? {
+                            return Ok(false);
+                        }
+                    } else {
+                        complete = false;
+                    }
                     continue;
                 }
                 stack.push((child, rules.clone()));
@@ -208,7 +296,7 @@ pub(super) fn search(
                 .size_limit(2 * 1024 * 1024)
                 .case_insensitive(!case_sensitive)
                 .build()
-                .map_err(|_| Error::Invalid)?,
+                .map_err(|err| Error::InvalidSearchPattern(err.to_string()))?,
         )
     } else {
         None
@@ -220,8 +308,11 @@ pub(super) fn search(
     };
     let mut matches = Vec::new();
     let mut hits = Vec::new();
+    let include_hits = flag("include_hits", false);
     let mut truncated = false;
-    let mut skipped = false;
+    let mut skipped_lockfiles = 0usize;
+    let mut skipped_other = false;
+    let mut excluded_skipped = 0usize;
     let mut output = 256 * 1024;
     let mut input = 64 * 1024 * 1024;
     let mut push = |s: String, hit: Value| {
@@ -232,7 +323,9 @@ pub(super) fn search(
         }
         output -= cost;
         matches.push(s);
-        hits.push(hit);
+        if include_hits {
+            hits.push(hit);
+        }
         true
     };
     let mut visit = |name: &str| -> Result<bool> {
@@ -250,14 +343,14 @@ pub(super) fn search(
                 )
             )
         {
-            skipped = true;
+            skipped_lockfiles += 1;
             return Ok(true);
         }
         if filename {
             return Ok(!is_match(name) || push(name.to_owned(), json!({"path": name})));
         }
         let Ok((bytes, _)) = root.read(name, false, MAX_FILE) else {
-            skipped = true;
+            skipped_other = true;
             return Ok(true);
         };
         if bytes.len() > input {
@@ -270,10 +363,10 @@ pub(super) fn search(
             return Ok(true);
         }
         let Ok(text) = super::page::text(bytes) else {
-            skipped = true;
+            skipped_other = true;
             return Ok(true);
         };
-        for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        for (i, line) in super::page::strip_bom(&text).lines().enumerate() {
             let line_number = i + 1;
             if is_match(line)
                 && !push(
@@ -286,18 +379,54 @@ pub(super) fn search(
         }
         Ok(true)
     };
+    let include_excluded = flag("include_excluded", false);
+    let mut excluded_note = |_: &str| {
+        excluded_skipped += 1;
+    };
+    let mut dummy_nested = |_: &str| Ok(true);
     let complete = if fs::visible_target(path) && root.open(path, false, false).is_ok() {
         visit(path)?
+    } else if include_excluded {
+        walk(root, path, true, cancel, &mut visit)?
     } else {
-        walk(
-            root,
-            path,
-            flag("include_excluded", false),
-            cancel,
-            &mut visit,
-        )?
+        let mut callbacks = GitWalk {
+            files: &mut visit,
+            nested_repos: &mut dummy_nested,
+            excluded_dirs: &mut excluded_note,
+        };
+        walk_git(root, path, cancel, &mut callbacks)?
     };
-    Ok(
-        json!({"matches":matches,"hits":hits,"truncated":truncated,"coverage_complete":complete && !skipped,"max_matches":limit}),
-    )
+    let skipped = skipped_lockfiles > 0 || skipped_other || excluded_skipped > 0;
+    let mut result = json!({
+        "matches": matches,
+        "truncated": truncated,
+        "coverage_complete": complete && !skipped,
+        "max_matches": limit,
+    });
+    if include_hits {
+        result["hits"] = json!(hits);
+    }
+    if excluded_skipped > 0 {
+        result["excluded_directories_skipped"] = json!(excluded_skipped);
+    }
+    if skipped_lockfiles > 0 {
+        result["lockfiles_skipped"] = json!(skipped_lockfiles);
+    }
+    let match_count = matches.len();
+    let note = match (excluded_skipped > 0, skipped_lockfiles > 0) {
+        (true, true) => Some(format!(
+            "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) and {skipped_lockfiles} lockfile(s) skipped. Re-run with include_excluded: true or include_lockfiles: true to search them."
+        )),
+        (true, false) => Some(format!(
+            "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) skipped. Re-run with include_excluded: true to search them."
+        )),
+        (false, true) => Some(format!(
+            "{match_count} match(es); {skipped_lockfiles} lockfile(s) skipped. Re-run with include_lockfiles: true to search them."
+        )),
+        (false, false) => None,
+    };
+    if let Some(note) = note {
+        result["scope_note"] = json!(note);
+    }
+    Ok(result)
 }

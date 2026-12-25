@@ -1,0 +1,1 @@
+ALTER TABLE branches ADD COLUMN rewound INTEGER NOT NULL DEFAULT 0 CHECK(rewound IN (0, 1));

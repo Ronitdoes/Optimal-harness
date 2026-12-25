@@ -356,6 +356,14 @@ impl Desktop {
     pub(crate) fn sync_status_shimmers(&mut self, cx: &mut Context<Self>) {
         let visible_state = self.visible_run_state();
         let (status_label, status_active) = match visible_state {
+            Some(RunState::PreparingContext) => (
+                self.transcript
+                    .activity
+                    .status
+                    .as_deref()
+                    .unwrap_or_else(|| state_label(RunState::PreparingContext)),
+                self.transcript.activity.active,
+            ),
             Some(state) => (
                 state_label(state),
                 self.transcript.activity.active && is_active_execution_state(state),
@@ -379,6 +387,9 @@ impl Desktop {
             });
         self.thinking_shimmer.update(cx, |shimmer, _| {
             shimmer.sync("Thinking", thinking_active);
+        });
+        self.working_shimmer.update(cx, |shimmer, _| {
+            shimmer.sync("Working", self.transcript.activity.active);
         });
         let active_tools = &self.transcript.activity.active_tools;
         self.live_tool_shimmers.retain(|id, _| {

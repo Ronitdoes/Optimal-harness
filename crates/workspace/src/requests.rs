@@ -5,7 +5,9 @@ use std::time::Duration;
 
 pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
     let string = |name: &str| call.arguments().get(name).and_then(Value::as_str);
-    let kind = string("kind").ok_or(Error::InvalidDetail("kind must be port, http, or sleep."))?;
+    let kind = string("kind").ok_or(Error::InvalidDetail(
+        "kind must be port, http, sleep, process_exit, or log_match.",
+    ))?;
     let timeout_ms = call
         .arguments()
         .get("timeout_ms")
@@ -77,8 +79,40 @@ pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
                 ))?;
             wait::WaitTarget::Sleep { duration_ms }
         }
+        "process_exit" => {
+            let session_id = string("session_id").ok_or(Error::InvalidDetail(
+                "kind=process_exit requires session_id.",
+            ))?;
+            wait::WaitTarget::ProcessExit {
+                session_id: session_id.to_owned(),
+            }
+        }
+        "log_match" => {
+            let session_id = string("session_id")
+                .ok_or(Error::InvalidDetail("kind=log_match requires session_id."))?;
+            let pattern = string("pattern")
+                .ok_or(Error::InvalidDetail("kind=log_match requires pattern."))?;
+            if pattern.is_empty() || pattern.len() > 2048 || pattern.contains('\0') {
+                return Err(Error::InvalidDetail(
+                    "pattern must be 1–2048 bytes and contain no NUL characters.",
+                ));
+            }
+            let stream = string("stream").unwrap_or("combined");
+            if !matches!(stream, "stdout" | "stderr" | "combined") {
+                return Err(Error::InvalidDetail(
+                    "stream must be stdout, stderr, or combined.",
+                ));
+            }
+            wait::WaitTarget::LogMatch {
+                session_id: session_id.to_owned(),
+                pattern: pattern.to_owned(),
+                stream: stream.to_owned(),
+            }
+        }
         _ => {
-            return Err(Error::InvalidDetail("kind must be port, http, or sleep."));
+            return Err(Error::InvalidDetail(
+                "kind must be port, http, sleep, process_exit, or log_match.",
+            ));
         }
     };
     Ok(wait::WaitParams {

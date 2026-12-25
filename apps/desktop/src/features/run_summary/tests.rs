@@ -118,3 +118,80 @@ fn diff_preview_selects_and_switches_active_file() {
         vec!["src/service.rs"]
     );
 }
+
+#[test]
+fn revert_preview_skips_dialog_only_when_no_files_or_conflicts() {
+    let empty = RevertPreview {
+        target_event_id: 10,
+        prompt_text: "hello".into(),
+        turns: Vec::new(),
+        files: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    assert!(!revert_preview_needs_dialog(&empty));
+
+    let with_file = RevertPreview {
+        target_event_id: 10,
+        prompt_text: "hello".into(),
+        turns: Vec::new(),
+        files: vec![UndoFileAction {
+            path: "a.rs".into(),
+            old_path: None,
+            action: "restore".into(),
+            added: 1,
+            removed: 1,
+            snapshot_omitted: false,
+        }],
+        conflicts: Vec::new(),
+    };
+    assert!(revert_preview_needs_dialog(&with_file));
+
+    let with_conflict = RevertPreview {
+        target_event_id: 10,
+        prompt_text: "hello".into(),
+        turns: Vec::new(),
+        files: Vec::new(),
+        conflicts: vec![UndoConflict {
+            path: "a.rs".into(),
+            reason: "modified externally".into(),
+        }],
+    };
+    assert!(revert_preview_needs_dialog(&with_conflict));
+}
+
+#[test]
+fn diff_preview_stays_open_while_another_run_is_active_and_closes_when_undone() {
+    let summary = |run_id: i64, undone: bool| RunEditSummary {
+        run_id,
+        files: Vec::new(),
+        total_added: 0,
+        total_removed: 0,
+        diff_artifact: "sha256:abc".into(),
+        undone,
+        status: None,
+        workspace: None,
+    };
+
+    let mut run_summaries = BTreeMap::new();
+    run_summaries.insert(1, summary(1, false));
+    assert!(!should_close_diff_preview(1, &run_summaries, None));
+
+    run_summaries.insert(2, summary(2, true));
+    assert!(!should_close_diff_preview(1, &run_summaries, None));
+    assert!(should_close_diff_preview(2, &run_summaries, None));
+
+    run_summaries.get_mut(&1).unwrap().undone = true;
+    assert!(should_close_diff_preview(1, &run_summaries, None));
+
+    let latest_undone = summary(3, true);
+    assert!(should_close_diff_preview(
+        3,
+        &BTreeMap::new(),
+        Some(&latest_undone)
+    ));
+    assert!(!should_close_diff_preview(
+        1,
+        &BTreeMap::new(),
+        Some(&latest_undone)
+    ));
+}

@@ -527,3 +527,409 @@ async fn coalesced_propose_and_close_never_auto_approve_manual_calls_and_keep_se
         .await
         .unwrap();
 }
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn rewind_branch_excludes_ghost_events_after_new_turn_and_keeps_events_immutable() {
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("rewind-middle.sqlite");
+    let (db, mut store) = setup(&path).await;
+    let key = SessionKey {
+        session: SESSION.into(),
+        branch: "main".into(),
+    };
+    db.configure(
+        SESSION,
+        crate::protocol::desktop::SessionConfig {
+            tokens: Default::default(),
+            reasoning: Default::default(),
+            workspace: scratch.path().to_string_lossy().into_owned(),
+            model: "local".into(),
+            provider: "fixture".into(),
+            allow_write: true,
+            allow_shell: false,
+            full_control: false,
+            protected: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "first prompt")])
+        .await
+        .unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "first answer")),
+        )
+        .await
+        .unwrap();
+
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "second prompt")])
+        .await
+        .unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "second answer")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    let (_, page_before, _) = db
+        .history_snapshot(key.clone(), None, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_user_event = page_before
+        .items
+        .iter()
+        .find(|item| {
+            item.message.role == Role::User
+                && item
+                    .message
+                    .content
+                    .iter()
+                    .any(|p| matches!(p, Content::Text { text } if text == "second prompt"))
+        })
+        .unwrap()
+        .event_id;
+    let events_before = db.replay(SESSION, 0).await.unwrap().len();
+
+    let plan = db
+        .load_revert_message_plan(key.clone(), second_user_event)
+        .await
+        .unwrap();
+    assert_eq!(plan.prompt_text, "second prompt");
+    assert!(plan.undo_plan.is_none());
+
+    let (restored_text, _through) = db
+        .rewind_branch_to_event(key.clone(), second_user_event)
+        .await
+        .unwrap();
+    assert_eq!(restored_text, "second prompt");
+
+    let events_after_rewind = db.replay(SESSION, 0).await.unwrap().len();
+    assert_eq!(events_after_rewind, events_before);
+    let triggers_ok: bool = db
+        .read_work(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'trigger'
+                   AND name IN ('immutable_event_update', 'immutable_event_delete')",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(count == 2)
+        })
+        .await
+        .unwrap();
+    assert!(triggers_ok);
+
+    let mut store = db.attach(SESSION, "main").await.unwrap();
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "replacement prompt")])
+        .await
+        .unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "replacement answer")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    let reopened = db.attach(SESSION, "main").await.unwrap();
+    let history_texts: Vec<String> = reopened
+        .history()
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|p| match p {
+            Content::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        history_texts,
+        vec![
+            "first prompt",
+            "first answer",
+            "replacement prompt",
+            "replacement answer"
+        ]
+    );
+
+    let (_, page_after, _) = db
+        .history_snapshot(key.clone(), None, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    let feed_texts: Vec<String> = page_after
+        .items
+        .iter()
+        .flat_map(|item| &item.message.content)
+        .filter_map(|p| match p {
+            Content::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(feed_texts, history_texts);
+
+    let snapshot = db.context_snapshot(key).await.unwrap().unwrap();
+    let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+    assert!(!snapshot_json.contains("second prompt"));
+    assert!(!snapshot_json.contains("second answer"));
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn rewind_first_message_sets_null_head_and_allows_new_run() {
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("rewind-first.sqlite");
+    let (db, mut store) = setup(&path).await;
+    let key = SessionKey {
+        session: SESSION.into(),
+        branch: "main".into(),
+    };
+    db.configure(
+        SESSION,
+        crate::protocol::desktop::SessionConfig {
+            tokens: Default::default(),
+            reasoning: Default::default(),
+            workspace: scratch.path().to_string_lossy().into_owned(),
+            model: "local".into(),
+            provider: "fixture".into(),
+            allow_write: true,
+            allow_shell: false,
+            full_control: false,
+            protected: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "only prompt")])
+        .await
+        .unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "only answer")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    let (_, page, _) = db
+        .history_snapshot(key.clone(), None, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    let first_event = page
+        .items
+        .iter()
+        .find(|item| item.message.role == Role::User)
+        .unwrap()
+        .event_id;
+
+    let (restored, _) = db
+        .rewind_branch_to_event(key.clone(), first_event)
+        .await
+        .unwrap();
+    assert_eq!(restored, "only prompt");
+
+    let head: Option<i64> = db
+        .read_work(|conn| {
+            let h = conn.query_row("SELECT head FROM branches LIMIT 1", [], |row| row.get(0))?;
+            Ok(h)
+        })
+        .await
+        .unwrap();
+    assert!(head.is_none());
+
+    let empty = db.attach(SESSION, "main").await.unwrap();
+    assert!(empty.history().is_empty());
+    let (_, empty_page, _) = db
+        .history_snapshot(key.clone(), None, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(empty_page.items.is_empty());
+
+    let mut store = empty;
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "fresh start")])
+        .await
+        .unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "fresh answer")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    let final_store = db.attach(SESSION, "main").await.unwrap();
+    let texts: Vec<String> = final_store
+        .history()
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|p| match p {
+            Content::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["fresh start", "fresh answer"]);
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn revert_message_plan_detects_subsequent_file_checkpoints() {
+    let scratch = crate::test_scratch();
+    let path = scratch.path().join("rewind-plan.sqlite");
+    let (db, mut store) = setup(&path).await;
+    let key = SessionKey {
+        session: SESSION.into(),
+        branch: "main".into(),
+    };
+    db.configure(
+        SESSION,
+        crate::protocol::desktop::SessionConfig {
+            tokens: Default::default(),
+            reasoning: Default::default(),
+            workspace: scratch.path().to_string_lossy().into_owned(),
+            model: "local".into(),
+            provider: "fixture".into(),
+            allow_write: true,
+            allow_shell: false,
+            full_control: false,
+            protected: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "read only first")])
+        .await
+        .unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "ok")),
+        )
+        .await
+        .unwrap();
+
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "edit file")])
+        .await
+        .unwrap();
+    let edit_run = store.last_run_id().unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "done")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    db.record_run_baseline(edit_run, "a.txt".into(), Some(b"old\n".to_vec()))
+        .await
+        .unwrap();
+    db.record_run_summary(
+        edit_run,
+        optimal_core::presentation::diff::RunEditSummary {
+            run_id: edit_run,
+            files: vec![optimal_core::presentation::diff::RunEditFile {
+                path: "a.txt".into(),
+                old_path: None,
+                added: 1,
+                removed: 1,
+                status: optimal_core::presentation::diff::RunFileStatus::Modified,
+                pre_sha256: None,
+                post_sha256: None,
+                binary: false,
+                snapshot_omitted: false,
+            }],
+            total_added: 1,
+            total_removed: 1,
+            diff_artifact: String::new(),
+            undone: false,
+            status: Some("completed".into()),
+            workspace: None,
+        },
+        "diff".into(),
+    )
+    .await
+    .unwrap();
+
+    let mut store = db.attach(SESSION, "main").await.unwrap();
+    store.begin(spec(), false).await.unwrap();
+    store
+        .append(vec![Message::text(Role::User, "read only last")])
+        .await
+        .unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "ok")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    let (_, page, _) = db
+        .history_snapshot(key.clone(), None, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    let user_events: Vec<(String, i64)> = page
+        .items
+        .iter()
+        .filter(|i| i.message.role == Role::User)
+        .map(|i| {
+            let text = i
+                .message
+                .content
+                .iter()
+                .find_map(|p| match p {
+                    Content::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            (text, i.event_id)
+        })
+        .collect();
+    assert_eq!(user_events.len(), 3);
+
+    let first_plan = db
+        .load_revert_message_plan(key.clone(), user_events[0].1)
+        .await
+        .unwrap();
+    assert_eq!(first_plan.prompt_text, "read only first");
+    assert!(first_plan.undo_plan.is_some());
+    assert_eq!(first_plan.undo_plan.unwrap().target_run_id, edit_run);
+
+    let last_plan = db
+        .load_revert_message_plan(key, user_events[2].1)
+        .await
+        .unwrap();
+    assert_eq!(last_plan.prompt_text, "read only last");
+    assert!(last_plan.undo_plan.is_none());
+}

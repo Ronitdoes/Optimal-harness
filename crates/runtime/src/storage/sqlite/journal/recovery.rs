@@ -109,17 +109,18 @@ pub(in crate::storage::sqlite) fn checkpoint(
     }
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
-    let (session_id, head, branch_count): (i64, Option<i64>, i64) = tx
+    let (session_id, head, branch_count, rewound): (i64, Option<i64>, i64, i64) = tx
         .prepare_cached(
             "SELECT b.session_id, b.head,
-                    (SELECT COUNT(*) FROM branches b2 WHERE b2.session_id = b.session_id)
+                    (SELECT COUNT(*) FROM branches b2 WHERE b2.session_id = b.session_id),
+                    b.rewound
              FROM branches b WHERE b.id = ?1",
         )?
         .query_row([run.branch], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
     let head_id = head.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let through_id: i64 = if branch_count == 1 {
+    let through_id: i64 = if branch_count == 1 && rewound == 0 {
         tx.prepare_cached(
             "SELECT id FROM events
              WHERE session_id = ?1

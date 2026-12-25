@@ -248,6 +248,58 @@ async fn existing_file_tools_explain_how_to_apply_their_proposals() {
     assert_eq!(first["truncated"], false);
 }
 
+#[tokio::test]
+async fn propose_edit_leaves_file_unchanged_and_edit_file_applies_once() {
+    let scratch = scratch();
+    let target = scratch.path().join("document.txt");
+    fs::write(&target, "original\n").unwrap();
+    let run = workspace(scratch.path()).start_run();
+    let definitions = run.definitions();
+    let edit = definitions
+        .iter()
+        .find(|definition| definition.name == "edit_file")
+        .unwrap();
+    let propose = definitions
+        .iter()
+        .find(|definition| definition.name == "propose_edit")
+        .unwrap();
+    assert!(
+        edit.description.contains("directly in one call"),
+        "{}",
+        edit.description
+    );
+    assert!(
+        propose.description.contains("without changing the file"),
+        "{}",
+        propose.description
+    );
+    assert!(
+        propose.description.contains("edit_file directly"),
+        "{}",
+        propose.description
+    );
+    let read = result(tool(&run, "read_file", json!({"path":"document.txt"})).await);
+    let args = json!({
+        "path": "document.txt",
+        "revision": read["revision"],
+        "old_text": "original",
+        "new_text": "proposed"
+    });
+    let proposal = result(tool(&run, "propose_edit", args.clone()).await);
+    assert_eq!(proposal["edit"], "unapplied");
+    assert!(proposal["diff"].as_str().unwrap().contains("+proposed"));
+    assert!(
+        proposal["apply_guidance"]
+            .as_str()
+            .unwrap()
+            .contains("edit_file")
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "original\n");
+    let applied = result(tool(&run, "edit_file", args).await);
+    assert_eq!(applied["edit"], "applied");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "proposed\n");
+}
+
 #[test]
 fn competing_creators_publish_exactly_one_complete_version() {
     let scratch = scratch();

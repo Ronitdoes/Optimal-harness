@@ -2,6 +2,34 @@ use crate::layout::*;
 mod activity;
 #[cfg(test)]
 pub(crate) use activity::format_worked_duration;
+#[cfg(test)]
+pub(crate) use activity::{activity_summary, count_activity};
+
+pub(crate) fn should_hide_live_preview_text(
+    collapse_live: bool,
+    has_text: bool,
+    has_open_tasks: bool,
+    has_turn_summary_row: bool,
+    has_reasoning: bool,
+    has_live_commands: bool,
+) -> bool {
+    collapse_live
+        && has_text
+        && (has_open_tasks || has_turn_summary_row || has_reasoning || has_live_commands)
+}
+
+pub(crate) fn should_show_live_toggle(
+    activity_active: bool,
+    has_turn_summary_row: bool,
+    has_reasoning: bool,
+    has_live_commands: bool,
+    has_open_tasks: bool,
+    has_text: bool,
+) -> bool {
+    activity_active
+        && !has_turn_summary_row
+        && (has_reasoning || has_live_commands || (has_open_tasks && has_text))
+}
 impl Desktop {
     pub(crate) fn transcript_list(
         &self,
@@ -40,11 +68,13 @@ impl Desktop {
                     _,
                     Some(ConversationRow::TurnSummary {
                         run_id,
+                        first,
+                        end,
                         duration_ms,
                         expanded,
                         ..
                     }),
-                ) => desktop.turn_summary_row(&entity, run_id, duration_ms, expanded),
+                ) => desktop.turn_summary_row(&entity, run_id, first, end, duration_ms, expanded),
                 (_, Some(ConversationRow::CheckpointSummary { run_id, .. })) => {
                     if let Some(summary) = desktop.transcript.run_summaries.get(&run_id) {
                         div()
@@ -60,7 +90,17 @@ impl Desktop {
                 }
                 (Some(row), _) => {
                     let suppress_thinking = row.run_id.is_some_and(|run_id| {
-                        desktop.transcript.runs.get(&run_id).is_some_and(|info| {
+                        desktop.conversation_rows.iter().any(|candidate| {
+                            matches!(
+                                candidate,
+                                ConversationRow::TurnSummary {
+                                    run_id: summary_run,
+                                    final_event_id: Some(final_id),
+                                    expanded: false,
+                                    ..
+                                } if *summary_run == run_id && *final_id == row.event_id
+                            )
+                        }) || desktop.transcript.runs.get(&run_id).is_some_and(|info| {
                             info.has_intermediate
                                 && info.final_event_id == Some(row.event_id)
                                 && !desktop.expanded_turns.contains(&run_id)
@@ -81,17 +121,24 @@ impl Desktop {
                     };
                     let prompt_expanded = desktop.expanded_prompts.contains(&row.id);
                     let prompt_copied = desktop.copied_prompt == Some(row.id);
+                    let revert_enabled = row.event_id > 0
+                        && !desktop.transcript.activity.active
+                        && !desktop.submitting
+                        && desktop.undoing_run.is_none()
+                        && desktop.reverting_message.is_none();
                     transcript_row(
                         row,
                         RowMeasurement(entity.downgrade(), row.id),
                         thinking,
                         prompt_expanded,
                         prompt_copied,
+                        revert_enabled,
                         entering_prompt
                             .filter(|(id, _)| *id == row.id)
                             .map_or(1., |(_, progress)| progress),
                         toggle_prompt(&entity, row.id),
                         copy_prompt_handler(&entity, row.id),
+                        revert_prompt_handler(&entity, row.event_id),
                         open_tool_detail(&entity, row),
                     )
                 }
@@ -131,6 +178,38 @@ impl Desktop {
                     desktop.task_list_card(list, animate_active, &entity)
                 }
                 _ => {
+                    let active_run_id = desktop
+                        .transcript
+                        .task_lists
+                        .iter()
+                        .map(|l| l.run_id)
+                        .chain(desktop.transcript.items.iter().filter_map(|i| i.run_id))
+                        .max();
+                    let active_turn_expanded = active_run_id
+                        .is_some_and(|id| desktop.expanded_turns.contains(&id));
+                    let has_turn_summary_row = active_run_id.is_some_and(|id| {
+                        desktop.conversation_rows.iter().any(|row| {
+                            matches!(row, ConversationRow::TurnSummary { run_id, .. } if *run_id == id)
+                        })
+                    });
+                    let has_open_tasks = active_run_id.is_some_and(|id| {
+                        desktop
+                            .transcript
+                            .task_lists
+                            .iter()
+                            .rev()
+                            .find(|list| list.run_id == id)
+                            .is_some_and(|list| {
+                                list.tasks.iter().any(|task| {
+                                    matches!(
+                                        task.status,
+                                        optimal_core::planning::TaskStatus::Pending
+                                            | optimal_core::planning::TaskStatus::InProgress
+                                    )
+                                })
+                            })
+                    });
+                    let collapse_live = desktop.transcript.activity.active && !active_turn_expanded;
                     let live_commands: Vec<_> = desktop
                         .transcript
                         .activity
@@ -138,28 +217,109 @@ impl Desktop {
                         .iter()
                         .filter(|tool| is_command_tool(&tool.name))
                         .collect();
-                    let has_preview = desktop.transcript.preview.as_ref().is_some_and(|preview| {
-                        !preview.text.is_empty()
-                            || !preview.reasoning.trim().is_empty()
-                            || preview.plan_draft.is_some()
-                    });
+                    let has_reasoning = desktop
+                        .transcript
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| !preview.reasoning.trim().is_empty());
+                    let has_text = desktop
+                        .transcript
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| !preview.text.is_empty());
+                    let has_plan_draft = desktop
+                        .transcript
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.plan_draft.is_some());
+                    let hide_text = should_hide_live_preview_text(
+                        collapse_live,
+                        has_text,
+                        has_open_tasks,
+                        has_turn_summary_row,
+                        has_reasoning,
+                        !live_commands.is_empty(),
+                    );
+                    let show_live_commands = !collapse_live && !live_commands.is_empty();
+                    let show_reasoning = !collapse_live && has_reasoning;
+                    let show_live_toggle = should_show_live_toggle(
+                        desktop.transcript.activity.active,
+                        has_turn_summary_row,
+                        has_reasoning,
+                        !live_commands.is_empty(),
+                        has_open_tasks,
+                        has_text,
+                    );
+                    let has_visible_preview =
+                        has_plan_draft || (has_text && !hide_text) || show_reasoning;
+                    let live_command_count = live_commands.len();
                     div()
                         .w_full()
-                        .when(has_preview || !live_commands.is_empty(), |row| row.py_2())
+                        .when(
+                            has_visible_preview || show_live_commands || show_live_toggle,
+                            |row| row.py_2(),
+                        )
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .when_some(desktop.transcript.preview.as_ref(), |row, preview| {
-                            row.when_some(
-                                desktop.thinking(
-                                    &entity,
-                                    preview.id,
-                                    None,
-                                    [preview.reasoning.as_str()],
-                                ),
-                                |row, thinking| row.child(thinking),
+                        .when(show_live_toggle, |row| {
+                            let suffix = if live_command_count == 0 {
+                                None
+                            } else if live_command_count == 1 {
+                                Some(" · 1 command".to_owned())
+                            } else {
+                                Some(format!(" · {live_command_count} commands"))
+                            };
+                            let toggle_run_id = active_run_id;
+                            let handle = entity.clone();
+                            row.child(
+                                div()
+                                    .id("live-turn-summary")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .py_1()
+                                    .typography(TypographyRole::ToolLabel)
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .aria_expanded(active_turn_expanded)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .child(desktop.working_shimmer.clone())
+                                            .when_some(suffix, |label_row, text| {
+                                                label_row.child(text)
+                                            }),
+                                    )
+                                    .child(icon(
+                                        if active_turn_expanded { DOWN } else { RIGHT },
+                                        13.,
+                                    ))
+                                    .when_some(toggle_run_id, |el, run_id| {
+                                        el.on_click(move |_, _, app| {
+                                            handle.update(app, |this, cx| {
+                                                this.toggle_turn_summary(run_id);
+                                                cx.notify();
+                                            });
+                                        })
+                                    }),
                             )
-                            .when(!preview.text.is_empty(), |row| {
+                        })
+                        .when_some(desktop.transcript.preview.as_ref(), |row, preview| {
+                            row.when(show_reasoning, |row| {
+                                row.when_some(
+                                    desktop.thinking(
+                                        &entity,
+                                        preview.id,
+                                        None,
+                                        [preview.reasoning.as_str()],
+                                    ),
+                                    |row, thinking| row.child(thinking),
+                                )
+                            })
+                            .when(!preview.text.is_empty() && !hide_text, |row| {
                                 row.child(Markdown::new(
                                     &preview.text,
                                     format!("preview-{}", preview.id),
@@ -170,80 +330,86 @@ impl Desktop {
                                 row.child(desktop.drafting_plan_card(draft))
                             })
                         })
-                        .children(live_commands.into_iter().filter_map(|tool| {
-                            let shimmer = desktop.live_tool_shimmers.get(&tool.id)?.clone();
-                            let raw_command = raw_command_text(&tool.arguments)
-                                .unwrap_or_else(|| tool.name.clone());
-                            let subdir = command_subdir(&tool.arguments);
-                            let cwd_label =
-                                command_cwd_label(&desktop.workspace_name(), subdir.as_deref());
-                            let expanded = desktop.expanded_commands.contains(&tool.id);
-                            let toggle_id = tool.id.clone();
-                            let handle = entity.clone();
-                            Some(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .child(
-                                        div().w_full().min_w_0().flex().items_center().child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "live-cmd-toggle-{}",
-                                                    tool.id
-                                                )))
-                                                .max_w_full()
-                                                .min_w_0()
-                                                .min_h(px(26.))
-                                                .px(px(6.))
-                                                .py(px(3.))
-                                                .rounded(px(6.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .cursor_pointer()
-                                                .hover(|style| style.bg(rgba(NAV_HOVER)))
-                                                .active(|style| style.bg(rgba(PRESSED)))
-                                                .tooltip({
-                                                    let tip = raw_command.clone();
-                                                    move |window, app| {
-                                                        Tooltip::new(tip.clone()).build(window, app)
-                                                    }
-                                                })
-                                                .on_click(move |_, _, app| {
-                                                    let call_id = toggle_id.clone();
-                                                    handle.update(app, |this, cx| {
-                                                        this.toggle_live_command(call_id);
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .overflow_hidden()
-                                                        .child(shimmer),
-                                                )
-                                                .child(
-                                                    icon(if expanded { DOWN } else { RIGHT }, 13.)
+                        .when(show_live_commands, |row| {
+                            row.children(live_commands.into_iter().filter_map(|tool| {
+                                let shimmer = desktop.live_tool_shimmers.get(&tool.id)?.clone();
+                                let raw_command = raw_command_text(&tool.arguments)
+                                    .unwrap_or_else(|| tool.name.clone());
+                                let subdir = command_subdir(&tool.arguments);
+                                let cwd_label =
+                                    command_cwd_label(&desktop.workspace_name(), subdir.as_deref());
+                                let expanded = desktop.expanded_commands.contains(&tool.id);
+                                let toggle_id = tool.id.clone();
+                                let handle = entity.clone();
+                                Some(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div().w_full().min_w_0().flex().items_center().child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "live-cmd-toggle-{}",
+                                                        tool.id
+                                                    )))
+                                                    .max_w_full()
+                                                    .min_w_0()
+                                                    .min_h(px(26.))
+                                                    .px(px(6.))
+                                                    .py(px(3.))
+                                                    .rounded(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .cursor_pointer()
+                                                    .hover(|style| style.bg(rgba(NAV_HOVER)))
+                                                    .active(|style| style.bg(rgba(PRESSED)))
+                                                    .tooltip({
+                                                        let tip = raw_command.clone();
+                                                        move |window, app| {
+                                                            Tooltip::new(tip.clone())
+                                                                .build(window, app)
+                                                        }
+                                                    })
+                                                    .on_click(move |_, _, app| {
+                                                        let call_id = toggle_id.clone();
+                                                        handle.update(app, |this, cx| {
+                                                            this.toggle_live_command(call_id);
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .child(shimmer),
+                                                    )
+                                                    .child(
+                                                        icon(
+                                                            if expanded { DOWN } else { RIGHT },
+                                                            13.,
+                                                        )
                                                         .flex_none()
                                                         .text_color(rgb(MUTED)),
-                                                ),
-                                        ),
-                                    )
-                                    .when(expanded, |col| {
-                                        col.child(code_view::command_card(
-                                            SharedString::from(format!("live-cmd-{}", tool.id)),
-                                            cwd_label,
-                                            raw_command,
-                                            tool.stdout.clone(),
-                                            tool.stderr.clone(),
-                                            None,
-                                        ))
-                                    }),
-                            )
-                        }))
+                                                    ),
+                                            ),
+                                        )
+                                        .when(expanded, |col| {
+                                            col.child(code_view::command_card(
+                                                SharedString::from(format!("live-cmd-{}", tool.id)),
+                                                cwd_label,
+                                                raw_command,
+                                                tool.stdout.clone(),
+                                                tool.stderr.clone(),
+                                                None,
+                                            ))
+                                        }),
+                                )
+                            }))
+                        })
                 }
             };
             div()
@@ -351,9 +517,11 @@ pub(crate) fn transcript_row(
     thinking: Option<Div>,
     prompt_expanded: bool,
     prompt_copied: bool,
+    revert_enabled: bool,
     prompt_progress: f32,
     toggle_prompt: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     copy_prompt: impl Fn(String, &mut Window, &mut App) + 'static,
+    revert_prompt: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     show: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let index = row.id as usize;
@@ -624,20 +792,45 @@ pub(crate) fn transcript_row(
                         .border_color(rgba(LINE))
                         .bg(rgba(BUBBLE)),
                 )
-                .when(!copy_text.is_empty(), |wrap| {
+                .when(!copy_text.is_empty() || row.event_id > 0, |wrap| {
                     wrap.child(
-                        action_icon(
-                            Button::new(("copy-prompt", index))
-                                .ghost()
-                                .xsmall()
-                                .label(if prompt_copied { "Copied" } else { "Copy" })
-                                .tooltip("Copy prompt"),
-                            if prompt_copied { CHECK } else { COPY },
-                        )
-                        .text_color(rgb(if prompt_copied { SUCCESS } else { MUTED }))
-                        .on_click(move |_, window, app| {
-                            copy_prompt(copy_text.clone(), window, app);
-                        }),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(row.event_id > 0, |actions| {
+                                actions.child(
+                                    icon_button(
+                                        ("revert-prompt", index),
+                                        UNDO,
+                                        "Revert to this message",
+                                    )
+                                    .xsmall()
+                                    .disabled(!revert_enabled)
+                                    .text_color(rgb(MUTED))
+                                    .on_click(revert_prompt),
+                                )
+                            })
+                            .when(!copy_text.is_empty(), |actions| {
+                                actions.child(
+                                    icon_button(
+                                        ("copy-prompt", index),
+                                        if prompt_copied { CHECK } else { COPY },
+                                        if prompt_copied {
+                                            "Copied"
+                                        } else {
+                                            "Copy prompt"
+                                        },
+                                    )
+                                    .xsmall()
+                                    .text_color(rgb(if prompt_copied { SUCCESS } else { MUTED }))
+                                    .on_click(
+                                        move |_, window, app| {
+                                            copy_prompt(copy_text.clone(), window, app);
+                                        },
+                                    ),
+                                )
+                            }),
                     )
                 });
             reveal(prompt, prompt_progress, -42., 16., 0.35)
@@ -683,6 +876,18 @@ pub(crate) fn copy_prompt_handler(
     move |text, _, app| {
         handle.update(app, |this, cx| {
             this.copy_prompt(id, text, cx);
+        });
+    }
+}
+
+pub(crate) fn revert_prompt_handler(
+    entity: &Entity<Desktop>,
+    event_id: i64,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let handle = entity.clone();
+    move |_, _, app| {
+        handle.update(app, |this, cx| {
+            this.request_revert_preview(event_id, cx);
         });
     }
 }

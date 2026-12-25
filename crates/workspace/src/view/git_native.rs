@@ -8,17 +8,20 @@ use optimal_core::presentation::diff::{
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 use tokio_util::sync::CancellationToken;
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+};
 
 const GIT_READERS: usize = 16;
 const GIT_CAPTURE_LIMIT: usize = 256 * 1024;
+const MAX_EXCLUDED_DIRECTORIES: usize = 256;
 #[path = "../git_data.rs"]
 mod data;
 use data::*;
@@ -131,6 +134,7 @@ pub(super) fn try_git(
 
     let mut ignore_rules = IgnoreRules::new(workspace);
     let mut untracked = Vec::new();
+    let mut excluded_dirs = BTreeSet::new();
     let work = root_dir.path.clone();
     let mut dir_cache = HashMap::<PathBuf, bool>::new();
     if file.is_none() {
@@ -145,13 +149,17 @@ pub(super) fn try_git(
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .filter(|text| !text.is_empty())
             .map(CompiledExclude::compile);
-        if !is_path_or_ancestor_git_ignored(
+        if is_path_or_ancestor_git_ignored(
             workspace,
             path,
             true,
             &mut ignore_rules,
             compiled_exclude.as_ref(),
-        )? && !collect_untracked(
+        )? {
+            if path.text() != "." {
+                record_excluded_dir(&mut excluded_dirs, path.text());
+            }
+        } else if !collect_untracked(
             workspace,
             path,
             start_dir,
@@ -159,6 +167,7 @@ pub(super) fn try_git(
             compiled_exclude.as_ref(),
             &mut ignore_rules,
             &mut dir_cache,
+            &mut excluded_dirs,
             &mut untracked,
             cancel,
         )? {
@@ -351,10 +360,11 @@ pub(super) fn try_git(
         porcelain.push_str(line);
     }
 
+    let excluded_directories: Vec<String> = excluded_dirs.into_iter().collect();
     let mut result = json!({
         "porcelain": porcelain,
         "truncated": status_truncated,
-        "excluded_directories": Vec::<String>::new(),
+        "excluded_directories": excluded_directories,
     });
     if diff {
         let (staged, staged_truncated) =
@@ -865,6 +875,12 @@ fn normalize_worktree_bytes(bytes: Vec<u8>, autocrlf: AutoCrlf) -> Vec<u8> {
     out
 }
 
+fn record_excluded_dir(excluded_dirs: &mut BTreeSet<String>, path: &str) {
+    if excluded_dirs.len() < MAX_EXCLUDED_DIRECTORIES && !path.is_empty() && path != ".git" {
+        excluded_dirs.insert(path.to_owned());
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn collect_untracked(
     workspace: &WorkspaceInner,
@@ -874,6 +890,7 @@ fn collect_untracked(
     extra_exclude: Option<&CompiledExclude>,
     rules: &mut IgnoreRules<'_>,
     dir_cache: &mut HashMap<PathBuf, bool>,
+    excluded_dirs: &mut BTreeSet<String>,
     out: &mut Vec<String>,
     cancel: &CancellationToken,
 ) -> Result<bool> {
@@ -894,7 +911,11 @@ fn collect_untracked(
             continue;
         }
         let meta = raw.metadata()?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                record_excluded_dir(excluded_dirs, child.text());
+            }
             continue;
         }
         let is_dir = meta.is_dir();
@@ -921,6 +942,7 @@ fn collect_untracked(
             let has_nested_git = child_path.join(".git").exists();
             dir_cache.insert(child_path, !has_nested_git);
             if is_git_ignored(workspace, &entry.child, true, rules, extra_exclude)? {
+                record_excluded_dir(excluded_dirs, entry.child.text());
                 continue;
             }
             if has_nested_git {
@@ -944,6 +966,7 @@ fn collect_untracked(
                 extra_exclude,
                 rules,
                 dir_cache,
+                excluded_dirs,
                 out,
                 cancel,
             )? {

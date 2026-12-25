@@ -5,9 +5,25 @@ use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 pub(super) enum WaitTarget {
-    Port { host: String, port: u16 },
-    Http { url: String, expected_status: u16 },
-    Sleep { duration_ms: u64 },
+    Port {
+        host: String,
+        port: u16,
+    },
+    Http {
+        url: String,
+        expected_status: u16,
+    },
+    Sleep {
+        duration_ms: u64,
+    },
+    ProcessExit {
+        session_id: String,
+    },
+    LogMatch {
+        session_id: String,
+        pattern: String,
+        stream: String,
+    },
 }
 
 pub(super) struct WaitParams {
@@ -84,6 +100,15 @@ pub(super) async fn execute(
 
     let deadline = started + Duration::from_millis(params.timeout_ms);
     let poll = Duration::from_millis(params.poll_interval_ms);
+    let regex = match &params.target {
+        WaitTarget::LogMatch { pattern, .. } => Some(
+            regex::RegexBuilder::new(pattern)
+                .size_limit(2 * 1024 * 1024)
+                .build()
+                .map_err(|err| Error::InvalidSearchPattern(err.to_string()))?,
+        ),
+        _ => None,
+    };
     let client = if matches!(params.target, WaitTarget::Http { .. }) {
         Some(
             reqwest::Client::builder()
@@ -103,12 +128,18 @@ pub(super) async fn execute(
             return Err(Error::Cancelled);
         }
         if let Some(session_id) = &params.session_id
+            && !matches!(
+                params.target,
+                WaitTarget::ProcessExit { .. } | WaitTarget::LogMatch { .. }
+            )
             && let Some((code, tail)) = processes.snapshot_exit(session_id)?
         {
             let kind = match &params.target {
                 WaitTarget::Port { .. } => "port",
                 WaitTarget::Http { .. } => "http",
                 WaitTarget::Sleep { .. } => "sleep",
+                WaitTarget::ProcessExit { .. } => "process_exit",
+                WaitTarget::LogMatch { .. } => "log_match",
             };
             return Ok(session_exited_result(kind, session_id, code, tail, started));
         }
@@ -120,6 +151,54 @@ pub(super) async fn execute(
                 .max(Duration::from_millis(50)),
         );
         match &params.target {
+            WaitTarget::ProcessExit { session_id } => {
+                if let Some((code, tail)) = processes.snapshot_exit(session_id)? {
+                    return Ok(json!({
+                        "kind": "process_exit",
+                        "session_id": session_id,
+                        "exited": true,
+                        "exit_code": code,
+                        "logs": tail,
+                        "attempts": attempts,
+                        "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    }));
+                }
+                last_error = Some(format!("session '{session_id}' is still running"));
+            }
+            WaitTarget::LogMatch {
+                session_id, stream, ..
+            } => {
+                let (exited, matches, tail) = processes.snapshot_log_match(
+                    session_id,
+                    stream,
+                    regex.as_ref().expect("compiled regex"),
+                )?;
+                if !matches.is_empty() {
+                    return Ok(json!({
+                        "kind": "log_match",
+                        "session_id": session_id,
+                        "matched": true,
+                        "matches": matches,
+                        "exited": exited.is_some(),
+                        "exit_code": exited.flatten(),
+                        "attempts": attempts,
+                        "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    }));
+                }
+                if let Some(code) = exited {
+                    return Ok(json!({
+                        "kind": "log_match",
+                        "session_id": session_id,
+                        "matched": false,
+                        "exited": true,
+                        "exit_code": code,
+                        "logs": tail,
+                        "attempts": attempts,
+                        "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    }));
+                }
+                last_error = Some(format!("pattern not yet seen in session '{session_id}'"));
+            }
             WaitTarget::Port { host, port } => {
                 let probe = tokio::select! {
                     biased;
@@ -233,5 +312,64 @@ mod tests {
         assert_eq!(result["exit_code"], 7);
         assert_eq!(result["waited"], false);
         assert!(result["logs"].as_str().unwrap_or_default().contains("bye"));
+    }
+
+    #[tokio::test]
+    async fn waits_for_process_exit_and_log_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProcessRegistry::new();
+        let started = registry
+            .start(
+                None,
+                dir.path(),
+                ".",
+                ShellInvocation::Cmd {
+                    command: "echo READY-TOKEN & ping -n 2 127.0.0.1 >nul & exit /b 3",
+                    unicode: false,
+                },
+                false,
+            )
+            .unwrap();
+        let id = started["session_id"].as_str().unwrap().to_owned();
+        let matched = execute(
+            &registry,
+            WaitParams {
+                target: WaitTarget::LogMatch {
+                    session_id: id.clone(),
+                    pattern: "READY-TOKEN".into(),
+                    stream: "stdout".into(),
+                },
+                timeout_ms: 5000,
+                poll_interval_ms: 50,
+                session_id: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched["matched"], true);
+        assert!(
+            matched["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("READY-TOKEN"))
+        );
+        let exited = execute(
+            &registry,
+            WaitParams {
+                target: WaitTarget::ProcessExit {
+                    session_id: id.clone(),
+                },
+                timeout_ms: 5000,
+                poll_interval_ms: 50,
+                session_id: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exited["exited"], true);
+        assert_eq!(exited["exit_code"], 3);
     }
 }

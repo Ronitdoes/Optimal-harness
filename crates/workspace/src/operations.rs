@@ -85,8 +85,8 @@ pub(super) enum StepOutcome {
 }
 
 pub(super) enum Operation<'a> {
-    Read(Relative, usize, usize, usize),
-    List(Relative, bool),
+    Read(Relative, usize, usize, usize, usize),
+    List(Relative, bool, usize),
     Search(Relative, &'a str, bool, view::SearchOptions),
     Create(Relative, &'a str),
     Restore(Relative),
@@ -96,7 +96,12 @@ pub(super) enum Operation<'a> {
     DeleteDirectory(Relative),
     Batch(Vec<BatchOp<'a>>),
     Shell(Relative, ShellInput<'a>, view::ShellOptions),
-    Git(Relative, bool, Option<Relative>),
+    Git(
+        Relative,
+        bool,
+        Option<Relative>,
+        crate::git_changes::GitOptions,
+    ),
     CommandOutput(&'a str, output::Stream, usize, usize, Option<&'a str>),
     BgProcess(BgOp<'a>),
     WaitFor(wait::WaitParams),
@@ -242,13 +247,32 @@ impl<'a> Operation<'a> {
         };
 
         match call.name() {
-            "read_file" => Ok(Self::Read(
-                path()?,
-                number("start_line", 1).map_err(|_| Error::InvalidStartLine)?,
-                number("max_lines", files::READ_MAX_LINES)?,
-                number("byte_offset", 0).map_err(|_| Error::InvalidByteOffset)?,
+            "read_file" => {
+                let max_line_chars = number("max_line_chars", files::DEFAULT_MAX_LINE_CHARS)
+                    .map_err(|_| {
+                        Error::InvalidDetail(
+                            "max_line_chars must be an integer between 64 and 65536.",
+                        )
+                    })?;
+                if !(files::MIN_LINE_CHARS..=files::MAX_LINE_CHARS).contains(&max_line_chars) {
+                    return Err(Error::InvalidDetail(
+                        "max_line_chars must be an integer between 64 and 65536.",
+                    ));
+                }
+                Ok(Self::Read(
+                    path()?,
+                    number("start_line", 1).map_err(|_| Error::InvalidStartLine)?,
+                    number("max_lines", files::READ_MAX_LINES)?,
+                    number("byte_offset", 0).map_err(|_| Error::InvalidByteOffset)?,
+                    max_line_chars,
+                ))
+            }
+            "list_files" => Ok(Self::List(
+                folder()?,
+                flag("include_revisions"),
+                number("offset", 0)
+                    .map_err(|_| Error::InvalidDetail("offset must be a non-negative integer."))?,
             )),
-            "list_files" => Ok(Self::List(folder()?, flag("include_revisions"))),
             "search" => {
                 let pattern = required("pattern")?;
                 if pattern.is_empty() {
@@ -280,6 +304,7 @@ impl<'a> Operation<'a> {
                     include_excluded: flag("include_excluded"),
                     include_lockfiles: flag("include_lockfiles"),
                     case_sensitive: bool_default("case_sensitive", true)?,
+                    include_hits: flag("include_hits"),
                 };
                 Ok(Self::Search(folder()?, pattern, filenames, options))
             }
@@ -334,7 +359,7 @@ impl<'a> Operation<'a> {
             "delete_directory" if workspace.grant.allow_write => {
                 let target = path()?;
                 if target.text() == "." || (target.external() && target.text().len() == 3) {
-                    return Err(Error::UnsafePath);
+                    return Err(Error::RootDeleteRejected);
                 }
                 Ok(Self::DeleteDirectory(target))
             }
@@ -353,67 +378,92 @@ impl<'a> Operation<'a> {
                 }
                 let mut ops = Vec::with_capacity(items.len());
                 let mut seen_paths = BTreeSet::new();
+                let mut errors = Vec::new();
                 for (position, item) in items.iter().enumerate() {
                     let position = position + 1;
-                    let obj = item.as_object().ok_or_else(|| {
-                        Error::InvalidDetailOwned(format!(
-                            "batch_file_ops item {position} must be an object."
-                        ))
-                    })?;
-                    let action = obj.get("action").and_then(Value::as_str).ok_or_else(|| {
-                        Error::InvalidDetailOwned(format!(
+                    let Some(obj) = item.as_object() else {
+                        errors.push(format!("batch_file_ops item {position} must be an object."));
+                        continue;
+                    };
+                    let Some(action) = obj.get("action").and_then(Value::as_str) else {
+                        errors.push(format!(
                             "batch_file_ops item {position} requires action write, edit, or delete."
-                        ))
-                    })?;
-                    let item_path = obj.get("path").and_then(Value::as_str).ok_or_else(|| {
-                        Error::InvalidDetailOwned(format!(
+                        ));
+                        continue;
+                    };
+                    let Some(item_path) = obj.get("path").and_then(Value::as_str) else {
+                        errors.push(format!(
                             "batch_file_ops item {position} ({action}) requires path."
-                        ))
-                    })?;
-                    let op_path = workspace.scoped(item_path)?;
+                        ));
+                        continue;
+                    };
+                    let op_path = match workspace.scoped(item_path) {
+                        Ok(op_path) => op_path,
+                        Err(err) => {
+                            errors.push(format!(
+                                "batch_file_ops item {position} ({action}) invalid path '{item_path}': {err}"
+                            ));
+                            continue;
+                        }
+                    };
                     if !seen_paths.insert(op_path.key(&workspace.root)) {
-                        return Err(Error::InvalidDetailOwned(format!(
+                        errors.push(format!(
                             "batch_file_ops item {position} duplicates path '{item_path}'; edit each path once and re-read between edits."
-                        )));
+                        ));
+                        continue;
                     }
                     let op_rev = obj.get("revision").and_then(Value::as_str);
                     match action {
                         "write" => {
-                            let content =
-                                obj.get("content").and_then(Value::as_str).ok_or_else(|| {
-                                    Error::InvalidDetailOwned(format!(
-                                        "batch_file_ops item {position} (write) requires content."
-                                    ))
-                                })?;
-                            if let Some(rev) = op_rev {
-                                ops.push(BatchOp::Edit(
-                                    op_path,
-                                    parse_revision(rev)?,
-                                    files::Change::Replace(content),
+                            let Some(content) = obj.get("content").and_then(Value::as_str) else {
+                                errors.push(format!(
+                                    "batch_file_ops item {position} (write) requires content."
                                 ));
+                                continue;
+                            };
+                            if let Some(rev) = op_rev {
+                                match parse_revision(rev) {
+                                    Ok(rev) => ops.push(BatchOp::Edit(
+                                        op_path,
+                                        rev,
+                                        files::Change::Replace(content),
+                                    )),
+                                    Err(err) => errors.push(format!(
+                                        "batch_file_ops item {position} (write): {err}"
+                                    )),
+                                }
                             } else {
                                 ops.push(BatchOp::Create(op_path, content));
                             }
                         }
                         "edit" => {
-                            let rev = op_rev.ok_or_else(|| {
-                                Error::InvalidDetailOwned(format!(
+                            let Some(rev) = op_rev else {
+                                errors.push(format!(
                                     "batch_file_ops item {position} (edit) requires revision."
-                                ))
-                            })?;
-                            let rev = parse_revision(rev)?;
-                            let old =
-                                obj.get("old_text").and_then(Value::as_str).ok_or_else(|| {
-                                    Error::InvalidDetailOwned(format!(
-                                        "batch_file_ops item {position} (edit) requires old_text."
-                                    ))
-                                })?;
-                            let new =
-                                obj.get("new_text").and_then(Value::as_str).ok_or_else(|| {
-                                    Error::InvalidDetailOwned(format!(
-                                        "batch_file_ops item {position} (edit) requires new_text."
-                                    ))
-                                })?;
+                                ));
+                                continue;
+                            };
+                            let rev = match parse_revision(rev) {
+                                Ok(rev) => rev,
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "batch_file_ops item {position} (edit): {err}"
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let Some(old) = obj.get("old_text").and_then(Value::as_str) else {
+                                errors.push(format!(
+                                    "batch_file_ops item {position} (edit) requires old_text."
+                                ));
+                                continue;
+                            };
+                            let Some(new) = obj.get("new_text").and_then(Value::as_str) else {
+                                errors.push(format!(
+                                    "batch_file_ops item {position} (edit) requires new_text."
+                                ));
+                                continue;
+                            };
                             ops.push(BatchOp::Edit(
                                 op_path,
                                 rev,
@@ -421,20 +471,28 @@ impl<'a> Operation<'a> {
                             ));
                         }
                         "delete" => {
-                            let rev = op_rev.ok_or_else(|| {
-                                Error::InvalidDetailOwned(format!(
+                            let Some(rev) = op_rev else {
+                                errors.push(format!(
                                     "batch_file_ops item {position} (delete) requires revision."
-                                ))
-                            })?;
-                            let rev = parse_revision(rev)?;
-                            ops.push(BatchOp::Delete(op_path, rev));
+                                ));
+                                continue;
+                            };
+                            match parse_revision(rev) {
+                                Ok(rev) => ops.push(BatchOp::Delete(op_path, rev)),
+                                Err(err) => errors.push(format!(
+                                    "batch_file_ops item {position} (delete): {err}"
+                                )),
+                            }
                         }
                         _ => {
-                            return Err(Error::InvalidDetailOwned(format!(
+                            errors.push(format!(
                                 "batch_file_ops item {position} action must be write, edit, or delete."
-                            )));
+                            ));
                         }
                     }
+                }
+                if !errors.is_empty() {
+                    return Err(Error::InvalidDetailOwned(errors.join(" ")));
                 }
                 Ok(Self::Batch(ops))
             }
@@ -442,6 +500,7 @@ impl<'a> Operation<'a> {
                 let shell = parse_shell_input(call.arguments(), true)?;
                 let options = view::ShellOptions {
                     timeout: optional_timeout(600)?,
+                    raw_stderr: flag("raw_stderr"),
                 };
                 Ok(Self::Shell(folder()?, shell, options))
             }
@@ -454,7 +513,28 @@ impl<'a> Operation<'a> {
                         "Specify either path or file, not both.",
                     ));
                 }
-                Ok(Self::Git(folder()?, call.name() == "git_diff", file))
+                let diff = call.name() == "git_diff";
+                let options = crate::git_changes::GitOptions {
+                    include_changes: flag("include_changes"),
+                    stat: diff && flag("stat"),
+                    scope: if diff {
+                        crate::git_changes::GitDiffScope::parse(string("scope"))
+                            .map_err(Error::InvalidDetail)?
+                    } else {
+                        crate::git_changes::GitDiffScope::All
+                    },
+                    range: if diff {
+                        string("range")
+                            .map(|raw| {
+                                crate::git_changes::validate_range(raw)
+                                    .map_err(Error::InvalidDetail)
+                            })
+                            .transpose()?
+                    } else {
+                        None
+                    },
+                };
+                Ok(Self::Git(folder()?, diff, file, options))
             }
             "read_command_output" if workspace.grant.allow_shell => {
                 let max_bytes = number("max_bytes", output::MAX_PAGE).map_err(|_| {
@@ -601,8 +681,14 @@ impl<'a> Operation<'a> {
         const SHELL_LIMIT: usize = 4096;
         let root = &workspace.root;
         match self {
-            Self::Read(path, start, count, offset) => {
-                let mut page = files::read(root, &path, start, count, offset)?;
+            Self::Read(path, start, count, offset, max_line_chars) => {
+                let mut page = files::read(root, &path, start, count, offset, max_line_chars)
+                    .map_err(|err| match err {
+                        Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                            Error::PathNotFound(path.text().to_owned())
+                        }
+                        other => other,
+                    })?;
                 if let Some(revision) = page["revision"].as_str() {
                     let previous = mutation
                         .lock()
@@ -615,9 +701,9 @@ impl<'a> Operation<'a> {
                 }
                 Ok((StepOutcome::Done(page, false), None))
             }
-            Self::List(path, include_revisions) => Ok((
+            Self::List(path, include_revisions, offset) => Ok((
                 StepOutcome::Done(
-                    view::list(workspace, &path, include_revisions, cancel)?,
+                    view::list(workspace, &path, include_revisions, offset, cancel)?,
                     false,
                 ),
                 None,
@@ -654,7 +740,13 @@ impl<'a> Operation<'a> {
                 ))
             }
             Self::Delete(path, revision, preview) => {
-                let (result, deleted) = files::delete(root, &path, revision, preview, cancel)?;
+                let (result, deleted) = files::delete(root, &path, revision, preview, cancel)
+                    .map_err(|err| match err {
+                        Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                            Error::PathNotFound(path.text().to_owned())
+                        }
+                        other => other,
+                    })?;
                 if let Some(deleted) = deleted {
                     mutation
                         .lock()
@@ -853,9 +945,16 @@ impl<'a> Operation<'a> {
                     None,
                 ))
             }
-            Self::Git(path, diff, file) => Ok((
+            Self::Git(path, diff, file, options) => Ok((
                 StepOutcome::Done(
-                    view::git(workspace, &path, diff, file.as_ref(), cancel)?,
+                    view::git(workspace, &path, diff, file.as_ref(), &options, cancel).map_err(
+                        |err| match err {
+                            Error::NotADirectory => Error::InvalidDetail(
+                                "path must be a directory; use file to scope git_status or git_diff to a single file.",
+                            ),
+                            other => other,
+                        },
+                    )?,
                     false,
                 ),
                 None,

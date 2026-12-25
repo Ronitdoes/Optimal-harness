@@ -339,3 +339,123 @@ async fn tokenrouter_retry_keeps_the_encoded_prefix_and_system_role() {
     );
     assert_eq!(corrected["messages"][2]["role"], "system");
 }
+
+#[test]
+fn suggestion_request_switches_encode_reasoning_off_and_tool_choice_none() {
+    use optimal_core::model::{Message, ToolChoice};
+    let tool = optimal_core::tools::ToolDefinition {
+        name: "read_file".into(),
+        description: "Read a file".into(),
+        fields: Default::default(),
+    };
+    let messages = [Message::text(Role::User, "What next?")];
+    let tools = [tool];
+    let request = ModelRequest {
+        model: "test-model",
+        messages: &messages,
+        tools: &tools,
+        tool_choice: Some(ToolChoice::None),
+        max_output_tokens: Some(optimal_core::agent::suggestion::MAX_OUTPUT_TOKENS),
+        reasoning: ReasoningSetting::Off,
+    };
+
+    let responses = encode_responses(&request, "test-model").unwrap();
+    assert_eq!(responses["reasoning"], json!({"effort": "none"}));
+    assert_eq!(responses["tool_choice"], "none");
+    assert_eq!(responses["max_output_tokens"], 128);
+    assert_eq!(responses["tools"].as_array().unwrap().len(), 1);
+
+    let anthropic = encode_messages(&request, "test-model", "anthropic").unwrap();
+    assert_eq!(anthropic["thinking"], json!({"type": "disabled"}));
+    assert_eq!(anthropic["tool_choice"], json!({"type": "none"}));
+    assert_eq!(anthropic["max_tokens"], 128);
+    assert_eq!(anthropic["tools"].as_array().unwrap().len(), 1);
+
+    let gemini = gemini::encode(&request).unwrap();
+    assert_eq!(
+        gemini["generationConfig"]["thinkingConfig"],
+        json!({"thinkingBudget": 0})
+    );
+    assert_eq!(
+        gemini["toolConfig"]["functionCallingConfig"]["mode"],
+        "NONE"
+    );
+    assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 128);
+
+    let bedrock = bedrock::encode(&request).unwrap();
+    assert!(bedrock.get("toolConfig").is_none());
+    assert_eq!(bedrock["inferenceConfig"]["maxTokens"], 128);
+
+    let chat_openrouter = codec::encode_chat(
+        &request,
+        "openrouter",
+        "test-model",
+        ChatPolicy::OpenRouter,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(chat_openrouter["reasoning"], json!({"enabled": false}));
+    assert_eq!(chat_openrouter["tool_choice"], "none");
+    assert_eq!(chat_openrouter["max_tokens"], 128);
+
+    let chat_standard = codec::encode_chat(
+        &request,
+        "openai",
+        "test-model",
+        ChatPolicy::Standard,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(chat_standard["tool_choice"], "none");
+    assert_eq!(chat_standard["max_tokens"], 128);
+}
+
+#[tokio::test]
+async fn suggestion_stream_with_limit_one_does_not_retry_transient_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let mut chat = Chat::connect_with_credential("openrouter", "openai/gpt-4o-mini", |_| {
+        Ok(Some("fixture-key".into()))
+    })
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    chat.url = Url::parse(&format!("http://{address}/v1/chat/completions")).unwrap();
+    chat.client = client(&chat.url).unwrap();
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let server_hits = std::sync::Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"error":{"message":"temporary failure"}}"#;
+            let response = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    let request = ModelRequest {
+        model: "openai/gpt-4o-mini",
+        messages: &[optimal_core::model::Message::text(Role::User, "hi")],
+        tools: &[],
+        tool_choice: Some(optimal_core::model::ToolChoice::None),
+        max_output_tokens: Some(128),
+        reasoning: ReasoningSetting::Auto,
+    };
+    let result = chat.stream_with_limit(request, &mut |_| Ok(()), 1).await;
+    assert!(result.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.await.unwrap();
+}

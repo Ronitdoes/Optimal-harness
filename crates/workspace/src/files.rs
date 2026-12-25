@@ -19,7 +19,29 @@ use page::text;
 #[cfg(test)]
 pub(super) const READ_LINES_JSON_BYTES: usize = page::READ_LINES_JSON_BYTES;
 pub(super) const READ_MAX_LINES: usize = page::READ_MAX_LINES;
+pub(super) const DEFAULT_MAX_LINE_CHARS: usize = page::DEFAULT_MAX_LINE_CHARS;
+pub(super) const MIN_LINE_CHARS: usize = page::MIN_LINE_CHARS;
+pub(super) const MAX_LINE_CHARS: usize = page::MAX_LINE_CHARS;
 const PATCH_OUTPUT: usize = 32 * 1024;
+
+struct RawBase {
+    bytes: Vec<u8>,
+    revision: String,
+    identity: paths::Identity,
+}
+
+impl RawBase {
+    fn from_file(file: &File) -> Result<Self> {
+        let (identity, stamp) = identity_and_stamp(file)?;
+        let bytes = paths::read(file, MAX_FILE)?;
+        let revision = revision_for_bytes(stamp, identity, &bytes);
+        Ok(Self {
+            bytes,
+            revision,
+            identity,
+        })
+    }
+}
 
 struct Base {
     text: String,
@@ -97,6 +119,7 @@ pub(super) fn read(
     start: usize,
     count: usize,
     offset: usize,
+    max_line_chars: usize,
 ) -> Result<Value> {
     if start == 0 {
         return Err(Error::InvalidStartLine);
@@ -108,6 +131,11 @@ pub(super) fn read(
         return Err(Error::ReadLineLimit {
             limit: page::READ_MAX_LINES,
         });
+    }
+    if !(page::MIN_LINE_CHARS..=page::MAX_LINE_CHARS).contains(&max_line_chars) {
+        return Err(Error::InvalidDetail(
+            "max_line_chars must be an integer between 64 and 65536.",
+        ));
     }
     let (parent, target) = root.read_target(path)?;
     let name = target.file_name().ok_or(Error::Denied)?;
@@ -129,9 +157,12 @@ pub(super) fn read(
             path.text(),
             &mut &file,
             size,
-            start,
-            count,
-            offset,
+            page::ReadRequest {
+                start,
+                count,
+                offset,
+                max_line_chars,
+            },
             &mut hasher,
         );
     }
@@ -145,6 +176,7 @@ pub(super) fn read(
         start,
         count,
         offset,
+        max_line_chars,
     )
 }
 
@@ -167,10 +199,21 @@ pub(super) fn file_revision(root: &Root, path: &Relative) -> Option<String> {
         hasher.update(identity.bytes());
         hasher.update(stamp.dwHighDateTime.to_le_bytes());
         hasher.update(stamp.dwLowDateTime.to_le_bytes());
-        let value = page::read_stream(path.text(), &mut &file, size, 1, 1, 0, &mut hasher).ok()?;
-        return value["revision"].as_str().map(str::to_owned);
+        let mut remaining = size;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut reader = &file;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buffer.len());
+            let read = std::io::Read::read(&mut reader, &mut buffer[..want]).ok()?;
+            if read == 0 {
+                return None;
+            }
+            hasher.update(&buffer[..read]);
+            remaining -= read as u64;
+        }
+        return Some(format!("{:x}", hasher.finalize()));
     }
-    Base::read(root, path).ok().map(|base| base.revision)
+    RawBase::from_file(&file).ok().map(|base| base.revision)
 }
 
 pub(super) fn create(
@@ -220,7 +263,7 @@ fn publish_new(
 
 pub(super) struct DeletedFile {
     path: Relative,
-    contents: String,
+    contents: Vec<u8>,
 }
 
 impl DeletedFile {
@@ -231,14 +274,34 @@ impl DeletedFile {
         cancel: &CancellationToken,
     ) -> Result<Value> {
         if self.path.text() != path.text() {
-            return Err(Error::Invalid);
+            return Err(Error::InvalidDetail(
+                "Only the most recently deleted file in this run can be restored.",
+            ));
         }
-        let revision = publish_new(root, path, &self.contents, cancel)?;
+        check_cancel(cancel)?;
+        let (mut parents, target) = root.create_target(path, cancel)?;
+        let stage = StagedFile::new_bytes(
+            &parents,
+            target.parent().ok_or(Error::Denied)?,
+            &self.contents,
+        )?;
+        check_cancel(cancel)?;
+        let identity = paths::identity(&stage.file)?;
+        stage
+            .publish(&target, &mut parents)
+            .map_err(|error| match error {
+                Error::Conflict => Error::DestinationExists,
+                other => other,
+            })?;
+        let published = RawBase::from_file(&parents.open_published(&target)?)?;
+        if published.identity != identity || published.bytes != self.contents {
+            return Err(Error::Conflict);
+        }
         Ok(json!({
             "path": path.text(),
             "edit": "applied",
             "restored": true,
-            "revision": revision,
+            "revision": published.revision,
             "revision_note": "Restoring recreates the file on disk with a new identity and revision; use this returned revision for subsequent edits or deletes."
         }))
     }
@@ -261,17 +324,23 @@ pub(super) fn delete(
     if !preview {
         root.check_recovery(&Root::recovery_name(&file)?)?;
     }
-    let base = Base::from_file(&file)?;
+    let base = RawBase::from_file(&file)?;
     if base.revision != revision {
         return Err(Error::RevisionMismatch);
     }
+    let text = std::str::from_utf8(&base.bytes)
+        .ok()
+        .filter(|s| !s.contains('\0'));
     let mut result = json!({
         "path": path.text(),
         "revision": base.revision,
-        "bytes": base.text.len(),
-        "sha256": format!("{:x}", Sha256::digest(base.text.as_bytes())),
+        "bytes": base.bytes.len(),
+        "sha256": format!("{:x}", Sha256::digest(&base.bytes)),
         "deleted": false,
     });
+    if text.is_none() {
+        result["binary"] = json!(true);
+    }
     if preview {
         return Ok((result, None));
     }
@@ -279,7 +348,9 @@ pub(super) fn delete(
     let pending = root.finish_delete(&parent, &target, file)?;
     result["deleted"] = json!(true);
     result["pending_handles"] = json!(pending);
-    result["content"] = json!(&base.text);
+    if let Some(text) = text {
+        result["content"] = json!(text);
+    }
     result["restore_guidance"] = json!(
         "To restore the latest deletion in this run, call write_file with the same path and restore_deleted set to true once the name is absent."
     );
@@ -287,7 +358,7 @@ pub(super) fn delete(
         result,
         Some(DeletedFile {
             path: path.clone(),
-            contents: base.text,
+            contents: base.bytes,
         }),
     ))
 }

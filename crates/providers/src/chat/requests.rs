@@ -71,8 +71,14 @@ pub(super) fn encode_responses(
     if let Some(choice) = request.tool_choice {
         body["tool_choice"] = json!(choice);
     }
-    if let ReasoningSetting::Effort(effort) = request.reasoning {
-        body["reasoning"] = json!({"effort":effort,"summary":"auto"});
+    match request.reasoning {
+        ReasoningSetting::Effort(effort) => {
+            body["reasoning"] = json!({"effort":effort,"summary":"auto"});
+        }
+        ReasoningSetting::Off => {
+            body["reasoning"] = json!({"effort":"none"});
+        }
+        ReasoningSetting::Auto | ReasoningSetting::On => {}
     }
     Ok(body)
 }
@@ -172,9 +178,15 @@ pub(super) fn encode_messages(
     {
         last_block.insert("cache_control".into(), json!({"type": "ephemeral"}));
     }
-    if let ReasoningSetting::Effort(effort) = request.reasoning {
-        body["thinking"] = json!({"type":"adaptive"});
-        body["output_config"] = json!({"effort":effort});
+    match request.reasoning {
+        ReasoningSetting::Effort(effort) => {
+            body["thinking"] = json!({"type":"adaptive"});
+            body["output_config"] = json!({"effort":effort});
+        }
+        ReasoningSetting::Off => {
+            body["thinking"] = json!({"type":"disabled"});
+        }
+        ReasoningSetting::Auto | ReasoningSetting::On => {}
     }
     Ok(body)
 }

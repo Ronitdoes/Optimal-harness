@@ -27,6 +27,10 @@ to check the exit status and see the diff alongside your staged and unstaged cha
 Press **Enter** to steer the active run or **Escape** to stop it. Stopping leaves completed
 changes in place. File undo checks for intervening edits before restoring a previous version.
 
+After a run finishes in a focused window with an empty composer, Optimal can suggest a next
+prompt as ghost text. Press **Tab** to insert it as editable draft text or **Escape** to
+dismiss it; toggle **Next-prompt suggestions** in the model popover footer.
+
 ## Give Optimal project instructions
 
 Put an `AGENTS.md` file at the root of the project you open in Optimal. For example,

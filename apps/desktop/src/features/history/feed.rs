@@ -284,11 +284,11 @@ impl Desktop {
         {
             self.merge_items(vec![item], false, None);
         } else {
-            let is_tool_result = item.message.role == Role::Tool;
+            let needs_rebuild = item.message.role == Role::Tool || item.run_id.is_some();
             self.history.bytes += item.bytes;
             let index = self.transcript.items.len();
             self.transcript.items.push(item);
-            if is_tool_result {
+            if needs_rebuild {
                 self.rebuild_conversation_rows();
                 return;
             }

@@ -58,6 +58,14 @@ enum Error {
         "The workspace path or operation is not allowed: links, alternate data streams, reserved names and restricted paths are rejected."
     )]
     UnsafePath,
+    #[error("The path component '{0}' is a reserved Windows device name.")]
+    ReservedDeviceName(String),
+    #[error("Alternate data streams (':') are not allowed in workspace paths.")]
+    AlternateDataStream,
+    #[error("Cannot delete the workspace root or a drive root.")]
+    RootDeleteRejected,
+    #[error("Path '{0}' was not found.")]
+    PathNotFound(String),
     #[error("The file has multiple hard links and cannot be accessed through the workspace tools.")]
     HardLink,
     #[error("The workspace changed while the operation was in progress.")]
@@ -148,11 +156,13 @@ enum Error {
     SessionNotFound(String),
     #[error("The search pattern must be non-empty.")]
     EmptySearchPattern,
-    #[error(r"The search pattern must be a valid regular expression. To match Markdown filenames, use \.md$ in filename mode.")]
-    InvalidSearchPattern,
+    #[error("The search pattern must be a valid regular expression: {0}")]
+    InvalidSearchPattern(String),
     #[error("The directory is not empty. Delete its contents before removing it.")]
     DirectoryNotEmpty,
-    #[error("The command output is no longer available in this run.")]
+    #[error(
+        "Command output is no longer available. Only the 16 newest truncated captures are retained in this run. Rerun the command or redirect its output to a file if you need the full result."
+    )]
     OutputUnavailable,
     #[error("The file is not UTF-8 text.")]
     Text,
@@ -201,6 +211,7 @@ impl Error {
             Self::Io(error) if error.kind() == io::ErrorKind::NotFound => {
                 (Some(NotFound), "Workspace path was not found.".into())
             }
+            Self::PathNotFound(_) => (Some(NotFound), self.to_string()),
             Self::HardLink => (Some(PermissionDenied), self.to_string()),
             Self::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => (
                 Some(PermissionDenied),
@@ -212,7 +223,7 @@ impl Error {
             | Self::InvalidDetailOwned(_)
             | Self::InvalidRevision
             | Self::InvalidStartLine
-            | Self::InvalidSearchPattern
+            | Self::InvalidSearchPattern(_)
             | Self::EmptySearchPattern
             | Self::Text => (Some(InvalidArgument), self.to_string()),
             Self::RevisionMismatch => (Some(RevisionMismatch), self.to_string()),
@@ -250,7 +261,11 @@ impl Error {
             | Self::OutputLimit { .. }
             | Self::CommandLineLimit { .. }
             | Self::ShellCommandLimit { .. } => (Some(LimitExceeded), self.to_string()),
-            Self::Denied | Self::UnsafePath => (Some(PermissionDenied), self.to_string()),
+            Self::Denied
+            | Self::UnsafePath
+            | Self::ReservedDeviceName(_)
+            | Self::AlternateDataStream
+            | Self::RootDeleteRejected => (Some(PermissionDenied), self.to_string()),
             Self::Cancelled | Self::CommandInterrupted(_) => (None, self.to_string()),
         };
         ToolOutcome::Failed { message, code }

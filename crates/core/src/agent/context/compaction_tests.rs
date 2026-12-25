@@ -104,6 +104,7 @@ async fn prepare_mock(
             provider,
             fence: &fence,
             deadline: fence.deadline,
+            emit: None,
         }),
     )
     .await
@@ -166,6 +167,12 @@ async fn project_instructions_survive_compaction_without_becoming_history() {
             .name
             .ends_with("src/AGENTS.md (truncated)")
     );
+    let mut progress = Vec::new();
+    let mut emit = |event: crate::agent::RunEvent<'_>| {
+        if let crate::agent::RunEvent::Compacting { chunk, total } = event {
+            progress.push((chunk, total));
+        }
+    };
     let prepared = prepare_cached(
         &mut store,
         &Prompt {
@@ -180,10 +187,12 @@ async fn project_instructions_survive_compaction_without_becoming_history() {
             provider: &mock,
             fence: &fence,
             deadline: fence.deadline,
+            emit: Some(&mut emit),
         }),
     )
     .await
     .unwrap();
+    assert_eq!(progress, vec![(1, 1)]);
     assert!(prepared.messages.starts_with(&instructions));
     assert_eq!(store.history().len(), 3);
     assert!(
@@ -438,6 +447,7 @@ async fn writer_strips_code_fence_and_preserves_open_tasks_on_fallback() {
             provider: &mock,
             fence: &fence,
             deadline: fence.deadline,
+            emit: None,
         }),
     )
     .await
@@ -512,6 +522,7 @@ async fn length_retry_shrinks_input_and_records_fallback_reason() {
             provider: &mock,
             fence: &fence,
             deadline: fence.deadline,
+            emit: None,
         }),
     )
     .await

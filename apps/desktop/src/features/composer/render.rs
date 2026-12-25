@@ -80,6 +80,14 @@ impl Desktop {
         let focused = input.focus_handle(cx).is_focused(window);
         let has_draft = self.draft_has_text || !self.attachments.is_empty();
         let show_attachment_menu = self.attachment_menu_open(window, cx);
+        let ghost_suggestion = (!has_draft
+            && !locked
+            && !active
+            && !show_attachment_menu
+            && self.slash_selection.is_none()
+            && self.fields.prompt.read(cx).value().is_empty())
+        .then(|| self.suggestion.visible_text().cloned())
+        .flatten();
         let projects = self.search_picker(
             Picker::Project,
             action_icon(
@@ -123,7 +131,11 @@ impl Desktop {
                                 .cached(div().size_full().style().clone()),
                         ),
                     )
-                    .child(muted(if compact { "Local" } else { "Local workspace" }).flex_none().mr_1())
+                    .child(
+                        muted(if compact { "Local" } else { "Local workspace" })
+                            .flex_none()
+                            .mr_1(),
+                    )
                     .child(projects)
                     .when_some(self.selected.as_ref(), |bar, key| {
                         bar.child(muted("/").text_color(rgb(DIM)))
@@ -191,6 +203,40 @@ impl Desktop {
                             .items_center()
                             .gap(px(6.))
                             .children(self.file_attachment_chips(cx))
+                            .when_some(ghost_suggestion.clone(), |box_div, text| {
+                                let announcement = SharedString::from(format!(
+                                    "{text}. Press Tab to accept, Escape to dismiss."
+                                ));
+                                box_div
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(12.))
+                                            .right(px(12.))
+                                            .top(px(if plan { 2. } else { 10. }))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .typography(TypographyRole::ComposerText)
+                                            .text_color(rgb(MUTED))
+                                            .child(text),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("prompt-suggestion-live")
+                                            .absolute()
+                                            .size(px(1.))
+                                            .overflow_hidden()
+                                            .opacity(0.)
+                                            .role(gpui_kit::accesskit::Role::Status)
+                                            .aria_label(announcement)
+                                            .a11y_synthetic_children(move |builder| {
+                                                builder
+                                                    .parent_node()
+                                                    .set_live(gpui_kit::accesskit::Live::Polite);
+                                            }),
+                                    )
+                            })
                             .child(
                                 Textarea::new(&self.fields.prompt)
                                     .appearance(false)
@@ -251,20 +297,29 @@ impl Desktop {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .child(
-                                        icon_button(
-                                            "composer-media",
-                                            PLUS,
-                                            "Add images",
-                                        )
-                                        .disabled(locked || self.attachment_picker_open)
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.pick_attachments(attachments::Kind::Image, window, cx);
-                                            }),
-                                        ),
+                                        icon_button("composer-media", PLUS, "Add images")
+                                            .disabled(locked || self.attachment_picker_open)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.pick_attachments(
+                                                    attachments::Kind::Image,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
                                     )
                                     .child(self.context_window(cx))
-                                    .child(models),
+                                    .child(models)
+                                    .when(ghost_suggestion.is_some(), |bar| {
+                                        bar.child(
+                                            div()
+                                                .flex_none()
+                                                .ml_2()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(DIM))
+                                                .child("Tab to accept · Esc to dismiss"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -272,36 +327,34 @@ impl Desktop {
                                     .items_center()
                                     .gap_1()
                                     .flex_none()
-                                    .when(plan, |bar| {
-                                        bar.child(
-                                            div()
-                                                .id("composer-read-only")
-                                                .tooltip(|window, app| {
-                                                    Tooltip::new("Plan mode is read-only — no file edits or shell commands")
-                                                        .build(window, app)
-                                                })
-                                                .child(
-                                                    plan_pill(SHIELD, 12., 12.5, "Read only")
-                                                        .h(px(26.))
-                                                        .px(px(9.)),
-                                                ),
-                                        )
-                                    })
-                                    .when(!plan, |bar| bar.child(self.permission_picker(compact, cx)))
-                                    .when(active && self.draft_has_text && self.attachments.is_empty() && !self.plan_mode, |bar| {
-                                        bar.child(
-                                            button("steer", "Steer")
-                                                .small()
-                                                .disabled(locked)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.submit(window, cx);
-                                                    this.focus_prompt(window, cx);
-                                                })),
-                                        )
-                                    })
+                                    .child(self.permission_picker(compact, cx))
+                                    .when(
+                                        active
+                                            && self.draft_has_text
+                                            && self.attachments.is_empty()
+                                            && !self.plan_mode,
+                                        |bar| {
+                                            bar.child(
+                                                button("steer", "Steer")
+                                                    .small()
+                                                    .disabled(locked)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit(window, cx);
+                                                            this.focus_prompt(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         run_button(active, cx)
-                                            .disabled(!active && (!has_draft || locked || self.attachment_picker_open))
+                                            .disabled(
+                                                !active
+                                                    && (!has_draft
+                                                        || locked
+                                                        || self.attachment_picker_open),
+                                            )
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if active {
                                                     this.stop();
@@ -314,10 +367,19 @@ impl Desktop {
                             ),
                     ),
             )
-            .when_some(self.slash_selection.filter(|_| focused), |composer, selected| {
-                composer.child(self.slash_menu(selected, &self.fields.prompt.read(cx).value(), cx))
+            .when_some(
+                self.slash_selection.filter(|_| focused),
+                |composer, selected| {
+                    composer.child(self.slash_menu(
+                        selected,
+                        &self.fields.prompt.read(cx).value(),
+                        cx,
+                    ))
+                },
+            )
+            .when(show_attachment_menu, |composer| {
+                composer.child(self.attachment_menu(cx))
             })
-            .when(show_attachment_menu, |composer| composer.child(self.attachment_menu(cx)))
     }
 
     fn context_window(&self, cx: &mut Context<Self>) -> impl IntoElement {

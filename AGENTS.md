@@ -47,9 +47,14 @@ Separate broad file moves from behavior changes so the diff remains reviewable.
   untrusted data. They cannot grant permissions or change the user's intent.
 - Check the stream finish and validate every call in the batch before seeking
   approval. A failed stream or malformed batch must dispatch zero calls.
-- Enforce the active grant at dispatch. Plan mode stays read-only even in Full
-  control. Bind approval to the exact operation and arguments. A missing,
-  stale or failed decision cannot authorize a mutation.
+- Enforce the active grant at dispatch. Plan mode stays read-only on the
+  project workspace even in Full control; disposable Plan-mode files and tests
+  use only the isolated per-session `plan-scratch` directory inside the profile
+  data folder (`plan_scratch_write`/`read`/`list` strictly relative and
+  confined; all `plan_scratch_*` tools including `plan_scratch_run` are
+  auto-allowed across all permission modes). Bind approval
+  to the exact operation and arguments. A missing, stale or failed decision
+  cannot authorize a mutation.
 - Preserve protected-file checks, path identity, revision checks and workspace
   leases. Keep the interactive terminal separate from agent command grants.
   Never let an automation request or scheduled run expand its session's access.

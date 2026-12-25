@@ -170,13 +170,19 @@ fn pages_unicode_and_tracks_file_replacements() {
     let text = "😀".repeat(20000);
     let path = dir.path().join("file");
     disk::write(&path, format!("\u{feff}{text}\nend")).unwrap();
-    let first = run(&ws, "read_file", json!({"path":"file"})).unwrap();
+    let first = run(
+        &ws,
+        "read_file",
+        json!({"path":"file","max_line_chars":65536}),
+    )
+    .unwrap();
     assert_eq!(first["bom"], true);
     assert_eq!(first["next_line"], 1);
+    assert!(first.get("next").is_none());
     let second = run(
         &ws,
         "read_file",
-        json!({"path":"file","byte_offset":first["next_byte_offset"]}),
+        json!({"path":"file","byte_offset":first["next_byte_offset"],"max_line_chars":65536}),
     )
     .unwrap();
     assert_eq!(
@@ -348,4 +354,69 @@ async fn session_process_survives_turns_then_stops() {
             -1
         );
     }
+}
+
+#[test]
+fn git_views_report_nested_repositories_and_excluded_directories() {
+    let git = |dir: &Path, args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    let (dir, ws) = project();
+    let root = dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    git(root, &["init", "-q"]);
+    disk::write(root.join(".gitignore"), "dist/\n").unwrap();
+    disk::write(root.join("tracked.txt"), "ok\n").unwrap();
+    disk::create_dir(root.join("dist")).unwrap();
+    disk::write(root.join("dist/bundle.js"), "ignored").unwrap();
+    symlink(outside.path(), root.join("link")).unwrap();
+    git(root, &["add", ".gitignore", "tracked.txt"]);
+    git(root, &["commit", "-qm", "initial"]);
+
+    let nested = root.join("nested");
+    disk::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    disk::write(nested.join("tracked.txt"), "inner\n").unwrap();
+    git(&nested, &["add", "tracked.txt"]);
+    git(&nested, &["commit", "-qm", "inner"]);
+    disk::write(nested.join("untracked.txt"), "nested\n").unwrap();
+
+    let root_status = run(&ws, "git_status", json!({})).unwrap();
+    assert_eq!(root_status["porcelain"], "?? nested/\n");
+    let excluded: Vec<&str> = root_status["excluded_directories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(excluded.contains(&"dist"), "{excluded:?}");
+    assert!(excluded.contains(&"link"), "{excluded:?}");
+
+    let nested_status = run(&ws, "git_status", json!({"path": "nested"})).unwrap();
+    assert_eq!(nested_status["porcelain"], "?? untracked.txt\n");
+    let expected_root = root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert_eq!(
+        nested_status["path_base"],
+        format!("{expected_root}/nested")
+    );
+
+    let file_status = run(&ws, "git_status", json!({"file": "nested/untracked.txt"})).unwrap();
+    assert_eq!(file_status["porcelain"], "?? untracked.txt\n");
+    let nested_diff = run(&ws, "git_diff", json!({"file": "nested/untracked.txt"})).unwrap();
+    assert_eq!(nested_diff["porcelain"], "?? untracked.txt\n");
 }

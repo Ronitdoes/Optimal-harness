@@ -8,6 +8,9 @@ impl ToolPolicy for WorkspaceRun {
                 Ok(_)
                     | Err(Error::Invalid
                         | Error::UnsafePath
+                        | Error::ReservedDeviceName(_)
+                        | Error::AlternateDataStream
+                        | Error::RootDeleteRejected
                         | Error::InvalidDetail(_)
                         | Error::InvalidDetailOwned(_)
                         | Error::EmptySearchPattern

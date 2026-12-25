@@ -26,11 +26,16 @@ fn path_base(root: &paths::Root) -> String {
     text.replace('\\', "/")
 }
 
-fn finish_git(workspace: &WorkspaceInner, mut result: Value) -> Value {
+fn finish_git(
+    workspace: &WorkspaceInner,
+    mut result: Value,
+    diff: bool,
+    has_file: bool,
+    options: &crate::git_changes::GitOptions,
+) -> Value {
     result["path_base"] = json!(path_base(&workspace.root));
-    result["changes"] = json!(crate::git_changes::changes(
-        result["porcelain"].as_str().unwrap_or_default()
-    ));
+    let porcelain = result["porcelain"].as_str().unwrap_or_default().to_owned();
+    crate::git_changes::apply_options(&mut result, &porcelain, diff, has_file, options);
     result
 }
 
@@ -100,6 +105,7 @@ pub(crate) fn git(
     path: &Relative,
     diff: bool,
     file: Option<&Relative>,
+    options: &crate::git_changes::GitOptions,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     if file.is_some_and(|file| file.text() == ".") {
@@ -130,20 +136,30 @@ pub(crate) fn git(
                         &Relative::parse(".")?,
                         diff,
                         Some(&relative),
+                        options,
                         cancel,
                     )
                 } else {
-                    git(&local, &relative, diff, None, cancel)
+                    git(&local, &relative, diff, None, options, cancel)
                 };
             }
             dir = dir.parent().ok_or(Error::Git)?;
         }
     }
     if let Some((local, local_path, local_file)) = nested_repo(workspace, path, file)? {
-        return git(&local, &local_path, diff, local_file.as_ref(), cancel);
+        return git(
+            &local,
+            &local_path,
+            diff,
+            local_file.as_ref(),
+            options,
+            cancel,
+        );
     }
-    if let Some(native) = super::git_native::try_git(workspace, path, diff, file, cancel)? {
-        return Ok(finish_git(workspace, native));
+    if options.range.is_none()
+        && let Some(native) = super::git_native::try_git(workspace, path, diff, file, cancel)?
+    {
+        return Ok(finish_git(workspace, native, diff, file.is_some(), options));
     }
     let program = workspace
         .programs
@@ -224,8 +240,13 @@ pub(crate) fn git(
         "--ignore-submodules=all",
         "--color=never",
     ];
-    let (status, patches) = if diff {
-        std::thread::scope(|scope| {
+    let (status, patches, range_diff) = if diff && let Some(range) = options.range.as_deref() {
+        let mut args = flags.to_vec();
+        args.push(range);
+        let range_out = run_git(&args)?;
+        (None, None, Some(range_out))
+    } else if diff {
+        let (status, patches) = std::thread::scope(|scope| {
             let mut cached = flags.to_vec();
             cached.push("--cached");
             let pending_status = std::thread::Builder::new().spawn_scoped(scope, status);
@@ -240,12 +261,35 @@ pub(crate) fn git(
                 |worker| worker.join().unwrap_or(Err(Error::Git)),
             );
             (status, Some((unstaged, staged)))
-        })
+        });
+        (Some(status?), patches, None)
     } else {
-        (status(), None)
+        (Some(status()?), None, None)
     };
-    let status = status?;
+    if let Some(range_out) = range_diff {
+        let mut result = json!({
+            "porcelain": "",
+            "range": options.range,
+            "range_diff": captured_patch(&range_out),
+            "truncated": range_out.truncated,
+            "excluded_directories": [],
+        });
+        if range_out.truncated {
+            result["git_capture"] = json!({
+                "limit_bytes": GIT_CAPTURE_LIMIT,
+                "status_truncated": false,
+                "staged_truncated": false,
+                "unstaged_truncated": false,
+                "range_truncated": true,
+                "file": file.map(Relative::text),
+            });
+        }
+        return Ok(finish_git(workspace, result, diff, file.is_some(), options));
+    }
+    let status = status.expect("status captured");
     let mut directories = std::collections::HashMap::<PathBuf, bool>::new();
+    let mut excluded_dirs = std::collections::BTreeSet::<String>::new();
+    const MAX_EXCLUDED_DIRECTORIES: usize = 256;
     let _filter = optimal_core::perf::GIT_FILTER_NS.timer();
     let porcelain_raw = String::from_utf8_lossy(&status.stdout);
     let porcelain_raw = if status.truncated {
@@ -279,10 +323,25 @@ pub(crate) fn git(
                     continue;
                 }
                 if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    let allowed = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                        && (!meta.is_dir() || !cur.join(".git").exists() || is_final);
-                    if meta.is_dir() {
+                    let attrs = meta.file_attributes();
+                    let is_reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+                    let is_dir = attrs
+                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY
+                        != 0;
+                    let allowed =
+                        !is_reparse && (!is_dir || !cur.join(".git").exists() || is_final);
+                    if is_dir {
                         directories.insert(cur.clone(), allowed);
+                        if !allowed
+                            && excluded_dirs.len() < MAX_EXCLUDED_DIRECTORIES
+                            && let Ok(dir_rel) = cur.strip_prefix(&work)
+                            && let Some(dir_text) = dir_rel.to_str()
+                        {
+                            let normalized = dir_text.replace('\\', "/");
+                            if !normalized.is_empty() && normalized != ".git" {
+                                excluded_dirs.insert(normalized);
+                            }
+                        }
                     }
                     if !allowed {
                         return false;
@@ -293,10 +352,11 @@ pub(crate) fn git(
         })
         .collect();
     drop(_filter);
+    let excluded_directories: Vec<String> = excluded_dirs.into_iter().collect();
     let mut result = json!({
         "porcelain": porcelain,
         "truncated": status.truncated,
-        "excluded_directories": Vec::<String>::new(),
+        "excluded_directories": excluded_directories,
     });
     let mut capture = json!({
         "limit_bytes": GIT_CAPTURE_LIMIT,
@@ -327,5 +387,5 @@ pub(crate) fn git(
     if result["truncated"] == true {
         result["git_capture"] = capture;
     }
-    Ok(finish_git(workspace, result))
+    Ok(finish_git(workspace, result, diff, file.is_some(), options))
 }

@@ -171,6 +171,7 @@ impl Desktop {
         if self.submitting || self.transcript.activity.active {
             return;
         }
+        self.clear_suggestion_without_window(cx);
         let target_reasoning = |current: ReasoningSetting, cap: Option<&ReasoningCapabilities>| {
             reasoning_override
                 .filter(|&setting| cap.is_some_and(|c| c.allows(setting)) || setting.is_auto())
@@ -331,6 +332,7 @@ impl Desktop {
         if self.submitting || self.transcript.activity.active {
             return;
         }
+        self.clear_suggestion_without_window(cx);
         let parse = |value: &str| match value.trim() {
             "" => Ok(None),
             value => value

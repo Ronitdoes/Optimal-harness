@@ -21,6 +21,12 @@ Tool results with captured file changes put collapsed diff cards in the conversa
 
 The composer shows **Reasoning** when the selected model advertises reasoning controls. **Auto** follows the model default. Choose an advertised effort, or choose **Off** when the model allows it. Models with a fixed setting show that setting beside the model picker. The chat remembers the selection, and changing models resets it to **Auto**. Continuing a suspended run uses the saved setting for that run. [OpenRouter reasoning guide](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
 
+After a qualifying run finishes in the active session of a focused window with an empty composer, Optimal requests one transient next-prompt suggestion from the session's model and provider. The suggestion appears as single-line muted ghost text with a **Tab to accept · Esc to dismiss** hint. Press **Tab** to insert it into the draft as one undo step (it is never sent automatically); typing, **Escape**, switching sessions or models, losing window focus, or starting a new run dismisses it and cancels any in-flight request. Turn the feature off from the **Next-prompt suggestions** toggle in the composer model popover footer (`preferences.json` in the profile directory). See [next-prompt suggestions](design/next-prompt-suggestions.md).
+
+In Plan mode, the project workspace stays strictly read-only even in Full control, while the composer keeps showing the session's selected permission picker (such as **Full control** or **Read only**) across both Plan and Execute modes instead of replacing it with a blue **Read only** badge. Disposable files and exploratory tests use the isolated per-session `plan-scratch/` directory inside the profile data directory via `plan_scratch_write`, `plan_scratch_read`, `plan_scratch_list`, and `plan_scratch_run`. All four `plan_scratch_*` tools (including `plan_scratch_run`) are auto-allowed without a manual approval prompt across all permission modes (the legacy approval notice remains intact for older saved pending approvals). Deleting a session removes its scratch folder.
+
+User prompt bubbles show icon-only **Revert to this message** and **Copy prompt** buttons with tooltips and accessibility labels. Clicking **Revert to this message** checks whether that turn or any later turn on the current branch has un-undone workspace file changes; if none exist, it rewinds the branch in place immediately without a confirmation dialog. If files are affected or external conflicts exist, a dialog lists the affected files and conflicts with **Cancel**, **Revert conversation only**, and **Revert & undo files** (disabled on conflicts). After rewinding, the transcript reloads cleanly and the reverted message's plain text is restored to the composer draft.
+
 | Shortcut | Action |
 |---|---|
 | Enter | Send a prompt or steer the active run |
@@ -48,7 +54,7 @@ The service uses the journal sequence as the history cursor and an index that fo
 
 Archived patch results keep the first 32 file headers in the history page. Expanding a card or choosing **Show more files** retrieves the captured patch for that event on demand.
 
-The service migrates older profiles to [schema version 12](phase-3.md) and builds missing history indexes. Very large histories can extend that first startup. A page can contain fewer messages when it reaches the transport budget. Individual records exceeding the desktop IPC limit receive a display notice and stay in the journal.
+The service migrates older profiles to [schema version 14](phase-3.md) (adding `suggestion_usage` and `branches.rewound` without creating visible messages or history events) and builds missing history indexes. Very large histories can extend that first startup. A page can contain fewer messages when it reaches the transport budget. Individual records exceeding the desktop IPC limit receive a display notice and stay in the journal.
 
 ## Offline verification
 

@@ -1189,3 +1189,203 @@ async fn separate_cutoffs_allow_recovery_after_tool_progress() {
     );
     assert_eq!(store.task_lists()[0].tasks[0].status, TaskStatus::Completed);
 }
+
+#[tokio::test]
+async fn pre_tool_task_list_gate_blocks_work_until_created_and_allows_text_or_ask_user() {
+    use optimal_core::planning::MANAGE_TASKS_TOOL;
+
+    let text_tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let text_provider = Provider::new([Turn::stop("Direct answer.")]);
+    let mut text_agent = planning_agent(&text_provider, &text_tools);
+    text_agent.limits.expect_task_list_before_tools = true;
+    let mut text_store = MemorySessionStore::default();
+    let report = text_agent
+        .run(
+            &mut text_store,
+            &mut RunQueue::new().1,
+            Some("What is a mutex?".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed, "{report:?}");
+    assert!(text_store.task_lists().is_empty());
+    assert!(text_tools.inner.dispatches.lock().unwrap().is_empty());
+
+    let work_tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let work_provider = Provider::new([
+        Turn::calls(&[("early", ARGS)]),
+        mixed_turn(&[
+            (
+                "tasks",
+                MANAGE_TASKS_TOOL,
+                json!({"action":"create","tasks":[{"description":"Run work","status":"in_progress"}]}),
+            ),
+            ("bundled", "echo", json!({"text":"allowed"})),
+        ]),
+        mixed_turn(&[(
+            "done",
+            MANAGE_TASKS_TOOL,
+            json!({"action":"update","tasks":[{"id":"t-1-1-1","status":"completed"}]}),
+        )]),
+        Turn::stop("Finished."),
+    ]);
+    let mut work_agent = planning_agent(&work_provider, &work_tools);
+    work_agent.limits.expect_task_list_before_tools = true;
+    let mut work_store = MemorySessionStore::default();
+    let report = work_agent
+        .run(
+            &mut work_store,
+            &mut RunQueue::new().1,
+            Some("Fix the bug".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed, "{report:?}");
+    assert_eq!(work_store.task_lists().len(), 1);
+    assert_eq!(work_tools.inner.dispatches.lock().unwrap().len(), 1);
+    {
+        let requests = work_provider.requests.lock().unwrap();
+        assert!(
+            serde_json::to_string(&requests[1])
+                .unwrap()
+                .contains("Create a task list before calling work tools.")
+        );
+    }
+
+    let mut ask_tools = PlanningTools::new(Tools::new(Decision::Allow));
+    ask_tools.defs.push(optimal_core::questions::definition());
+    let ask_provider = Provider::new([mixed_turn(&[(
+        "ask",
+        optimal_core::questions::ASK_USER,
+        json!({"questions":[{"id":"q1","title":"Which target?","kind":"free_text","required":true}]}),
+    )])]);
+    let mut ask_agent = planning_agent(&ask_provider, &ask_tools);
+    ask_agent.limits.expect_task_list_before_tools = true;
+    let mut ask_store = MemorySessionStore::default();
+    let report = ask_agent
+        .run(
+            &mut ask_store,
+            &mut RunQueue::new().1,
+            Some("Change it".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert!(matches!(
+        report.result,
+        Err(RunError::Session(ref err))
+            if err.0.contains("User questions require a durable session")
+    ));
+    assert_eq!(ask_provider.requests.lock().unwrap().len(), 1);
+    assert!(ask_store.task_lists().is_empty());
+}
+
+#[tokio::test]
+async fn plan_mode_pre_tool_task_list_gate_allows_finish_discussion_and_submit_plan_alone() {
+    use optimal_core::planning::{FINISH_DISCUSSION, MANAGE_TASKS_TOOL, SUBMIT_PLAN_TOOL};
+
+    for (call_name, call_args, expects_plan) in [
+        (
+            FINISH_DISCUSSION,
+            json!({"answer":"The cache is local."}),
+            false,
+        ),
+        (
+            SUBMIT_PLAN_TOOL,
+            json!({"title":"Small plan","content":"## Changes\nUpdate docs."}),
+            true,
+        ),
+    ] {
+        let tools = PlanningTools::new(Tools::new(Decision::Allow));
+        let provider = Provider::new([mixed_turn(&[("done", call_name, call_args)])]);
+        let mut agent = planning_agent(&provider, &tools);
+        agent.limits.expect_plan_submission = true;
+        agent.limits.expect_task_list_before_tools = true;
+        let mut store = MemorySessionStore::default();
+        let report = agent
+            .run(
+                &mut store,
+                &mut RunQueue::new().1,
+                Some("Plan request".into()),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+        assert_eq!(report.state, RunState::Completed, "{report:?}");
+        assert!(store.task_lists().is_empty());
+        assert_eq!(!store.plans().is_empty(), expects_plan);
+    }
+
+    let tools = PlanningTools::new(Tools::new(Decision::Allow));
+    let provider = Provider::new([
+        Turn::calls(&[("inspect-early", ARGS)]),
+        mixed_turn(&[(
+            "tasks",
+            MANAGE_TASKS_TOOL,
+            json!({"action":"create","tasks":[{"description":"Inspect files","status":"in_progress"}]}),
+        )]),
+        Turn::calls(&[("inspect-ok", ARGS)]),
+        mixed_turn(&[(
+            "done",
+            MANAGE_TASKS_TOOL,
+            json!({"action":"update","tasks":[{"id":"t-1-1-1","status":"completed"}]}),
+        )]),
+        mixed_turn(&[(
+            "plan",
+            SUBMIT_PLAN_TOOL,
+            json!({"title":"Plan","content":"## Steps\nDone."}),
+        )]),
+    ]);
+    let mut agent = planning_agent(&provider, &tools);
+    agent.limits.expect_plan_submission = true;
+    agent.limits.expect_task_list_before_tools = true;
+    let mut store = MemorySessionStore::default();
+    let report = agent
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Investigate".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed, "{report:?}");
+    assert_eq!(store.task_lists().len(), 1);
+    assert_eq!(tools.inner.dispatches.lock().unwrap().len(), 1);
+    assert!(
+        serde_json::to_string(&provider.requests.lock().unwrap()[1])
+            .unwrap()
+            .contains("Create an investigation task list before calling inspection tools.")
+    );
+}
+
+#[tokio::test]
+async fn pre_tool_task_list_gate_does_not_deadlock_without_manage_tasks_tool() {
+    let tools = Tools::new(Decision::Allow);
+    let provider = Provider::new([Turn::calls(&[("ok", ARGS)]), Turn::stop("Done.")]);
+    let agent = Agent {
+        provider: &provider,
+        tools: &tools,
+        policy: &tools,
+        model: MODEL,
+        instructions: &[],
+        limits: RunLimits {
+            expect_task_list_before_tools: true,
+            ..RunLimits::default()
+        },
+    };
+    let mut store = MemorySessionStore::default();
+    let report = agent
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("Work".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    assert_eq!(report.state, RunState::Completed, "{report:?}");
+    assert_eq!(tools.dispatches.lock().unwrap().len(), 1);
+}

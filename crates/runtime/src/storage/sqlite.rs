@@ -13,6 +13,10 @@ mod restore;
 pub use feed::{FeedHead, SessionConfig, SessionEntry, SessionKey};
 #[cfg(feature = "service")]
 pub use restore::restore_profile;
+#[cfg(feature = "service")]
+mod suggestion;
+#[cfg(feature = "service")]
+pub(crate) use suggestion::SuggestionUsageRecord;
 
 use optimal_core::{
     model::{BoxFuture, Message, ModelAttempt},
@@ -69,6 +73,13 @@ pub(crate) struct RunUndoPlan {
     pub chain_conflicts: Vec<crate::protocol::desktop::UndoConflict>,
 }
 
+#[cfg(feature = "service")]
+pub(crate) struct RevertMessagePlan {
+    pub target_event_id: i64,
+    pub prompt_text: String,
+    pub undo_plan: Option<RunUndoPlan>,
+}
+
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -82,7 +93,7 @@ fn store_future<'a, T: Send + 'a>(
 }
 
 const APPLICATION_ID: i64 = 0x4f50_544d;
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 14;
 const READ_WORKERS: usize = 4;
 const STATEMENT_CACHE_CAPACITY: usize = 128;
 
@@ -588,8 +599,8 @@ impl Database {
             let source = branch_id(&tx, &session, &from)?;
             let destination: i64 = tx
                 .prepare_cached(
-                    "INSERT INTO branches(session_id,name,head)
-                SELECT session_id,?1,head FROM branches WHERE id=?2 RETURNING id",
+                    "INSERT INTO branches(session_id,name,head,rewound)
+                SELECT session_id,?1,head,rewound FROM branches WHERE id=?2 RETURNING id",
                 )?
                 .query_row(params![branch, source], |row| row.get(0))?;
             tx.prepare_cached(
@@ -817,9 +828,83 @@ impl Database {
     }
 
     #[cfg(feature = "service")]
+    pub(crate) async fn load_revert_message_plan(
+        &self,
+        key: SessionKey,
+        event_id: i64,
+    ) -> Result<RevertMessagePlan> {
+        self.read_work(move |db| journal::load_revert_message_plan(db, &key, event_id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn rewind_branch_to_event(
+        &self,
+        key: SessionKey,
+        event_id: i64,
+    ) -> Result<(String, i64)> {
+        self.work(move |db| journal::rewind_branch_to_event(db, &key, event_id))
+            .await
+    }
+
+    #[cfg(feature = "service")]
     pub(crate) async fn record_run_undone(&self, key: SessionKey, run_ids: Vec<i64>) -> Result<()> {
         self.work(move |db| journal::record_runs_undone(db, &key, &run_ids))
             .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn record_suggestion_usage(
+        &self,
+        key: SessionKey,
+        record: SuggestionUsageRecord,
+    ) -> Result<()> {
+        self.work(move |db| suggestion::record_suggestion_usage(db, &key, &record))
+            .await
+    }
+
+    #[cfg(all(test, feature = "service"))]
+    pub(crate) async fn suggestion_usage_for_session(
+        &self,
+        session: &str,
+    ) -> Result<Vec<SuggestionUsageRecord>> {
+        let session = session.to_owned();
+        self.read_work(move |db| suggestion::suggestion_usage_for_session(db, &session))
+            .await
+    }
+
+    #[cfg(all(test, feature = "service"))]
+    pub(crate) async fn seed_suggestion_fixture(&self, sql: &'static str) -> Result<()> {
+        self.work(move |conn| {
+            conn.execute_batch(sql)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn has_pending_decision(&self, key: SessionKey) -> Result<bool> {
+        self.read_work(move |db| suggestion::has_pending_decision(db, &key))
+            .await
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn load_branch_for_suggestion(
+        &self,
+        key: SessionKey,
+    ) -> Result<Option<(SessionConfig, Vec<Message>, Option<Checkpoint>)>> {
+        self.read_work(move |db| {
+            Ok(
+                suggestion::load_branch_for_suggestion(db, &key)?.map(|(config, projection)| {
+                    (
+                        config,
+                        projection.history,
+                        projection.checkpoints.into_iter().last(),
+                    )
+                }),
+            )
+        })
+        .await
     }
 
     #[cfg(feature = "service")]
@@ -1438,6 +1523,8 @@ fn database_path_with_freshness(path: &Path, create: bool) -> Result<(PathBuf, b
 fn create_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("sqlite/migrations/schema_v11.sql"))?;
     tx.execute_batch(include_str!("sqlite/migrations/unix_edits.sql"))?;
+    tx.execute_batch(include_str!("sqlite/migrations/suggestion_usage.sql"))?;
+    tx.execute_batch(include_str!("sqlite/migrations/branch_rewound.sql"))?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -1641,6 +1728,24 @@ fn migrate_from_version(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<
             tx.execute_batch(include_str!("sqlite/migrations/unix_edits.sql"))?;
         }
         tx.pragma_update(None, "user_version", 12)?;
+    }
+    if version < 13 {
+        let has_table: bool = tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='suggestion_usage'")?
+            .exists([])?;
+        if !has_table {
+            tx.execute_batch(include_str!("sqlite/migrations/suggestion_usage.sql"))?;
+        }
+        tx.pragma_update(None, "user_version", 13)?;
+    }
+    if version < 14 {
+        let has_rewound: bool = tx
+            .prepare("SELECT 1 FROM pragma_table_info('branches') WHERE name = 'rewound'")?
+            .exists([])?;
+        if !has_rewound {
+            tx.execute_batch(include_str!("sqlite/migrations/branch_rewound.sql"))?;
+        }
+        tx.pragma_update(None, "user_version", 14)?;
     }
     Ok(())
 }

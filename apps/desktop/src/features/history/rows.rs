@@ -188,6 +188,12 @@ impl Desktop {
             self.expanded_turns.insert(run_id);
         }
         self.rebuild_conversation_rows();
+        if self.has_response_tail() {
+            let tail = self.row_key_count().saturating_sub(1);
+            if tail < self.list.item_count() {
+                self.list.remeasure_items(tail..tail + 1);
+            }
+        }
     }
 
     pub(crate) fn toggle_activity_group(&mut self, id: i64) {
@@ -286,6 +292,37 @@ fn is_internal_planning_tool(name: &str) -> bool {
         name,
         MANAGE_TASKS_TOOL | SUBMIT_PLAN_TOOL | optimal_core::questions::ASK_USER
     )
+}
+
+fn final_stop_index(
+    items: &[TranscriptItem],
+    first_intermediate: usize,
+    run_end: usize,
+    internal_calls: &HashSet<String>,
+) -> Option<usize> {
+    let candidate = (first_intermediate..run_end).rev().find(|&i| {
+        let msg = &items[i].message;
+        msg.role == Role::Assistant
+            && msg.metadata.finish_reason == Some(optimal_core::model::FinishReason::Stop)
+            && !msg
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::ToolCall(_)))
+            && msg
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()))
+    })?;
+    let only_internal_after = (candidate + 1..run_end).all(|i| {
+        let item = &items[i];
+        !crate::app::diff_view::has_cards(item)
+            && item.message.content.iter().all(|part| match part {
+                Content::ToolCall(call) => is_internal_planning_tool(&call.name),
+                Content::ToolResult { call_id, .. } => internal_calls.contains(call_id.as_str()),
+                _ => true,
+            })
+    });
+    only_internal_after.then_some(candidate)
 }
 
 pub(super) fn record_internal_call_ids(item: &TranscriptItem, ids: &mut HashSet<String>) {
@@ -443,7 +480,15 @@ pub(super) fn build_conversation_rows(
     while index < items.len() {
         let Some(run_id) = items[index].run_id else {
             emit_cards_before(items[index].sequence, &mut card_ix, &mut rows);
-            append_row_with_pairing(items, index, &mut rows, groups, &internal_calls, &pairing);
+            append_row_with_pairing(
+                items,
+                index,
+                &mut rows,
+                groups,
+                &internal_calls,
+                &pairing,
+                false,
+            );
             index += 1;
             continue;
         };
@@ -454,10 +499,177 @@ pub(super) fn build_conversation_rows(
         let has_checkpoint = run_summaries
             .get(&run_id)
             .is_some_and(|summary| !summary.files.is_empty());
-        let Some(info) = runs.get(&run_id).filter(|info| info.has_intermediate) else {
+        let Some(info) = runs.get(&run_id) else {
+            let first_intermediate = (index..run_end)
+                .rfind(|&i| items[i].message.role == Role::User)
+                .map_or(index, |user_ix| user_ix + 1);
+            if let Some(final_idx) =
+                final_stop_index(items, first_intermediate, run_end, &internal_calls)
+            {
+                let final_id = items[final_idx].event_id;
+                for i in index..first_intermediate {
+                    emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                    append_row_with_pairing(
+                        items,
+                        i,
+                        &mut rows,
+                        groups,
+                        &internal_calls,
+                        &pairing,
+                        false,
+                    );
+                }
+                let has_reasoning_on_final = items[final_idx].message.content.iter().any(
+                    |part| matches!(part, Content::Reasoning { text } if !text.trim().is_empty()),
+                );
+                let has_visible_intermediate = (first_intermediate..final_idx).any(|i| {
+                    let mut probe = Vec::new();
+                    append_row_with_pairing(
+                        items,
+                        i,
+                        &mut probe,
+                        groups,
+                        &internal_calls,
+                        &pairing,
+                        false,
+                    );
+                    !probe.is_empty()
+                });
+                if has_visible_intermediate || has_reasoning_on_final {
+                    let expanded = expanded_turns.contains(&run_id);
+                    rows.push(ConversationRow::TurnSummary {
+                        run_id,
+                        first: first_intermediate,
+                        end: final_idx,
+                        duration_ms: None,
+                        final_event_id: Some(final_id),
+                        expanded,
+                    });
+                    for i in first_intermediate..final_idx {
+                        emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                        if expanded {
+                            append_row_with_pairing(
+                                items,
+                                i,
+                                &mut rows,
+                                groups,
+                                &internal_calls,
+                                &pairing,
+                                true,
+                            );
+                        }
+                    }
+                } else {
+                    for item in &items[first_intermediate..final_idx] {
+                        emit_cards_before(item.sequence, &mut card_ix, &mut rows);
+                    }
+                }
+                for i in final_idx..run_end {
+                    emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                    append_row_with_pairing(
+                        items,
+                        i,
+                        &mut rows,
+                        groups,
+                        &internal_calls,
+                        &pairing,
+                        false,
+                    );
+                }
+                emit_cards_for_run(run_id, &mut card_ix, &mut rows);
+                if has_checkpoint {
+                    rows.push(ConversationRow::CheckpointSummary {
+                        run_id,
+                        first: run_end - 1,
+                    });
+                }
+                index = run_end;
+                continue;
+            }
+            let has_tool_or_reasoning = (first_intermediate..run_end).any(|i| {
+                let item = &items[i];
+                crate::app::diff_view::has_cards(item)
+                    || item.message.content.iter().any(|part| match part {
+                        Content::ToolCall(call) => !is_internal_planning_tool(&call.name),
+                        Content::ToolResult { call_id, .. } => {
+                            !internal_calls.contains(call_id.as_str())
+                        }
+                        Content::Reasoning { text } => !text.trim().is_empty(),
+                        _ => false,
+                    })
+            });
+            let visible_non_user_count = (first_intermediate..run_end)
+                .filter(|&i| {
+                    let mut probe = Vec::new();
+                    append_row_with_pairing(
+                        items,
+                        i,
+                        &mut probe,
+                        groups,
+                        &internal_calls,
+                        &pairing,
+                        false,
+                    );
+                    !probe.is_empty()
+                })
+                .count();
+            if has_tool_or_reasoning || visible_non_user_count > 1 {
+                for i in index..first_intermediate {
+                    emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                    append_row_with_pairing(
+                        items,
+                        i,
+                        &mut rows,
+                        groups,
+                        &internal_calls,
+                        &pairing,
+                        false,
+                    );
+                }
+                let expanded = expanded_turns.contains(&run_id);
+                rows.push(ConversationRow::TurnSummary {
+                    run_id,
+                    first: first_intermediate,
+                    end: run_end,
+                    duration_ms: None,
+                    final_event_id: None,
+                    expanded,
+                });
+                for i in first_intermediate..run_end {
+                    emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                    if expanded {
+                        append_row_with_pairing(
+                            items,
+                            i,
+                            &mut rows,
+                            groups,
+                            &internal_calls,
+                            &pairing,
+                            true,
+                        );
+                    }
+                }
+                emit_cards_for_run(run_id, &mut card_ix, &mut rows);
+                if has_checkpoint {
+                    rows.push(ConversationRow::CheckpointSummary {
+                        run_id,
+                        first: run_end - 1,
+                    });
+                }
+                index = run_end;
+                continue;
+            }
             for i in index..run_end {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-                append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
+                append_row_with_pairing(
+                    items,
+                    i,
+                    &mut rows,
+                    groups,
+                    &internal_calls,
+                    &pairing,
+                    false,
+                );
             }
             emit_cards_for_run(run_id, &mut card_ix, &mut rows);
             if has_checkpoint {
@@ -469,10 +681,86 @@ pub(super) fn build_conversation_rows(
             index = run_end;
             continue;
         };
-        let Some(final_id) = info.final_event_id else {
+        if !info.has_intermediate {
             for i in index..run_end {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-                append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
+                append_row_with_pairing(
+                    items,
+                    i,
+                    &mut rows,
+                    groups,
+                    &internal_calls,
+                    &pairing,
+                    false,
+                );
+            }
+            emit_cards_for_run(run_id, &mut card_ix, &mut rows);
+            if has_checkpoint {
+                rows.push(ConversationRow::CheckpointSummary {
+                    run_id,
+                    first: run_end - 1,
+                });
+            }
+            index = run_end;
+            continue;
+        }
+        let Some(final_id) = info.final_event_id else {
+            let first_intermediate = (index..run_end)
+                .rfind(|&i| items[i].message.role == Role::User)
+                .map_or(index, |user_ix| user_ix + 1);
+            let has_visible_intermediate = (first_intermediate..run_end).any(|i| {
+                let mut probe = Vec::new();
+                append_row_with_pairing(
+                    items,
+                    i,
+                    &mut probe,
+                    groups,
+                    &internal_calls,
+                    &pairing,
+                    false,
+                );
+                !probe.is_empty()
+            });
+            for i in index..first_intermediate {
+                emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                append_row_with_pairing(
+                    items,
+                    i,
+                    &mut rows,
+                    groups,
+                    &internal_calls,
+                    &pairing,
+                    false,
+                );
+            }
+            if has_visible_intermediate {
+                let expanded = expanded_turns.contains(&run_id);
+                rows.push(ConversationRow::TurnSummary {
+                    run_id,
+                    first: first_intermediate,
+                    end: run_end,
+                    duration_ms: Some(info.active_ms),
+                    final_event_id: None,
+                    expanded,
+                });
+                for i in first_intermediate..run_end {
+                    emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                    if expanded {
+                        append_row_with_pairing(
+                            items,
+                            i,
+                            &mut rows,
+                            groups,
+                            &internal_calls,
+                            &pairing,
+                            true,
+                        );
+                    }
+                }
+            } else {
+                for item in &items[first_intermediate..run_end] {
+                    emit_cards_before(item.sequence, &mut card_ix, &mut rows);
+                }
             }
             emit_cards_for_run(run_id, &mut card_ix, &mut rows);
             if has_checkpoint {
@@ -487,7 +775,15 @@ pub(super) fn build_conversation_rows(
         let Some(final_idx) = (index..run_end).find(|&i| items[i].event_id == final_id) else {
             for i in index..run_end {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-                append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
+                append_row_with_pairing(
+                    items,
+                    i,
+                    &mut rows,
+                    groups,
+                    &internal_calls,
+                    &pairing,
+                    false,
+                );
             }
             emit_cards_for_run(run_id, &mut card_ix, &mut rows);
             if has_checkpoint {
@@ -506,7 +802,15 @@ pub(super) fn build_conversation_rows(
 
         for i in index..first_intermediate {
             emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-            append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
+            append_row_with_pairing(
+                items,
+                i,
+                &mut rows,
+                groups,
+                &internal_calls,
+                &pairing,
+                false,
+            );
         }
 
         let has_reasoning_on_final = items[final_idx]
@@ -517,7 +821,15 @@ pub(super) fn build_conversation_rows(
 
         let has_visible_intermediate = (first_intermediate..final_idx).any(|i| {
             let mut probe = Vec::new();
-            append_row_with_pairing(items, i, &mut probe, groups, &internal_calls, &pairing);
+            append_row_with_pairing(
+                items,
+                i,
+                &mut probe,
+                groups,
+                &internal_calls,
+                &pairing,
+                false,
+            );
             !probe.is_empty()
         });
 
@@ -527,14 +839,22 @@ pub(super) fn build_conversation_rows(
                 run_id,
                 first: first_intermediate,
                 end: final_idx,
-                duration_ms: info.active_ms,
+                duration_ms: Some(info.active_ms),
                 final_event_id: Some(final_id),
                 expanded,
             });
             for i in first_intermediate..final_idx {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
                 if expanded {
-                    append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
+                    append_row_with_pairing(
+                        items,
+                        i,
+                        &mut rows,
+                        groups,
+                        &internal_calls,
+                        &pairing,
+                        true,
+                    );
                 }
             }
         } else {
@@ -545,7 +865,15 @@ pub(super) fn build_conversation_rows(
 
         for i in final_idx..run_end {
             emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
-            append_row_with_pairing(items, i, &mut rows, groups, &internal_calls, &pairing);
+            append_row_with_pairing(
+                items,
+                i,
+                &mut rows,
+                groups,
+                &internal_calls,
+                &pairing,
+                false,
+            );
         }
         emit_cards_for_run(run_id, &mut card_ix, &mut rows);
         if has_checkpoint {
@@ -571,7 +899,7 @@ pub(super) fn append_row(
     internal_calls: &HashSet<String>,
 ) -> Option<usize> {
     let pairing = collect_tool_pairing(items);
-    append_row_with_pairing(items, index, rows, groups, internal_calls, &pairing)
+    append_row_with_pairing(items, index, rows, groups, internal_calls, &pairing, false)
 }
 
 fn append_row_with_pairing(
@@ -581,6 +909,7 @@ fn append_row_with_pairing(
     groups: &HashMap<i64, (i64, bool)>,
     internal_calls: &HashSet<String>,
     pairing: &ToolPairing,
+    flat: bool,
 ) -> Option<usize> {
     let item = &items[index];
     if item.message.role == Role::User && item.message.metadata.hidden {
@@ -622,6 +951,10 @@ fn append_row_with_pairing(
     if !calls && !result {
         return None;
     }
+    if flat {
+        rows.push(ConversationRow::ActivityItem(index));
+        return None;
+    }
 
     let previous = rows
         .iter()
@@ -655,7 +988,7 @@ fn append_row_with_pairing(
         let (id, expanded) = groups
             .get(&item.event_id)
             .copied()
-            .unwrap_or((item.event_id, true));
+            .unwrap_or((item.event_id, false));
         rows.push(ConversationRow::Activity {
             first: index,
             end: index + 1,

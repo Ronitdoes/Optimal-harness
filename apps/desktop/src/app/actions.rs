@@ -187,6 +187,7 @@ impl Desktop {
     }
 
     pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_suggestion(window, cx);
         if self.has_pending_questions() {
             return;
         }

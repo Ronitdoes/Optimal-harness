@@ -44,6 +44,7 @@ struct SessionView {
     artifact_loading: bool,
     expanded_run_summaries: BTreeSet<i64>,
     undoing_run: Option<i64>,
+    reverting_message: Option<i64>,
     diff_preview: Option<crate::app::run_summary::DiffPreview>,
     plan_preview: Option<crate::app::planning::PlanPreview>,
     context_preview: Option<crate::app::context_view::ContextViewState>,
@@ -101,6 +102,7 @@ impl Desktop {
         if key == self.selected {
             return;
         }
+        self.clear_suggestion(window, cx);
         self.transcript_wheel.cancel();
         self.tree_scroll.wheel.cancel();
         self.transcript_wheel = Default::default();
@@ -136,6 +138,7 @@ impl Desktop {
             artifact_loading: mem::take(&mut self.artifact_loading),
             expanded_run_summaries: mem::take(&mut self.expanded_run_summaries),
             undoing_run: self.undoing_run.take(),
+            reverting_message: self.reverting_message.take(),
             diff_preview: self.diff_preview.take(),
             plan_preview: self.plan_preview.take(),
             context_preview: self.context_preview.take(),
@@ -215,6 +218,7 @@ impl Desktop {
             self.artifact_loading = saved.artifact_loading;
             self.expanded_run_summaries = saved.expanded_run_summaries;
             self.undoing_run = saved.undoing_run;
+            self.reverting_message = saved.reverting_message;
             self.diff_preview = saved.diff_preview;
             self.plan_preview = saved.plan_preview;
             self.context_preview = saved.context_preview;
@@ -445,6 +449,47 @@ impl Desktop {
             (Reply::UndoRun(_, run_id), Err(error)) => {
                 if saved.undoing_run == Some(*run_id) {
                     saved.undoing_run = None;
+                }
+                saved.notice = Some(error.message.clone());
+            }
+            (
+                Reply::RevertMessage(key, event_id),
+                Ok(Frame::MessageReverted {
+                    key: reverted_key,
+                    event_id: reverted_id,
+                    prompt_text,
+                    ..
+                }),
+            ) if reverted_key == key && reverted_id == event_id => {
+                if saved.reverting_message == Some(*event_id) {
+                    saved.reverting_message = None;
+                }
+                saved.transcript = Default::default();
+                saved.rows.clear();
+                saved.history.deactivate();
+                saved.history = Default::default();
+                saved.bookmark = None;
+                saved.expanded_thinking.clear();
+                saved.expanded_prompts.clear();
+                saved.expanded_turns.clear();
+                saved.expanded_commands.clear();
+                saved.expanded_run_summaries.clear();
+                saved.list = Self::conversation_list();
+                saved.submitting = false;
+                saved.pending_prompt = None;
+                saved.local_prompts.clear();
+                saved.detail = None;
+                saved.artifact = None;
+                saved.artifact_loading = false;
+                saved.diff_preview = None;
+                saved.plan_preview = None;
+                saved.context_preview = None;
+                saved.draft.clone_from(prompt_text);
+                saved.notice = None;
+            }
+            (Reply::RevertMessage(_, event_id), Err(error)) => {
+                if saved.reverting_message == Some(*event_id) {
+                    saved.reverting_message = None;
                 }
                 saved.notice = Some(error.message.clone());
             }

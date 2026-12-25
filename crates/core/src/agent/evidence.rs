@@ -38,6 +38,7 @@ pub(super) struct Ledger {
     pub(super) records: Vec<ToolEvidence>,
     replay: BTreeMap<[u8; 32], Effect>,
     unresolved_checks: BTreeMap<[u8; 32], &'static str>,
+    read_frontiers: BTreeMap<(String, String), (u64, u64)>,
     command: Option<&'static str>,
     edit: Option<&'static str>,
     partial_search: bool,
@@ -137,13 +138,55 @@ impl Ledger {
                 lines.last()?["number"].as_u64()?,
             ))
         });
+        let mut is_partial = partial(data) || failed > 0;
+        if name == "read_file"
+            && confirmed
+            && let (Some(path), Some(revision)) = (data["path"].as_str(), data["revision"].as_str())
+        {
+            let req = (
+                args.get("start_line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .max(1),
+                args.get("byte_offset").and_then(Value::as_u64).unwrap_or(0),
+            );
+            let key = (path.to_owned(), revision.to_owned());
+            let prev = self.read_frontiers.get(&key).copied();
+            let contiguous_from_start =
+                req == (1, 0) || prev.is_some_and(|frontier| req <= frontier);
+            if contiguous_from_start {
+                if data["truncated"] == true
+                    && let Some(next_line) = data["next_line"]
+                        .as_u64()
+                        .or_else(|| data["next"]["start_line"].as_u64())
+                {
+                    let next = (
+                        next_line,
+                        data["next_byte_offset"]
+                            .as_u64()
+                            .or_else(|| data["next"]["byte_offset"].as_u64())
+                            .unwrap_or(0),
+                    );
+                    if prev.is_none_or(|frontier| next > frontier) {
+                        self.read_frontiers.insert(key, next);
+                    }
+                } else if data["truncated"] != true
+                    && data["next_line"].is_null()
+                    && !data["lines"]
+                        .as_array()
+                        .is_some_and(|lines| lines.iter().any(|l| l["line_truncated"] == true))
+                {
+                    is_partial = false;
+                }
+            }
+        }
         self.records.push(ToolEvidence {
             message_index: index,
             call_id: id.into(),
             tool: name.into(),
             status: status.into(),
             exit_code: data["exit_code"].as_i64(),
-            partial: partial(data) || failed > 0,
+            partial: is_partial,
             revision: data["revision"].as_str().map(str::to_owned),
             path: data["path"].as_str().map(str::to_owned),
             lines,
@@ -472,5 +515,104 @@ mod tests {
         assert_eq!(l.replay.len(), 2);
         l.advance();
         assert!(l.replay.is_empty());
+    }
+
+    #[test]
+    fn paged_read_continuation_clears_partial_at_eof_but_rejects_gaps_and_revisions() {
+        let mut l = Ledger::default();
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"a.txt"}),
+            json!({"status":"success","result":{
+                "path":"a.txt","revision":"rev1","fully_read":false,"truncated":true,
+                "next_line":3,"next_byte_offset":0,"lines":[{"number":1},{"number":2}]
+            }}),
+        );
+        assert!(l.records[0].partial);
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"a.txt","start_line":3}),
+            json!({"status":"success","result":{
+                "path":"a.txt","revision":"rev1","fully_read":false,"truncated":false,
+                "next_line":null,"lines":[{"number":3},{"number":4}]
+            }}),
+        );
+        assert!(!l.records[1].partial);
+
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"long.txt","start_line":1,"byte_offset":0}),
+            json!({"status":"success","result":{
+                "path":"long.txt","revision":"revL","fully_read":false,"truncated":true,
+                "next_line":1,"next_byte_offset":100,"lines":[{"number":1,"byte_offset":0}]
+            }}),
+        );
+        assert!(l.records[2].partial);
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"long.txt","start_line":1,"byte_offset":100}),
+            json!({"status":"success","result":{
+                "path":"long.txt","revision":"revL","fully_read":false,"truncated":false,
+                "next_line":null,"lines":[{"number":1,"byte_offset":100}]
+            }}),
+        );
+        assert!(!l.records[3].partial);
+
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"gap.txt","start_line":1}),
+            json!({"status":"success","result":{
+                "path":"gap.txt","revision":"revG","fully_read":false,"truncated":true,
+                "next_line":3,"lines":[{"number":1},{"number":2}]
+            }}),
+        );
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"gap.txt","start_line":5}),
+            json!({"status":"success","result":{
+                "path":"gap.txt","revision":"revG","fully_read":false,"truncated":false,
+                "next_line":null,"lines":[{"number":5}]
+            }}),
+        );
+        assert!(l.records[5].partial);
+
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"a.txt","start_line":3}),
+            json!({"status":"success","result":{
+                "path":"a.txt","revision":"rev2","fully_read":false,"truncated":false,
+                "next_line":null,"lines":[{"number":3}]
+            }}),
+        );
+        assert!(l.records[6].partial);
+
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"tail.txt","start_line":2}),
+            json!({"status":"success","result":{
+                "path":"tail.txt","revision":"revT","fully_read":false,"truncated":false,
+                "next_line":null,"lines":[{"number":2}]
+            }}),
+        );
+        assert!(l.records[7].partial);
+
+        observe(
+            &mut l,
+            "read_file",
+            json!({"path":"clipped.txt","start_line":1}),
+            json!({"status":"success","result":{
+                "path":"clipped.txt","revision":"revC","fully_read":false,"truncated":false,
+                "next_line":null,"lines":[{"number":1,"line_truncated":true,"remaining_chars":50}]
+            }}),
+        );
+        assert!(l.records[8].partial);
     }
 }

@@ -50,7 +50,11 @@ impl Desktop {
             window,
             |this, input, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                InputEvent::Change => this.prompt_changed(&input.read(cx).value(), cx),
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    this.prompt_changed(&value, cx);
+                    this.sync_suggestion_placeholder(window, cx);
+                }
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 InputEvent::PressEnter { shift: true, .. } => {}
             },
@@ -66,7 +70,27 @@ impl Desktop {
                     if this.navigate_model_popover(&event.keystroke, window, cx) {
                         return;
                     }
-                    this.navigate_slash_menu(&event.keystroke, window, cx);
+                    if this.navigate_slash_menu(&event.keystroke, window, cx) {
+                        return;
+                    }
+                    if event.keystroke.modifiers.number_of_modifiers() == 0
+                        && this
+                            .fields
+                            .prompt
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                    {
+                        match event.keystroke.key.as_str() {
+                            "tab" if this.accept_suggestion(window, cx) => {
+                                cx.stop_propagation();
+                            }
+                            "escape" if this.dismiss_suggestion(window, cx) => {
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }
                 });
             }
         });
@@ -115,7 +139,10 @@ impl Desktop {
         .detach();
         cx.subscribe(&fields.key, |this, _, _: &Submitted, cx| this.store_key(cx))
             .detach();
-        cx.observe_window_activation(window, |this, _, cx| {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.clear_suggestion(window, cx);
+            }
             this.prompt_ripple.update(cx, |_, cx| cx.notify());
         })
         .detach();
@@ -141,6 +168,7 @@ impl Desktop {
         })
         .detach();
         let recent_models = model_picker::recent::load_recent(&connection.0.directory);
+        let composer_preferences = composer::preferences::load_preferences(&connection.0.directory);
         let this = Self {
             question_drafts: BTreeMap::new(),
             connection,
@@ -245,6 +273,16 @@ impl Desktop {
                     theme::MUTED,
                 )
             }),
+            working_shimmer: cx.new(|_| {
+                view::ShimmerText::new(
+                    theme::typography::role_font(theme::TypographyRole::ToolLabel),
+                    px(theme::TypographyRole::ToolLabel.spec().size),
+                    px(theme::TypographyRole::ToolLabel.spec().line_height),
+                    theme::MUTED,
+                    theme::TEXT,
+                    theme::MUTED,
+                )
+            }),
             task_spinner: cx.new(|_| planning::TaskSpinner::default()),
             focus: FocusScopes {
                 sessions: cx.focus_handle(),
@@ -288,6 +326,7 @@ impl Desktop {
             live_tool_shimmers: HashMap::new(),
             run_summary_scroll: Default::default(),
             undoing_run: None,
+            reverting_message: None,
             diff_preview: None,
             plan_preview: None,
             context_preview: None,
@@ -299,6 +338,11 @@ impl Desktop {
             terminal_height: motion::TERMINAL_DEFAULT_HEIGHT,
             terminal: None,
             notice: None,
+            composer_preferences,
+            suggestion: composer::suggestion::SuggestionState::Idle,
+            suggestion_dismissed_run: None,
+            next_suggestion_request_id: 0,
+            suggestion_placeholder_dirty: false,
             smoke,
             smoke_started: false,
             preview_renders: 0,

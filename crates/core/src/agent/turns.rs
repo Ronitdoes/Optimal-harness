@@ -496,23 +496,40 @@ impl Agent<'_> {
                         rejection = Some(Rejection::batch(CorrectionKind::Conflict, message));
                         continue;
                     }
-                    if self.limits.expect_task_list
+                    let require_task_list = (self.limits.expect_task_list
+                        || self.limits.expect_task_list_before_tools)
+                        && offered_tools
+                            .iter()
+                            .any(|tool| tool.name == MANAGE_TASKS_TOOL);
+                    let creates_task_list = calls.iter().any(|entry| {
+                        entry.call.name() == MANAGE_TASKS_TOOL
+                            && entry
+                                .call
+                                .arguments()
+                                .get("action")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("create")
+                    });
+                    let exempt_single = calls.len() == 1
+                        && (calls[0].call.name() == ASK_USER
+                            || (planning
+                                && matches!(
+                                    calls[0].call.name(),
+                                    crate::planning::FINISH_DISCUSSION | SUBMIT_PLAN_TOOL
+                                )));
+                    if require_task_list
                         && store.current_run_has_task_list().await? == Some(false)
-                        && !(calls.len() == 1
-                            && (calls[0].call.name() == ASK_USER
-                                || (calls[0].call.name() == MANAGE_TASKS_TOOL
-                                    && calls[0]
-                                        .call
-                                        .arguments()
-                                        .get("action")
-                                        .and_then(serde_json::Value::as_str)
-                                        == Some("create"))))
+                        && !creates_task_list
+                        && !exempt_single
                     {
                         rejection = Some(Rejection::batch(
                             CorrectionKind::TaskList,
                             format!(
-                                "No calls were executed. Issue the task list creation call alone. {}",
-                                missing_task_list_instruction()
+                                "No calls were executed. {}",
+                                missing_task_list_instruction(
+                                    self.limits.expect_task_list,
+                                    planning
+                                )
                             ),
                         ));
                         if let Some(attempt) = defer_attempt.take() {
@@ -748,6 +765,7 @@ impl Run<'_> {
                     provider,
                     fence: &self.fence,
                     deadline,
+                    emit: Some(&mut *self.emit),
                 }),
             )
             .await

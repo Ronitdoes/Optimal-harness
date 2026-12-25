@@ -47,12 +47,17 @@ fn setting(name: &str, max: usize) -> Option<usize> {
 }
 static READERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SearchOptions {
     pub(crate) max_matches: usize,
     pub(crate) include_excluded: bool,
     pub(crate) include_lockfiles: bool,
     pub(crate) case_sensitive: bool,
+    pub(crate) include_hits: bool,
 }
 
 impl Default for SearchOptions {
@@ -62,6 +67,7 @@ impl Default for SearchOptions {
             include_excluded: false,
             include_lockfiles: false,
             case_sensitive: true,
+            include_hits: false,
         }
     }
 }
@@ -94,6 +100,16 @@ impl Pattern {
         }
     }
 
+    fn find(&self, text: &str) -> Option<(usize, usize)> {
+        match self {
+            Self::Literal(needle) => {
+                let start = needle.find(text.as_bytes())?;
+                Some((start, start + needle.needle().len()))
+            }
+            Self::Regex { line, .. } => line.find(text).map(|m| (m.start(), m.end())),
+        }
+    }
+
     fn candidate<'a>(&self, bytes: &'a [u8]) -> Option<&'a str> {
         if let Self::Literal(needle) = self {
             needle.find(bytes)?;
@@ -101,7 +117,7 @@ impl Pattern {
         if memchr::memchr(0, bytes).is_some() {
             return None;
         }
-        let text = std::str::from_utf8(bytes).ok()?;
+        let text = strip_bom(std::str::from_utf8(bytes).ok()?);
         if let Self::Regex {
             prefilter: Some(pre),
             ..
@@ -134,7 +150,7 @@ fn compile_patterns(pattern: &str, case_sensitive: bool) -> Result<Arc<Pattern>>
     let line = RegexBuilder::new(pattern)
         .case_insensitive(!case_sensitive)
         .build()
-        .map_err(|_| Error::InvalidSearchPattern)?;
+        .map_err(|err| Error::InvalidSearchPattern(err.to_string()))?;
     let prefilter =
         (!pattern.contains("\\A") && !pattern.contains("\\Z") && !pattern.contains("\\z"))
             .then(|| {
@@ -157,7 +173,6 @@ fn excluded_root_json(gitignored: bool) -> Value {
     };
     json!({
         "matches": [],
-        "hits": [],
         "truncated": true,
         "truncation_reason": "path_excluded",
         "coverage_complete": false,
@@ -174,13 +189,19 @@ pub(super) fn internal(
     options: SearchOptions,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    let compiled = compile_patterns(pattern, options.case_sensitive)?;
+    let compiled = compile_patterns(pattern, options.case_sensitive).map_err(|err| match err {
+        Error::InvalidSearchPattern(detail) if filenames => Error::InvalidSearchPattern(format!(
+            "{detail} To match Markdown filenames, use \\.md$ in filename mode."
+        )),
+        other => other,
+    })?;
     if !options.include_excluded && !path.external() && path.parts().any(build_directory) {
         return Ok(json!({
             "matches": [],
-            "hits": [],
             "truncated": true,
             "truncation_reason": "path_excluded",
+            "coverage_complete": false,
+            "excluded_directories_skipped": 1,
             "scope_note": "This path is inside an excluded build directory. Set include_excluded: true to search it."
         }));
     }
@@ -475,6 +496,38 @@ fn search_hits(matches: &[String]) -> Vec<Value> {
         .collect()
 }
 
+fn format_match_line<'a>(pattern: &Pattern, line: &'a str) -> std::borrow::Cow<'a, str> {
+    const MAX_LINE: usize = 600;
+    const WINDOW: usize = 300;
+    if line.len() <= MAX_LINE {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let Some((match_start, match_end)) = pattern.find(line) else {
+        let end = line.floor_char_boundary(WINDOW);
+        return std::borrow::Cow::Owned(format!(
+            "[truncated line, byte 0..{end}/{}] {}…",
+            line.len(),
+            &line[..end]
+        ));
+    };
+    let match_len = match_end.saturating_sub(match_start);
+    let pad = WINDOW.saturating_sub(match_len) / 2;
+    let start = line.floor_char_boundary(match_start.saturating_sub(pad));
+    let end = line.ceil_char_boundary(match_end.saturating_add(pad).min(line.len()));
+    let end = if end.saturating_sub(start) > MAX_LINE {
+        line.floor_char_boundary(start.saturating_add(MAX_LINE))
+    } else {
+        end
+    };
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < line.len() { "…" } else { "" };
+    std::borrow::Cow::Owned(format!(
+        "[truncated line, byte {start}..{end}/{}] {prefix}{}{suffix}",
+        line.len(),
+        &line[start..end]
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_search_json(
     result: Result<()>,
@@ -496,8 +549,10 @@ fn finish_search_json(
         Err(Error::OutputLimit { .. }) => (Some("output_limit"), None),
         Err(error) => return Err(error),
     };
-    let hits = search_hits(&matches);
-    let mut result = json!({ "matches": matches, "hits": hits, "truncated": reason.is_some() });
+    let mut result = json!({ "matches": matches, "truncated": reason.is_some() });
+    if options.include_hits {
+        result["hits"] = json!(search_hits(&matches));
+    }
     if let Some(reason) = reason {
         result["truncation_reason"] = json!(reason);
     }
@@ -523,22 +578,21 @@ fn finish_search_json(
     if skipped_large_file {
         result["skipped_large_file"] = json!(true);
     }
-    if matches.is_empty() {
-        let note = match (skipped_excluded, skipped_lockfiles) {
-            (true, true) => Some(
-                "Excluded or gitignored paths and lockfiles were skipped. Set include_excluded: true or include_lockfiles: true to search them.",
-            ),
-            (true, false) => Some(
-                "Excluded or gitignored paths were skipped. Set include_excluded: true to search them.",
-            ),
-            (false, true) => {
-                Some("Lockfiles were skipped. Set include_lockfiles: true to search them.")
-            }
-            (false, false) => None,
-        };
-        if let Some(note) = note {
-            result["scope_note"] = json!(note);
-        }
+    let match_count = matches.len();
+    let note = match (skipped_excluded, skipped_lockfiles) {
+        (true, true) => Some(format!(
+            "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) and {lockfiles_skipped} lockfile(s) skipped. Re-run with include_excluded: true or include_lockfiles: true to search them."
+        )),
+        (true, false) => Some(format!(
+            "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) skipped. Re-run with include_excluded: true to search them."
+        )),
+        (false, true) => Some(format!(
+            "{match_count} match(es); {lockfiles_skipped} lockfile(s) skipped. Re-run with include_lockfiles: true to search them."
+        )),
+        (false, false) => None,
+    };
+    if let Some(note) = note {
+        result["scope_note"] = json!(note);
     }
     Ok(result)
 }
@@ -756,7 +810,7 @@ fn run_indexed_content(
                 continue;
             };
             let mut verified = false;
-            for (line_idx, line) in text.lines().enumerate() {
+            for (line_idx, line) in strip_bom(text).lines().enumerate() {
                 check_cancel(cancel)?;
                 if pattern.is_match(line) {
                     if !verified {
@@ -768,11 +822,7 @@ fn run_indexed_content(
                         )?;
                         verified = true;
                     }
-                    let line = if line.len() > 600 {
-                        "[matching line exceeds the output width]"
-                    } else {
-                        line
-                    };
+                    let line = format_match_line(pattern, line);
                     search.push(format!("{rel_text}:{}:{line}", line_idx + 1))?;
                     if search.hit_match_limit {
                         break;
@@ -950,7 +1000,7 @@ fn run_and_index_content(
         let mut hits = Vec::new();
         if pattern.candidate(buf).is_some() {
             let mut verified = false;
-            for (line_idx, line) in text.lines().enumerate() {
+            for (line_idx, line) in strip_bom(text).lines().enumerate() {
                 if cancel.is_cancelled() {
                     return ScanSlot {
                         size: actual_size,
@@ -975,12 +1025,8 @@ fn run_and_index_content(
                         }
                         verified = true;
                     }
-                    let line = if line.len() > 600 {
-                        "[matching line exceeds the output width]"
-                    } else {
-                        line
-                    };
-                    hits.push((line_idx + 1, line.to_owned()));
+                    let line = format_match_line(pattern, line);
+                    hits.push((line_idx + 1, line.into_owned()));
                     if hits.len() > options.max_matches {
                         break;
                     }
@@ -1887,7 +1933,7 @@ fn scan_batch(
                 continue;
             };
             let mut verified = false;
-            for (line_idx, line) in text.lines().enumerate() {
+            for (line_idx, line) in strip_bom(text).lines().enumerate() {
                 if cancel.is_cancelled() {
                     outcome.error = Some((index, Error::Cancelled));
                     return;
@@ -1900,15 +1946,11 @@ fn scan_batch(
                         }
                         verified = true;
                     }
-                    let line = if line.len() > 600 {
-                        "[matching line exceeds the output width]"
-                    } else {
-                        line
-                    };
+                    let line = format_match_line(pattern, line);
                     outcome.hits.push(WorkerHit {
                         index,
                         line_no: line_idx + 1,
-                        line: line.to_owned(),
+                        line: line.into_owned(),
                     });
                     if outcome.hits.len() > max_matches {
                         return;
@@ -2188,14 +2230,10 @@ impl<'a> Search<'a> {
         let Some(text) = self.pattern.candidate(bytes) else {
             return Ok(());
         };
-        for (index, line) in text.lines().enumerate() {
+        for (index, line) in strip_bom(text).lines().enumerate() {
             check_cancel(self.cancel)?;
             if self.pattern.is_match(line) {
-                let line = if line.len() > 600 {
-                    "[matching line exceeds the output width]"
-                } else {
-                    line
-                };
+                let line = format_match_line(&self.pattern, line);
                 self.push(format!("{}:{}:{line}", path.text(), index + 1))?;
                 if self.hit_match_limit {
                     break;

@@ -119,11 +119,11 @@ impl Budget {
         }
     }
 
-    fn room(self) -> u64 {
+    pub(super) fn room(self) -> u64 {
         self.window.saturating_sub(self.window.div_ceil(100))
     }
 
-    fn input_limit(self) -> u64 {
+    pub(super) fn input_limit(self) -> u64 {
         self.input.min(self.room().saturating_sub(1))
     }
 
@@ -168,6 +168,8 @@ pub(super) struct Projection {
     choice: Option<ToolChoice>,
     reasoning: ReasoningSetting,
     local: u64,
+    local_no_reasoning: u64,
+    reasoning_excluded: bool,
     digest: Sha256,
     anchor: Option<(u64, u64)>,
 }
@@ -202,6 +204,8 @@ impl Projection {
                 choice: prompt.choice,
                 reasoning: prompt.reasoning,
                 local: 16 + tool_cost(prompt.tools),
+                local_no_reasoning: 16 + tool_cost(prompt.tools),
+                reasoning_excluded: false,
                 digest: begin_digest(prompt),
                 anchor: None,
             });
@@ -211,7 +215,10 @@ impl Projection {
         let cache = slot.as_mut().unwrap();
         let prefix = Arc::make_mut(&mut cache.messages);
         for m in messages().skip(prefix.len()) {
+            let before_with = cache.local;
+            let before_without = cache.local_no_reasoning;
             cache.local += cost(m, prompt);
+            cache.local_no_reasoning += cost_with_reasoning(m, prompt, false);
             hash_message(&mut cache.digest, m, prompt);
             if let Some(usage) = &m.metadata.usage
                 && m.role == Role::Assistant
@@ -222,19 +229,28 @@ impl Projection {
                 )
                 && usage.prompt_tokens > 0
                 && usage.completion_tokens > 0
-                && let Some(saved) = m.metadata.usage_prefix.as_ref()
             {
-                let measured = usage
-                    .prompt_tokens
-                    .saturating_add(usage.completion_tokens)
-                    .max(usage.total_tokens);
-                cache.anchor = (saved == &format!("{:x}", cache.digest.clone().finalize()))
-                    .then_some((measured, cache.local));
+                cache.reasoning_excluded =
+                    prefers_no_reasoning(usage.prompt_tokens, before_with, before_without);
+                if let Some(saved) = m.metadata.usage_prefix.as_ref() {
+                    let measured = usage
+                        .prompt_tokens
+                        .saturating_add(usage.completion_tokens)
+                        .max(usage.total_tokens);
+                    cache.anchor = (saved == &format!("{:x}", cache.digest.clone().finalize()))
+                        .then_some((measured, cache.local));
+                }
             }
             prefix.push(m.clone());
         }
         let input = cache.anchor.map_or_else(
-            || pad(cache.local),
+            || {
+                pad(if cache.reasoning_excluded {
+                    cache.local_no_reasoning
+                } else {
+                    cache.local
+                })
+            },
             |(measured, base)| measured.saturating_add(pad(cache.local - base)),
         );
         (cache.messages.clone(), input)
@@ -289,7 +305,7 @@ pub(super) async fn prepare_cached<'a>(
     rejected: Option<Rejected>,
     cache: &mut Option<Projection>,
     feedback: Option<&Message>,
-    writer: Option<Writer<'_>>,
+    mut writer: Option<Writer<'_>>,
 ) -> Result<Prepared<'a>, RunError> {
     let extra = feedback.map_or(0, |message| pad(cost(message, prompt)));
     let limit = budget.input_limit().saturating_sub(extra);
@@ -451,7 +467,7 @@ pub(super) async fn prepare_cached<'a>(
             let open_tasks = store.current_run_open_tasks().await?;
             let draft =
                 compactor::Draft::new(store, saved.through, task_start, bytes, open_tasks.as_ref());
-            let (notes, fallback_reason) = if let Some(ref writer) = writer {
+            let (notes, fallback_reason) = if let Some(ref mut writer) = writer {
                 writer
                     .notes(store, &draft, prompt, budget, rejected)
                     .await?
@@ -520,7 +536,7 @@ pub(super) async fn prepare_cached<'a>(
     })
 }
 
-fn assemble(
+pub(super) fn assemble(
     history: &[Message],
     instructions: &[Message],
     task_start: usize,
@@ -872,7 +888,17 @@ fn replay_reasoning(message: &Message, prompt: &Prompt<'_>) -> bool {
         && message.metadata.model.as_deref() == Some(prompt.model)
 }
 
+fn prefers_no_reasoning(measured_prompt: u64, with_reasoning: u64, without_reasoning: u64) -> bool {
+    with_reasoning > without_reasoning
+        && measured_prompt < with_reasoning
+        && measured_prompt.abs_diff(without_reasoning) < measured_prompt.abs_diff(with_reasoning)
+}
+
 fn cost(message: &Message, prompt: &Prompt<'_>) -> u64 {
+    cost_with_reasoning(message, prompt, true)
+}
+
+fn cost_with_reasoning(message: &Message, prompt: &Prompt<'_>, include_reasoning: bool) -> u64 {
     if message.is_incomplete() {
         return 0;
     }
@@ -883,7 +909,9 @@ fn cost(message: &Message, prompt: &Prompt<'_>) -> u64 {
         match part {
             Content::Text { text } => bytes += text.len(),
             Content::Image { .. } => images += IMAGE_TOKENS,
-            Content::Reasoning { text } if replay && message.metadata.continuation.is_none() => {
+            Content::Reasoning { text }
+                if include_reasoning && replay && message.metadata.continuation.is_none() =>
+            {
                 bytes += text.len()
             }
             Content::ToolCall(call) => {
@@ -982,7 +1010,7 @@ fn hash_json(digest: &mut Sha256, value: &impl serde::Serialize) {
     digest.update(b"\x00");
 }
 
-fn estimate(messages: &[Message], prompt: &Prompt<'_>, allow_anchor: bool) -> u64 {
+pub(super) fn estimate(messages: &[Message], prompt: &Prompt<'_>, allow_anchor: bool) -> u64 {
     if allow_anchor
         && let Some((index, message, usage)) =
             messages.iter().enumerate().rev().find_map(|(i, m)| {
@@ -1016,7 +1044,34 @@ fn estimate(messages: &[Message], prompt: &Prompt<'_>, allow_anchor: bool) -> u6
                 .sum()));
         }
     }
-    pad(16 + tool_cost(prompt.tools) + messages.iter().map(|m| cost(m, prompt)).sum::<u64>())
+    let base = 16 + tool_cost(prompt.tools);
+    let mut total_with = base;
+    let mut total_without = base;
+    let mut reasoning_excluded = false;
+    for m in messages {
+        let before_with = total_with;
+        let before_without = total_without;
+        total_with += cost(m, prompt);
+        total_without += cost_with_reasoning(m, prompt, false);
+        if let Some(usage) = &m.metadata.usage
+            && m.role == Role::Assistant
+            && replay_reasoning(m, prompt)
+            && matches!(
+                m.metadata.finish_reason,
+                Some(FinishReason::Stop | FinishReason::ToolCalls)
+            )
+            && usage.prompt_tokens > 0
+            && usage.completion_tokens > 0
+        {
+            reasoning_excluded =
+                prefers_no_reasoning(usage.prompt_tokens, before_with, before_without);
+        }
+    }
+    pad(if reasoning_excluded {
+        total_without
+    } else {
+        total_with
+    })
 }
 
 fn summary_message(saved: &Checkpoint) -> Option<Message> {
@@ -1641,5 +1696,74 @@ mod tests {
             assert_eq!(result["next_offset"], ARTIFACT_PAGE_BYTES);
             assert_eq!(result["capture_truncated"], id == "two");
         }
+    }
+
+    #[test]
+    fn unanchored_estimate_excludes_uncharged_reasoning_only_when_usage_matches() {
+        use crate::model::{MessageMetadata, TokenUsage};
+        let prompt = prompt(&[], &[]);
+        let reasoning_text = "r".repeat(40_000);
+        let first = Message {
+            role: Role::Assistant,
+            content: vec![
+                Content::Reasoning {
+                    text: reasoning_text.clone(),
+                },
+                Content::Text {
+                    text: "done".into(),
+                },
+            ],
+            metadata: MessageMetadata {
+                provider: Some(prompt.provider.into()),
+                model: Some(prompt.model.into()),
+                finish_reason: Some(FinishReason::Stop),
+                ..MessageMetadata::default()
+            },
+        };
+        let second_base = |prompt_tokens: u64| Message {
+            role: Role::Assistant,
+            content: vec![Content::Text { text: "ok".into() }],
+            metadata: MessageMetadata {
+                provider: Some(prompt.provider.into()),
+                model: Some(prompt.model.into()),
+                finish_reason: Some(FinishReason::Stop),
+                usage: Some(TokenUsage {
+                    prompt_tokens,
+                    completion_tokens: 10,
+                    total_tokens: prompt_tokens + 10,
+                    cached_input_tokens: None,
+                    cache_creation_tokens: None,
+                    cost: None,
+                }),
+                usage_prefix: None,
+                ..MessageMetadata::default()
+            },
+        };
+        let user = Message::text(Role::User, "hello");
+        let with_reasoning_cost =
+            16 + cost(&user, &prompt) + cost(&first, &prompt) + cost(&second_base(100), &prompt);
+        let without_reasoning_cost = 16
+            + cost_with_reasoning(&user, &prompt, false)
+            + cost_with_reasoning(&first, &prompt, false)
+            + cost_with_reasoning(&second_base(100), &prompt, false);
+        assert!(with_reasoning_cost > without_reasoning_cost + 9_000);
+
+        let stripped_history = vec![user.clone(), first.clone(), second_base(80)];
+        assert_eq!(
+            estimate(&stripped_history, &prompt, true),
+            pad(without_reasoning_cost)
+        );
+        let mut cache = None;
+        let (_, extended_stripped) = Projection::extend(&mut cache, &stripped_history, &prompt);
+        assert_eq!(extended_stripped, pad(without_reasoning_cost));
+
+        let charged_history = vec![user, first, second_base(10_000)];
+        assert_eq!(
+            estimate(&charged_history, &prompt, true),
+            pad(with_reasoning_cost)
+        );
+        let mut cache = None;
+        let (_, extended_charged) = Projection::extend(&mut cache, &charged_history, &prompt);
+        assert_eq!(extended_charged, pad(with_reasoning_cost));
     }
 }

@@ -81,9 +81,11 @@ enum Error {
     WaitTimeout(String),
     #[error("{0}")]
     Scope(String),
-    #[error("Invalid search pattern.")]
-    InvalidSearchPattern,
-    #[error("Command output is no longer available.")]
+    #[error("The search pattern must be a valid regular expression: {0}")]
+    InvalidSearchPattern(String),
+    #[error(
+        "Command output is no longer available. Only the 16 newest truncated captures are retained in this run. Rerun the command or redirect its output to a file if you need the full result."
+    )]
     OutputUnavailable,
     #[error("Invalid workspace arguments.")]
     Invalid,
@@ -475,6 +477,7 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
             let start = number(call, "start_line", 1)?;
             let count = number(call, "max_lines", page::READ_MAX_LINES)?;
             let offset = number(call, "byte_offset", 0)?;
+            let max_line_chars = number(call, "max_line_chars", page::DEFAULT_MAX_LINE_CHARS)?;
             if start == 0 {
                 return Err(Error::InvalidStartLine);
             }
@@ -485,6 +488,11 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
                 return Err(Error::ReadLineLimit {
                     limit: page::READ_MAX_LINES,
                 });
+            }
+            if !(page::MIN_LINE_CHARS..=page::MAX_LINE_CHARS).contains(&max_line_chars) {
+                return Err(Error::InvalidDetail(
+                    "max_line_chars must be an integer between 64 and 65536.",
+                ));
             }
             let file = root.open(path, false, false)?;
             let meta = file.metadata()?;
@@ -500,9 +508,12 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
                     path,
                     &mut &file,
                     meta.len(),
-                    start,
-                    count,
-                    offset,
+                    page::ReadRequest {
+                        start,
+                        count,
+                        offset,
+                        max_line_chars,
+                    },
                     &mut hasher,
                 )?;
                 let after = file.metadata()?;
@@ -526,6 +537,7 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
                     start,
                     count,
                     offset,
+                    max_line_chars,
                 )
             }
         }
@@ -533,6 +545,7 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
             root,
             path,
             args.get("include_revisions") == Some(&Value::Bool(true)),
+            number(call, "offset", 0)?,
             cancel,
         ),
         "search" => scan::search(root, path, call, cancel),
@@ -542,11 +555,35 @@ fn inspect(root: &Root, call: &ValidatedCall, cancel: &CancellationToken) -> Res
                     "Specify either path or file, not both.",
                 ));
             }
+            let diff = call.name() == "git_diff";
+            let options = crate::git_changes::GitOptions {
+                include_changes: args.get("include_changes") == Some(&Value::Bool(true)),
+                stat: diff && args.get("stat") == Some(&Value::Bool(true)),
+                scope: if diff {
+                    crate::git_changes::GitDiffScope::parse(
+                        args.get("scope").and_then(Value::as_str),
+                    )
+                    .map_err(Error::InvalidDetail)?
+                } else {
+                    crate::git_changes::GitDiffScope::All
+                },
+                range: if diff {
+                    args.get("range")
+                        .and_then(Value::as_str)
+                        .map(|raw| {
+                            crate::git_changes::validate_range(raw).map_err(Error::InvalidDetail)
+                        })
+                        .transpose()?
+                } else {
+                    None
+                },
+            };
             git::inspect(
                 root,
                 path,
                 args.get("file").and_then(Value::as_str),
-                call.name() == "git_diff",
+                diff,
+                &options,
                 cancel,
             )
         }

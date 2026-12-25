@@ -1889,3 +1889,203 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
     assert!(page_after.run_summaries[&run2].undone);
     assert!(page_after.run_summaries[&run3].undone);
 }
+
+#[cfg(feature = "workspace")]
+#[tokio::test]
+async fn service_revert_preview_and_message_handles_files_conflicts_and_conversation_only() {
+    use optimal_core::presentation::diff::{RunEditFile, RunEditSummary, RunFileStatus};
+    use sha2::{Digest, Sha256};
+
+    let scratch = crate::test_scratch();
+    let workspace = scratch.path().join("revert-ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut cfg = config();
+    cfg.workspace = workspace.to_string_lossy().into_owned();
+    cfg.allow_write = true;
+    let key = || SessionKey {
+        session: "revert-svc".into(),
+        branch: "main".into(),
+    };
+    let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+
+    std::fs::write(workspace.join("notes.txt"), "v0\n").unwrap();
+    let db = Database::open(scratch.path().join("revert-svc.sqlite"))
+        .await
+        .unwrap();
+    let service = Service::new(db.clone(), true).await.unwrap();
+    service
+        .request(Request::Configure {
+            session: "revert-svc".into(),
+            configuration: cfg,
+        })
+        .await
+        .unwrap();
+
+    let mut store = db.attach("revert-svc", "main").await.unwrap();
+    store
+        .begin(
+            RunSpec {
+                model: backend::DEMO_MODEL.into(),
+                provider: "offline".into(),
+                scope: json!(null),
+                reasoning: Default::default(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .append(vec![Message::text(Role::User, "edit notes")])
+        .await
+        .unwrap();
+    let run1 = store.last_run_id().unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "edited")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    std::fs::write(workspace.join("notes.txt"), "v1\n").unwrap();
+    db.record_run_baseline(run1, "notes.txt".into(), Some(b"v0\n".to_vec()))
+        .await
+        .unwrap();
+    db.record_run_summary(
+        run1,
+        RunEditSummary {
+            run_id: run1,
+            files: vec![RunEditFile {
+                path: "notes.txt".into(),
+                old_path: None,
+                added: 1,
+                removed: 1,
+                status: RunFileStatus::Modified,
+                pre_sha256: Some(sha(b"v0\n")),
+                post_sha256: Some(sha(b"v1\n")),
+                binary: false,
+                snapshot_omitted: false,
+            }],
+            total_added: 1,
+            total_removed: 1,
+            diff_artifact: String::new(),
+            undone: false,
+            status: Some("completed".into()),
+            workspace: None,
+        },
+        "diff".into(),
+    )
+    .await
+    .unwrap();
+
+    let mut store = db.attach("revert-svc", "main").await.unwrap();
+    store
+        .begin(
+            RunSpec {
+                model: backend::DEMO_MODEL.into(),
+                provider: "offline".into(),
+                scope: json!(null),
+                reasoning: Default::default(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .append(vec![Message::text(Role::User, "read only")])
+        .await
+        .unwrap();
+    store
+        .finish(
+            RunStatus::Completed,
+            Some(Message::text(Role::Assistant, "ok")),
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    let (_, page, _) = db.history_snapshot(key(), None, 30).await.unwrap().unwrap();
+    let user_ids: Vec<i64> = page
+        .items
+        .iter()
+        .filter(|i| i.message.role == Role::User)
+        .map(|i| i.event_id)
+        .collect();
+    assert_eq!(user_ids.len(), 2);
+
+    let ro_preview = service
+        .request(Request::RevertPreview {
+            key: key(),
+            event_id: user_ids[1],
+        })
+        .await
+        .unwrap();
+    let Frame::RevertPreview { preview } = ro_preview else {
+        panic!("expected RevertPreview");
+    };
+    assert_eq!(preview.prompt_text, "read only");
+    assert!(preview.files.is_empty());
+    assert!(preview.conflicts.is_empty());
+
+    let reverted = service
+        .request(Request::RevertMessage {
+            key: key(),
+            event_id: user_ids[1],
+            undo_files: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        reverted,
+        Frame::MessageReverted { prompt_text, .. } if prompt_text == "read only"
+    ));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("notes.txt")).unwrap(),
+        "v1\n"
+    );
+
+    std::fs::write(workspace.join("notes.txt"), "external\n").unwrap();
+    let conflict_preview = service
+        .request(Request::RevertPreview {
+            key: key(),
+            event_id: user_ids[0],
+        })
+        .await
+        .unwrap();
+    let Frame::RevertPreview { preview } = conflict_preview else {
+        panic!("expected RevertPreview");
+    };
+    assert_eq!(preview.files.len(), 1);
+    assert_eq!(preview.conflicts.len(), 1);
+    assert!(
+        service
+            .request(Request::RevertMessage {
+                key: key(),
+                event_id: user_ids[0],
+                undo_files: true,
+            })
+            .await
+            .is_err()
+    );
+
+    std::fs::write(workspace.join("notes.txt"), "v1\n").unwrap();
+    let reverted_with_files = service
+        .request(Request::RevertMessage {
+            key: key(),
+            event_id: user_ids[0],
+            undo_files: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        reverted_with_files,
+        Frame::MessageReverted { prompt_text, .. } if prompt_text == "edit notes"
+    ));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("notes.txt")).unwrap(),
+        "v0\n"
+    );
+    let (_, empty_page, _) = db.history_snapshot(key(), None, 30).await.unwrap().unwrap();
+    assert!(empty_page.items.is_empty());
+}

@@ -136,6 +136,15 @@ pub enum Request {
         key: SessionKey,
         run_id: i64,
     },
+    RevertPreview {
+        key: SessionKey,
+        event_id: i64,
+    },
+    RevertMessage {
+        key: SessionKey,
+        event_id: i64,
+        undo_files: bool,
+    },
     ResolvePlan {
         key: SessionKey,
         plan_id: String,
@@ -143,6 +152,16 @@ pub enum Request {
     },
     ContextSnapshot {
         key: SessionKey,
+    },
+    RequestSuggestion {
+        key: SessionKey,
+        run_id: i64,
+        request_id: u64,
+    },
+    CancelSuggestion {
+        key: SessionKey,
+        run_id: i64,
+        request_id: u64,
     },
 }
 
@@ -178,6 +197,18 @@ pub struct UndoTurnInfo {
 pub struct UndoPreview {
     pub target_run_id: i64,
     pub turns: Vec<UndoTurnInfo>,
+    pub files: Vec<UndoFileAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<UndoConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertPreview {
+    pub target_event_id: i64,
+    pub prompt_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<UndoTurnInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<UndoFileAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<UndoConflict>,
@@ -393,6 +424,12 @@ pub struct LiveToolCall {
     pub stderr: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedRun {
+    pub run_id: i64,
+    pub eligible: bool,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub state: Option<RunState>,
@@ -402,6 +439,8 @@ pub struct Activity {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_tools: Vec<LiveToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_finished_run: Option<FinishedRun>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -649,12 +688,28 @@ pub enum Frame {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reverted_run_ids: Vec<i64>,
     },
+    RevertPreview {
+        preview: RevertPreview,
+    },
+    MessageReverted {
+        key: SessionKey,
+        event_id: i64,
+        prompt_text: String,
+        through: i64,
+    },
     RunTiming {
         run_id: i64,
         info: RunCompletion,
     },
     ContextSnapshot {
         snapshot: ContextSnapshot,
+    },
+    Suggestion {
+        key: SessionKey,
+        run_id: i64,
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
 }
 

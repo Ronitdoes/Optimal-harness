@@ -170,7 +170,9 @@ impl LogStream {
             "stdout" => Ok(Self::Stdout),
             "stderr" => Ok(Self::Stderr),
             "combined" => Ok(Self::Combined),
-            _ => Err(Error::Invalid),
+            _ => Err(Error::InvalidDetail(
+                "stream must be stdout, stderr, or combined.",
+            )),
         }
     }
 }
@@ -235,7 +237,7 @@ impl ProcessRegistry {
             ShellInvocation::Argv { .. } => "argv",
         };
         let unicode = !pty && matches!(invocation, ShellInvocation::Cmd { unicode: true, .. });
-        let (program, argv, staged) = invocation.resolve(work, path_val.as_deref(), None)?;
+        let (program, argv, staged) = invocation.resolve(work, path_val.as_deref(), None, pty)?;
         let mut command_line = match (&invocation, &staged) {
             (ShellInvocation::Cmd { unicode, .. }, Some((cmd_path, _))) => {
                 runner::command_line(&program, Arguments::Cmd(cmd_path, *unicode))?
@@ -330,27 +332,49 @@ impl ProcessRegistry {
         pattern: Option<&str>,
     ) -> Result<Value> {
         if !(4..=MAX_LOG_PAGE_BYTES).contains(&max_bytes) {
-            return Err(Error::Invalid);
+            return Err(Error::InvalidDetail(
+                "max_bytes must be an integer between 4 and 32768.",
+            ));
         }
         let regex = pattern
             .map(Regex::new)
             .transpose()
-            .map_err(|_| Error::InvalidSearchPattern)?;
+            .map_err(|err| Error::InvalidSearchPattern(err.to_string()))?;
         let session = self.get(session_id)?;
         session.refresh_exit();
+        let decode_ps = matches!(session.shell, "powershell" | "pwsh") && !session.pty;
+        let strip_esc = session.pty;
+        let decode_stdout = |bytes: &[u8], unicode: bool| {
+            let text = runner::decode_shell_output(bytes, unicode, false);
+            if strip_esc {
+                super::output::strip_ansi(&text)
+            } else {
+                text
+            }
+        };
+        let decode_stderr = |bytes: &[u8], unicode: bool| {
+            let text = runner::decode_shell_output(bytes, unicode, false);
+            if decode_ps {
+                super::output::decode_powershell_stderr(&text)
+            } else if strip_esc {
+                super::output::strip_ansi(&text)
+            } else {
+                text
+            }
+        };
         let state = session.state.lock().expect("process session state");
         let (text, dropped_bytes) = match stream {
             LogStream::Stdout => (
-                runner::decode_shell_output(&state.stdout.bytes, state.unicode, false),
+                decode_stdout(&state.stdout.bytes, state.unicode),
                 state.stdout.dropped_bytes,
             ),
             LogStream::Stderr => (
-                runner::decode_shell_output(&state.stderr.bytes, state.unicode, false),
+                decode_stderr(&state.stderr.bytes, state.unicode),
                 state.stderr.dropped_bytes,
             ),
             LogStream::Combined => {
-                let out = runner::decode_shell_output(&state.stdout.bytes, state.unicode, false);
-                let err = runner::decode_shell_output(&state.stderr.bytes, state.unicode, false);
+                let out = decode_stdout(&state.stdout.bytes, state.unicode);
+                let err = decode_stderr(&state.stderr.bytes, state.unicode);
                 let combined = if err.is_empty() {
                     out
                 } else if out.is_empty() {
@@ -401,7 +425,9 @@ impl ProcessRegistry {
         let start = match offset {
             Some(off) => {
                 if off > text.len() || !text.is_char_boundary(off) {
-                    return Err(Error::Invalid);
+                    return Err(Error::InvalidDetail(
+                        "offset must be a valid UTF-8 byte boundary within the retained log.",
+                    ));
                 }
                 off
             }
@@ -524,6 +550,69 @@ impl ProcessRegistry {
         } else {
             Ok(None)
         }
+    }
+
+    pub(super) fn snapshot_log_match(
+        &self,
+        session_id: &str,
+        stream: &str,
+        regex: &Regex,
+    ) -> Result<(Option<Option<u32>>, Vec<String>, String)> {
+        let parsed = LogStream::parse(stream)?;
+        let session = self.get(session_id)?;
+        session.refresh_exit();
+        let decode_ps = matches!(session.shell, "powershell" | "pwsh") && !session.pty;
+        let strip_esc = session.pty;
+        let decode_stdout = |bytes: &[u8], unicode: bool| {
+            let text = runner::decode_shell_output(bytes, unicode, false);
+            if strip_esc {
+                super::output::strip_ansi(&text)
+            } else {
+                text
+            }
+        };
+        let decode_stderr = |bytes: &[u8], unicode: bool| {
+            let text = runner::decode_shell_output(bytes, unicode, false);
+            if decode_ps {
+                super::output::decode_powershell_stderr(&text)
+            } else if strip_esc {
+                super::output::strip_ansi(&text)
+            } else {
+                text
+            }
+        };
+        let state = session.state.lock().expect("process session state");
+        let exited = state.exit_code.map(Some);
+        let text = match parsed {
+            LogStream::Stdout => decode_stdout(&state.stdout.bytes, state.unicode),
+            LogStream::Stderr => decode_stderr(&state.stderr.bytes, state.unicode),
+            LogStream::Combined => {
+                let out = decode_stdout(&state.stdout.bytes, state.unicode);
+                let err = decode_stderr(&state.stderr.bytes, state.unicode);
+                if err.is_empty() {
+                    out
+                } else if out.is_empty() {
+                    err
+                } else {
+                    format!("{out}\n--- stderr ---\n{err}")
+                }
+            }
+        };
+        drop(state);
+        let mut matches = Vec::new();
+        let mut bytes = 0usize;
+        for (idx, line) in text.lines().enumerate() {
+            if regex.is_match(line) {
+                let entry = format!("{}:{line}", idx + 1);
+                bytes += entry.len() + 1;
+                if bytes > 4096 {
+                    break;
+                }
+                matches.push(entry);
+            }
+        }
+        let start = text.ceil_char_boundary(text.len().saturating_sub(2048));
+        Ok((exited, matches, text[start..].to_owned()))
     }
 
     fn get(&self, session_id: &str) -> Result<Arc<ProcessSession>> {

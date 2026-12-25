@@ -5,11 +5,10 @@ pub(super) fn base_instructions(planning: bool, demo: bool) -> Vec<Message> {
         include_str!("planning.md")
     } else {
         concat!(
-            "Write one short, user-facing sentence before each tool batch. After reviewing ",
-            "the results, share one short sentence about what you found. If another batch ",
-            "is needed, you may combine the finding and next step in the same sentence. ",
-            "Only share discoveries, blockers, or meaningful next steps. Skip narration of routine reads. ",
-            "For multi-step tasks, use `manage_tasks` to create a structured task list and update task statuses (`in_progress`, `completed`, `failed`, `skipped`) as you work. Before writing your final answer, move every remaining task to a terminal status (completed, failed, or skipped) instead of leaving it in_progress (mark obsolete tasks skipped). A text-only response ends the run. If you announce a next action, include the corresponding tool call in the same response; never send an announcement-only message as a substitute for the tool call. ",
+            "For multi-step tasks, use `manage_tasks` to track progress and update task statuses (`in_progress`, `completed`, `failed`, `skipped`) as you work. ",
+            "Do not create a task list for greetings, simple questions, or quick single-step checks. ",
+            "Skip routine play-by-play text between tool calls unless sharing a major milestone, blocker, or final answer. ",
+            "Before writing your final answer, move every remaining task to a terminal status (completed, failed, or skipped) instead of leaving it in_progress (mark obsolete tasks skipped). A text-only response ends the run. ",
             "Group independent tool calls in one batch. Use only tools offered on the current request. ",
             "For workspace surveys, use filename search when available. If it is truncated, narrow its path ",
             "or use the available listing and reading tools. For edits, use revision-checked tools. ",
@@ -78,6 +77,8 @@ impl Service {
             cancellation,
             accepted,
             terminal_state,
+            finished_run_id,
+            suggestion_eligible,
             ..
         } = job;
         let planning = *planning;
@@ -115,6 +116,7 @@ impl Service {
         let processes = Some(self.process_registry(key));
         #[cfg(not(feature = "workspace"))]
         let processes = None;
+        let scratch_processes = processes.clone();
         let workspace = backend::tools_with_tracker(
             config,
             self.database.path(),
@@ -145,6 +147,17 @@ impl Service {
             backend::with_media_tools(tools, config, self.database.clone(), self.demo)?
         };
         let tools = backend::with_harness_tools(tools, planning, revision.clone());
+        let tools = if self.demo {
+            tools
+        } else {
+            plan_scratch::with_plan_scratch_tools(
+                tools,
+                self.database.path(),
+                &key.session,
+                planning,
+                scratch_processes,
+            )
+        };
         let tools =
             catalog_tools::with_catalog_tools(tools, planning, self.changes.clone(), self.demo);
         let needs_history_before_begin = matches!(input, Start::Retry);
@@ -222,9 +235,9 @@ impl Service {
                 Role::System,
                 format!(
                     "The user approved the following implementation plan:\n\n# {}\n\n{}\n\n\
-                     Immediately create an execution task list using `manage_tasks` (`action: \"create\"`) \
-                     in a separate tool call reflecting the plan steps, mark the first task `in_progress`, and execute the plan \
-                     step by step while keeping task statuses updated in real time. Before writing your final answer, close every remaining task with a terminal status: completed, failed, or skipped. A text-only response ends the run. If you announce a next action, include the corresponding tool call in the same response; never send an announcement-only message as a substitute for the tool call.",
+                     Immediately call `manage_tasks` (`action: \"create\"`) \
+                     to create the execution task list reflecting the plan steps, mark the first task `in_progress`, and execute the plan \
+                     step by step while keeping task statuses updated in real time. Skip routine play-by-play text between tool calls unless sharing a major milestone, blocker, or final answer. Before writing your final answer, close every remaining task with a terminal status: completed, failed, or skipped. A text-only response ends the run.",
                     plan.title, plan.content
                 ),
             ));
@@ -248,7 +261,8 @@ impl Service {
                 tokens: config.tokens.clone(),
                 reasoning: config.reasoning,
                 expect_plan_submission: planning,
-                expect_task_list: execute_plan.is_some(),
+                expect_task_list: !self.demo && execute_plan.is_some(),
+                expect_task_list_before_tools: false,
                 ..RunLimits::default()
             },
         };
@@ -261,6 +275,10 @@ impl Service {
                     RunEvent::ToolBatchRejected { notice } => {
                         live.preview = None;
                         live.activity.status = Some(notice.to_owned());
+                    }
+                    RunEvent::Compacting { chunk, total } => {
+                        live.activity.status =
+                            Some(format!("Compacting context ({chunk}/{total})"));
                     }
                     RunEvent::State(state) => {
                         if matches!(
@@ -376,6 +394,11 @@ impl Service {
             })
             .await;
         *terminal_state = Some(result.state);
+        *finished_run_id = store.last_run_id();
+        *suggestion_eligible = optimal_core::agent::suggestion::is_run_qualifying(
+            result.state,
+            result.result.as_ref().err(),
+        );
         #[cfg(feature = "workspace")]
         if !planning && let (Some(tracker), Some(run_id)) = (tracker, store.last_run_id()) {
             let execution_status = match &result.result {

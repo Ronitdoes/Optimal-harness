@@ -643,6 +643,7 @@ impl Desktop {
                     current_model,
                     current_reasoning,
                     footer_capability,
+                    suggestions_enabled,
                 ) = {
                     let desktop = desktop_entity.read(cx);
                     let (recent, groups) = build_sections(desktop, &query);
@@ -659,6 +660,7 @@ impl Desktop {
                     let footer_capability = desktop
                         .reasoning_capability(&current_provider, &current_model)
                         .cloned();
+                    let suggestions_enabled = desktop.composer_preferences.next_prompt_suggestions;
                     (
                         desktop.composer_models_scroll.clone(),
                         recent,
@@ -667,6 +669,7 @@ impl Desktop {
                         current_model,
                         current_reasoning,
                         footer_capability,
+                        suggestions_enabled,
                     )
                 };
                 let total_rows =
@@ -808,6 +811,58 @@ impl Desktop {
                                 }))
                         }))
                 });
+                let toggle_view = view.clone();
+                let suggestions_toggle = div()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(rgba(LINE))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .id("composer-next-prompt-suggestions-toggle")
+                            .w_full()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(NAV_HOVER)))
+                            .role(gpui_kit::accesskit::Role::Switch)
+                            .aria_label("Next-prompt suggestions")
+                            .aria_toggled(if suggestions_enabled {
+                                gpui_kit::accesskit::Toggled::True
+                            } else {
+                                gpui_kit::accesskit::Toggled::False
+                            })
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                let _ = toggle_view.update(cx, |this, cx| {
+                                    this.toggle_next_prompt_suggestions(window, cx);
+                                });
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(TEXT))
+                                    .child("Next-prompt suggestions"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(rgba(if suggestions_enabled { SELECTED } else { INPUT }))
+                                    .text_size(px(11.5))
+                                    .line_height(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if suggestions_enabled { TEXT } else { MUTED }))
+                                    .child(if suggestions_enabled { "On" } else { "Off" }),
+                            ),
+                    );
                 div()
                     .w(px(POPOVER_WIDTH))
                     .flex()
@@ -837,6 +892,7 @@ impl Desktop {
                     )
                     .child(scroll.vertical(list))
                     .children(footer)
+                    .child(suggestions_toggle)
             })
     }
 }

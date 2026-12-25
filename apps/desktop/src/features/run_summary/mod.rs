@@ -11,8 +11,10 @@ use gpui_kit::{
     div, point, prelude::*, px, rgb, rgba,
 };
 use optimal_core::presentation::diff::{self, RunEditFile, RunEditSummary, RunFileStatus};
-use optimal_runtime::protocol::desktop::{Frame, Request, SessionKey, UndoPreview};
-use std::collections::{BTreeSet, HashMap};
+use optimal_runtime::protocol::desktop::{
+    Frame, Request, RevertPreview, SessionKey, UndoConflict, UndoFileAction, UndoPreview,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const COLLAPSED_FILES: usize = 3;
 const SPLIT_PATCH_MAX_ROWS: usize = 36;
@@ -66,6 +68,17 @@ impl DiffPreview {
         self.scroll.wheel.cancel();
         self.scroll.handle.set_offset(point(px(0.), px(0.)));
     }
+}
+
+pub(crate) fn should_close_diff_preview(
+    run_id: i64,
+    run_summaries: &BTreeMap<i64, RunEditSummary>,
+    latest_run_summary: Option<&RunEditSummary>,
+) -> bool {
+    run_summaries
+        .get(&run_id)
+        .is_some_and(|summary| summary.undone)
+        || latest_run_summary.is_some_and(|summary| summary.run_id == run_id && summary.undone)
 }
 
 pub(crate) fn edited_title(count: usize) -> String {

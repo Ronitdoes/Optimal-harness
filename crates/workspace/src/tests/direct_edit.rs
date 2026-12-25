@@ -85,7 +85,7 @@ fn write_and_flush_failures_restore_the_original() {
     let cancel = CancellationToken::new();
     fs::write(&target, "original\n").unwrap();
     for truncate in [false, true] {
-        let read = files::read(&root, &path, 1, 1, 0).unwrap();
+        let read = files::read(&root, &path, 1, 1, 0, files::DEFAULT_MAX_LINE_CHARS).unwrap();
         let mut first_write = true;
         let result = files::apply_with(
             &root,
@@ -122,7 +122,7 @@ fn a_failed_rollback_keeps_the_recovery_record() {
     let path = Relative::parse("note.txt").unwrap();
     let target = directory.path().join(path.text());
     fs::write(&target, "original").unwrap();
-    let read = files::read(&root, &path, 1, 1, 0).unwrap();
+    let read = files::read(&root, &path, 1, 1, 0, files::DEFAULT_MAX_LINE_CHARS).unwrap();
     let err = files::apply_with(
         &root,
         &path,
@@ -210,7 +210,7 @@ fn interrupted_edit_child() {
     let directory = PathBuf::from(directory);
     let root = Root::open(&directory).unwrap();
     let path = Relative::parse("note.txt").unwrap();
-    let read = files::read(&root, &path, 1, 1, 0).unwrap();
+    let read = files::read(&root, &path, 1, 1, 0, files::DEFAULT_MAX_LINE_CHARS).unwrap();
     let _ = files::apply_with(
         &root,
         &path,

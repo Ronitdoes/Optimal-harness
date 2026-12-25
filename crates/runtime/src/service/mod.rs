@@ -67,6 +67,15 @@ struct LiveBranch {
     activity: Activity,
     preview: Option<Preview>,
     controls: Option<Controls>,
+    suggestion_consumed_run: Option<i64>,
+    in_flight_suggestion: Option<InFlightSuggestion>,
+    rewind_epoch: u64,
+}
+
+struct InFlightSuggestion {
+    run_id: i64,
+    request_id: u64,
+    cancellation: CancellationToken,
 }
 
 struct Controls {
@@ -85,18 +94,26 @@ struct RunJob {
     cancellation: CancellationToken,
     accepted: Option<oneshot::Sender<std::result::Result<(), String>>>,
     terminal_state: Option<RunState>,
+    finished_run_id: Option<i64>,
+    suggestion_eligible: bool,
     _slot: OwnedSemaphorePermit,
 }
 
 mod client;
 mod execution;
 mod jobs;
+mod plan_scratch;
 mod requests;
 mod server;
 mod shutdown;
 mod subscriptions;
+mod suggestion;
 pub use client::*;
 impl Service {
+    fn suggestion_budget_allows(&self, _key: &SessionKey) -> bool {
+        true
+    }
+
     #[cfg(feature = "workspace")]
     fn process_registry(&self, key: &SessionKey) -> optimal_workspace::ProcessRegistry {
         self.live

@@ -12,6 +12,14 @@ Optimal ships one native desktop executable per platform. GPUI owns the interfac
 | [Deployment](phase-5.md) | Windows installation, upgrade checks and cross-platform publication |
 | [Automation](automation.md) | Local API authentication, scheduling and background work |
 | [Typography](typography.md) | Bundled fonts, Markdown rendering and shaping benchmarks |
+| [Next-prompt suggestions](design/next-prompt-suggestions.md) | Composer next-prompt ghost text accepted with Tab |
+
+## Proposed designs
+
+| Design note | What it covers |
+| --- | --- |
+| [Agent capabilities](design/agent-capabilities.md) | Proposed browser-first computer use plus skills and MCP, orchestrator and cost meter; not implemented |
+| [Voice dictation](design/voice-dictation.md) | Proposed in-app dictation using OS recognizers on Windows and macOS, a user-configured local engine on Linux, and system-dictation compatibility; not implemented |
 
 ## Native verification
 
@@ -19,4 +27,4 @@ Use the [Windows GNU setup](phase-0.md#reproduce-on-windows-x64) or [Unix build 
 
 The [workspace workflow](../.github/workflows/workspace.yml) runs packaging unit tests and Rust suites on Linux and Windows. Manual dispatch builds Linux and macOS packages. The Windows installer uses the [local packaging script](../packaging/build-windows.ps1). Test the installed application separately from unit tests.
 
-For performance work, compare equivalent release builds using [paired trials](../AGENTS.md#check-performance-where-it-changes). The [Windows comparison workflow](../.github/workflows/performance.yml) runs independently. Historical [QA findings](qa-findings.md) describe particular revisions and environments.
+For performance work, compare equivalent release builds using [paired trials](../AGENTS.md#check-performance-where-it-changes). The [Windows comparison workflow](../.github/workflows/performance.yml) runs independently.

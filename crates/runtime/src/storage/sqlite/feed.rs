@@ -226,6 +226,7 @@ impl Database {
                 "DELETE FROM artifact_refs WHERE event_id IN (SELECT id FROM events WHERE session_id=?1)",
                 "DELETE FROM compactions WHERE event_id IN (SELECT id FROM events WHERE session_id=?1)",
                 "DELETE FROM usage WHERE event_id IN (SELECT id FROM events WHERE session_id=?1)",
+                "DELETE FROM suggestion_usage WHERE session_id=?1",
                 "DELETE FROM permissions WHERE event_id IN (SELECT id FROM events WHERE session_id=?1)",
                 "DELETE FROM tool_calls WHERE batch_id IN (
                     SELECT batches.id FROM batches JOIN runs ON runs.id=batches.run_id
@@ -403,14 +404,16 @@ impl Database {
             let Some(head_id) = head.head else {
                 return Ok(Vec::new());
             };
-            let info: Option<(i64, i64)> = db
+            let info: Option<(i64, i64, i64)> = db
                 .prepare_cached(
-                    "SELECT s.id, (SELECT COUNT(*) FROM branches b WHERE b.session_id=s.id)
+                    "SELECT s.id,
+                            (SELECT COUNT(*) FROM branches b WHERE b.session_id=s.id),
+                            COALESCE((SELECT b.rewound FROM branches b WHERE b.session_id=s.id LIMIT 1), 0)
                      FROM sessions s WHERE s.name=?1",
                 )?
-                .query_row([&session], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_row([&session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .optional()?;
-            let Some((session_id, branch_count)) = info else {
+            let Some((session_id, branch_count, rewound)) = info else {
                 return Ok(Vec::new());
             };
             let mut page = Vec::new();
@@ -428,7 +431,7 @@ impl Database {
                     )?,
                 })
             };
-            if branch_count == 1 {
+            if branch_count == 1 && rewound == 0 {
                 let mut query = db.prepare_cached(
                     "SELECT e.id,e.sequence,e.run_id,b.name,e.kind,e.payload
                      FROM events e

@@ -64,6 +64,21 @@ impl Desktop {
                     "execute_command" => {
                         Some("Windows shell · Runs as your user with access to live files".to_owned())
                     }
+                    "plan_scratch_run" => {
+                        let path = operation
+                            .arguments()
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(".");
+                        let seconds = operation
+                            .arguments()
+                            .get("timeout_seconds")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(240);
+                        Some(format!(
+                            "Plan-mode scratch command · Subdir {path:?} · {seconds}s limit · Starts in this session's plan-scratch folder inside Optimal's data directory (not the project workspace). Runs as you, can access files outside that folder, and cannot be undone."
+                        ))
+                    }
                     _ => None,
                 };
                 let arguments = serde_json::to_string_pretty(approval.operation.arguments())

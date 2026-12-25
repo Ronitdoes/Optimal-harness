@@ -25,9 +25,13 @@ impl Drop for RunCleanup {
             if let Some(controls) = branch.controls.take() {
                 controls.cancellation.cancel();
             }
+            if let Some(suggestion) = branch.in_flight_suggestion.take() {
+                suggestion.cancellation.cancel();
+            }
             branch.preview = None;
             branch.activity.active = false;
             branch.activity.active_tools.clear();
+            branch.activity.last_finished_run = None;
             branch.activity.state = Some(RunState::Failed);
             branch.activity.status = Some(
                 "The run stopped unexpectedly. Inspect any outstanding operations before retrying."
@@ -143,6 +147,9 @@ impl Service {
         {
             let mut live = self.live.lock().expect("service live state");
             let branch = live.branches.entry(key.clone()).or_default();
+            if let Some(suggestion) = branch.in_flight_suggestion.take() {
+                suggestion.cancellation.cancel();
+            }
             *branch = LiveBranch {
                 activity: Activity {
                     active: true,
@@ -150,12 +157,16 @@ impl Service {
                     state: Some(RunState::Idle),
                     status: None,
                     active_tools: Vec::new(),
+                    last_finished_run: None,
                 },
                 preview: None,
                 controls: Some(Controls {
                     cancellation: cancellation.clone(),
                     input: controls,
                 }),
+                suggestion_consumed_run: branch.suggestion_consumed_run,
+                in_flight_suggestion: None,
+                rewind_epoch: branch.rewind_epoch,
             };
         }
         drop(change);
@@ -172,6 +183,8 @@ impl Service {
             cancellation,
             accepted: Some(accepted),
             terminal_state: None,
+            finished_run_id: None,
+            suggestion_eligible: false,
             _slot: slot,
         };
         let cleanup = RunCleanup {
@@ -191,6 +204,12 @@ impl Service {
             live.activity.active_tools.clear();
             if let Some(state) = job.terminal_state {
                 live.activity.state = Some(state);
+            }
+            if let Some(run_id) = job.finished_run_id {
+                live.activity.last_finished_run = Some(wire::FinishedRun {
+                    run_id,
+                    eligible: job.suggestion_eligible,
+                });
             }
             if let Err(error) = result {
                 if job.terminal_state.is_none() {

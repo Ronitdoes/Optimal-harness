@@ -92,10 +92,40 @@ impl Desktop {
         &self,
         entity: &Entity<Self>,
         run_id: i64,
-        duration_ms: u64,
+        first: usize,
+        end: usize,
+        duration_ms: Option<u64>,
         expanded: bool,
     ) -> Div {
-        let label = format!("Worked for {}", format_worked_duration(duration_ms));
+        let (is_active, label, suffix) = match duration_ms {
+            Some(ms) => (
+                false,
+                format!("Worked for {}", format_worked_duration(ms)),
+                None,
+            ),
+            None => {
+                let latest_run = self
+                    .transcript
+                    .task_lists
+                    .iter()
+                    .map(|l| l.run_id)
+                    .chain(self.transcript.items.iter().filter_map(|i| i.run_id))
+                    .max();
+                let is_active = self.transcript.activity.active
+                    && !self.transcript.runs.contains_key(&run_id)
+                    && Some(run_id) == latest_run;
+                let (thoughts, tools) = count_activity(&self.transcript.items[first..end]);
+                if is_active {
+                    let suffix = (thoughts > 0 || tools > 0)
+                        .then(|| format!(" · {}", activity_summary(thoughts, tools)));
+                    (true, "Working".to_owned(), suffix)
+                } else if thoughts == 0 && tools == 0 {
+                    (false, "Activity".to_owned(), None)
+                } else {
+                    (false, activity_summary(thoughts, tools), None)
+                }
+            }
+        };
         let handle = entity.clone();
         div().w_full().flex().items_center().pt_1().pb_1().child(
             div()
@@ -109,7 +139,16 @@ impl Desktop {
                 .text_color(rgb(MUTED))
                 .hover(|style| style.text_color(rgb(TEXT)))
                 .aria_expanded(expanded)
-                .child(label)
+                .child(if is_active {
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(self.working_shimmer.clone())
+                        .when_some(suffix, |row, text| row.child(text))
+                        .into_any_element()
+                } else {
+                    label.into_any_element()
+                })
                 .child(icon(if expanded { DOWN } else { RIGHT }, 13.))
                 .on_click(move |_, _, app| {
                     handle.update(app, |this, cx| {
@@ -128,35 +167,7 @@ impl Desktop {
         end: usize,
         expanded: bool,
     ) -> Div {
-        if expanded {
-            return div().w_full().h(px(2.));
-        }
-        let items = &self.transcript.items[first..end];
-        let mut thoughts = 0usize;
-        let mut calls = 0usize;
-        let mut results = 0usize;
-        for row in items {
-            let has_text = row
-                .message
-                .content
-                .iter()
-                .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()));
-            if !has_text
-                && row.message.content.iter().any(
-                    |part| matches!(part, Content::Reasoning { text } if !text.trim().is_empty()),
-                )
-            {
-                thoughts += 1;
-            }
-            for part in &row.message.content {
-                match part {
-                    Content::ToolCall(_) => calls += 1,
-                    Content::ToolResult { .. } => results += 1,
-                    _ => {}
-                }
-            }
-        }
-        let tools = calls.max(results);
+        let (thoughts, tools) = count_activity(&self.transcript.items[first..end]);
         let label = activity_summary(thoughts, tools);
         let handle = entity.clone();
         div().w_full().flex().flex_col().items_start().py_1().child(
@@ -164,9 +175,9 @@ impl Desktop {
                 button(("activity-group", id as usize), label)
                     .ghost()
                     .typography(TypographyRole::ToolLabel),
-                RIGHT,
+                if expanded { DOWN } else { RIGHT },
             )
-            .aria_expanded(false)
+            .aria_expanded(expanded)
             .on_click(move |_, _, app| {
                 handle.update(app, |this, cx| {
                     this.toggle_activity_group(id);
@@ -184,7 +195,9 @@ impl Desktop {
                 None,
                 false,
                 false,
+                false,
                 1.,
+                |_, _, _| {},
                 |_, _, _| {},
                 |_, _, _| {},
                 open_tool_detail(entity, row),
@@ -217,7 +230,15 @@ impl Desktop {
                     )
                 })
                 .children(row.message.content.iter().filter_map(|part| match part {
-                    Content::ToolCall(call) if !diff_calls.contains(&call.id) => {
+                    Content::ToolCall(call)
+                        if !diff_calls.contains(&call.id)
+                            && !matches!(
+                                call.name.as_str(),
+                                optimal_core::planning::MANAGE_TASKS_TOOL
+                                    | optimal_core::planning::SUBMIT_PLAN_TOOL
+                                    | optimal_core::questions::ASK_USER
+                            ) =>
+                    {
                         let entry = crate::app::history::paired_tool_entry(
                             &self.transcript.items,
                             &call.id,
@@ -249,6 +270,49 @@ pub(crate) fn format_worked_duration(ms: u64) -> String {
     } else {
         format!("{seconds}s")
     }
+}
+
+pub(crate) fn count_activity(items: &[TranscriptItem]) -> (usize, usize) {
+    let mut internal_calls = std::collections::HashSet::new();
+    let mut thoughts = 0usize;
+    let mut calls = 0usize;
+    let mut results = 0usize;
+    for row in items {
+        for part in &row.message.content {
+            if let Content::ToolCall(call) = part
+                && matches!(
+                    call.name.as_str(),
+                    optimal_core::planning::MANAGE_TASKS_TOOL
+                        | optimal_core::planning::SUBMIT_PLAN_TOOL
+                        | optimal_core::questions::ASK_USER
+                )
+            {
+                internal_calls.insert(call.id.as_str());
+            }
+        }
+    }
+    for row in items {
+        if row
+            .message
+            .content
+            .iter()
+            .any(|part| matches!(part, Content::Reasoning { text } if !text.trim().is_empty()))
+        {
+            thoughts += 1;
+        }
+        for part in &row.message.content {
+            match part {
+                Content::ToolCall(call) if !internal_calls.contains(call.id.as_str()) => calls += 1,
+                Content::ToolResult { call_id, .. }
+                    if !internal_calls.contains(call_id.as_str()) =>
+                {
+                    results += 1
+                }
+                _ => {}
+            }
+        }
+    }
+    (thoughts, calls.max(results))
 }
 
 pub(crate) fn activity_summary(thoughts: usize, tools: usize) -> String {

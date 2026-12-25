@@ -201,14 +201,12 @@ fn older_page_advances_even_if_a_collapsed_window_reengages_tail_follow() {
             ConversationRow::Activity {
                 first: 1,
                 end: 80,
-                expanded: true,
+                expanded: false,
                 ..
             },
-            ConversationRow::ActivityItem(1),
-            ..
         ]
     ));
-    assert_eq!(rows.len(), 81);
+    assert_eq!(rows.len(), 2);
 }
 
 #[test]
@@ -249,18 +247,16 @@ fn inline_diff_breaks_activity_groups_even_after_archiving() {
             ConversationRow::Activity {
                 first: 0,
                 end: 1,
-                expanded: true,
+                expanded: false,
                 ..
             },
-            ConversationRow::ActivityItem(0),
             ConversationRow::Message(1),
             ConversationRow::Activity {
                 first: 2,
                 end: 3,
-                expanded: true,
+                expanded: false,
                 ..
             },
-            ConversationRow::ActivityItem(2),
         ]
     ));
 }
@@ -364,7 +360,7 @@ fn completed_turn_compacts_intermediate_work_and_expands_in_order() {
                 run_id: 42,
                 first: 1,
                 end: 3,
-                duration_ms: 458_000,
+                duration_ms: Some(458_000),
                 expanded: false,
                 ..
             },
@@ -390,12 +386,6 @@ fn completed_turn_compacts_intermediate_work_and_expands_in_order() {
                 ..
             },
             ConversationRow::Message(1),
-            ConversationRow::Activity {
-                first: 2,
-                end: 3,
-                expanded: true,
-                ..
-            },
             ConversationRow::ActivityItem(2),
             ConversationRow::Message(3),
         ]
@@ -620,16 +610,14 @@ fn plans_and_task_lists_interleave_chronologically_and_hide_internal_tool_clutte
         rows.as_slice(),
         [
             ConversationRow::Message(0),
-            ConversationRow::Activity {
-                first: 1,
-                end: 2,
-                expanded: true,
+            ConversationRow::TurnSummary {
+                run_id: 1,
+                duration_ms: None,
+                expanded: false,
                 ..
             },
-            ConversationRow::ActivityItem(1),
             ConversationRow::TaskListCard(0),
             ConversationRow::PlanCard(0),
-            ConversationRow::Message(7),
             ConversationRow::TaskListCard(1),
             ConversationRow::Message(11),
         ]
@@ -857,10 +845,9 @@ fn tool_call_and_result_pairing_deduplicates_reads_commands_and_edits() {
             ConversationRow::Activity {
                 first: 0,
                 end: 1,
-                expanded: true,
+                expanded: false,
                 ..
             },
-            ConversationRow::ActivityItem(0),
             ConversationRow::Message(3),
         ]
     ));
@@ -868,4 +855,531 @@ fn tool_call_and_result_pairing_deduplicates_reads_commands_and_edits() {
     assert_eq!(paired_item.sequence, 2);
     assert_eq!(paired_val["status"], "success");
     assert!(diff_result_call_ids(&items).contains("e1"));
+}
+
+#[test]
+fn active_run_collapses_non_card_activity_and_preserves_expansion_on_completion() {
+    use optimal_core::planning::{ImplementationPlan, PlanStatus, TaskItem, TaskList, TaskStatus};
+    use optimal_core::questions::{Answers, QuestionCard, QuestionForm, QuestionStatus};
+
+    let mut items = vec![
+        item(1, 10, Message::text(Role::User, "Fix it")),
+        item(
+            2,
+            10,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::Reasoning {
+                    text: "Checking code".into(),
+                }],
+            },
+        ),
+        item(
+            4,
+            10,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolCall(ToolCall {
+                    id: "r1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"src/lib.rs"}"#.into(),
+                })],
+            },
+        ),
+        item(
+            5,
+            10,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolResult {
+                    call_id: "r1".into(),
+                    result: serde_json::json!({"status": "success"}),
+                }],
+            },
+        ),
+        item(
+            6,
+            10,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolResult {
+                    call_id: "e1".into(),
+                    result: serde_json::json!({
+                        "status": "applied",
+                        "result": {
+                            "path": "src/lib.rs",
+                            "diff": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+                        }
+                    }),
+                }],
+            },
+        ),
+        item(9, 10, Message::text(Role::Assistant, "All fixed.")),
+    ];
+    for entry in &mut items {
+        entry.run_id = Some(99);
+    }
+
+    let tasks = vec![TaskList {
+        id: "tl-99".into(),
+        run_id: 99,
+        created_sequence: 3,
+        last_sequence: 3,
+        phase: None,
+        created_at_ms: 100,
+        updated_at_ms: 100,
+        tasks: vec![TaskItem {
+            id: "t1".into(),
+            description: "Inspect and fix".into(),
+            status: TaskStatus::InProgress,
+            failure_reason: None,
+            position: 0,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        }],
+    }];
+    let plans = vec![ImplementationPlan {
+        id: "p-99".into(),
+        run_id: 99,
+        created_sequence: 7,
+        last_sequence: 7,
+        title: "Plan".into(),
+        content: "# Plan".into(),
+        content_artifact: None,
+        status: PlanStatus::AwaitingApproval,
+        feedback: None,
+        created_at_ms: 100,
+        updated_at_ms: 100,
+    }];
+    let questions = vec![QuestionCard {
+        id: 55,
+        run_id: 99,
+        tool_call_id: "ask-99".into(),
+        created_sequence: 8,
+        created_at_ms: 100,
+        completed_at_ms: None,
+        status: QuestionStatus::Pending,
+        form: QuestionForm {
+            questions: Vec::new(),
+        },
+        answers: Answers::new(),
+    }];
+
+    let collapsed = build_conversation_rows(
+        &items,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        (&plans, &tasks, &questions),
+        &BTreeSet::new(),
+        &HashMap::new(),
+    );
+    assert!(matches!(
+        collapsed.as_slice(),
+        [
+            ConversationRow::Message(0),
+            ConversationRow::TurnSummary {
+                run_id: 99,
+                duration_ms: None,
+                expanded: false,
+                ..
+            },
+            ConversationRow::TaskListCard(0),
+            ConversationRow::PlanCard(0),
+            ConversationRow::QuestionCard {
+                id: 55,
+                sequence: 8
+            },
+        ]
+    ));
+
+    let expanded_set = BTreeSet::from([99]);
+    let expanded = build_conversation_rows(
+        &items,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        (&plans, &tasks, &questions),
+        &expanded_set,
+        &HashMap::new(),
+    );
+    assert!(expanded.iter().any(|row| matches!(
+        row,
+        ConversationRow::TurnSummary {
+            run_id: 99,
+            duration_ms: None,
+            expanded: true,
+            ..
+        }
+    )));
+    assert!(
+        expanded
+            .iter()
+            .any(|row| matches!(row, ConversationRow::ActivityItem(2)))
+    );
+    assert!(
+        !expanded
+            .iter()
+            .any(|row| matches!(row, ConversationRow::Activity { .. }))
+    );
+    assert!(
+        expanded
+            .iter()
+            .any(|row| matches!(row, ConversationRow::Message(4)))
+    );
+
+    let runs = BTreeMap::from([(
+        99,
+        RunCompletion {
+            active_ms: 5_000,
+            final_event_id: Some(9),
+            has_intermediate: true,
+        },
+    )]);
+    let completed = build_conversation_rows(
+        &items,
+        &runs,
+        &BTreeMap::new(),
+        (&plans, &tasks, &questions),
+        &expanded_set,
+        &HashMap::new(),
+    );
+    assert!(completed.iter().any(|row| matches!(
+        row,
+        ConversationRow::TurnSummary {
+            run_id: 99,
+            duration_ms: Some(5_000),
+            expanded: true,
+            ..
+        }
+    )));
+    assert!(
+        completed
+            .iter()
+            .any(|row| matches!(row, ConversationRow::Message(5)))
+    );
+}
+
+#[test]
+fn non_completed_run_keeps_final_stop_answer_outside_collapsed_turn() {
+    use optimal_core::model::FinishReason;
+
+    let mut stop_msg = Message::text(Role::Assistant, "Full final report.");
+    stop_msg.metadata.finish_reason = Some(FinishReason::Stop);
+    stop_msg.content.push(Content::Reasoning {
+        text: "Final synthesis".into(),
+    });
+
+    let mut items = vec![
+        item(1, 10, Message::text(Role::User, "recheck now")),
+        item(
+            2,
+            10,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolCall(ToolCall {
+                    id: "r1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                })],
+            },
+        ),
+        item(
+            3,
+            10,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolResult {
+                    call_id: "r1".into(),
+                    result: serde_json::json!({"status": "success"}),
+                }],
+            },
+        ),
+        item(4, 10, stop_msg.clone()),
+        item(
+            5,
+            10,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolCall(ToolCall {
+                    id: "t1".into(),
+                    name: MANAGE_TASKS_TOOL.into(),
+                    arguments: r#"{"action":"update"}"#.into(),
+                })],
+            },
+        ),
+        item(
+            6,
+            10,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolResult {
+                    call_id: "t1".into(),
+                    result: serde_json::json!({"status": "success"}),
+                }],
+            },
+        ),
+    ];
+    for entry in &mut items {
+        entry.run_id = Some(351);
+    }
+
+    let collapsed = build_conversation_rows(
+        &items,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        (&[], &[], &[]),
+        &BTreeSet::new(),
+        &HashMap::new(),
+    );
+    assert!(matches!(
+        collapsed.as_slice(),
+        [
+            ConversationRow::Message(0),
+            ConversationRow::TurnSummary {
+                run_id: 351,
+                first: 1,
+                end: 3,
+                duration_ms: None,
+                final_event_id: Some(4),
+                expanded: false,
+            },
+            ConversationRow::Message(3),
+        ]
+    ));
+
+    let mut with_more_work = items;
+    with_more_work.push(TranscriptItem {
+        id: 7,
+        event_id: 7,
+        sequence: 7,
+        run_id: Some(351),
+        bytes: 10,
+        message: Message {
+            role: Role::Assistant,
+            metadata: MessageMetadata::default(),
+            content: vec![Content::ToolCall(ToolCall {
+                id: "r2".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"b.txt"}"#.into(),
+            })],
+        },
+    });
+    let collapsed_more = build_conversation_rows(
+        &with_more_work,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        (&[], &[], &[]),
+        &BTreeSet::new(),
+        &HashMap::new(),
+    );
+    assert!(matches!(
+        collapsed_more.as_slice(),
+        [
+            ConversationRow::Message(0),
+            ConversationRow::TurnSummary {
+                run_id: 351,
+                first: 1,
+                end: 7,
+                duration_ms: None,
+                final_event_id: None,
+                expanded: false,
+            },
+        ]
+    ));
+}
+
+#[test]
+fn count_activity_counts_thoughts_on_messages_with_narration_text() {
+    let items = [
+        TranscriptItem {
+            run_id: Some(50),
+            ..item(
+                1,
+                10,
+                Message {
+                    role: Role::Assistant,
+                    metadata: MessageMetadata::default(),
+                    content: vec![
+                        Content::Reasoning {
+                            text: "Plan survey".into(),
+                        },
+                        Content::Text {
+                            text: "Surveying repo state.".into(),
+                        },
+                        Content::ToolCall(ToolCall {
+                            id: "c1".into(),
+                            name: "execute_command".into(),
+                            arguments: "{}".into(),
+                        }),
+                    ],
+                },
+            )
+        },
+        TranscriptItem {
+            run_id: Some(50),
+            ..item(
+                2,
+                10,
+                Message {
+                    role: Role::Assistant,
+                    metadata: MessageMetadata::default(),
+                    content: vec![
+                        Content::Reasoning {
+                            text: "Check config".into(),
+                        },
+                        Content::Text {
+                            text: "Inspecting CI config.".into(),
+                        },
+                        Content::ToolCall(ToolCall {
+                            id: "c2".into(),
+                            name: "read_file".into(),
+                            arguments: "{}".into(),
+                        }),
+                    ],
+                },
+            )
+        },
+    ];
+    let (thoughts, tools) = crate::rendering::transcript::count_activity(&items);
+    assert_eq!((thoughts, tools), (2, 2));
+    assert_eq!(
+        crate::rendering::transcript::activity_summary(thoughts, tools),
+        "2 thoughts, 2 tool calls"
+    );
+}
+
+#[test]
+fn live_preview_text_hides_behind_collapsed_working_when_work_context_exists() {
+    use crate::rendering::transcript::should_hide_live_preview_text;
+
+    assert!(!should_hide_live_preview_text(
+        true, true, false, false, false, false
+    ));
+    assert!(should_hide_live_preview_text(
+        true, true, true, false, false, false
+    ));
+    assert!(should_hide_live_preview_text(
+        true, true, false, true, false, false
+    ));
+    assert!(should_hide_live_preview_text(
+        true, true, false, false, true, false
+    ));
+    assert!(should_hide_live_preview_text(
+        true, true, false, false, false, true
+    ));
+    assert!(!should_hide_live_preview_text(
+        false, true, true, true, true, true
+    ));
+    assert!(!should_hide_live_preview_text(
+        true, false, true, true, true, true
+    ));
+}
+
+#[test]
+fn live_toggle_stays_visible_when_expanded_without_turn_summary() {
+    use crate::rendering::transcript::should_show_live_toggle;
+
+    assert!(should_show_live_toggle(
+        true, false, true, false, false, false
+    ));
+    assert!(should_show_live_toggle(
+        true, false, false, true, false, false
+    ));
+    assert!(should_show_live_toggle(
+        true, false, false, false, true, true
+    ));
+    assert!(!should_show_live_toggle(
+        true, false, false, false, true, false
+    ));
+    assert!(!should_show_live_toggle(
+        true, false, false, false, false, true
+    ));
+    assert!(!should_show_live_toggle(true, true, true, true, true, true));
+    assert!(!should_show_live_toggle(
+        false, false, true, true, true, true
+    ));
+}
+
+#[test]
+fn completed_intermediate_only_run_stays_folded_inside_turn_summary() {
+    let mut items = vec![
+        item(1, 10, Message::text(Role::User, "Run checks")),
+        item(2, 10, Message::text(Role::Assistant, "Checking status...")),
+        item(
+            3,
+            10,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolCall(ToolCall {
+                    id: "c1".into(),
+                    name: "execute_command".into(),
+                    arguments: "{}".into(),
+                })],
+            },
+        ),
+    ];
+    for entry in &mut items {
+        entry.run_id = Some(77);
+    }
+    let runs = BTreeMap::from([(
+        77,
+        RunCompletion {
+            active_ms: 12_000,
+            final_event_id: None,
+            has_intermediate: true,
+        },
+    )]);
+
+    let collapsed = build_conversation_rows(
+        &items,
+        &runs,
+        &BTreeMap::new(),
+        (&[], &[], &[]),
+        &BTreeSet::new(),
+        &HashMap::new(),
+    );
+    assert!(matches!(
+        collapsed.as_slice(),
+        [
+            ConversationRow::Message(0),
+            ConversationRow::TurnSummary {
+                run_id: 77,
+                first: 1,
+                end: 3,
+                duration_ms: Some(12_000),
+                final_event_id: None,
+                expanded: false,
+            },
+        ]
+    ));
+
+    let expanded = build_conversation_rows(
+        &items,
+        &runs,
+        &BTreeMap::new(),
+        (&[], &[], &[]),
+        &BTreeSet::from([77]),
+        &HashMap::new(),
+    );
+    assert!(matches!(
+        expanded.as_slice(),
+        [
+            ConversationRow::Message(0),
+            ConversationRow::TurnSummary {
+                run_id: 77,
+                expanded: true,
+                ..
+            },
+            ConversationRow::Message(1),
+            ConversationRow::ActivityItem(2),
+        ]
+    ));
 }

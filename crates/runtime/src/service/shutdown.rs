@@ -12,9 +12,12 @@ impl Service {
             "The service has active runs. Finish or stop them before shutting down."
         );
         live.stopping = true;
-        for branch in live.branches.values() {
+        for branch in live.branches.values_mut() {
             if let Some(controls) = &branch.controls {
                 controls.input.suspend.cancel();
+            }
+            if let Some(suggestion) = branch.in_flight_suggestion.take() {
+                suggestion.cancellation.cancel();
             }
         }
         #[cfg(feature = "workspace")]

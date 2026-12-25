@@ -566,6 +566,28 @@ fn run_completions(
     drop(msg_rows);
     drop(msg_stmt);
 
+    let mut rescued_stmt = db.prepare_cached(
+        "SELECT DISTINCT run_id
+         FROM events INDEXED BY events_by_run_kind_seq
+         WHERE run_id IN (SELECT value FROM json_each(?1))
+           AND kind = 'premature_stop_gate'
+           AND json_extract(payload, '$.action') = 'rescued'",
+    )?;
+    let rescued_runs: Vec<i64> = rescued_stmt
+        .query_map([&completed_json], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(rescued_stmt);
+    for run_id in rescued_runs {
+        if let Some(promoted_id) = rescued_final_event_id(db, run_id)?
+            && let Some(info) = map.get_mut(&run_id)
+            && info.final_event_id != Some(promoted_id)
+        {
+            info.final_event_id = Some(promoted_id);
+            info.has_intermediate = true;
+            reasoning_event_to_run.insert(promoted_id, run_id);
+        }
+    }
+
     if !reasoning_event_to_run.is_empty() {
         let event_ids: Vec<i64> = reasoning_event_to_run.keys().copied().collect();
         let event_ids_json = serde_json::to_string(&event_ids)?;
@@ -664,16 +686,19 @@ fn run_completion(db: &Connection, run_id: i64) -> Result<Option<RunCompletion>>
 
     let final_event_id = match final_event_id {
         Some(id) => Some(id),
-        None => db
-            .prepare_cached(
-                "SELECT id
-                 FROM events INDEXED BY events_by_run_kind_seq
-                 WHERE run_id=?1 AND kind='message'
-                   AND json_extract(payload, '$.role') = 'assistant'
-                 ORDER BY sequence DESC LIMIT 1",
-            )?
-            .query_row([run_id], |row| row.get(0))
-            .optional()?,
+        None => match rescued_final_event_id(db, run_id)? {
+            Some(id) => Some(id),
+            None => db
+                .prepare_cached(
+                    "SELECT id
+                     FROM events INDEXED BY events_by_run_kind_seq
+                     WHERE run_id=?1 AND kind='message'
+                       AND json_extract(payload, '$.role') = 'assistant'
+                     ORDER BY sequence DESC LIMIT 1",
+                )?
+                .query_row([run_id], |row| row.get(0))
+                .optional()?,
+        },
     };
 
     let has_intermediate = match final_event_id {
@@ -715,6 +740,89 @@ fn run_completion(db: &Connection, run_id: i64) -> Result<Option<RunCompletion>>
         final_event_id,
         has_intermediate,
     }))
+}
+
+fn rescued_final_event_id(db: &Connection, run_id: i64) -> Result<Option<i64>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, sequence, kind, payload
+         FROM events INDEXED BY events_by_run_kind_seq
+         WHERE run_id = ?1 AND kind IN ('premature_stop_gate', 'message')
+         ORDER BY sequence ASC",
+    )?;
+    let mut rows = stmt.query([run_id])?;
+    let mut last_rescued_seq: Option<i64> = None;
+    let mut candidate: Option<(usize, i64)> = None;
+    let mut messages: Vec<(i64, i64, Message)> = Vec::new();
+    let mut internal_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let seq: i64 = row.get(1)?;
+        let kind: String = row.get(2)?;
+        let payload: String = row.get(3)?;
+        if kind == "premature_stop_gate" {
+            if let Ok(value) = serde_json::from_str::<Value>(&payload)
+                && value["action"] == "rescued"
+            {
+                last_rescued_seq = Some(seq);
+            }
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Message>(&payload) else {
+            continue;
+        };
+        for part in &msg.content {
+            if let Content::ToolCall(call) = part
+                && matches!(
+                    call.name.as_str(),
+                    optimal_core::planning::MANAGE_TASKS_TOOL
+                        | optimal_core::planning::SUBMIT_PLAN_TOOL
+                        | optimal_core::questions::ASK_USER
+                )
+            {
+                internal_calls.insert(call.id.clone());
+            }
+        }
+        let idx = messages.len();
+        if last_rescued_seq.is_some()
+            && msg.role == Role::Assistant
+            && msg.metadata.finish_reason == Some(optimal_core::model::FinishReason::Stop)
+            && !msg
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::ToolCall(_)))
+            && msg
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::Text { text } if !text.trim().is_empty()))
+        {
+            candidate = Some((idx, id));
+        }
+        messages.push((id, seq, msg));
+    }
+    let Some((candidate_idx, candidate_id)) = candidate else {
+        return Ok(None);
+    };
+    let only_internal_after = messages[candidate_idx + 1..].iter().all(|(_, _, msg)| {
+        msg.content.iter().all(|part| match part {
+            Content::ToolCall(call) => matches!(
+                call.name.as_str(),
+                optimal_core::planning::MANAGE_TASKS_TOOL
+                    | optimal_core::planning::SUBMIT_PLAN_TOOL
+                    | optimal_core::questions::ASK_USER
+            ),
+            Content::ToolResult { call_id, .. } => internal_calls.contains(call_id.as_str()),
+            _ => true,
+        })
+    });
+    if !only_internal_after {
+        return Ok(None);
+    }
+    let had_internal_follow_up = messages[candidate_idx + 1..].iter().any(|(_, _, msg)| {
+        msg.content
+            .iter()
+            .any(|part| matches!(part, Content::ToolCall(_) | Content::ToolResult { .. }))
+    });
+    Ok(had_internal_follow_up.then_some(candidate_id))
 }
 
 fn encoded_size(message: &Message) -> Result<usize> {

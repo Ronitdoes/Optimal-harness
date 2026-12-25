@@ -122,6 +122,75 @@ async fn powershell_preserves_native_exit_codes_with_stderr_and_pipelines() {
 }
 
 #[tokio::test]
+async fn powershell_timeout_keeps_partial_output_written_before_the_deadline() {
+    let scratch = scratch();
+    let root = scratch.path();
+    let run = workspace(root).start_run();
+    let timed_out = tool(
+        &run,
+        "execute_command",
+        json!({
+            "shell": "powershell",
+            "command": "Write-Output 'before'; Start-Sleep -Seconds 5",
+            "timeout_seconds": 1
+        }),
+    )
+    .await;
+    let ToolOutcome::Interrupted {
+        result: Some(timeout_res),
+    } = timed_out
+    else {
+        panic!("expected command_timeout: {timed_out:?}");
+    };
+    assert_eq!(timeout_res["interruption_reason"], "command_timeout");
+    println!(
+        "small elapsed={} stdout=[{}] stderr=[{}]",
+        timeout_res["elapsed_ms"],
+        timeout_res["stdout"].as_str().unwrap_or(""),
+        timeout_res["stderr"].as_str().unwrap_or("")
+    );
+
+    let burst = tool(
+        &run,
+        "execute_command",
+        json!({
+            "shell": "powershell",
+            "command": "1..4000 | ForEach-Object { Write-Output \"burst-line-$_\" }; Start-Sleep -Seconds 5",
+            "timeout_seconds": 1
+        }),
+    )
+    .await;
+    let ToolOutcome::Interrupted {
+        result: Some(burst_res),
+    } = burst
+    else {
+        panic!("expected command_timeout: {burst:?}");
+    };
+    let text = burst_res["stdout"].as_str().unwrap_or("");
+    println!(
+        "burst elapsed={} bytes={} lines={} tail=[{}]",
+        burst_res["elapsed_ms"],
+        text.len(),
+        text.lines().count(),
+        text.lines().last().unwrap_or("")
+    );
+    assert_eq!(burst_res["interruption_reason"], "command_timeout");
+    assert_eq!(burst_res["truncated"], true);
+    assert!(
+        !text.is_empty(),
+        "expected partial stdout before timeout, got empty output: {burst_res}"
+    );
+    assert!(
+        text.contains("burst-line-1"),
+        "expected burst prefix in partial stdout: {text}"
+    );
+    let output_limit = burst_res["output_limit_bytes"]
+        .as_u64()
+        .unwrap_or(crate::runner::OUTPUT_LIMIT as u64) as usize;
+    assert!(text.len() <= output_limit);
+}
+
+#[tokio::test]
 async fn shell_selectors_are_canonical_before_approval_and_execution() {
     let directory = scratch();
     let run = workspace(directory.path()).start_run();

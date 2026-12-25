@@ -31,9 +31,11 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ("new_text", Text, false),
     ];
     const BG_ACTIONS: &[&str] = &["start", "list", "logs", "write", "stop", "port_owner"];
-    const WAIT_KINDS: &[&str] = &["port", "http", "sleep"];
+    const WAIT_KINDS: &[&str] = &["port", "http", "sleep", "process_exit", "log_match"];
     const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
     const STREAMS: &[&str] = &["stdout", "stderr"];
+    const LOG_STREAMS: &[&str] = &["stdout", "stderr", "combined"];
+    const DIFF_SCOPES: &[&str] = &["all", "staged", "unstaged"];
     const SEARCH_MODES: &[&str] = &["content", "filename"];
 
     let scope = if cfg!(unix) {
@@ -42,7 +44,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         "on a fixed local NTFS drive with a revision for edits"
     };
     let read_help = format!(
-        "Read up to 2000 lines (max_lines: 1–2000) of a UTF-8 file {scope}. Serialized line entries have a 65536-byte budget per page, including JSON escaping and line metadata. By default a read returns a full page. start_line is one-based. byte_offset is a zero-based UTF-8 byte offset on start_line after any BOM and must land on a character boundary. fully_read covers this response only. If revision_changed is true, discard earlier pages. Continue with next_line and set byte_offset to next_byte_offset when present, or omit byte_offset for a new line; the optional next object bundles both continuation values."
+        "Read up to 2000 lines of a UTF-8 file {scope}. Defaults: max_line_chars 2000 (64–65536), 65536-byte page budget. start_line is 1-based; byte_offset is a 0-based UTF-8 offset within start_line (after any BOM on line 1). Continue with next_line and next_byte_offset; reached_eof marks EOF and truncation_reason gives line_limit, line_width, or byte_budget."
     );
     let definitions: Vec<(&str, &str, Fields)> = vec![
         (
@@ -53,20 +55,25 @@ fn build_definitions() -> Vec<ToolDefinition> {
                 ("start_line", Integer, false),
                 ("max_lines", Integer, false),
                 ("byte_offset", Integer, false),
+                ("max_line_chars", Integer, false),
             ],
         ),
         (
             "list_files",
             if cfg!(unix) {
-                "List a local directory using an absolute or project-relative path. Use . for the project root. Set include_revisions for file revisions."
+                "List a local directory (. for root). Set offset to continue a truncated listing (check next_offset and total_entries). Set include_revisions for file revisions. Skipped search entries set excluded_from_default_search."
             } else {
-                "List a directory on a fixed local NTFS drive. Paths can be absolute or relative to the workspace. Path defaults to . for the workspace root. Set include_revisions for file revisions."
+                "List a directory on a fixed NTFS drive (. for root). Set offset to continue a truncated listing (check next_offset and total_entries). Set include_revisions for file revisions. Skipped search entries set excluded_from_default_search."
             },
-            &[("path", Text, false), ("include_revisions", Boolean, false)],
+            &[
+                ("path", Text, false),
+                ("include_revisions", Boolean, false),
+                ("offset", Integer, false),
+            ],
         ),
         (
             "search",
-            r"Search with a regular expression in content or filename mode (case-sensitive by default; use (?i) or case_sensitive: false for case-insensitive matching). Path defaults to .; mode defaults to content. Filename mode matches local file paths. Use \.md$ for Markdown files. By default search skips target, node_modules, .next, .venv, __pycache__, nested Git checkouts, and lockfiles; set include_excluded: true or include_lockfiles: true to inspect them. When coverage_complete is false, check exclusions and limits before inferring absence. Results default to 100 matches (max 1000 via max_matches). Results include matches and structured hits ({path, line?, text?}).",
+            r"Regex search in content (default) or filename mode (path defaults to ., case-sensitive by default). Skips build dirs, nested Git repos, and lockfiles unless include_excluded or include_lockfiles is true. Strips leading UTF-8 BOM. Returns matches (max_matches: 1–1000, default 100); set include_hits for structured hits.",
             &[
                 ("path", Text, false),
                 ("pattern", Text, true),
@@ -75,11 +82,12 @@ fn build_definitions() -> Vec<ToolDefinition> {
                 ("include_excluded", Boolean, false),
                 ("include_lockfiles", Boolean, false),
                 ("case_sensitive", Boolean, false),
+                ("include_hits", Boolean, false),
             ],
         ),
         (
             "write_file",
-            "Create a new UTF-8 file or rewrite an existing file directly with a revision from read_file (returns the updated revision). content is required unless restore_deleted is true. With a revision, set propose to true to return an unapplied replacement patch; propose requires a revision. To restore the last deletion in this run, supply the same path and restore_deleted: true instead of content, revision, or propose (returns the recreated file's new revision).",
+            "Create a UTF-8 file or replace one with revision (returns new revision). With revision, propose: true previews without writing. restore_deleted: true restores the latest deletion in this run (omit content/revision/propose).",
             &[
                 ("path", Text, true),
                 ("content", Text, false),
@@ -90,17 +98,17 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "propose_edit",
-            "Use a revision from read_file to propose a precise edit. Review the diff, then use edit_file to apply it.",
+            "Propose a diff using a revision from read_file without changing the file; apply with edit_file. Use edit_file directly when no separate review diff is needed.",
             EDIT_FIELDS,
         ),
         (
             "edit_file",
-            "Apply a precise edit directly to an existing UTF-8 file using a revision from read_file (returns the updated revision). If the file is in use or needs recovery, stop instead of deleting and recreating it.",
+            "Apply a targeted edit to a UTF-8 file directly in one call using its revision (returns new revision). Use propose_edit first only when a review diff is needed before applying.",
             EDIT_FIELDS,
         ),
         (
             "delete_file",
-            "Delete one UTF-8 file with the revision from read_file. Set preview to true to inspect size and SHA-256 before deletion. The result includes the deleted text and may report pending_handles when a compatible reader is still open.",
+            "Delete one UTF-8 or binary file using its revision from read_file or list_files(include_revisions: true). Deletion runs directly in one call; omit preview unless you need a dry run that reports bytes and SHA-256 without deleting. Binary deletions set binary: true.",
             &[
                 ("path", Text, true),
                 ("revision", Text, true),
@@ -109,17 +117,17 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "delete_directory",
-            "Delete one empty local directory. Requires write permission and follows the write approval rules. Non-empty directories, the workspace root, drive roots and reparse points are rejected.",
+            "Delete one empty local directory (rejects non-empty dirs, roots, and reparse points).",
             &[("path", Text, true)],
         ),
         (
             "batch_file_ops",
-            "Apply 1–64 revision-checked file operations (write, edit, delete) in one call under a single approval, returning per-file results and updated revisions. Each item requires action and path; write requires content (set revision to replace), edit requires revision, old_text and new_text, and delete requires revision. Validation errors identify the item position and action.",
+            "Apply 1–64 revision-checked write/edit/delete ops under one approval. Validation errors reject the whole batch before dispatch; stale revisions fail only that item (status: 'partial').",
             &[("operations", ObjectArray(BATCH_OP_FIELDS), true)],
         ),
         (
             "execute_command",
-            "Run a live Windows command with the curated environment. Use command with cmd (default), powershell (Windows PowerShell) or pwsh (PowerShell 7 if installed). For other direct executables use shell=argv with program and args only (do not use argv with program=cmd and /c; use shell=cmd for cmd command strings). Supplying program without command or shell infers argv. Use shell=powershell or shell=argv for non-ASCII literals (cmd may mangle non-ASCII text via Windows code-page conversion). Set timeout_seconds to 1–600 (default 240). The working directory defaults to the workspace and accepts absolute and parent-relative paths. Changes affect real files immediately. For concurrent diagnostics use simple cmd built-ins (ver, dir /b) or shell=powershell directly (Get-Location, Get-ChildItem -Name, [Environment]::OSVersion.VersionString). Run external programs separately.",
+            "Run a live Windows command: cmd (default), powershell, pwsh, or argv (program + args only). powershell/pwsh decode CLIXML stderr unless raw_stderr: true. Use powershell/argv or unicode_output: true for non-ASCII. timeout_seconds: 1–600 (default 240). path defaults to workspace.",
             &[
                 ("command", Text, false),
                 ("path", Text, false),
@@ -128,22 +136,34 @@ fn build_definitions() -> Vec<ToolDefinition> {
                 ("args", StringArray, false),
                 #[cfg(not(unix))]
                 ("unicode_output", Boolean, false),
+                ("raw_stderr", Boolean, false),
                 ("timeout_seconds", Integer, false),
             ],
         ),
         (
             "git_status",
-            "Show staged, unstaged and untracked file changes. Use path for a local directory or file for one exact local file; omit both for the repository root. Results include porcelain, structured changes, and path_base; porcelain and change paths are relative to path_base. Use list_files to find empty directories.",
-            &[("path", Text, false), ("file", Text, false)],
+            "Show staged, unstaged, and untracked changes for path or file. Returns porcelain and path_base; set include_changes: true for structured changes.",
+            &[
+                ("path", Text, false),
+                ("file", Text, false),
+                ("include_changes", Boolean, false),
+            ],
         ),
         (
             "git_diff",
-            "Show staged and unstaged patches and untracked status. Use path for a local directory or file for one exact local file; omit both for the repository root. Results include porcelain, structured changes, and path_base; porcelain and change paths are relative to path_base. If a directory result reaches the capture limit, request the relevant file directly.",
-            &[("path", Text, false), ("file", Text, false)],
+            "Show git diff and status for directory path or single file (use file, not path, for a file). Supports include_changes, stat (line counts), scope (all/staged/unstaged), and range (Windows ref or A..B).",
+            &[
+                ("path", Text, false),
+                ("file", Text, false),
+                ("include_changes", Boolean, false),
+                ("stat", Boolean, false),
+                ("scope", Enum(DIFF_SCOPES), false),
+                ("range", Text, false),
+            ],
         ),
         (
             "read_command_output",
-            "Read or regex-search stdout or stderr from one of the 16 most recent commands in the current run. Use command_output_ref as output_ref and stream stdout or stderr. Page 4–16384 bytes per call (max_bytes) or pass pattern to filter matching lines.",
+            "Page (max_bytes: 4–16384) or regex-filter stdout/stderr from the 16 most recent truncated commands via command_output_ref.",
             &[
                 ("output_ref", Text, true),
                 ("stream", Enum(STREAMS), true),
@@ -154,7 +174,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bg_process",
-            "Manage persistent session-scoped background processes and ConPTY terminals that survive across tool calls and turns until stopped or session shutdown. Shell modes are cmd, powershell, pwsh (if installed), or argv; path defaults to the workspace and program without command or shell infers argv. Actions: 'start' (command/shell/program/args, path?, pty?), 'list', 'logs' (requires session_id; stream?, offset?, max_bytes?, pattern?), 'write' (requires session_id and input; append_newline?), 'stop' (requires session_id), 'port_owner' (requires port).",
+            "Manage persistent background processes/ConPTYs: start (cmd/powershell/pwsh/argv, path?, pty?), list, logs (session_id), write (session_id, input), stop (session_id), port_owner (port). pty: true runs PowerShell interactively; non-PTY PowerShell stderr decodes CLIXML.",
             &[
                 ("action", Enum(BG_ACTIONS), true),
                 ("session_id", Text, false),
@@ -176,7 +196,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "wait_for",
-            "Wait cleanly without shell polling loops. kind='port' requires port (1–65535, optional host), kind='http' requires url and optional expected_status (100–599), kind='sleep' requires duration_ms (1–30000). Bounds: timeout_ms 100–120000 (default 30000), poll_interval_ms 50–5000 (default 200). Optional session_id exits early with logs if that background process dies.",
+            "Wait for port, http (url, expected_status?), sleep (duration_ms: 1–30000), process_exit (session_id), or log_match (session_id, pattern, stream?). timeout_ms: 100–120000 (default 30000); poll_interval_ms: 50–5000 (default 200).",
             &[
                 ("kind", Enum(WAIT_KINDS), true),
                 ("host", Text, false),
@@ -187,6 +207,8 @@ fn build_definitions() -> Vec<ToolDefinition> {
                 ("timeout_ms", Integer, false),
                 ("poll_interval_ms", Integer, false),
                 ("session_id", Text, false),
+                ("pattern", Text, false),
+                ("stream", Enum(LOG_STREAMS), false),
             ],
         ),
         (
@@ -211,7 +233,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
             description: match name {
                 "bg_process" if cfg!(unix) => "Manage session background processes. Use start (sh command or argv program/args, optional path and pty), list, logs, write, stop, or port_owner. Use session_id for logs, write and stop. Action-specific fields are required as listed in the action name: logs requires session_id, write requires session_id and input, stop requires session_id, and port_owner requires port.".into(),
                 "execute_command" if cfg!(unix) => "Run one approved foreground command as the current user. Use command for /bin/sh (sh), or program with literal args (argv). Supplying program without command or shell infers argv. Set path to an absolute or project-relative directory and timeout_seconds to 1–600 (default 60). Commands can access files outside the project. Changes are live and cannot be undone by Optimal. Do not start background jobs. For concurrent diagnostics use pwd or absolute system commands such as /bin/ls -la and /usr/bin/uname -a.".into(),
-                "delete_file" if cfg!(unix) => "Delete one UTF-8 local file using its current revision. Set preview to true to check the diff, size and SHA-256 first. A successful deletion retains a private recovery record.".into(),
+                "delete_file" if cfg!(unix) => "Delete one local file (UTF-8 or binary) using the revision from read_file or list_files(include_revisions: true). Deletion executes directly in one call; omit preview unless you need a dry run that inspects size and SHA-256 first. Text deletions include content; binary deletions set binary: true and omit content. A successful deletion retains a private recovery record.".into(),
                 "write_file" if cfg!(unix) => "Create a UTF-8 file in an existing local directory or replace one using its revision. content is required unless restore_deleted is true. Set propose to true with a revision for a preview. Use restore_deleted alone with the path to restore a deletion in this run.".into(),
                 _ => description.into(),
             },

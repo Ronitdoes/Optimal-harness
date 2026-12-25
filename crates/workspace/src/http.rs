@@ -54,9 +54,15 @@ impl HttpRequest {
             let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
                 Error::InvalidDetail("headers must contain valid HTTP header names and values.")
             })?;
-            let value = HeaderValue::from_str(text).map_err(|_| {
-                Error::InvalidDetail("headers must contain valid HTTP header names and values.")
-            })?;
+            let value = if !text.is_ascii() {
+                return Err(Error::InvalidDetail(
+                    "HTTP header values must contain visible ASCII characters only.",
+                ));
+            } else {
+                HeaderValue::from_str(text).map_err(|_| {
+                    Error::InvalidDetail("headers must contain valid HTTP header names and values.")
+                })?
+            };
             headers.insert(key, value);
         }
         Ok(headers)
@@ -97,6 +103,40 @@ impl HttpRequest {
     }
 }
 
+fn format_reqwest_error(err: &reqwest::Error, timeout: Duration) -> String {
+    if err.is_timeout() {
+        return format!("timed out after {}s ({err})", timeout.as_secs());
+    }
+    let mut parts = Vec::new();
+    let prefix = if err.is_connect() {
+        "connection failed"
+    } else if err.is_request() {
+        "request failed"
+    } else {
+        ""
+    };
+    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    let mut depth = 0usize;
+    while let Some(source) = current {
+        if depth >= 6 {
+            break;
+        }
+        let text = source.to_string();
+        if !text.is_empty() && !parts.iter().any(|existing: &String| existing == &text) {
+            parts.push(text);
+        }
+        current = source.source();
+        depth += 1;
+    }
+    if parts.is_empty() {
+        err.to_string()
+    } else if prefix.is_empty() {
+        format!("{err}: {}", parts.join(": "))
+    } else {
+        format!("{prefix}: {}", parts.join(": "))
+    }
+}
+
 pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Result<Value> {
     let started = Instant::now();
     let client = reqwest::Client::builder()
@@ -112,13 +152,7 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
     let mut response = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::Cancelled),
-        res = builder.send() => res.map_err(|err| {
-            if err.is_timeout() {
-                Error::HttpFailed(format!("timed out after {}s ({err})", req.timeout.as_secs()))
-            } else {
-                Error::HttpFailed(err.to_string())
-            }
-        })?,
+        res = builder.send() => res.map_err(|err| Error::HttpFailed(format_reqwest_error(&err, req.timeout)))?,
     };
 
     let status_code = response.status().as_u16();
@@ -222,5 +256,38 @@ mod tests {
         server.join().unwrap();
         assert_eq!(value["headers"]["content-length"], "2");
         assert_eq!(value["headers"]["set-cookie"], json!(["a=1", "b=2"]));
+    }
+
+    #[tokio::test]
+    async fn connection_refused_error_includes_underlying_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = execute(
+            HttpRequest {
+                method: Method::GET,
+                url: Url::parse(&format!("http://{addr}/")).unwrap(),
+                headers: HeaderMap::new(),
+                body: None,
+                timeout: Duration::from_secs(5),
+                max_bytes: 1024,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        let message = err.to_string().to_ascii_lowercase();
+        assert!(
+            message.contains("connection failed") || message.contains("refused"),
+            "expected underlying cause in error: {message}"
+        );
+    }
+
+    #[test]
+    fn non_ascii_header_values_are_rejected() {
+        let err = HttpRequest::parse_headers(Some(r#"{"X-Test":"héllo"}"#))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ASCII"), "{err}");
     }
 }

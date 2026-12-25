@@ -71,8 +71,17 @@ async fn live_search_invalidates_ignore_rules_and_preserves_literal_semantics() 
     fs::write(root.join(".ignore"), "b.txt\n").unwrap();
     let literal = result(tool(&run, "search", query.clone()).await);
     assert_eq!(literal["matches"], json!(["a.txt:1:λ needle"]));
+    assert!(literal.get("hits").is_none());
+    let with_hits = result(
+        tool(
+            &run,
+            "search",
+            json!({"pattern":"needle","include_hits":true}),
+        )
+        .await,
+    );
     assert_eq!(
-        literal["hits"],
+        with_hits["hits"],
         json!([{"path": "a.txt", "line": 1, "text": "λ needle"}])
     );
     let regex = result(tool(&run, "search", json!({"pattern":"(?:needle)"})).await);
@@ -110,7 +119,7 @@ async fn filename_search_only_opens_candidates_and_still_validates_explicit_file
         tool(
             &run,
             "search",
-            json!({"mode":"filename","pattern":r"\.TXT$","case_sensitive":false}),
+            json!({"mode":"filename","pattern":r"\.TXT$","case_sensitive":false,"include_hits":true}),
         )
         .await,
     );
@@ -743,7 +752,15 @@ async fn git_status_skips_gitignored_large_dirs_and_reparse_points() {
     let run = workspace(&root).start_run();
     let status = result(tool(&run, "git_status", json!({})).await);
     assert_eq!(status["porcelain"].as_str().unwrap().trim(), "M src/lib.rs");
-    assert!(status["excluded_directories"].is_array());
+    assert!(status.get("changes").is_none());
+    let excluded: Vec<&str> = status["excluded_directories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(excluded.contains(&"dist"), "{excluded:?}");
+    assert!(excluded.contains(&"src/link"), "{excluded:?}");
 }
 
 #[tokio::test]
@@ -834,6 +851,7 @@ async fn external_search_fast_path_preserves_security_ignore_and_truncation_inva
         include_excluded: false,
         include_lockfiles: false,
         case_sensitive: true,
+        include_hits: false,
     };
 
     if base_ws.0.programs.git.is_some() {
@@ -981,6 +999,79 @@ async fn git_file_argument_symmetry_and_search_regex_validation_order() {
 }
 
 #[tokio::test]
+async fn recheck4_search_list_and_git_diff_edge_cases() {
+    let temp = scratch();
+    let root = temp.path();
+    git(root, &["init"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    fs::write(root.join("visible.txt"), "NEEDLE_HERE\n").unwrap();
+    fs::write(root.join("ignored.log"), "NEEDLE_HERE\n").unwrap();
+    fs::write(
+        root.join("longline.txt"),
+        format!("{}TARGET_SNIPPET{}\n", "a".repeat(500), "b".repeat(500)),
+    )
+    .unwrap();
+    git(root, &["add", ".gitignore", "visible.txt", "longline.txt"]);
+    git(root, &["commit", "-m", "init"]);
+
+    let run = workspace(root).start_run();
+
+    let non_empty = result(tool(&run, "search", json!({"pattern": "NEEDLE_HERE"})).await);
+    assert_eq!(non_empty["matches"].as_array().unwrap().len(), 1);
+    assert!(
+        non_empty["scope_note"]
+            .as_str()
+            .is_some_and(|s| s.contains("include_excluded")),
+        "{non_empty}"
+    );
+
+    let long_hit = result(tool(&run, "search", json!({"pattern": "TARGET_SNIPPET"})).await);
+    let line = long_hit["matches"][0].as_str().unwrap();
+    assert!(line.contains("TARGET_SNIPPET"), "{line}");
+    assert!(line.contains("truncated line, byte"), "{line}");
+
+    let bad_regex = tool(&run, "search", json!({"pattern": "[unclosed"})).await;
+    assert!(
+        matches!(&bad_regex, ToolOutcome::Failed { message, .. } if message.contains("valid regular expression:") && !message.contains("Markdown")),
+        "{bad_regex:?}"
+    );
+
+    let paged_dir = root.join("many");
+    fs::create_dir(&paged_dir).unwrap();
+    for i in 0..500 {
+        fs::write(paged_dir.join(format!("file-{i:04}.txt")), "x").unwrap();
+    }
+    let page1 = result(tool(&run, "list_files", json!({"path": "many"})).await);
+    assert_eq!(page1["truncated"], true);
+    assert_eq!(page1["total_entries"], 500);
+    let next = page1["next_offset"].as_u64().expect("next_offset");
+    let page2 = result(tool(&run, "list_files", json!({"path": "many", "offset": next})).await);
+    let first_count = page1["entries"].as_array().unwrap().len();
+    let second_count = page2["entries"].as_array().unwrap().len();
+    assert_eq!(first_count + second_count, 500);
+
+    fs::write(root.join("visible.txt"), "NEEDLE_HERE\nunstaged\n").unwrap();
+    let staged_only = result(
+        tool(
+            &run,
+            "git_diff",
+            json!({"scope": "staged", "include_changes": true}),
+        )
+        .await,
+    );
+    assert_eq!(staged_only["porcelain"], "");
+    assert_eq!(staged_only["changes"], json!([]));
+
+    let file_as_path = tool(&run, "git_diff", json!({"path": "visible.txt"})).await;
+    assert!(
+        matches!(&file_as_path, ToolOutcome::Failed { message, .. } if message.contains("use file")),
+        "{file_as_path:?}"
+    );
+}
+
+#[tokio::test]
 async fn scoped_git_status_and_diff_respect_ignored_ancestor_directories() {
     let temp = scratch();
     let root = temp.path();
@@ -1029,13 +1120,20 @@ async fn git_views_report_nested_repositories_and_scope_explicit_paths() {
     fs::write(nested.join("untracked.txt"), "nested\n").unwrap();
 
     let run = workspace(root).start_run();
-    let root_status = result(tool(&run, "git_status", json!({})).await);
+    let root_status = result(tool(&run, "git_status", json!({"include_changes": true})).await);
     assert_eq!(
         root_status["porcelain"].as_str().unwrap_or(""),
         "?? nested/\n"
     );
 
-    let nested_status = result(tool(&run, "git_status", json!({"path": "nested"})).await);
+    let nested_status = result(
+        tool(
+            &run,
+            "git_status",
+            json!({"path": "nested", "include_changes": true}),
+        )
+        .await,
+    );
     assert_eq!(
         nested_status["porcelain"].as_str().unwrap_or(""),
         "?? untracked.txt\n"
@@ -1204,4 +1302,74 @@ async fn search_index_invalidates_on_mutations_gitignore_and_protects_dotenv_and
     drop(run);
     drop(temp);
     drop(outside_dir);
+}
+
+#[tokio::test]
+async fn search_strips_bom_and_list_files_marks_excluded_entries() {
+    let temp = scratch();
+    let root = temp.path();
+    fs::write(root.join("bom.txt"), "\u{feff}line1\nline2\n").unwrap();
+    fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+    fs::write(root.join("ignored.log"), "secret-log\n").unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join("target/out.txt"), "build-out\n").unwrap();
+
+    let run = workspace(root).start_run();
+    let anchor = result(tool(&run, "search", json!({"pattern": "^line1"})).await);
+    assert_eq!(anchor["matches"], json!(["bom.txt:1:line1"]));
+    let literal = result(tool(&run, "search", json!({"pattern": "line1"})).await);
+    assert_eq!(literal["matches"], json!(["bom.txt:1:line1"]));
+
+    let listed = result(tool(&run, "list_files", json!({})).await);
+    let entries = listed["entries"].as_array().unwrap();
+    let target_entry = entries.iter().find(|e| e["path"] == "target").unwrap();
+    assert_eq!(target_entry["excluded_from_default_search"], true);
+    let log_entry = entries.iter().find(|e| e["path"] == "ignored.log").unwrap();
+    assert_eq!(log_entry["excluded_from_default_search"], true);
+    let bom_entry = entries.iter().find(|e| e["path"] == "bom.txt").unwrap();
+    assert!(bom_entry.get("excluded_from_default_search").is_none());
+}
+
+#[tokio::test]
+async fn git_diff_supports_stat_scope_and_clean_file_note() {
+    let temp = scratch();
+    let root = temp.path();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    fs::write(root.join("a.txt"), "one\n").unwrap();
+    fs::write(root.join("b.txt"), "two\n").unwrap();
+    run_git(&["add", "a.txt", "b.txt"]);
+    run_git(&["commit", "-qm", "init"]);
+    fs::write(root.join("a.txt"), "one\nadded-staged\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    fs::write(root.join("a.txt"), "one\nadded-staged\nadded-unstaged\n").unwrap();
+
+    let run = workspace(root).start_run();
+    let staged_only = result(tool(&run, "git_diff", json!({"scope": "staged"})).await);
+    assert!(staged_only.get("staged").is_some());
+    assert!(staged_only.get("unstaged").is_none());
+    assert!(staged_only.get("changes").is_none());
+
+    let stat = result(tool(&run, "git_diff", json!({"stat": true})).await);
+    assert!(stat.get("staged").is_none());
+    assert!(stat.get("unstaged").is_none());
+    assert_eq!(stat["stat"]["staged"][0]["path"], "a.txt");
+    assert_eq!(stat["stat"]["staged"][0]["added"], 1);
+    assert_eq!(stat["stat"]["unstaged"][0]["added"], 1);
+
+    let clean = result(tool(&run, "git_diff", json!({"file": "b.txt"})).await);
+    assert_eq!(clean["note"], "No changes for this file.");
 }
