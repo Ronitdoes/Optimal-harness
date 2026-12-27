@@ -1,6 +1,41 @@
 use super::*;
 
 impl Workspace {
+    pub fn open_for_extensions(root: &Path) -> anyhow::Result<Self> {
+        Self::open(root, Default::default(), Default::default())
+    }
+
+    pub fn extension_names(&self, path: &str, limit: usize) -> anyhow::Result<Vec<String>> {
+        let rel = self.0.scoped(path)?;
+        anyhow::ensure!(
+            !rel.external() && self.0.allows(&rel),
+            "Invalid extension directory"
+        );
+        let dir = self.0.root.directory(&rel)?;
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&dir.path)?.take(limit + 1) {
+            let name = entry?.file_name();
+            if let Some(name) = name.to_str() {
+                names.push(name.to_owned());
+            }
+        }
+        anyhow::ensure!(names.len() <= limit, "Too many extension entries");
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    pub fn extension_file(&self, path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+        let rel = self.0.scoped(path)?;
+        anyhow::ensure!(
+            !rel.external() && self.0.allows(&rel),
+            "Invalid extension file"
+        );
+        let (parent, target) = self.0.root.read_target(&rel)?;
+        let name = target.file_name().ok_or(Error::Denied)?;
+        let (file, _) = parent.open_child_file(&self.0.root, name, true)?;
+        Ok(paths::read(&file, limit)?)
+    }
+
     pub fn open(
         root: &Path,
         grant: WorkspaceGrant,

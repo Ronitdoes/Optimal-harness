@@ -461,7 +461,7 @@ async fn duplicate_batch_paths_and_same_path_batches_are_rejected_before_executi
             Some("Edit the same path twice".into()),
             &CancellationToken::new(),
             |event| {
-                if let RunEvent::ToolBatchRejected { notice } = event {
+                if let RunEvent::ToolBatchRejected { notice, .. } = event {
                     notices.push(notice.to_owned());
                 }
             },

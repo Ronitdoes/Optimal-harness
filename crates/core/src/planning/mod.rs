@@ -25,7 +25,8 @@ pub fn discussion_definition() -> ToolDefinition {
 pub fn plan_tool_allowed(name: &str) -> bool {
     matches!(
         name,
-        "read_file"
+        "skill"
+            | "read_file"
             | "list_files"
             | "search"
             | "git_status"
@@ -43,6 +44,7 @@ pub fn plan_tool_allowed(name: &str) -> bool {
             | SUBMIT_PLAN_TOOL
             | FINISH_DISCUSSION
             | crate::questions::ASK_USER
+            | crate::subagent::TOOL
     )
 }
 
@@ -1032,6 +1034,7 @@ mod tests {
     #[test]
     fn plan_mode_allows_scratch_tools_and_keeps_project_mutations_blocked() {
         for allowed in [
+            "skill",
             PLAN_SCRATCH_WRITE,
             PLAN_SCRATCH_READ,
             PLAN_SCRATCH_LIST,
@@ -1040,6 +1043,8 @@ mod tests {
             assert!(plan_tool_allowed(allowed), "{allowed}");
         }
         for blocked in [
+            "mcp_list_tools",
+            "mcp_call",
             "write_file",
             "edit_file",
             "delete_file",

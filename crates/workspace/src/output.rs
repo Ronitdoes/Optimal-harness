@@ -209,9 +209,44 @@ fn extract_tag_contents<'a>(xml: &'a str, open_prefix: &str, close: &str) -> Vec
     items
 }
 
+const POWERSHELL_WRAPPER_LINES: &[&str] = &[
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "$OutputEncoding = [Console]::OutputEncoding",
+    "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
+    "$ProgressPreference = 'SilentlyContinue'",
+];
+const POWERSHELL_WRAPPER_EXIT: &str = "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }";
+
+fn strip_powershell_wrapper(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for raw_line in text.split_inclusive('\n') {
+        let (line, ending) = match raw_line.strip_suffix("\r\n") {
+            Some(content) => (content, "\r\n"),
+            None => match raw_line.strip_suffix('\n') {
+                Some(content) => (content, "\n"),
+                None => (raw_line, ""),
+            },
+        };
+        let trimmed = line.trim();
+        if POWERSHELL_WRAPPER_LINES.contains(&trimmed) || trimmed == POWERSHELL_WRAPPER_EXIT {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(POWERSHELL_WRAPPER_EXIT)
+            && let Some(msg) = rest.strip_prefix(" : ")
+        {
+            out.push_str(msg);
+            out.push_str(ending);
+            continue;
+        }
+        out.push_str(line);
+        out.push_str(ending);
+    }
+    out.trim().to_owned()
+}
+
 pub(super) fn decode_powershell_stderr(text: &str) -> String {
     let Some(clixml_pos) = text.find("#< CLIXML") else {
-        return text.to_owned();
+        return strip_powershell_wrapper(text);
     };
     let prefix = strip_ansi(text[..clixml_pos].trim_end());
     let xml = &text[clixml_pos..];
@@ -238,7 +273,7 @@ pub(super) fn decode_powershell_stderr(text: &str) -> String {
         }
     }
     if parts.is_empty() {
-        return text.to_owned();
+        return strip_powershell_wrapper(text);
     }
     let body = parts.join("");
     let combined = if prefix.is_empty() {
@@ -246,7 +281,7 @@ pub(super) fn decode_powershell_stderr(text: &str) -> String {
     } else {
         format!("{prefix}\n{body}")
     };
-    combined.trim().to_owned()
+    strip_powershell_wrapper(&combined)
 }
 
 pub(super) enum Stream {
@@ -285,11 +320,14 @@ impl History {
                 false
             }
         };
+        let has_paged_output = stdout_next.is_some() || stderr_next.is_some();
+        let truncated = command.capture_truncated || has_paged_output || interrupted;
         let mut result = json!({
             "exit_code": command.exit_code,
+            "succeeded": command.exit_code == Some(0) && !interrupted,
             "stdout": &command.stdout[..stdout],
             "stderr": &command.stderr[..stderr],
-            "truncated": command.capture_truncated || stdout_next.is_some() || stderr_next.is_some() || interrupted,
+            "truncated": truncated,
             "capture_truncated": command.capture_truncated,
             "output_limit_bytes": limit,
             "capture_limit_bytes": CAPTURE_LIMIT,
@@ -298,6 +336,23 @@ impl History {
             "elapsed_ms": command.elapsed_ms,
             "timeout_seconds": command.timeout_seconds,
         });
+        let truncation_reason = if has_paged_output {
+            Some("output_limit")
+        } else if command.capture_truncated {
+            Some("capture_limit")
+        } else {
+            #[cfg(windows)]
+            match command.stop {
+                Some(runner::CommandStop::Timeout) => Some("command_timeout"),
+                Some(runner::CommandStop::Cancelled) => Some("cancelled"),
+                None => None,
+            }
+            #[cfg(not(windows))]
+            None
+        };
+        if let Some(reason) = truncation_reason {
+            result["truncation_reason"] = json!(reason);
+        }
         if let Some(note) = command.self_termination_note {
             result["self_termination_note"] = json!(note);
         }
@@ -311,7 +366,7 @@ impl History {
                 runner::CommandStop::Timeout => "command_timeout",
             });
         }
-        if stdout_next.is_some() || stderr_next.is_some() {
+        if has_paged_output {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let nonce = RandomState::new().hash_one(sequence);
@@ -514,5 +569,68 @@ mod tests {
             decode_powershell_stderr("#< CLIXML\r\n<Objs truncated"),
             "#< CLIXML\r\n<Objs truncated"
         );
+        let wrapped = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n\
+            $OutputEncoding = [Console]::OutputEncoding\r\n\
+            $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\r\n\
+            $ProgressPreference = 'SilentlyContinue'\r\n\
+            Write-Error 'probe-error'; Write-Output 'probe-out'\r\n\
+            if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } : probe-error\r\n\
+                + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException";
+        let stripped = decode_powershell_stderr(wrapped);
+        assert!(!stripped.contains("OutputEncoding"), "{stripped}");
+        assert!(!stripped.contains("ProgressPreference"), "{stripped}");
+        assert!(!stripped.contains("LASTEXITCODE"), "{stripped}");
+        assert!(stripped.contains("probe-error"), "{stripped}");
+    }
+
+    #[test]
+    fn command_result_reports_succeeded_and_timeout_truncation_reason() {
+        let mut history = History::default();
+        let timeout_result = history.result(Command {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: None,
+            capture_truncated: false,
+            working_directory: ".".into(),
+            elapsed_ms: 1000,
+            timeout_seconds: 1,
+            self_termination_note: None,
+            encoding_note: None,
+            #[cfg(windows)]
+            stop: Some(runner::CommandStop::Timeout),
+        });
+        assert_eq!(timeout_result["succeeded"], false);
+        assert_eq!(timeout_result["truncation_reason"], "command_timeout");
+
+        let ok_result = history.result(Command {
+            stdout: "ok".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            capture_truncated: false,
+            working_directory: ".".into(),
+            elapsed_ms: 10,
+            timeout_seconds: 240,
+            self_termination_note: None,
+            encoding_note: None,
+            #[cfg(windows)]
+            stop: None,
+        });
+        assert_eq!(ok_result["succeeded"], true);
+        assert!(ok_result.get("truncation_reason").is_none());
+
+        let fail_result = history.result(Command {
+            stdout: String::new(),
+            stderr: "boom".into(),
+            exit_code: Some(2),
+            capture_truncated: false,
+            working_directory: ".".into(),
+            elapsed_ms: 10,
+            timeout_seconds: 240,
+            self_termination_note: None,
+            encoding_note: None,
+            #[cfg(windows)]
+            stop: None,
+        });
+        assert_eq!(fail_result["succeeded"], false);
     }
 }

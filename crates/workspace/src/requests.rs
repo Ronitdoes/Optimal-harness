@@ -3,22 +3,26 @@ use optimal_core::tools::ValidatedCall;
 use serde_json::Value;
 use std::time::Duration;
 
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+const MIN_WAIT_TIMEOUT_MS: u64 = 100;
+const MAX_WAIT_TIMEOUT_MS: u64 = 600_000;
+
 pub(super) fn wait_params(call: &ValidatedCall) -> Result<wait::WaitParams> {
     let string = |name: &str| call.arguments().get(name).and_then(Value::as_str);
     let kind = string("kind").ok_or(Error::InvalidDetail(
         "kind must be port, http, sleep, process_exit, or log_match.",
     ))?;
-    let timeout_ms = call
-        .arguments()
-        .get("timeout_ms")
-        .map_or(Ok(30_000u64), |v| {
-            v.as_u64().ok_or(Error::InvalidDetail(
-                "timeout_ms must be an integer between 100 and 120000.",
-            ))
-        })?;
-    if !(100..=120_000).contains(&timeout_ms) {
+    let timeout_ms =
+        call.arguments()
+            .get("timeout_ms")
+            .map_or(Ok(DEFAULT_WAIT_TIMEOUT_MS), |v| {
+                v.as_u64().ok_or(Error::InvalidDetail(
+                    "timeout_ms must be an integer between 100 and 600000.",
+                ))
+            })?;
+    if !(MIN_WAIT_TIMEOUT_MS..=MAX_WAIT_TIMEOUT_MS).contains(&timeout_ms) {
         return Err(Error::InvalidDetail(
-            "timeout_ms must be an integer between 100 and 120000.",
+            "timeout_ms must be an integer between 100 and 600000.",
         ));
     }
     let poll_interval_ms = call

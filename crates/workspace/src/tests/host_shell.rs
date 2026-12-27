@@ -811,3 +811,57 @@ async fn shell_output_pages_reconstruct_both_streams_and_expire_with_the_run() {
         }
     ));
 }
+
+#[tokio::test]
+async fn argv_cmd_echo_powershell_stderr_and_non_git_error_work() {
+    let scratch = scratch();
+    let non_git = tempfile::tempdir().unwrap();
+    let run = workspace(scratch.path()).start_run();
+
+    let argv_cmd = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "shell": "argv",
+                "program": "cmd.exe",
+                "args": ["/c", "echo", "argv-simple"],
+            }),
+        )
+        .await,
+    );
+    assert_eq!(argv_cmd["exit_code"], 0, "{argv_cmd}");
+    assert_eq!(argv_cmd["succeeded"], true, "{argv_cmd}");
+    assert!(
+        argv_cmd["stdout"].as_str().unwrap().contains("argv-simple"),
+        "{argv_cmd}"
+    );
+
+    let ps = result(
+        tool(
+            &run,
+            "execute_command",
+            json!({
+                "shell": "powershell",
+                "command": "Write-Error 'probe-error'; Write-Output 'probe-out'",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(ps["exit_code"], 0, "{ps}");
+    assert_eq!(ps["succeeded"], true, "{ps}");
+    assert!(ps["stdout"].as_str().unwrap().contains("probe-out"), "{ps}");
+    let stderr = ps["stderr"].as_str().unwrap();
+    assert!(!stderr.contains("OutputEncoding"), "{stderr}");
+    assert!(!stderr.contains("ProgressPreference"), "{stderr}");
+    assert!(!stderr.contains("LASTEXITCODE"), "{stderr}");
+    assert!(stderr.contains("probe-error"), "{stderr}");
+
+    match tool(&run, "git_status", json!({"path": non_git.path()})).await {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::GitFailed),
+            message,
+        } => assert!(message.contains("not inside a Git repository"), "{message}"),
+        other => panic!("expected non-git error: {other:?}"),
+    }
+}

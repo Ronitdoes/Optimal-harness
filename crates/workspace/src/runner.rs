@@ -740,6 +740,102 @@ fn host_environment_uses_curated_allowlist_and_strips_secrets() {
     );
 }
 
+pub(crate) struct BrowserProcess(Option<Job>);
+
+pub(super) fn launch_mcp(
+    work: &Path,
+    command: &[String],
+    environment: &std::collections::BTreeMap<String, String>,
+    credential_filter: Option<fn(&OsStr) -> bool>,
+) -> Result<(Job, std::fs::File, std::fs::File)> {
+    let (program, arguments) = command.split_first().ok_or(super::Error::Invalid)?;
+    let path = Path::new(program);
+    let exe = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let mut file = path.to_path_buf();
+        if file.extension().is_none() {
+            file.set_extension("exe");
+        }
+        let path = env::var_os("PATH").unwrap_or_default();
+        env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(&file))
+            .find(|exe| exe.is_file() && exe.canonicalize().is_ok_and(|p| !p.starts_with(work)))
+            .ok_or(Error::ProgramUnavailable)?
+    };
+    let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+    let mut line = command_line(&exe, Arguments::Argv(&args))?;
+    let mut vars = curated_host_vars(env::vars_os(), credential_filter);
+    for (name, value) in environment {
+        set_var_case_insensitive(&mut vars, name, value.into());
+    }
+    let (stdin, send) = pipe(true)?;
+    let (receive, stdout) = pipe(false)?;
+    let stderr: OwnedHandle = std::fs::OpenOptions::new().write(true).open("NUL")?.into();
+    check(unsafe {
+        SetHandleInformation(
+            stderr.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    })?;
+    let job = Job::new()?;
+    Process {
+        work,
+        environment: &sorted_environment_block(vars),
+    }
+    .launch(&job, &exe, &mut line, [&stdin, &stdout, &stderr])?;
+    Ok((job, receive.into(), send.into()))
+}
+
+impl Drop for BrowserProcess {
+    fn drop(&mut self) {
+        if let Some(job) = self.0.take() {
+            let _ = job.finish();
+        }
+    }
+}
+
+impl BrowserProcess {
+    pub(crate) fn launch(
+        program: &Path,
+        profile: &Path,
+        mut args: Vec<OsString>,
+    ) -> io::Result<(Self, std::fs::File, std::fs::File)> {
+        let (read, send) = pipe(true)?;
+        let (receive, write) = pipe(false)?;
+        args.push(
+            format!(
+                "--remote-debugging-io-pipes={},{}",
+                read.as_raw_handle() as usize,
+                write.as_raw_handle() as usize
+            )
+            .into(),
+        );
+        args.push("about:blank".into());
+        let mut line = command_line(program, Arguments::Argv(&args)).map_err(io::Error::other)?;
+        let job = Job::new().map_err(io::Error::other)?;
+        let environment = sorted_environment_block(curated_host_vars(env::vars_os(), None));
+        let process = Process {
+            work: profile,
+            environment: &environment,
+        };
+        let (stdin, _) = pipe(true)?;
+        let (_, stdout) = pipe(false)?;
+        let (_, stderr) = pipe(false)?;
+        process
+            .launch(
+                &job,
+                program,
+                &mut line,
+                [&stdin, &stdout, &stderr, &read, &write],
+            )
+            .map_err(io::Error::other)?;
+        Ok((Self(Some(job)), receive.into(), send.into()))
+    }
+}
+
 struct Process<'a> {
     work: &'a Path,
     environment: &'a [u16],
@@ -794,19 +890,15 @@ impl Process<'_> {
         Ok(captured)
     }
 
-    fn launch(
+    fn launch<const N: usize>(
         &self,
         job: &Job,
         program: &Path,
         arguments: &mut [u16],
-        [stdin, stdout, stderr]: [&OwnedHandle; 3],
+        handles: [&OwnedHandle; N],
     ) -> Result<OwnedHandle> {
         let jobs = [job.handle.as_raw_handle()];
-        let inherited = [
-            stdin.as_raw_handle(),
-            stdout.as_raw_handle(),
-            stderr.as_raw_handle(),
-        ];
+        let inherited = handles.map(AsRawHandle::as_raw_handle);
         let mut attributes = Attributes::new(2)?;
         unsafe {
             attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
@@ -1053,6 +1145,16 @@ fn looks_like_utf16le(bytes: &[u8]) -> bool {
 fn quote(arg: &OsStr, line: &mut Vec<u16>) {
     const QUOTE: u16 = b'"' as u16;
     const SLASH: u16 = b'\\' as u16;
+    const SPACE: u16 = b' ' as u16;
+    const TAB: u16 = b'\t' as u16;
+    let needs_quotes = arg.is_empty()
+        || arg
+            .encode_wide()
+            .any(|unit| unit == SPACE || unit == TAB || unit == QUOTE);
+    if !needs_quotes {
+        line.extend(arg.encode_wide());
+        return;
+    }
     line.push(QUOTE);
     let mut slashes = 0;
     for character in arg.encode_wide() {

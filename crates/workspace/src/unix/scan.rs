@@ -415,7 +415,7 @@ pub(super) fn search(
     let match_count = matches.len();
     let note = match (excluded_skipped > 0, skipped_lockfiles > 0) {
         (true, true) => Some(format!(
-            "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) and {skipped_lockfiles} lockfile(s) skipped. Re-run with include_excluded: true or include_lockfiles: true to search them."
+            "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) and {skipped_lockfiles} lockfile(s) skipped. Re-run with include_excluded: true for excluded/gitignored paths, include_lockfiles: true for lockfiles, or both to search all skipped items."
         )),
         (true, false) => Some(format!(
             "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) skipped. Re-run with include_excluded: true to search them."

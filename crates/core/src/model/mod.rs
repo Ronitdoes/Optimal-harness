@@ -39,6 +39,8 @@ pub struct MessageMetadata {
     pub stream_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_ms: Option<u64>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub request_id: Option<String>,
@@ -51,6 +53,8 @@ pub struct MessageMetadata {
     pub attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan: bool,
 }
@@ -78,6 +82,10 @@ impl Message {
 
     pub fn is_incomplete(&self) -> bool {
         self.role == Role::Assistant && self.metadata.finish_reason == Some(FinishReason::Length)
+    }
+
+    pub fn is_user_prompt(&self) -> bool {
+        self.role == Role::User && !self.metadata.subagent
     }
 }
 

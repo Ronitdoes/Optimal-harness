@@ -347,6 +347,7 @@ impl ProcessRegistry {
                 }
                 let content = job.text(stream)?;
                 let limit = number(call, "max_bytes", 8192)?.clamp(4, 32768);
+                let default_tail = args.get("offset").is_none();
                 let start = number(
                     call,
                     "offset",
@@ -358,7 +359,11 @@ impl ProcessRegistry {
                     ));
                 }
                 let end = content.floor_char_boundary(start.saturating_add(limit));
-                let mut result = json!({"session_id":id,"text":&content[start..end],"next_offset":end,"total_bytes":content.len()});
+                let tail_truncated = default_tail && start > 0;
+                let mut result = json!({"session_id":id,"text":&content[start..end],"next_offset":end,"total_bytes":content.len(),"tail_truncated":tail_truncated});
+                if tail_truncated {
+                    result["omitted_prefix_bytes"] = json!(start);
+                }
                 if let Ok(pattern) = text("pattern") {
                     let regex = regex::Regex::new(pattern)
                         .map_err(|err| Error::InvalidSearchPattern(err.to_string()))?;
@@ -372,9 +377,11 @@ impl ProcessRegistry {
                 Ok(result)
             }
             "stop" => {
+                let already_exited = job.exit.is_some();
                 job.stop()?;
                 let mut reply = job.summary(id);
                 reply["stopped"] = true.into();
+                reply["already_exited"] = already_exited.into();
                 Ok(reply)
             }
             _ => Err(Error::InvalidDetail(

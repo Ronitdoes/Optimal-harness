@@ -352,7 +352,7 @@ pub(super) fn delete(
         result["content"] = json!(text);
     }
     result["restore_guidance"] = json!(
-        "To restore the latest deletion in this run, call write_file with the same path and restore_deleted set to true once the name is absent."
+        "To restore the latest deletion in this run, call write_file with the same path and restore_deleted: true (omit content, revision, and propose) once the name is absent."
     );
     Ok((
         result,
@@ -800,7 +800,7 @@ fn conflict_if_changed(error: Error) -> Error {
         {
             Error::Conflict
         }
-        Error::Text | Error::ReadFileLimit { .. } => Error::RevisionMismatch,
+        Error::Text | Error::NotUtf8(_) | Error::ReadFileLimit { .. } => Error::RevisionMismatch,
         error => error,
     }
 }

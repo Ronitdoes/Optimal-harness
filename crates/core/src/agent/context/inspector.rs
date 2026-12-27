@@ -75,8 +75,14 @@ pub fn classify_tool(name: &str) -> ContextCategory {
         | crate::planning::PLAN_SCRATCH_WRITE
         | crate::planning::PLAN_SCRATCH_READ
         | crate::planning::PLAN_SCRATCH_LIST => ContextCategory::Files,
-        "http_request" | "generate_image" | "generate_video" => ContextCategory::HttpMedia,
-        "manage_tasks" | "submit_plan" | "ask_user" => ContextCategory::Planning,
+        "http_request"
+        | "generate_image"
+        | "generate_video"
+        | crate::browser::OBSERVE
+        | crate::browser::ACT => ContextCategory::HttpMedia,
+        "manage_tasks" | "submit_plan" | "ask_user" | crate::subagent::TOOL => {
+            ContextCategory::Planning
+        }
         READ_OUTPUT | records::READ | records::SEARCH => ContextCategory::Notices,
         _ => ContextCategory::Notices,
     }
@@ -160,7 +166,8 @@ fn instruction_label(index: usize, message: &Message) -> String {
     } else if text.starts_with("The last two tool batches only reread") {
         "Repeated reads notice".into()
     } else if text.starts_with("Invalid tool call (")
-        || text.starts_with("The entire previous tool batch was rejected")
+        || text.starts_with("New tool proposal")
+        || text.starts_with("Your last proposed tool batch (omitted from history")
         || text.starts_with("Your previous response contained no visible text")
     {
         "Tool retry feedback".into()
@@ -366,7 +373,9 @@ pub fn estimate_message_parts(
                 if tokens == 0 {
                     continue;
                 }
-                let (category, label) = if message.metadata.hidden {
+                let (category, label) = if message.metadata.subagent {
+                    (ContextCategory::Planning, Some("Subagent output".into()))
+                } else if message.metadata.hidden {
                     (
                         ContextCategory::Notices,
                         Some("Hidden system notice".into()),

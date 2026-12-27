@@ -143,7 +143,7 @@ pub(crate) fn git(
                     git(&local, &relative, diff, None, options, cancel)
                 };
             }
-            dir = dir.parent().ok_or(Error::Git)?;
+            dir = dir.parent().ok_or(Error::NotAGitRepository)?;
         }
     }
     if let Some((local, local_path, local_file)) = nested_repo(workspace, path, file)? {
@@ -218,6 +218,11 @@ pub(crate) fn git(
         )?;
         if output.truncated || output.code == Some(0) {
             Ok(output)
+        } else if String::from_utf8_lossy(&output.stderr)
+            .to_ascii_lowercase()
+            .contains("not a git repository")
+        {
+            Err(Error::NotAGitRepository)
         } else {
             Err(Error::Git)
         }

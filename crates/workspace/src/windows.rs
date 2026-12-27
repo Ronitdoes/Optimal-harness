@@ -166,6 +166,8 @@ enum Error {
     OutputUnavailable,
     #[error("The file is not UTF-8 text.")]
     Text,
+    #[error("The file is not UTF-8 text ({0}). Convert it to UTF-8 to read it with read_file.")]
+    NotUtf8(&'static str),
     #[error(
         "The old_text occurs {0} times in the file. Include more surrounding context to make it unique."
     )]
@@ -174,9 +176,13 @@ enum Error {
     Timeout,
     #[error("HTTP request failed: {0}")]
     HttpFailed(String),
-    #[error("The HTTP request body_file was not found. Check the file path and try again.")]
+    #[error("The HTTP request may have taken effect. Check its status before retrying.")]
+    HttpOutcomeUnknown,
+    #[error(
+        "The HTTP request body_file was not found. Relative paths resolve from the workspace root; pass a workspace-relative path or an absolute path."
+    )]
     BodyFileNotFound,
-    #[error("Timed out waiting for readiness: {0}")]
+    #[error("{0}")]
     WaitTimeout(String),
     #[error("The workspace subprocess timed out while {0}.")]
     SetupTimeout(&'static str),
@@ -184,6 +190,8 @@ enum Error {
     ProgramUnavailable,
     #[error("Git could not inspect the scoped repository view.")]
     Git,
+    #[error("The scoped path is not inside a Git repository.")]
+    NotAGitRepository,
     #[error("The workspace operation was cancelled.")]
     Cancelled,
     #[error("The command was interrupted.")]
@@ -217,6 +225,17 @@ impl Error {
                 Some(PermissionDenied),
                 "The filesystem denied access to the workspace path.".into(),
             ),
+            Self::Io(error)
+                if error.raw_os_error().is_some_and(|code| {
+                    matches!(
+                        code as u32,
+                        windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION
+                            | windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION
+                    )
+                }) =>
+            {
+                (Some(FileInUse), self.to_string())
+            }
             Self::Io(_) => (Some(ScopeUnavailable), self.to_string()),
             Self::Invalid
             | Self::InvalidDetail(_)
@@ -225,7 +244,8 @@ impl Error {
             | Self::InvalidStartLine
             | Self::InvalidSearchPattern(_)
             | Self::EmptySearchPattern
-            | Self::Text => (Some(InvalidArgument), self.to_string()),
+            | Self::Text
+            | Self::NotUtf8(_) => (Some(InvalidArgument), self.to_string()),
             Self::RevisionMismatch => (Some(RevisionMismatch), self.to_string()),
             Self::EditTextNotFound => (Some(EditTextNotFound), self.to_string()),
             Self::AmbiguousEdit(_) => (Some(AmbiguousEdit), self.to_string()),
@@ -244,8 +264,9 @@ impl Error {
             Self::Busy => (Some(Busy), self.to_string()),
             Self::Timeout | Self::WaitTimeout(_) => (Some(CommandTimeout), self.to_string()),
             Self::HttpFailed(_) => (Some(HttpFailed), self.to_string()),
+            Self::HttpOutcomeUnknown => return ToolOutcome::OutcomeUnknown,
             Self::SetupTimeout(_) => (Some(CommandTimeout), self.to_string()),
-            Self::Git => (Some(GitFailed), self.to_string()),
+            Self::Git | Self::NotAGitRepository => (Some(GitFailed), self.to_string()),
             Self::ProgramUnavailable => (Some(ProgramUnavailable), self.to_string()),
             Self::Cleanup(_) => (Some(CleanupUnconfirmed), self.to_string()),
             Self::ScopeUnavailable { .. } | Self::Runner(_) => {
@@ -327,6 +348,58 @@ pub struct RunEditTracker {
 }
 
 impl RunEditTracker {
+    pub fn launch_mcp(
+        &self,
+        command: &[String],
+        environment: &BTreeMap<String, String>,
+        driver_directory: Option<&Path>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<(McpProcess, std::fs::File, std::fs::File)> {
+        let ws = &self.workspace;
+        anyhow::ensure!(
+            ws.grant.allow_shell && ws.grant.allow_write,
+            "Shell access required"
+        );
+        crate::contention::wait(
+            cancel,
+            Error::Cancelled,
+            |err| matches!(err, Error::Busy),
+            || {
+                self.mutation
+                    .lock()
+                    .expect("workspace mutation state")
+                    .acquire(&ws.root)
+            },
+        )?;
+        check_cancel(cancel)?;
+        if !self
+            .mutation
+            .lock()
+            .expect("workspace mutation state")
+            .shell_ran
+        {
+            let manifest = checkpoints::capture_workspace_manifest(ws, cancel).ok();
+            let mut state = self.mutation.lock().expect("workspace mutation state");
+            state.shell_ran = true;
+            state.pre_shell_manifest = manifest;
+        }
+        check_cancel(cancel)?;
+        let (job, output, input) = runner::launch_mcp(
+            driver_directory.unwrap_or_else(|| ws.root.path()),
+            command,
+            environment,
+            ws.programs.credential_filter,
+        )?;
+        Ok((
+            McpProcess {
+                job: Some(job),
+                tracker: self.clone(),
+            },
+            output,
+            input,
+        ))
+    }
+
     pub fn has_pending_work(&self) -> bool {
         let state = self.mutation.lock().expect("workspace mutation state");
         state.shell_ran || !state.baselines.is_empty()
@@ -443,6 +516,33 @@ pub struct WorkspaceRun {
     worker: Arc<tokio::sync::Semaphore>,
     path_locks: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
     recorder: Option<Arc<dyn BaselineRecorder>>,
+}
+
+pub struct McpProcess {
+    job: Option<runner::Job>,
+    tracker: RunEditTracker,
+}
+
+impl McpProcess {
+    pub fn stop(&mut self) -> bool {
+        let Some(job) = self.job.take() else {
+            return true;
+        };
+        match job.finish() {
+            Ok(()) => true,
+            Err(Error::Cleanup(Some(job))) => {
+                Mutation::poison(&self.tracker.mutation, job);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for McpProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl WorkspaceRun {

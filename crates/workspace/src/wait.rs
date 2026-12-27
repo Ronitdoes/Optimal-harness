@@ -216,6 +216,9 @@ pub(super) async fn execute(
                             "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                         }));
                     }
+                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        last_error = Some(format!("connection refused ({err})"));
+                    }
                     Ok(Err(err)) => last_error = Some(err.to_string()),
                     Err(_) => last_error = Some("connection timed out".into()),
                 }
@@ -242,7 +245,10 @@ pub(super) async fn execute(
                         }));
                     }
                     Ok(Ok(resp)) => {
-                        last_error = Some(format!("HTTP status {}", resp.status().as_u16()));
+                        last_error = Some(format!(
+                            "expected HTTP status {expected_status}, got {}",
+                            resp.status().as_u16()
+                        ));
                     }
                     Ok(Err(err)) => last_error = Some(err.to_string()),
                     Err(_) => last_error = Some("HTTP request timed out".into()),
@@ -253,8 +259,16 @@ pub(super) async fn execute(
 
         let now = Instant::now();
         if now >= deadline {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let detail = last_error.unwrap_or_else(|| "timed out".into());
-            return Err(Error::WaitTimeout(detail));
+            let prefix = match &params.target {
+                WaitTarget::ProcessExit { .. } => "Timed out waiting for process exit",
+                WaitTarget::LogMatch { .. } => "Timed out waiting for log match",
+                _ => "Timed out waiting for readiness",
+            };
+            return Err(Error::WaitTimeout(format!(
+                "{prefix}: {detail} (attempts={attempts}, elapsed_ms={elapsed_ms})"
+            )));
         }
         let sleep_for = poll.min(deadline.saturating_duration_since(now));
         tokio::select! {

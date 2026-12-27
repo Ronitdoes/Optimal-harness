@@ -104,7 +104,7 @@ pub(super) fn list(
         if include_revisions
             && item["kind"] == "file"
             && let Some(text) = item["path"].as_str()
-            && let Ok(child) = Relative::parse(text)
+            && let Ok(child) = workspace.scoped(text)
             && let Some(revision) = files::file_revision(&workspace.root, &child)
         {
             item["revision"] = json!(revision);

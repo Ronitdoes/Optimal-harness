@@ -1389,3 +1389,87 @@ async fn batch_validation_and_path_errors_report_specific_reasons() {
         other => panic!("expected root delete error: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn parallel_writes_into_new_directory_succeed_and_external_revisions_and_utf16_hints_work() {
+    let dir = scratch();
+    let external = scratch();
+    let run = workspace(dir.path()).start_run();
+
+    let (a, b, c) = tokio::join!(
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "newdir/a.txt", "content": "a"}),
+        ),
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "newdir/b.txt", "content": "b"}),
+        ),
+        tool(
+            &run,
+            "write_file",
+            json!({"path": "newdir/c.txt", "content": "c"}),
+        ),
+    );
+    let a = result(a);
+    let _b = result(b);
+    let _c = result(c);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("newdir/a.txt")).unwrap(),
+        "a"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("newdir/b.txt")).unwrap(),
+        "b"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("newdir/c.txt")).unwrap(),
+        "c"
+    );
+
+    let deleted = result(
+        tool(
+            &run,
+            "delete_file",
+            json!({"path": "newdir/a.txt", "revision": a["revision"]}),
+        )
+        .await,
+    );
+    let guidance = deleted["restore_guidance"].as_str().unwrap();
+    assert!(
+        guidance.contains("omit content, revision, and propose"),
+        "{guidance}"
+    );
+
+    fs::write(external.path().join("ext.txt"), "hello").unwrap();
+    let ext_list = result(
+        tool(
+            &run,
+            "list_files",
+            json!({"path": external.path(), "include_revisions": true}),
+        )
+        .await,
+    );
+    let rev = ext_list["entries"][0]["revision"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(rev.len(), 64, "{ext_list}");
+
+    let mut utf16 = vec![0xFFu8, 0xFEu8];
+    for unit in "hello".encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(dir.path().join("utf16.txt"), utf16).unwrap();
+    match tool(&run, "read_file", json!({"path": "utf16.txt"})).await {
+        ToolOutcome::Failed {
+            code: Some(ToolFailureCode::InvalidArgument),
+            message,
+        } => {
+            assert!(message.contains("not UTF-8"), "{message}");
+            assert!(message.contains("UTF-16LE"), "{message}");
+        }
+        other => panic!("expected UTF-16LE hint error: {other:?}"),
+    }
+}

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effect {
+    LaunchRequested,
     Confirmed,
     Uncertain,
 }
@@ -37,6 +38,7 @@ fn failed_items(data: &Value) -> usize {
 pub(super) struct Ledger {
     pub(super) records: Vec<ToolEvidence>,
     replay: BTreeMap<[u8; 32], Effect>,
+    browser_tab: Option<u64>,
     unresolved_checks: BTreeMap<[u8; 32], &'static str>,
     read_frontiers: BTreeMap<(String, String), (u64, u64)>,
     command: Option<&'static str>,
@@ -49,15 +51,73 @@ fn partial(data: &Value) -> bool {
     data["truncated"] == true || data["fully_read"] == false || data["coverage_complete"] == false
 }
 
-fn fingerprint(name: &str, args: &Map<String, Value>) -> [u8; 32] {
+fn launch_app<'a>(name: &str, args: &'a Map<String, Value>) -> Option<&'a str> {
+    if name == "mcp_call"
+        && args.get("server")?.as_str()? == crate::tools::COMPUTER_USE_SERVER
+        && args.get("tool")? == "open_app"
+    {
+        args.get("arguments")?["app"].as_str()
+    } else {
+        None
+    }
+}
+
+fn normalize_http(args: &mut Map<String, Value>) {
+    args.remove("timeout_seconds");
+    args.remove("max_bytes");
+    if let Some(Value::String(method)) = args.get_mut("method") {
+        method.make_ascii_uppercase();
+    }
+    if let Some(Value::String(address)) = args.get_mut("url")
+        && let Ok(mut url) = url::Url::parse(address)
+    {
+        url.set_fragment(None);
+        *address = url.into();
+    }
+    let headers = match args.get("headers") {
+        Some(Value::Object(map)) => Some(map.clone()),
+        Some(Value::String(s)) => serde_json::from_str::<Map<String, Value>>(s).ok(),
+        _ => None,
+    };
+    if let Some(headers) = headers {
+        if headers.is_empty() {
+            args.remove("headers");
+        } else {
+            args.insert(
+                "headers".into(),
+                Value::Object(
+                    headers
+                        .into_iter()
+                        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                        .collect(),
+                ),
+            );
+        }
+    }
+}
+
+pub(super) fn fingerprint(
+    name: &str,
+    args: &Map<String, Value>,
+    browser_tab: Option<u64>,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(name.as_bytes());
     hash.update([0]);
-    hash.update(serde_json::to_vec(args).expect("JSON arguments"));
+    let mut normalized = Value::Object(args.clone());
+    if name == "http_request" {
+        normalize_http(normalized.as_object_mut().expect("arguments object"));
+    } else if name == crate::browser::ACT && args.contains_key("observation_id") {
+        normalized["observation_id"] = Value::from(browser_tab);
+    } else if let Some(app) = launch_app(name, args) {
+        normalized["arguments"]["app"] = Value::String(app.to_lowercase());
+    }
+    normalized.sort_all_objects();
+    hash.update(serde_json::to_vec(&normalized).expect("JSON arguments"));
     hash.finalize().into()
 }
 
-fn mutation(name: &str, args: &Map<String, Value>) -> bool {
+pub(super) fn mutation(name: &str, args: &Map<String, Value>) -> bool {
     let flag = |k: &str| args.get(k).and_then(Value::as_bool) == Some(true);
     match name {
         "bg_process" => !matches!(
@@ -71,6 +131,18 @@ fn mutation(name: &str, args: &Map<String, Value>) -> bool {
         "write_file" => !flag("propose"),
         "delete_file" => !flag("preview"),
         "execute_command" => true,
+        "mcp_call" => {
+            args.get("server").and_then(Value::as_str) != Some(crate::tools::COMPUTER_USE_SERVER)
+                || !matches!(
+                    args.get("tool").and_then(Value::as_str),
+                    Some("get_app_state" | "list_apps" | "list_windows" | "query")
+                )
+        }
+        crate::browser::ACT => args.get("action").and_then(Value::as_str) != Some("wait_for"),
+        crate::subagent::TOOL => !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("wait" | "status")
+        ),
         "edit_file" | "delete_directory" | "batch_file_ops" => true,
         _ => false,
     }
@@ -124,12 +196,34 @@ impl Ledger {
     ) {
         let data = &result["result"];
         let status = result["status"].as_str().unwrap_or_default();
-        let confirmed = effect(status) == Some(Effect::Confirmed);
-        if let Some(state) = effect(status)
+        let unverified = crate::tools::unverified_effect(data);
+        let state = if matches!(name, crate::browser::ACT | "mcp_call")
+            && ((matches!(status, "success" | "applied") && unverified)
+                || result["code"] == "cleanup_unconfirmed")
+        {
+            Some(Effect::Uncertain)
+        } else {
+            effect(status)
+        };
+        let confirmed = state == Some(Effect::Confirmed);
+        if let Some(state) = state
             && (resuming || state == Effect::Uncertain)
             && mutation(name, args)
         {
-            self.replay.insert(fingerprint(name, args), state);
+            let key = fingerprint(name, args, self.browser_tab);
+            if state == Effect::Uncertain {
+                self.replay.insert(key, state);
+            } else {
+                let restored = if launch_app(name, args).is_some() {
+                    Effect::LaunchRequested
+                } else {
+                    state
+                };
+                self.replay.entry(key).or_insert(restored);
+            }
+        }
+        if crate::browser::is_browser(name) && confirmed && data["observation_id"].is_string() {
+            self.browser_tab = data["active_tab"].as_u64();
         }
         let failed = failed_items(data);
         let lines = data["lines"].as_array().and_then(|lines| {
@@ -138,7 +232,7 @@ impl Ledger {
                 lines.last()?["number"].as_u64()?,
             ))
         });
-        let mut is_partial = partial(data) || failed > 0;
+        let mut is_partial = partial(data) || failed > 0 || unverified;
         if name == "read_file"
             && confirmed
             && let (Some(path), Some(revision)) = (data["path"].as_str(), data["revision"].as_str())
@@ -217,7 +311,7 @@ impl Ledger {
                 } else {
                     None
                 };
-                let key = fingerprint(name, args);
+                let key = fingerprint(name, args, self.browser_tab);
                 if let Some(reason) = issue {
                     self.unresolved_checks.insert(key, reason);
                 } else {
@@ -264,23 +358,24 @@ impl Ledger {
         self.edit.or(self.command)
     }
 
-    pub(super) fn replay_warning(&self, calls: &[BoundCall]) -> Option<&'static str> {
+    pub(super) fn replay_warning(&self, calls: &[BoundCall]) -> Option<(usize, &'static str)> {
         if self.replay.is_empty() {
             return None;
         }
-        calls.iter().find_map(|entry| {
+        calls.iter().enumerate().find_map(|(index,entry)| {
             let call = &entry.call;
-            let key = fingerprint(call.name(), call.arguments());
+            let key = fingerprint(call.name(), call.arguments(), self.browser_tab);
             let state = self.replay.get(&key)?;
-            Some(match state {
+            Some((index,match state {
+                Effect::LaunchRequested => "Launch already requested. Inspect the app with get_app_state or list_apps before proceeding.",
                 Effect::Confirmed => "The operation already completed. Use the existing result instead of repeating the batch. Inspect the current state if needed.",
                 Effect::Uncertain => "The previous execution is uncertain. The duplicate batch was withheld. Inspect its effects or report the uncertainty.",
-            })
+            }))
         })
     }
 
     pub(super) fn advance(&mut self) {
-        self.replay.retain(|_, state| *state == Effect::Uncertain);
+        self.replay.retain(|_, state| *state != Effect::Confirmed);
     }
 
     pub(super) fn needs_review(&self) -> bool {
@@ -351,6 +446,9 @@ pub(super) fn receipt(index: usize, call_id: &str, result: &Value) -> String {
     let failed = failed_items(data);
     if failed > 0 {
         let _ = write!(text, " failed_items={failed}");
+    }
+    if crate::tools::unverified_effect(data) {
+        text.push_str(" verified=false");
     }
     if partial(data) {
         text.push_str(" partial");
@@ -487,6 +585,121 @@ mod tests {
         l.advance();
         assert_eq!(l.replay.len(), 1);
         assert_eq!(l.records.len(), 5);
+    }
+
+    #[test]
+    fn external_receipts_block_only_uncertain_mutations() {
+        let mut l = Ledger::default();
+        let unknown = json!({"status":"outcome_unknown"});
+        for (tool, args) in [
+            (
+                "mcp_call",
+                json!({"server":"open-computer-use","tool":"get_app_state"}),
+            ),
+            ("mcp_list_tools", json!({"server":"fixture"})),
+            ("subagent", json!({"action":"wait"})),
+            ("subagent", json!({"action":"status"})),
+            ("browser_act", json!({"action":"wait_for"})),
+        ] {
+            observe(&mut l, tool, args, unknown.clone());
+        }
+        assert!(l.replay.is_empty());
+        let launch = |app: &str| json!({"server":"open-computer-use","tool":"open_app","arguments":{"app":app}});
+        observe(&mut l, "mcp_call", launch("Editor"), unknown.clone());
+        observe(
+            &mut l,
+            "mcp_call",
+            json!({"server":"other","tool":"get_app_state"}),
+            unknown.clone(),
+        );
+        observe(&mut l, "subagent", json!({"action":"message"}), unknown);
+        observe(
+            &mut l,
+            "mcp_call",
+            json!({"server":"open-computer-use","tool":"type_text"}),
+            json!({"status":"success","result":{"verified":false}}),
+        );
+        assert!(l.records.last().unwrap().partial);
+        l.advance();
+        assert_eq!(l.replay.len(), 4);
+        assert!(l.replay.contains_key(&fingerprint(
+            "mcp_call",
+            launch("EDITOR").as_object().unwrap(),
+            None
+        )));
+        assert!(l.guidance().unwrap().contains("Do not replay"));
+    }
+
+    #[test]
+    fn http_header_forms_share_replay_identity_but_values_remain_significant() {
+        let key = |headers: Value| {
+            fingerprint(
+                "http_request",
+                json!({"method":"POST","url":"http://localhost","headers":headers})
+                    .as_object()
+                    .unwrap(),
+                None,
+            )
+        };
+        let object = key(json!({"X-Test":"One"}));
+        assert_eq!(object, key(json!(r#"{"x-test":"One"}"#)));
+        assert_ne!(object, key(json!({"x-test":"one"})));
+    }
+
+    #[test]
+    fn older_structured_mcp_receipts_stay_uncertain_when_resumed() {
+        let saved = json!({"status":"success","result":{"structuredContent":{"verified":false}}});
+        assert!(receipt(0, "write", &saved).contains("verified=false"));
+        let mut l = Ledger::default();
+        l.observe(
+            0,
+            "write",
+            "mcp_call",
+            json!({"server":"fixture","tool":"post"})
+                .as_object()
+                .unwrap(),
+            &saved,
+            true,
+        );
+        l.advance();
+        assert!(l.records[0].partial);
+        assert!(l.replay.values().any(|state| *state == Effect::Uncertain));
+    }
+
+    #[test]
+    fn resumed_launch_and_uncertain_desktop_effect_survive_discovery() {
+        let mut history = Vec::new();
+        for (tool, outcome) in [
+            (
+                "open_app",
+                ToolOutcome::Success {
+                    result: json!({"launch_requested":true}),
+                },
+            ),
+            ("click", ToolOutcome::OutcomeUnknown),
+            ("list_apps", ToolOutcome::Success { result: json!({}) }),
+        ] {
+            let mut message = Message::text(Role::Assistant, "");
+            message.content = vec![Content::ToolCall(ToolCall {
+                id: "same-id".into(),
+                name: "mcp_call".into(),
+                arguments:
+                    json!({"server":"open-computer-use","tool":tool,"arguments":{"app":"Editor"}})
+                        .to_string(),
+            })];
+            history.push(message);
+            history.push(tool_message("same-id", &outcome));
+        }
+        let mut l = Ledger::default();
+        l.restore(&history, 0);
+        l.advance();
+        assert_eq!(l.replay.len(), 2);
+        assert!(
+            l.replay
+                .values()
+                .any(|state| *state == Effect::LaunchRequested)
+        );
+        assert!(l.replay.values().any(|state| *state == Effect::Uncertain));
     }
 
     #[test]

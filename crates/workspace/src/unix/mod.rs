@@ -9,7 +9,7 @@ mod output;
 mod requests;
 #[path = "../wait.rs"]
 mod wait;
-pub use command::run_command_supervisor;
+pub use command::{McpProcess, run_command_supervisor};
 #[path = "../changes.rs"]
 mod changes;
 mod edit;
@@ -77,6 +77,8 @@ enum Error {
     Limit,
     #[error("HTTP request failed: {0}")]
     HttpFailed(String),
+    #[error("The HTTP request may have taken effect. Check its status before retrying.")]
+    HttpOutcomeUnknown,
     #[error("Wait timed out: {0}")]
     WaitTimeout(String),
     #[error("{0}")]
@@ -99,6 +101,8 @@ enum Error {
     SessionNotFound(String),
     #[error("Expected UTF-8 text without NUL bytes.")]
     Text,
+    #[error("The file is not UTF-8 text ({0}). Convert it to UTF-8 to read it with read_file.")]
+    NotUtf8(&'static str),
     #[error("start_line must be positive.")]
     InvalidStartLine,
     #[error("start_line {0} is past the end of the file.")]
@@ -109,6 +113,8 @@ enum Error {
     ReadLineLimit { limit: usize },
     #[error("This Git repository or change cannot be inspected safely.")]
     Git,
+    #[error("The scoped path is not inside a Git repository.")]
+    NotAGitRepository,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -137,13 +143,14 @@ impl Error {
             Self::Changed => Code::Conflict,
             Self::WaitTimeout(_) => Code::CommandTimeout,
             Self::HttpFailed(_) => Code::HttpFailed,
+            Self::HttpOutcomeUnknown => return ToolOutcome::OutcomeUnknown,
             Self::OutputUnavailable | Self::SessionNotFound(_) => Code::NotFound,
             Self::InvalidTimeout { .. } => Code::InvalidTimeout,
             Self::Scope(_) | Self::Unsupported => Code::ScopeUnavailable,
             Self::Limit | Self::ReadLineLimit { .. } => Code::LimitExceeded,
             Self::InvalidByteOffset => Code::InvalidByteOffset,
             Self::StartLineOutOfRange(_) => Code::StartLineOutOfRange,
-            Self::Git => Code::GitFailed,
+            Self::Git | Self::NotAGitRepository => Code::GitFailed,
             Self::Io(err) if err.kind() == io::ErrorKind::NotFound => Code::NotFound,
             Self::Io(_) => Code::PermissionDenied,
             _ => Code::InvalidArgument,
@@ -165,6 +172,26 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    pub fn open_for_extensions(path: &Path) -> anyhow::Result<Self> {
+        Self::open(path)
+    }
+
+    pub fn extension_names(&self, path: &str, mut limit: usize) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(
+            fs::visible(path) && !fs::external(path),
+            "Invalid extension directory"
+        );
+        Ok(fs::names(&self.root.open(path, true, false)?, &mut limit)?)
+    }
+
+    pub fn extension_file(&self, path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(
+            fs::visible(path) && !fs::external(path),
+            "Invalid extension file"
+        );
+        Ok(self.root.read(path, false, limit)?.0)
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         Self::open_with_edits(path, false)
     }
@@ -200,13 +227,18 @@ impl Workspace {
         );
         let root = Root::pin(path)?;
         let definitions = crate::definitions::enabled(write, shell);
+        let tracker = write.then(|| {
+            let mut tracker = RunEditTracker::default();
+            tracker.1 = shell.then(|| root.clone());
+            tracker
+        });
         Ok(Self {
             root,
             definitions,
             full_control: false,
             processes: Default::default(),
             history: Default::default(),
-            tracker: write.then(RunEditTracker::default),
+            tracker,
         })
     }
 

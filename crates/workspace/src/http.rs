@@ -128,19 +128,59 @@ fn format_reqwest_error(err: &reqwest::Error, timeout: Duration) -> String {
         current = source.source();
         depth += 1;
     }
-    if parts.is_empty() {
+    let message = if parts.is_empty() {
         err.to_string()
     } else if prefix.is_empty() {
         format!("{err}: {}", parts.join(": "))
     } else {
         format!("{prefix}: {}", parts.join(": "))
+    };
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("tls")
+        || lower.contains("invalid content-type")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("received corrupt message")
+    {
+        format!("{message} (if the server speaks plain HTTP, use http:// instead of https://)")
+    } else {
+        message
     }
 }
 
 pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Result<Value> {
     let started = Instant::now();
+    let initial_url = req.url.clone();
+    let mutating = !matches!(req.method, Method::GET | Method::HEAD);
+    let cancelled = || {
+        if mutating {
+            Error::HttpOutcomeUnknown
+        } else {
+            Error::Cancelled
+        }
+    };
+    let redirects = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let captured_redirects = redirects.clone();
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if let Ok(mut list) = captured_redirects.lock() {
+            list.push(json!({
+                "status_code": attempt.status().as_u16(),
+                "url": attempt.url().as_str(),
+            }));
+        }
+        attempt.follow()
+    });
     let client = reqwest::Client::builder()
         .timeout(req.timeout)
+        .redirect(redirect_policy);
+    let client = if mutating {
+        client.retry(reqwest::retry::never())
+    } else {
+        client
+    };
+    let client = client
         .build()
         .map_err(|error| Error::HttpFailed(error.to_string()))?;
 
@@ -149,13 +189,29 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
         builder = builder.body(body);
     }
 
+    let request = builder
+        .build()
+        .map_err(|error| Error::HttpFailed(error.to_string()))?;
+    let mut dispatched = false;
     let mut response = tokio::select! {
         biased;
-        () = cancel.cancelled() => return Err(Error::Cancelled),
-        res = builder.send() => res.map_err(|err| Error::HttpFailed(format_reqwest_error(&err, req.timeout)))?,
+        () = cancel.cancelled() => return Err(if dispatched { cancelled() } else { Error::Cancelled }),
+        res = async {
+            dispatched = true;
+            client.execute(request).await
+        } => res.map_err(|err| {
+            let initial_connect = err.is_connect() && redirects.lock().is_ok_and(|chain| chain.is_empty());
+            if mutating && !initial_connect {
+                Error::HttpOutcomeUnknown
+            } else {
+                Error::HttpFailed(format_reqwest_error(&err, req.timeout))
+            }
+        })?,
     };
 
     let status_code = response.status().as_u16();
+    let final_url = response.url().clone();
+    let content_length = response.content_length();
     let mut resp_headers = Map::new();
     for (name, value) in response.headers() {
         if let Ok(text) = value.to_str() {
@@ -182,8 +238,10 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
     loop {
         let chunk = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(Error::Cancelled),
-            res = response.chunk() => res.map_err(|err| Error::HttpFailed(err.to_string()))?,
+            () = cancel.cancelled() => return Err(cancelled()),
+            res = response.chunk() => res.map_err(|err| {
+                if mutating { Error::HttpOutcomeUnknown } else { Error::HttpFailed(err.to_string()) }
+            })?,
         };
         let Some(chunk) = chunk else {
             break;
@@ -198,14 +256,27 @@ pub(super) async fn execute(req: HttpRequest, cancel: &CancellationToken) -> Res
     }
 
     let body = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(json!({
+    let mut result = json!({
         "status_code": status_code,
         "headers": resp_headers,
         "body": body,
         "bytes": bytes.len(),
         "truncated": truncated,
         "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    }))
+    });
+    if let Ok(list) = redirects.lock()
+        && !list.is_empty()
+    {
+        result["final_url"] = json!(final_url.as_str());
+        result["redirects"] = json!(*list);
+    } else if final_url != initial_url {
+        result["final_url"] = json!(final_url.as_str());
+    }
+    if truncated && let Some(total) = content_length {
+        result["content_length"] = json!(total);
+        result["omitted_bytes"] = json!(total.saturating_sub(bytes.len() as u64));
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -224,6 +295,141 @@ mod tests {
         assert_eq!(headers.get("x-other").unwrap(), "2");
         assert!(HttpRequest::parse_headers_value(Some(&json!(["bad"]))).is_err());
         assert!(HttpRequest::parse_headers_value(Some(&json!({"X-Test": 1}))).is_err());
+    }
+
+    fn fixture_request(listener: &TcpListener, method: Method) -> HttpRequest {
+        HttpRequest {
+            method,
+            url: Url::parse(&format!(
+                "http://{}/fixture",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap(),
+            headers: HeaderMap::new(),
+            body: None,
+            timeout: Duration::from_secs(5),
+            max_bytes: 1024,
+        }
+    }
+
+    fn failure(error: Error) -> optimal_core::tools::ToolOutcome {
+        #[cfg(windows)]
+        return error.tool_failure();
+        #[cfg(unix)]
+        error.outcome()
+    }
+
+    #[tokio::test]
+    async fn http_lost_mutation_receipts_are_unknown_without_resending() {
+        use optimal_core::tools::{ToolFailureCode, ToolOutcome};
+        for (method, truncate) in [
+            (Method::POST, false),
+            (Method::PATCH, true),
+            (Method::GET, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let request = fixture_request(&listener, method.clone());
+            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let server = async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(stream.read_u8().await.unwrap());
+                    assert!(header.len() < 8192);
+                }
+                assert!(header.starts_with(method.as_str().as_bytes()));
+                if truncate {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx")
+                        .await
+                        .unwrap();
+                }
+            };
+            let cancel = CancellationToken::new();
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(execute(request, &cancel), server)
+            })
+            .await
+            .unwrap();
+            let recorded = failure(result.unwrap_err());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(listener.poll_accept(&mut context).is_pending());
+            if method == Method::GET {
+                assert!(matches!(
+                    recorded,
+                    ToolOutcome::Failed {
+                        code: Some(ToolFailureCode::HttpFailed),
+                        ..
+                    }
+                ));
+            } else {
+                assert_eq!(recorded, ToolOutcome::OutcomeUnknown);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_timeout_after_the_server_reads_a_write_is_unknown() {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut request = fixture_request(&listener, Method::PUT);
+        request.timeout = Duration::from_secs(1);
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut method = [0; 3];
+            socket.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"PUT");
+            socket
+        };
+        let cancel = CancellationToken::new();
+        let (result, _socket) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(execute(request, &cancel), server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            failure(result.unwrap_err()),
+            optimal_core::tools::ToolOutcome::OutcomeUnknown
+        );
+    }
+
+    #[tokio::test]
+    async fn http_cancellation_before_and_after_mutating_dispatch_are_distinct() {
+        use optimal_core::tools::ToolOutcome;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let error = execute(fixture_request(&listener, Method::DELETE), &cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let request = fixture_request(&listener, Method::DELETE);
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let token = CancellationToken::new();
+        let send = execute(request, &token);
+        let server = async {
+            use tokio::io::AsyncReadExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut method = [0; 6];
+            socket.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"DELETE");
+            token.cancel();
+            socket
+        };
+        let (result, _socket) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
+                .await
+                .unwrap();
+        assert_eq!(failure(result.unwrap_err()), ToolOutcome::OutcomeUnknown);
     }
 
     #[tokio::test]
@@ -289,5 +495,49 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ASCII"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reports_redirect_chain_and_omitted_bytes_on_truncation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf);
+            s1.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut buf);
+            let body = "a".repeat(200);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s2.write_all(resp.as_bytes()).unwrap();
+        });
+        let value = execute(
+            HttpRequest {
+                method: Method::GET,
+                url: Url::parse(&format!("http://{addr}/start")).unwrap(),
+                headers: HeaderMap::new(),
+                body: None,
+                timeout: Duration::from_secs(5),
+                max_bytes: 64,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(value["status_code"], 200);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["bytes"], 64);
+        assert_eq!(value["content_length"], 200);
+        assert_eq!(value["omitted_bytes"], 136);
+        assert_eq!(value["final_url"], format!("http://{addr}/final"));
+        assert_eq!(value["redirects"][0]["status_code"], 302);
     }
 }

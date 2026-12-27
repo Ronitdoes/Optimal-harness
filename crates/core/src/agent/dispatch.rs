@@ -66,6 +66,7 @@ impl Run<'_> {
         self.transition(RunState::ExecutingTools)?;
         let mut batch = vec![proposal.assistant];
         let mut only_rereads = !proposal.calls.is_empty();
+        let mut only_sleeps = !proposal.calls.is_empty();
         let mut batch_closed = false;
         let mut calls = proposal.calls.iter().zip(decisions).enumerate().peekable();
         while let Some((position, (entry, existing))) = calls.next() {
@@ -452,6 +453,12 @@ impl Run<'_> {
                 };
                 let call = &entry.bound.call;
                 only_rereads &= self.reads.is_reread(call, &outcome);
+                only_sleeps &= call.name() == "wait_for"
+                    && call
+                        .arguments()
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("sleep");
                 batch.push(tool_message(call.id(), &outcome));
             }
             if is_last_group {
@@ -463,6 +470,11 @@ impl Run<'_> {
                     .await?;
                 self.reads.repeated_batches = if only_rereads {
                     self.reads.repeated_batches + 1
+                } else {
+                    0
+                };
+                self.consecutive_sleeps = if only_sleeps {
+                    self.consecutive_sleeps + 1
                 } else {
                     0
                 };

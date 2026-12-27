@@ -581,7 +581,7 @@ fn finish_search_json(
     let match_count = matches.len();
     let note = match (skipped_excluded, skipped_lockfiles) {
         (true, true) => Some(format!(
-            "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) and {lockfiles_skipped} lockfile(s) skipped. Re-run with include_excluded: true or include_lockfiles: true to search them."
+            "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) and {lockfiles_skipped} lockfile(s) skipped. Re-run with include_excluded: true for excluded/gitignored paths, include_lockfiles: true for lockfiles, or both to search all skipped items."
         )),
         (true, false) => Some(format!(
             "{match_count} match(es); {excluded_skipped} excluded or gitignored path(s) skipped. Re-run with include_excluded: true to search them."
@@ -1816,8 +1816,7 @@ impl SearchVisitor for SearchWalkState<'_, '_> {
         if matches!(self.account_entry(&child)?, Walk::Stop) {
             return Ok(Walk::Stop);
         }
-        if !self.options.include_lockfiles && !self.options.include_excluded && is_lockfile(&child)
-        {
+        if !self.options.include_lockfiles && is_lockfile(&child) {
             *self.lockfiles_skipped += 1;
             return Ok(Walk::Skip);
         }

@@ -144,6 +144,7 @@ pub enum RunEvent<'a> {
     },
     ModelEnded(&'a ModelOutcome),
     ToolBatchRejected {
+        proposal: &'a crate::session::RejectedProposal,
         notice: &'a str,
     },
     ApprovalRequested {
@@ -312,6 +313,7 @@ struct Run<'a> {
     emit: &'a mut (dyn FnMut(RunEvent<'_>) + Send),
     fence: RunFence,
     reads: ReadProgress,
+    consecutive_sleeps: usize,
     repeats: RepeatGuard,
     evidence: evidence::Ledger,
     partial: Option<Message>,

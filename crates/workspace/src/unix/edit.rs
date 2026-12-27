@@ -18,7 +18,7 @@ pub struct EditRecord {
 }
 
 #[derive(Default, Clone)]
-pub struct RunEditTracker(Arc<Mutex<Vec<EditRecord>>>);
+pub struct RunEditTracker(Arc<Mutex<Vec<EditRecord>>>, pub(super) Option<Root>);
 
 impl RunEditTracker {
     pub fn take(&self) -> Vec<EditRecord> {

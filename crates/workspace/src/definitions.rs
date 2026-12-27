@@ -127,7 +127,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "execute_command",
-            "Run a live Windows command: cmd (default), powershell, pwsh, or argv (program + args only). powershell/pwsh decode CLIXML stderr unless raw_stderr: true. Use powershell/argv or unicode_output: true for non-ASCII. timeout_seconds: 1–600 (default 240). path defaults to workspace.",
+            "Run a live Windows command: cmd (default), powershell, pwsh, or argv (program + args only; do not pass command). powershell/pwsh decode CLIXML stderr unless raw_stderr: true. Use powershell/argv or unicode_output: true for non-ASCII. timeout_seconds: 1–600 (default 240). path defaults to workspace. Check result.succeeded or result.exit_code (non-zero exits still return status: success).",
             &[
                 ("command", Text, false),
                 ("path", Text, false),
@@ -142,7 +142,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "git_status",
-            "Show staged, unstaged, and untracked changes for path or file. Returns porcelain and path_base; set include_changes: true for structured changes.",
+            "Show staged, unstaged, and untracked changes for either directory path or single file (not both). Returns porcelain and path_base; set include_changes: true for structured changes.",
             &[
                 ("path", Text, false),
                 ("file", Text, false),
@@ -151,7 +151,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "git_diff",
-            "Show git diff and status for directory path or single file (use file, not path, for a file). Supports include_changes, stat (line counts), scope (all/staged/unstaged), and range (Windows ref or A..B).",
+            "Show git diff and status for either directory path or single file (not both; use file, not path, for a file). Supports include_changes, stat (line counts), scope (all/staged/unstaged), and range (Windows ref or A..B).",
             &[
                 ("path", Text, false),
                 ("file", Text, false),
@@ -174,7 +174,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bg_process",
-            "Manage persistent background processes/ConPTYs: start (cmd/powershell/pwsh/argv, path?, pty?), list, logs (session_id), write (session_id, input), stop (session_id), port_owner (port). pty: true runs PowerShell interactively; non-PTY PowerShell stderr decodes CLIXML.",
+            "Manage persistent background processes/ConPTYs: start (cmd/powershell/pwsh/argv, path?, pty?), list, logs (session_id; defaults to tail unless offset is set), write (session_id, input, append_newline?; false flushes without newline), stop (session_id), port_owner (port). pty: true runs PowerShell interactively; non-PTY PowerShell stderr decodes CLIXML. Prefer wait_for with process_exit, log_match, port, or http instead of sleep polling.",
             &[
                 ("action", Enum(BG_ACTIONS), true),
                 ("session_id", Text, false),
@@ -196,7 +196,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "wait_for",
-            "Wait for port, http (url, expected_status?), sleep (duration_ms: 1–30000), process_exit (session_id), or log_match (session_id, pattern, stream?). timeout_ms: 100–120000 (default 30000); poll_interval_ms: 50–5000 (default 200).",
+            "Wait for port, http (url, expected_status?), process_exit (session_id), log_match (session_id, pattern, stream?), or sleep (duration_ms: 1–30000). timeout_ms: 100–600000 (default 30000); poll_interval_ms: 50–5000 (default 200). Never use sleep to wait for subagents or background processes; use subagent(action=wait) or end your turn for subagents, and process_exit/log_match/port/http for processes.",
             &[
                 ("kind", Enum(WAIT_KINDS), true),
                 ("host", Text, false),
@@ -213,7 +213,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         (
             "http_request",
-            "Send an HTTP/HTTPS request directly without shell quoting issues. Supports method, url, headers (JSON object or JSON object string with string values), either inline body or local body_file (not both), timeout_seconds (1–120, default 30), and max_bytes (64–262144, default 49152).",
+            "Send an HTTP/HTTPS request directly without shell quoting issues. Supports method, url, headers (JSON object or JSON object string with string values), either inline body or body_file (workspace-relative or absolute path, not both), timeout_seconds (1–120, default 30), and max_bytes (64–262144, default 49152).",
             &[
                 ("method", Enum(HTTP_METHODS), false),
                 ("url", Text, true),
@@ -231,8 +231,8 @@ fn build_definitions() -> Vec<ToolDefinition> {
         .map(|(name, description, fields)| ToolDefinition {
             name: name.into(),
             description: match name {
-                "bg_process" if cfg!(unix) => "Manage session background processes. Use start (sh command or argv program/args, optional path and pty), list, logs, write, stop, or port_owner. Use session_id for logs, write and stop. Action-specific fields are required as listed in the action name: logs requires session_id, write requires session_id and input, stop requires session_id, and port_owner requires port.".into(),
-                "execute_command" if cfg!(unix) => "Run one approved foreground command as the current user. Use command for /bin/sh (sh), or program with literal args (argv). Supplying program without command or shell infers argv. Set path to an absolute or project-relative directory and timeout_seconds to 1–600 (default 60). Commands can access files outside the project. Changes are live and cannot be undone by Optimal. Do not start background jobs. For concurrent diagnostics use pwd or absolute system commands such as /bin/ls -la and /usr/bin/uname -a.".into(),
+                "bg_process" if cfg!(unix) => "Manage session background processes. Use start (sh command or argv program/args, optional path and pty), list, logs, write, stop, or port_owner. Use session_id for logs, write and stop. Action-specific fields are required as listed in the action name: logs requires session_id, write requires session_id and input, stop requires session_id, and port_owner requires port. Prefer wait_for with process_exit, log_match, port, or http instead of sleep polling.".into(),
+                "execute_command" if cfg!(unix) => "Run one approved foreground command as the current user. Use command for /bin/sh (sh), or program with literal args (argv; do not pass command). Supplying program without command or shell infers argv. Set path to an absolute or project-relative directory and timeout_seconds to 1–600 (default 60). Commands can access files outside the project. Changes are live and cannot be undone by Optimal. Do not start background jobs. Check result.succeeded or result.exit_code (non-zero exits still return status: success). For concurrent diagnostics use pwd or absolute system commands such as /bin/ls -la and /usr/bin/uname -a.".into(),
                 "delete_file" if cfg!(unix) => "Delete one local file (UTF-8 or binary) using the revision from read_file or list_files(include_revisions: true). Deletion executes directly in one call; omit preview unless you need a dry run that inspects size and SHA-256 first. Text deletions include content; binary deletions set binary: true and omit content. A successful deletion retains a private recovery record.".into(),
                 "write_file" if cfg!(unix) => "Create a UTF-8 file in an existing local directory or replace one using its revision. content is required unless restore_deleted is true. Set propose to true with a revision for a preview. Use restore_deleted alone with the path to restore a deletion in this run.".into(),
                 _ => description.into(),

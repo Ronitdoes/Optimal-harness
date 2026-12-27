@@ -351,7 +351,7 @@ pub(super) async fn prepare_cached<'a>(
         .unwrap_or_else(|| {
             history
                 .iter()
-                .rposition(|message| message.role == Role::User)
+                .rposition(Message::is_user_prompt)
                 .unwrap_or(history.len())
         });
     let tail = history
@@ -1091,7 +1091,7 @@ fn summary_context(
     summary_message(saved).into_iter().chain(
         history[task_start.min(saved.through)..saved.through]
             .iter()
-            .filter(|message| message.role == Role::User)
+            .filter(|message| message.is_user_prompt())
             .cloned(),
     )
 }
@@ -1105,12 +1105,15 @@ fn summarize(history: &[Message], task_start: usize, budget_tokens: u64) -> Stri
         0
     };
     for (index, message) in history.iter().enumerate().rev() {
-        if (index >= task_start && message.role == Role::User) || message.is_incomplete() {
+        if (index >= task_start && message.is_user_prompt()) || message.is_incomplete() {
             continue;
         }
         for item in &message.content {
             let receipt;
             let (label, contents) = match item {
+                Content::Text { text } if message.metadata.subagent => {
+                    ("Subagent output", text.as_str())
+                }
                 Content::Text { text } if message.role == Role::User => ("User", text.as_str()),
                 Content::Text { text } if message.role == Role::Assistant => {
                     ("Assistant", text.as_str())

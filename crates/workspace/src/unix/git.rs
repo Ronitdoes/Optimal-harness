@@ -113,7 +113,7 @@ fn inspect_external_file(
             return inspect(&tree, ".", Some(&relative), diff, options, cancel);
         }
         if !dir.pop() {
-            return Err(Error::Git);
+            return Err(Error::NotAGitRepository);
         }
     }
 }

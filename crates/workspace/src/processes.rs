@@ -434,7 +434,7 @@ impl ProcessRegistry {
             None => text.ceil_char_boundary(text.len().saturating_sub(max_bytes)),
         };
         let end = text.floor_char_boundary(start.saturating_add(max_bytes));
-        Ok(json!({
+        let mut response = json!({
             "session_id": session.id,
             "status": status,
             "exit_code": exit_code,
@@ -443,7 +443,12 @@ impl ProcessRegistry {
             "next_offset": (end < text.len()).then_some(end),
             "total_bytes": text.len(),
             "dropped_bytes": dropped_bytes,
-        }))
+            "tail_truncated": offset.is_none() && start > 0,
+        });
+        if offset.is_none() && start > 0 {
+            response["omitted_prefix_bytes"] = json!(start);
+        }
+        Ok(response)
     }
 
     pub(super) fn write(
@@ -483,6 +488,13 @@ impl ProcessRegistry {
                 "refusing to terminate the host runner process",
             ));
         }
+        session.refresh_exit();
+        let already_exited = session
+            .state
+            .lock()
+            .expect("process session state")
+            .exit_code
+            .is_some();
         let exit_code = session.stop()?;
         let tail = self
             .logs(session_id, LogStream::Combined, None, 2048, None)
@@ -494,6 +506,7 @@ impl ProcessRegistry {
             "status": "exited",
             "exit_code": exit_code,
             "stopped": true,
+            "already_exited": already_exited,
             "log_tail": tail,
         }))
     }

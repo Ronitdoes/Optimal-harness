@@ -1,8 +1,14 @@
 use super::*;
 
+pub(super) struct BindingError {
+    pub(super) position: usize,
+    pub(super) call_id: String,
+    pub(super) error: RunError,
+}
+
 pub(super) enum Binding {
     Ready(Vec<BoundCall>),
-    Rejected(Vec<(usize, RunError)>),
+    Rejected(Vec<BindingError>),
 }
 
 impl Agent<'_> {
@@ -33,13 +39,14 @@ impl Agent<'_> {
             };
             match checked {
                 Ok(call) => validated.push(call),
-                Err(source) => errors.push((
-                    index + 1,
-                    RunError::Tool {
+                Err(source) => errors.push(BindingError {
+                    position: index + 1,
+                    call_id: call.id.clone(),
+                    error: RunError::Tool {
                         tool: diagnostic_name(&call.name),
                         source,
                     },
-                )),
+                }),
             }
         }
         if !errors.is_empty() {
@@ -68,6 +75,7 @@ impl Agent<'_> {
             .find(|tool| tool.name == call.name)
             .ok_or_else(|| self.policy.unoffered_tool(&call.name))?;
         let valid = tool.validate(call)?;
+        self.tools.validate_input(&valid, history)?;
         if valid.name() == ASK_USER {
             QuestionForm::from_call(&valid).map_err(ToolError::InvalidArguments)?;
         }
@@ -81,18 +89,28 @@ impl Agent<'_> {
     }
 }
 
+pub(super) fn call_summary(calls: &[BoundCall]) -> String {
+    calls
+        .iter()
+        .map(|entry| format!("{} ({})", entry.call.id(), entry.call.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(super) fn same_path_conflict(tools: &dyn ToolRegistry, calls: &[BoundCall]) -> Option<String> {
-    let mut seen = std::collections::BTreeMap::<String, String>::new();
+    let mut seen = std::collections::BTreeMap::<String, (String, String)>::new();
     for entry in calls {
         let call = &entry.call;
         for key in tools.mutation_path_keys(call) {
-            if let Some(first) = seen.get(&key) {
+            if let Some((first_id, first_name)) = seen.get(&key) {
+                let display_path = key.strip_prefix(r"\\?\").unwrap_or(&key);
                 return Some(format!(
-                    "Multiple mutating tool calls ({first} and {}) target the same path in one batch. No calls were executed. Issue one mutation, then re-read the file before the next.",
+                    "Your last proposed tool batch (omitted from history; earlier tool results above still stand) was rejected before execution because multiple mutating tool calls ({first_id}: {first_name} and {}: {}) target the same path '{display_path}'. No calls from that proposed batch were executed. Issue one mutation, then re-read the file before the next.",
+                    call.id(),
                     call.name()
                 ));
             }
-            seen.insert(key, call.name().to_owned());
+            seen.insert(key, (call.id().to_owned(), call.name().to_owned()));
         }
     }
     None
@@ -107,19 +125,35 @@ fn identical_call_key(call: &ValidatedCall) -> String {
 }
 
 pub(super) fn duplicate_calls_in_batch(calls: &[BoundCall]) -> Option<String> {
-    let mut seen = std::collections::BTreeMap::<String, String>::new();
+    if calls.len() > 1 && calls.iter().any(|entry| entry.call.is_computer_use()) {
+        return Some("Send a single computer use operation and inspect its result before the next step. No calls ran.".into());
+    }
+    if calls.len() > 1
+        && calls
+            .iter()
+            .any(|entry| crate::browser::is_browser(entry.call.name()))
+    {
+        return Some("Send a single browser operation and inspect the result before the next step. No calls ran.".into());
+    }
+    let mut seen = std::collections::BTreeMap::new();
     for entry in calls {
         let call = &entry.call;
-        if !is_harness_tool(call.name()) {
+        let guard = match call.name() {
+            crate::subagent::TOOL | "mcp_call" => true,
+            "http_request" => evidence::mutation(call.name(), call.arguments()),
+            name => is_harness_tool(name),
+        };
+        if !guard {
             continue;
         }
-        let key = identical_call_key(call);
-        if let Some(first) = seen.get(&key) {
+        let key = evidence::fingerprint(call.name(), call.arguments(), None);
+        if let Some((first_id, first_name)) = seen.get(&key) {
             return Some(format!(
-                "The batch repeated the same {first} call more than once. No calls were executed. Send each distinct call once, or combine related work into one call."
+                "Your last proposed tool batch (omitted from history; earlier tool results above still stand) repeated the same {first_name} call ({first_id} and {}). No calls from that proposed batch were executed. Send each distinct call once, or combine related work into one call.",
+                call.id()
             ));
         }
-        seen.insert(key, call.name().to_owned());
+        seen.insert(key, (call.id().to_owned(), call.name().to_owned()));
     }
     None
 }
@@ -174,7 +208,7 @@ pub(super) fn is_harness_tool(name: &str) -> bool {
 }
 
 fn dotenv_requested(history: &[Message], name: &str) -> bool {
-    let Some(user) = history.iter().rev().find(|m| m.role == Role::User) else {
+    let Some(user) = history.iter().rev().find(|m| m.is_user_prompt()) else {
         return false;
     };
     let name = name.to_ascii_lowercase();
@@ -346,6 +380,122 @@ mod batch_guard_tests {
     }
 
     #[test]
+    fn http_retry_settings_do_not_create_a_different_mutation() {
+        let def = definition(
+            "http_request",
+            &[
+                ("method", FieldType::String, true),
+                ("url", FieldType::String, true),
+                ("timeout_seconds", FieldType::Integer, false),
+                ("body", FieldType::String, false),
+            ],
+        );
+        let a = bound(
+            &def,
+            "a",
+            json!({"method":"POST","url":"http://localhost/submit","body":"one"}),
+        );
+        let b = bound(
+            &def,
+            "b",
+            json!({"method":"post","url":"http://localhost/submit#section","body":"one","timeout_seconds":10}),
+        );
+        let read = bound(
+            &def,
+            "read",
+            json!({"method":"GET","url":"http://localhost/submit"}),
+        );
+        let other = bound(
+            &def,
+            "c",
+            json!({"method":"POST","url":"http://localhost/submit","body":"two"}),
+        );
+        let mut ledger = evidence::Ledger::default();
+        ledger.observe(
+            0,
+            "a",
+            "http_request",
+            a.call.arguments(),
+            &json!({"status":"outcome_unknown"}),
+            false,
+        );
+        ledger.advance();
+        assert!(ledger.replay_warning(std::slice::from_ref(&b)).is_some());
+        assert!(
+            ledger
+                .replay_warning(std::slice::from_ref(&other))
+                .is_none()
+        );
+        assert!(duplicate_calls_in_batch(&[a.clone(), b]).is_some());
+        assert!(duplicate_calls_in_batch(&[a, other]).is_none());
+        assert!(duplicate_calls_in_batch(&[read.clone(), read]).is_none());
+    }
+
+    #[test]
+    fn reordered_mcp_arguments_cannot_repeat_an_uncertain_operation() {
+        let mcp = definition(
+            "mcp_call",
+            &[
+                ("tool", FieldType::String, true),
+                ("arguments", FieldType::Object, true),
+            ],
+        );
+        let send = bound(
+            &mcp,
+            "a",
+            json!({"tool":"send","arguments":{"recipient":"fixture","body":"one"}}),
+        );
+        let retry = bound(
+            &mcp,
+            "b",
+            json!({"arguments":{"body":"one","recipient":"fixture"},"tool":"send"}),
+        );
+        let other = bound(
+            &mcp,
+            "c",
+            json!({"tool":"send","arguments":{"recipient":"fixture","body":"two"}}),
+        );
+        let mut ledger = evidence::Ledger::default();
+        ledger.observe(
+            0,
+            "a",
+            send.call.name(),
+            send.call.arguments(),
+            &json!({"status":"outcome_unknown"}),
+            false,
+        );
+        assert!(
+            ledger
+                .replay_warning(std::slice::from_ref(&retry))
+                .is_some()
+        );
+        assert!(
+            ledger
+                .replay_warning(std::slice::from_ref(&other))
+                .is_none()
+        );
+        assert!(duplicate_calls_in_batch(&[send.clone(), retry]).is_some());
+        assert!(duplicate_calls_in_batch(&[send, other]).is_none());
+    }
+
+    #[test]
+    fn computer_use_must_be_the_only_operation_in_a_batch() {
+        let mcp = definition("mcp_call", &[("server", FieldType::String, true)]);
+        let ordinary = bound(&mcp, "a", json!({"server":"notes"}));
+        let desktop = bound(
+            &mcp,
+            "b",
+            json!({"server":crate::tools::COMPUTER_USE_SERVER}),
+        );
+        assert!(duplicate_calls_in_batch(std::slice::from_ref(&desktop)).is_none());
+        assert!(duplicate_calls_in_batch(&[ordinary.clone(), desktop]).is_some());
+        assert!(
+            duplicate_calls_in_batch(&[ordinary, bound(&mcp, "c", json!({"server":"files"}))])
+                .is_none()
+        );
+    }
+
+    #[test]
     fn same_path_conflicts_block_two_mutations_but_allow_distinct_paths() {
         let edit = definition("edit_file", &[("path", FieldType::String, true)]);
         let tools = GuardTools {
@@ -355,11 +505,12 @@ mod batch_guard_tests {
             bound(&edit, "a", json!({"path": "one.txt"})),
             bound(&edit, "b", json!({"path": "one.txt"})),
         ];
-        assert!(
-            same_path_conflict(&tools, &same)
-                .unwrap()
-                .contains("same path")
-        );
+        let conflict = same_path_conflict(&tools, &same).unwrap();
+        assert!(conflict.contains("same path"), "{conflict}");
+        assert!(conflict.contains("a: edit_file"), "{conflict}");
+        assert!(conflict.contains("b: edit_file"), "{conflict}");
+        assert!(conflict.contains("one.txt"), "{conflict}");
+        assert!(conflict.contains("omitted from history"), "{conflict}");
         let distinct = vec![
             bound(&edit, "a", json!({"path": "one.txt"})),
             bound(&edit, "b", json!({"path": "two.txt"})),
@@ -371,11 +522,10 @@ mod batch_guard_tests {
             bound(&harness, "a", json!({"value": 1})),
             bound(&harness, "b", json!({"value": 1})),
         ];
-        assert!(
-            duplicate_calls_in_batch(&repeated)
-                .unwrap()
-                .contains("same manage_tasks call")
-        );
+        let dup = duplicate_calls_in_batch(&repeated).unwrap();
+        assert!(dup.contains("same manage_tasks call"), "{dup}");
+        assert!(dup.contains("a and b"), "{dup}");
+        assert!(dup.contains("omitted from history"), "{dup}");
         assert_eq!(duplicate_calls_in_batch(&same), None);
     }
 

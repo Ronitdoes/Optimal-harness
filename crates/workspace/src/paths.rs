@@ -594,7 +594,11 @@ impl Root {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let (parent, target) = self.target(path)?;
-        let directory = open_directory_with_access(&target, GENERIC_READ | DELETE)?;
+        let directory = open_directory_with_access(
+            &target,
+            GENERIC_READ | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
         check_cancel(cancel)?;
         match self.finish_delete(&parent, &target, directory) {
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
@@ -1053,14 +1057,18 @@ fn validate_file(file: &File, path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION>
 }
 
 pub(super) fn open_directory(path: &Path) -> Result<File> {
-    open_directory_with_access(path, GENERIC_READ)
+    open_directory_with_access(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
 }
 
-fn open_directory_with_access(path: &Path, access: u32) -> Result<File> {
+fn open_directory_with_access(path: &Path, access: u32, share: u32) -> Result<File> {
     optimal_core::perf::DIRECTORY_OPENS.add(1);
     let file = OpenOptions::new()
         .access_mode(access)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     validate_directory(&file, path)?;

@@ -58,7 +58,7 @@ pub(super) fn boundary(
     }
     let mut required = fixed_cost(prompt);
     for (i, m) in history.iter().enumerate() {
-        if i >= through || (i >= task && m.role == Role::User) {
+        if i >= through || (i >= task && m.is_user_prompt()) {
             required += cost(m, prompt)
         }
     }
@@ -72,7 +72,7 @@ pub(super) fn boundary(
         || history[previous..through]
             .iter()
             .enumerate()
-            .all(|(i, m)| (previous + i >= task && m.role == Role::User) || m.is_incomplete())
+            .all(|(i, m)| (previous + i >= task && m.is_user_prompt()) || m.is_incomplete())
     {
         return None;
     }
@@ -270,7 +270,7 @@ impl Draft {
                     for block in &m.content {
                         if let Content::Text { text: value } = block {
                             text.push_str(&format!("{:?}: {}\n", m.role, clip(value, 8192)));
-                            if (m.role == Role::User && start + i < task)
+                            if (m.is_user_prompt() && start + i < task)
                                 || (m.role == Role::Assistant && start + i + 1 == end)
                             {
                                 draft

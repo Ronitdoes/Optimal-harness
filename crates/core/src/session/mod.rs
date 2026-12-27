@@ -122,6 +122,9 @@ pub struct ToolRecordEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorrectionKind {
+    StaleObservation,
+    PolicyBlocked,
+    PreconditionFailed,
     Schema,
     Parse,
     ProtectedFile,
@@ -131,6 +134,22 @@ pub enum CorrectionKind {
     Replay,
     Conflict,
     Loop,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RejectedCall {
+    pub call_id: String,
+    pub tool: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    pub arguments_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RejectedProposal {
+    pub proposal_id: i64,
+    pub calls: Vec<RejectedCall>,
+    pub corrections: Vec<ToolCorrection>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -399,6 +418,18 @@ pub trait SessionStore: Send {
 
     fn record_model_attempt(&mut self, _attempt: ModelAttempt) -> BoxFuture<'_, StoreResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn record_rejected_proposal(
+        &mut self,
+        proposal: RejectedProposal,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        Box::pin(async move {
+            for correction in proposal.corrections {
+                self.record_tool_correction(correction).await?;
+            }
+            Ok(())
+        })
     }
 
     fn record_tool_correction(

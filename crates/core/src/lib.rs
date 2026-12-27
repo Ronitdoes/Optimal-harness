@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod browser;
 pub mod cache;
 pub mod model;
 pub mod perf;
@@ -6,4 +7,5 @@ pub mod planning;
 pub mod presentation;
 pub mod questions;
 pub mod session;
+pub mod subagent;
 pub mod tools;

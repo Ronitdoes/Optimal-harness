@@ -9,6 +9,7 @@ publish = false
 test-support = []
 
 [dependencies]
+url.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true

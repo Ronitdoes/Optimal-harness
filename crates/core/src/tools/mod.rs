@@ -7,12 +7,15 @@ use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, fmt};
 use tokio_util::sync::CancellationToken;
 
+pub const COMPUTER_USE_SERVER: &str = "open-computer-use";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldType {
     String,
     Integer,
     Number,
     Boolean,
+    Object,
     StringOrObject,
     Enum(&'static [&'static str]),
     StringArray,
@@ -26,6 +29,7 @@ impl FieldType {
             Self::Integer => "integer",
             Self::Number => "number",
             Self::Boolean => "boolean",
+            Self::Object => "object",
             Self::StringOrObject => "string or object",
             Self::Enum(_) => "string",
             Self::StringArray | Self::ObjectArray(_) => "array",
@@ -34,7 +38,7 @@ impl FieldType {
 
     fn json_schema(self) -> Value {
         match self {
-            Self::String | Self::Integer | Self::Number | Self::Boolean => {
+            Self::String | Self::Integer | Self::Number | Self::Boolean | Self::Object => {
                 json!({ "type": self.json_type() })
             }
             Self::StringOrObject => json!({ "type": ["string", "object"] }),
@@ -110,8 +114,8 @@ impl FieldType {
                     })
                 }
             }
-            Self::StringOrObject => {
-                if value.is_string() || value.is_object() {
+            Self::Object | Self::StringOrObject => {
+                if value.is_object() || (self == Self::StringOrObject && value.is_string()) {
                     Ok(())
                 } else {
                     Err(ToolError::WrongType {
@@ -275,11 +279,18 @@ impl ToolDefinition {
         {
             validate_unix_command(&arguments)?;
         }
-        Ok(ValidatedCall {
+        let validated = ValidatedCall {
             id: call.id.clone(),
             name: call.name.clone(),
             arguments,
-        })
+        };
+        if validated.name() == crate::subagent::TOOL {
+            crate::subagent::parse(&validated)?;
+        }
+        if crate::browser::is_browser(validated.name()) {
+            crate::browser::parse(&validated)?;
+        }
+        Ok(validated)
     }
 }
 
@@ -441,9 +452,13 @@ pub enum ToolError {
     MissingField(String),
     #[error("{0}")]
     InvalidArguments(String),
+    #[error("{0}")]
+    StaleObservation(&'static str),
+    #[error("{0}")]
+    PreconditionFailed(&'static str),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatedCall {
     id: String,
     name: String,
@@ -459,6 +474,15 @@ pub fn protected_dotenv(name: &str) -> bool {
 }
 
 impl ValidatedCall {
+    pub fn is_computer_use(&self) -> bool {
+        matches!(self.name(), "mcp_list_tools" | "mcp_call")
+            && self.arguments.get("server").and_then(Value::as_str) == Some(COMPUTER_USE_SERVER)
+    }
+
+    pub fn requires_desktop_approval(&self) -> bool {
+        crate::browser::is_browser(self.name()) || self.is_computer_use()
+    }
+
     pub fn matches_issued(&self, issued: &ToolCall) -> bool {
         if self.id != issued.id || self.name != issued.name {
             return false;
@@ -510,7 +534,7 @@ impl ValidatedCall {
                         }
                     }
                 }
-                _ if matches!(self.name(), "execute_command" | "bg_process") => {
+                _ if matches!(self.name(), "execute_command" | "bg_process" | "mcp_call") => {
                     command(value, &mut names)
                 }
                 _ => {}
@@ -591,6 +615,24 @@ pub enum ToolFailureCode {
     ScopeUnavailable,
 }
 
+pub fn unverified_effect(receipt: &Value) -> bool {
+    [receipt, &receipt["structuredContent"]]
+        .into_iter()
+        .any(|data| {
+            data["verified"] == false
+                || matches!(
+                    data["effect"].as_str(),
+                    Some(
+                        "unverified"
+                            | "unverifiable"
+                            | "partial"
+                            | "suspected_noop"
+                            | "outcome_unknown"
+                    )
+                )
+        })
+}
+
 impl ToolOutcome {
     pub(crate) fn category(&self) -> &'static str {
         match self {
@@ -643,6 +685,26 @@ pub struct ProjectInstruction {
 pub trait ToolRegistry: Send + Sync {
     fn definitions(&self) -> &[ToolDefinition];
 
+    fn validate_input(
+        &self,
+        _call: &ValidatedCall,
+        _history: &[crate::model::Message],
+    ) -> Result<(), ToolError> {
+        Ok(())
+    }
+
+    fn observation_image(&self, _call_id: &str) -> Option<String> {
+        None
+    }
+
+    fn subagent_reports(&self, _wait: bool) -> Option<BoxFuture<'_, Vec<crate::model::Message>>> {
+        None
+    }
+
+    fn stop_subagents(&self) -> Option<BoxFuture<'_, ()>> {
+        None
+    }
+
     fn project_instructions(
         &self,
         _task: &[crate::model::Message],
@@ -685,6 +747,10 @@ pub trait ToolRegistry: Send + Sync {
         None
     }
 
+    fn wait_for_control(&self) -> Option<BoxFuture<'_, ()>> {
+        None
+    }
+
     fn finish_run(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -719,6 +785,16 @@ mod tests {
             name: "read_file".into(),
             arguments: arguments.into(),
         }
+    }
+
+    #[test]
+    fn malformed_subagent_controls_are_rejected_before_dispatch() {
+        let definition = crate::subagent::definition();
+        let mut call = call_with(r#"{"action":"stop"}"#);
+        call.name = definition.name.clone();
+        assert!(definition.validate(&call).is_err());
+        call.arguments = r#"{"action":"status"}"#.into();
+        assert!(definition.validate(&call).is_ok());
     }
 
     #[test]

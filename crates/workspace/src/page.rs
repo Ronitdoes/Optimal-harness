@@ -160,12 +160,42 @@ fn json_line_entry_len(number: usize, byte_offset: usize, text: &str) -> usize {
     }
 }
 
-pub(super) fn text(bytes: Vec<u8>) -> Result<String> {
-    let text = String::from_utf8(bytes).map_err(|_| Error::Text)?;
-    if text.contains('\0') {
-        return Err(Error::Text);
+pub(super) fn detect_non_utf8_hint(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return "detected UTF-32LE BOM";
     }
-    Ok(text)
+    if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return "detected UTF-32BE BOM";
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return "detected UTF-16LE BOM";
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return "detected UTF-16BE BOM";
+    }
+    if bytes.len() >= 4 && bytes.contains(&0) {
+        let pairs = bytes.len() / 2;
+        let even_nulls = bytes.iter().step_by(2).filter(|&&b| b == 0).count();
+        let odd_nulls = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        if odd_nulls * 2 >= pairs && even_nulls * 8 <= pairs {
+            return "looks like UTF-16LE without BOM";
+        }
+        if even_nulls * 2 >= pairs && odd_nulls * 8 <= pairs {
+            return "looks like UTF-16BE without BOM";
+        }
+        return "contains NUL bytes";
+    }
+    if bytes.contains(&0) {
+        return "contains NUL bytes";
+    }
+    "invalid UTF-8 byte sequence"
+}
+
+pub(super) fn text(bytes: Vec<u8>) -> Result<String> {
+    if bytes.contains(&0) {
+        return Err(Error::NotUtf8(detect_non_utf8_hint(&bytes)));
+    }
+    String::from_utf8(bytes).map_err(|err| Error::NotUtf8(detect_non_utf8_hint(err.as_bytes())))
 }
 
 pub(super) fn read(
@@ -276,8 +306,12 @@ impl Utf8Check {
             data = &data[take..];
             match std::str::from_utf8(&self.pending) {
                 Ok(_) => self.pending.clear(),
-                Err(error) if error.error_len().is_some() => return Err(Error::Text),
-                Err(_) if self.pending.len() >= 4 => return Err(Error::Text),
+                Err(error) if error.error_len().is_some() => {
+                    return Err(Error::NotUtf8("invalid UTF-8 byte sequence"));
+                }
+                Err(_) if self.pending.len() >= 4 => {
+                    return Err(Error::NotUtf8("invalid UTF-8 byte sequence"));
+                }
                 Err(_) => {}
             }
         }
@@ -286,7 +320,9 @@ impl Utf8Check {
         }
         match std::str::from_utf8(data) {
             Ok(_) => Ok(()),
-            Err(error) if error.error_len().is_some() => Err(Error::Text),
+            Err(error) if error.error_len().is_some() => {
+                Err(Error::NotUtf8("invalid UTF-8 byte sequence"))
+            }
             Err(error) => {
                 self.pending = data[error.valid_up_to()..].to_vec();
                 Ok(())
@@ -298,7 +334,7 @@ impl Utf8Check {
         if self.pending.is_empty() {
             Ok(())
         } else {
-            Err(Error::Text)
+            Err(Error::NotUtf8("invalid UTF-8 byte sequence"))
         }
     }
 }
@@ -402,7 +438,8 @@ impl StreamPage {
             if terminated && end > 0 && self.line_buf[end - 1] == b'\r' {
                 end -= 1;
             }
-            let text = std::str::from_utf8(&self.line_buf[..end]).map_err(|_| Error::Text)?;
+            let text = std::str::from_utf8(&self.line_buf[..end])
+                .map_err(|_| Error::NotUtf8("invalid UTF-8 byte sequence"))?;
             let byte_offset = if self.line_number == self.start {
                 self.offset
             } else {
@@ -521,7 +558,14 @@ pub(super) fn read_stream(
         remaining -= read as u64;
         hasher.update(chunk);
         if memchr::memchr(0, chunk).is_some() {
-            return Err(Error::Text);
+            let sample = if !bom_buf.is_empty() {
+                let mut combined = bom_buf.clone();
+                combined.extend_from_slice(&chunk[..chunk.len().min(64)]);
+                return Err(Error::NotUtf8(detect_non_utf8_hint(&combined)));
+            } else {
+                chunk
+            };
+            return Err(Error::NotUtf8(detect_non_utf8_hint(sample)));
         }
         utf8.feed(chunk)?;
         if page.page_done {

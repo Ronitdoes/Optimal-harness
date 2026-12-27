@@ -33,6 +33,7 @@ impl Agent<'_> {
             emit: &mut emit,
             fence: RunFence::new(cancellation, self.limits.wall_time),
             reads: ReadProgress::default(),
+            consecutive_sleeps: 0,
             repeats: RepeatGuard::default(),
             evidence: evidence::Ledger::default(),
             partial: None,
@@ -86,6 +87,9 @@ impl Agent<'_> {
                         Ok(message)
                     });
                 run.fence.cancellation.cancel();
+                if let Some(stop) = self.tools.stop_subagents() {
+                    stop.await;
+                }
                 let status = status_for(&result);
                 let message = match &result {
                     Ok(message) => Some(message),

@@ -183,6 +183,10 @@ async fn corrects_an_invalid_batch_without_repeating_a_completed_write() {
     let correction = serde_json::to_string(&requests[2]).unwrap();
     assert!(correction.contains("Tool `write_file` rejected: unknown field `extra`"));
     assert!(correction.contains("first write"));
+    assert!(correction.contains("New tool proposal"));
+    assert!(correction.contains("blocked-sibling"));
+    assert!(correction.contains("Earlier results remain valid"));
+    assert!(!correction.contains("previous tool batch"));
     for history in [&requests[3][..], store.history()] {
         let history = serde_json::to_string(history).unwrap();
         assert!(!history.contains("unknown field") && !history.contains("private fixture value"));
@@ -432,6 +436,78 @@ async fn malformed_tool_events_and_empty_batches_can_be_corrected() {
 }
 
 #[tokio::test]
+async fn mixed_replay_correction_identifies_the_uncertain_call_only() {
+    let mut store = MemorySessionStore::default();
+    let mut issued = Message::text(Role::Assistant, "");
+    let post = r#"{"url":"https://fixture.invalid","method":"POST"}"#;
+    issued.content = vec![Content::ToolCall(optimal_core::model::ToolCall {
+        id: "sent".into(),
+        name: "http_request".into(),
+        arguments: post.into(),
+    })];
+    let mut result = Message::text(Role::Tool, "");
+    result.content = vec![Content::ToolResult {
+        call_id: "sent".into(),
+        result: json!({"status":"outcome_unknown"}),
+    }];
+    store
+        .append(vec![Message::text(Role::User, "Fixture"), issued, result])
+        .await
+        .unwrap();
+    let mut tools = Tools::new(Decision::Allow);
+    tools.def[0].name = "http_request".into();
+    tools.def[0].fields = ["method", "url"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                Field {
+                    kind: FieldType::String,
+                    required: true,
+                },
+            )
+        })
+        .collect();
+    let provider = Provider::new([
+        Turn::calls_named(
+            "http_request",
+            &[
+                (
+                    "read",
+                    r#"{"url":"https://fixture.invalid","method":"GET"}"#,
+                ),
+                ("duplicate", post),
+            ],
+        ),
+        Turn::stop("The effect is unknown."),
+    ]);
+    let mut blocked = vec![];
+    agent(&provider, &tools)
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            None,
+            &CancellationToken::new(),
+            |event| {
+                if let RunEvent::ToolBatchRejected { notice, proposal } = event {
+                    blocked.push((notice.to_owned(), proposal.corrections[0].position));
+                }
+            },
+        )
+        .await
+        .result
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert!(blocked[0].0.contains("(duplicate)"), "{blocked:?}");
+    assert_eq!(blocked[0].1, Some(2));
+    let correction = serde_json::to_string(&provider.requests.lock().unwrap()[1]).unwrap();
+    assert!(correction.contains("Call 2 (duplicate) matches an earlier operation"));
+    assert!(correction.contains("Earlier results remain valid"));
+    assert_eq!(tools.approvals.load(Ordering::Relaxed), 0);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn resumed_shell_alias_replays_are_withheld_without_ending_the_conversation() {
     let mut store = MemorySessionStore::default();
     let mut issued = Message::text(Role::Assistant, "");
@@ -532,7 +608,7 @@ async fn mixed_rejections_stop_after_five_batches_and_bound_the_text_only_fallba
                 Some("test".into()),
                 &CancellationToken::new(),
                 |event| {
-                    if let RunEvent::ToolBatchRejected { notice } = event {
+                    if let RunEvent::ToolBatchRejected { notice, .. } = event {
                         notices.push(notice.to_owned());
                     }
                 },

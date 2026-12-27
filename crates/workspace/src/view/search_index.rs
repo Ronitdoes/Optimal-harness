@@ -632,7 +632,7 @@ fn walk_dir_fast(
             keep_going = false;
             break;
         }
-        if !options.include_lockfiles && !options.include_excluded && is_lockfile_str(&file.rel) {
+        if !options.include_lockfiles && is_lockfile_str(&file.rel) {
             out.lockfiles_skipped += 1;
             continue;
         }

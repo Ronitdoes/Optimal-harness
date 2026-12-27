@@ -176,7 +176,7 @@ pub fn prepare_messages_without_compaction(
     let task_start = ctx.task_start.unwrap_or_else(|| {
         ctx.history
             .iter()
-            .rposition(|message| message.role == Role::User)
+            .rposition(Message::is_user_prompt)
             .unwrap_or(ctx.history.len())
     });
     let mut messages = context::assemble(ctx.history, ctx.instructions, task_start, ctx.checkpoint);

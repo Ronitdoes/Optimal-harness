@@ -23,6 +23,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 mod batching;
+mod browser;
 mod deadlines_and_limits;
 mod planning;
 mod steering_and_cancel;

@@ -22,6 +22,95 @@ const MAX_FRAME: usize = 512 * 1024;
 const TICK: Duration = Duration::from_millis(10);
 const GRACE: Duration = Duration::from_secs(3);
 
+pub struct McpProcess {
+    child: Option<Child>,
+    _lease: File,
+}
+
+impl McpProcess {
+    pub fn stop(&mut self) -> bool {
+        let Some(mut child) = self.child.take() else {
+            return true;
+        };
+        let killed = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } == 0
+            || io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if !killed {
+            let _ = child.kill();
+        }
+        child.wait().is_ok() && killed
+    }
+}
+
+impl Drop for McpProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl super::RunEditTracker {
+    pub fn launch_mcp(
+        &self,
+        command: &[String],
+        environment: &std::collections::BTreeMap<String, String>,
+        driver_directory: Option<&std::path::Path>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<(McpProcess, File, File)> {
+        let root = self.1.as_ref().ok_or(super::Error::Denied)?;
+        let (program, args) = command.split_first().ok_or(super::Error::Invalid)?;
+        let lease = publish::wait(cancel, || publish::lease(root))?;
+        let exe = std::path::Path::new(program);
+        let program = if exe.is_absolute() {
+            exe.to_path_buf()
+        } else {
+            let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(exe))
+                .find(|file| {
+                    file.is_file()
+                        && file
+                            .canonicalize()
+                            .is_ok_and(|p| !p.starts_with(root.location()))
+                })
+                .ok_or(super::Error::Denied)?
+        };
+        let mut child = Command::new(program);
+        filtered_environment(&mut child);
+        child
+            .args(args)
+            .envs(environment)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(directory) = driver_directory {
+            child.current_dir(directory);
+        } else {
+            let dir = root.directory.clone();
+            unsafe {
+                child.pre_exec(move || {
+                    if libc::fchdir(dir.as_raw_fd()) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        anyhow::ensure!(!cancel.is_cancelled(), "Cancelled");
+        let mut child = child.spawn()?;
+        let output = OwnedFd::from(child.stdout.take().expect("piped stdout"));
+        let input = OwnedFd::from(child.stdin.take().expect("piped stdin"));
+        Ok((
+            McpProcess {
+                child: Some(child),
+                _lease: lease,
+            },
+            output.into(),
+            input.into(),
+        ))
+    }
+}
+
 fn failure(code: Code, message: &str) -> ToolOutcome {
     ToolOutcome::Failed {
         code: Some(code),
