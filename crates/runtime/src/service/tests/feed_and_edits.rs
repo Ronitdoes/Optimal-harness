@@ -128,7 +128,9 @@ async fn desktop_replaces_rejected_previews_and_completes_after_two_validation_e
             .activity
             .status
             .as_deref()
-            .is_some_and(|s| s.contains("Retrying (1/4)"))
+            .is_some_and(|s| s.contains("Retrying (1/4)")
+                && s.contains("New proposal for write_file")
+                && s.contains("did not run"))
     );
     until(&mut pipe, &mut transcript, |view| {
         committed(view) && !view.activity.active
@@ -143,6 +145,14 @@ async fn desktop_replaces_rejected_previews_and_completes_after_two_validation_e
         .attach(&key().session, &key().branch)
         .await
         .unwrap();
+    let events = server.database.replay(&key().session, 0).await.unwrap();
+    let first = events
+        .iter()
+        .find(|e| e.kind == "tool_proposal_rejected")
+        .unwrap();
+    assert_eq!(first.payload["proposal_id"], rejected_id);
+    assert_eq!(first.payload["calls"][0]["tool"], "write_file");
+    assert!(first.payload["prior_batch_id"].is_null());
     assert_eq!(reopened.history().len(), 2);
     assert!(matches!(reopened.history()[1].content.as_slice(),
         [Content::Text { text }] if text == "Recovered after two rejected writes."));
@@ -1916,7 +1926,7 @@ async fn service_revert_preview_and_message_handles_files_conflicts_and_conversa
     service
         .request(Request::Configure {
             session: "revert-svc".into(),
-            configuration: cfg,
+            configuration: cfg.clone(),
         })
         .await
         .unwrap();
@@ -1939,6 +1949,51 @@ async fn service_revert_preview_and_message_handles_files_conflicts_and_conversa
         .await
         .unwrap();
     let run1 = store.last_run_id().unwrap();
+    #[cfg(unix)]
+    {
+        use optimal_core::{model::ToolCall, tools::ToolOutcome};
+        let (tools, tracker) = backend::tools_with_tracker(&cfg, db.path(), None, false, None)
+            .await
+            .unwrap();
+        let token = CancellationToken::new();
+        let read = tools
+            .definitions()
+            .iter()
+            .find(|d| d.name == "read_file")
+            .unwrap()
+            .validate(&ToolCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "notes.txt" }).to_string(),
+            })
+            .unwrap();
+        let ToolOutcome::Success { result } = tools.execute(&read, &token).await else {
+            panic!("expected to read notes.txt");
+        };
+        let edit = tools
+            .definitions()
+            .iter()
+            .find(|d| d.name == "write_file")
+            .unwrap()
+            .validate(&ToolCall {
+                id: "write".into(),
+                name: "write_file".into(),
+                arguments: json!({
+                    "path": "notes.txt",
+                    "revision": result["revision"],
+                    "content": "v1\n"
+                })
+                .to_string(),
+            })
+            .unwrap();
+        assert!(matches!(
+            tools.execute(&edit, &token).await,
+            ToolOutcome::Applied { .. }
+        ));
+        db.unix_edits(run1, tracker.unwrap().take(), false)
+            .await
+            .unwrap();
+    }
     store
         .finish(
             RunStatus::Completed,
@@ -1948,10 +2003,13 @@ async fn service_revert_preview_and_message_handles_files_conflicts_and_conversa
         .unwrap();
     drop(store);
 
-    std::fs::write(workspace.join("notes.txt"), "v1\n").unwrap();
-    db.record_run_baseline(run1, "notes.txt".into(), Some(b"v0\n".to_vec()))
-        .await
-        .unwrap();
+    #[cfg(windows)]
+    {
+        std::fs::write(workspace.join("notes.txt"), "v1\n").unwrap();
+        db.record_run_baseline(run1, "notes.txt".into(), Some(b"v0\n".to_vec()))
+            .await
+            .unwrap();
+    }
     db.record_run_summary(
         run1,
         RunEditSummary {

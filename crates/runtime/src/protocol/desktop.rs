@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, io, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u16 = 1;
-pub const REVISION: u16 = 10;
+pub const REVISION: u16 = 12;
 pub const APPROVAL_CONTINUATION_STATUS: &str = "Waiting for approval or Continue";
 pub const QUESTION_CONTINUATION_STATUS: &str = "Waiting to resume questions";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -80,11 +80,19 @@ pub enum Request {
     Stop {
         key: SessionKey,
     },
+    StopSubagent {
+        key: SessionKey,
+        id: u64,
+    },
     Steer {
         key: SessionKey,
         text: String,
     },
     Resolve {
+        id: i64,
+        decision: Decision,
+    },
+    ResolveAutomation {
         id: i64,
         decision: Decision,
     },
@@ -276,6 +284,7 @@ pub fn parse_prompt_directives(text: &str) -> PromptDirectives {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Start {
     Prompt { text: String },
+    Browser { prompt: AttachedPrompt },
     Plan { text: String },
     Attached { prompt: AttachedPrompt, plan: bool },
     ExecutePlan { plan_id: String },
@@ -430,15 +439,45 @@ pub struct FinishedRun {
     pub eligible: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSubagent {
+    pub id: u64,
+    pub name: String,
+    pub model: String,
+    pub state: RunState,
+    pub tool: Option<String>,
+    pub approvals: Vec<Approval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<SessionKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub key: SessionKey,
+    pub name: String,
+    pub model: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub state: Option<RunState>,
     pub active: bool,
     #[serde(default)]
     pub planning: bool,
+    #[serde(default)]
+    pub browser: bool,
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_tools: Vec<LiveToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<LiveSubagent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_finished_run: Option<FinishedRun>,
 }
@@ -547,6 +586,8 @@ pub struct HistoryState {
     pub run_summaries: BTreeMap<i64, optimal_core::presentation::diff::RunEditSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_plan: Option<optimal_core::planning::ImplementationPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentSummary>,
 }
 
 fn run_summary_ids<'de, D: Deserializer<'de>>(
@@ -777,7 +818,7 @@ impl From<HistoryItem> for TranscriptItem {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub id: i64,
     pub operation: ValidatedCall,
@@ -944,6 +985,7 @@ pub struct Transcript {
     pub runs: BTreeMap<i64, RunCompletion>,
     pub task_lists: Vec<optimal_core::planning::TaskList>,
     pub plans: Vec<optimal_core::planning::ImplementationPlan>,
+    pub subagents: Vec<SubagentSummary>,
     pub artifacts: BTreeMap<String, String>,
     retired_preview: i64,
     succeeded: bool,
@@ -987,6 +1029,7 @@ impl Transcript {
         if let Some(plan) = state.active_plan {
             self.upsert_plan(plan);
         }
+        self.subagents = state.subagents;
         self.retire(state.retired_preview);
         Ok(())
     }

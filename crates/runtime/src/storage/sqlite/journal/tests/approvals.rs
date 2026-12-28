@@ -242,6 +242,80 @@ async fn deadline_closes_a_resumed_batch_without_losing_its_recorded_result() {
 }
 
 #[tokio::test]
+async fn rejected_proposal_distinguishes_closed_and_executed_batches() {
+    let scratch = crate::test_scratch();
+    let (db, mut store) = setup(&scratch.path().join("proposal.sqlite")).await;
+    store.begin(spec(), false).await.unwrap();
+    for decision in [Decision::Allow, Decision::Deny] {
+        let bound = bound("exact.txt");
+        let batch = store
+            .propose(assistant_call(), vec![bound.clone()])
+            .await
+            .unwrap();
+        let id = batch.calls[0].approval_id.unwrap();
+        db.resolve(id, decision).await.unwrap();
+        let receipt = if decision == Decision::Allow {
+            store.claim_and_start(id, bound.clone()).await.unwrap();
+            store
+                .call(
+                    id,
+                    bound,
+                    CallUpdate::Record {
+                        outcome: outcome(),
+                        context_omitted: false,
+                    },
+                )
+                .await
+                .unwrap();
+            outcome()
+        } else {
+            ToolOutcome::Denied
+        };
+        store
+            .close_batch(vec![
+                assistant_call(),
+                tool_message("fixture-call", &receipt),
+            ])
+            .await
+            .unwrap();
+        store
+            .record_rejected_proposal(RejectedProposal {
+                proposal_id: id,
+                calls: vec![],
+                corrections: vec![ToolCorrection {
+                    kind: CorrectionKind::InvalidCall,
+                    position: None,
+                    tool: None,
+                    attempt: 1,
+                    retry: true,
+                }],
+            })
+            .await
+            .unwrap();
+    }
+    let events = db.replay(SESSION, 0).await.unwrap();
+    let proposals = events
+        .iter()
+        .filter(|e| e.kind == "tool_proposal_rejected")
+        .map(|e| &e.payload)
+        .collect::<Vec<_>>();
+    assert_eq!(proposals.len(), 2);
+    assert_ne!(
+        proposals[0]["prior_batch_id"],
+        proposals[1]["prior_batch_id"]
+    );
+    assert_eq!(
+        proposals[1]["prior_executed_batch_id"],
+        proposals[0]["prior_batch_id"]
+    );
+    let receipt = events.iter().find(|e| e.kind == "tool_recorded").unwrap();
+    assert_eq!(
+        proposals[1]["prior_result_ids"],
+        json!([receipt.payload["id"]])
+    );
+}
+
+#[tokio::test]
 async fn changed_arguments_invalidate_the_exact_approval() {
     let scratch = crate::test_scratch();
     let (db, mut store) = setup(&scratch.path().join("binding.sqlite")).await;
@@ -273,6 +347,12 @@ async fn changed_arguments_invalidate_the_exact_approval() {
             .any(|event| event.kind == "approval_invalidated")
     );
     assert!(!events.iter().any(|event| event.kind == "dispatch_claimed"));
+    let invalidated = events
+        .iter()
+        .find(|e| e.kind == "approval_invalidated")
+        .unwrap();
+    assert_eq!(invalidated.payload["prior_state"], "approved");
+    assert_eq!(invalidated.payload["reason"], "approved_then_invalidated");
 }
 
 #[tokio::test]

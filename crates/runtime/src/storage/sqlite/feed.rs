@@ -332,11 +332,11 @@ impl Database {
                  EXISTS(SELECT 1 FROM runs r WHERE r.branch_id=b.id AND r.status IN ('active','waiting'))
                  FROM sessions s
                  JOIN branches b ON b.session_id=s.id LEFT JOIN desktop_sessions d ON d.session_id=s.id
-                 WHERE s.name NOT LIKE 'chat-auto-%' OR EXISTS (
+                 WHERE substr(b.name,1,1) != char(31) AND (s.name NOT LIKE 'chat-auto-%' OR EXISTS (
                      SELECT 1 FROM events e INDEXED BY events_user_messages_by_session
                      WHERE e.session_id=s.id AND e.kind='message'
                      AND json_extract(e.payload,'$.role')='user'
-                 )
+                 ))
                  ORDER BY s.id DESC, b.id LIMIT 500",
             )?;
             let mut rows = query.query([])?;
@@ -358,6 +358,7 @@ impl Database {
     }
 
     pub async fn configuration(&self, key: &SessionKey) -> Result<SessionConfig> {
+        validate_name(&key.branch)?;
         let key = key.clone();
         self.read_work(move |db| {
             let config: String = db

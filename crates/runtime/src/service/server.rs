@@ -14,18 +14,29 @@ impl Service {
         let mut changes = self.changes.subscribe();
         let deadline = time::Instant::now() + timeout;
         loop {
-            let (active, state) = {
+            let (active, state, children) = {
                 let live = self.live.lock().expect("service live state");
                 let branch = live
                     .branches
                     .get(key)
                     .context("No run for this branch in this process")?;
-                (branch.activity.active, branch.activity.state)
+                let children = branch
+                    .activity
+                    .subagents
+                    .iter()
+                    .flat_map(|child| child.approvals.iter().map(|approval| approval.id))
+                    .collect::<Vec<_>>();
+                (branch.activity.active, branch.activity.state, children)
             };
             let mut pending = Vec::new();
-            if active && state == Some(RunState::AwaitingApproval) {
+            if active && (state == Some(RunState::AwaitingApproval) || !children.is_empty()) {
                 pending = self.database.pending().await?;
-                pending.retain(|p| p.session == key.session && p.branch == key.branch);
+                pending.retain_mut(|p| {
+                    if children.contains(&p.id) {
+                        p.branch.clone_from(&key.branch);
+                    }
+                    p.session == key.session && p.branch == key.branch
+                });
             }
             if !active
                 || !pending.is_empty()
@@ -47,6 +58,9 @@ impl Service {
             database.recover().await?;
         }
         Ok(Self {
+            interactive: false,
+            #[cfg(feature = "workspace")]
+            control_display: Arc::default(),
             database,
             demo,
             live: Arc::default(),
@@ -71,10 +85,13 @@ impl Service {
     #[cfg(feature = "desktop")]
     pub fn desktop_activity(&self) -> (bool, bool) {
         let live = self.live.lock().expect("service live state");
-        let pending = live
-            .branches
-            .values()
-            .any(|b| b.activity.state == Some(RunState::AwaitingApproval));
+        let pending = live.branches.values().any(|b| {
+            b.activity.state == Some(RunState::AwaitingApproval)
+                || b.activity
+                    .subagents
+                    .iter()
+                    .any(|child| !child.approvals.is_empty())
+        });
         let busy = live
             .branches
             .values()

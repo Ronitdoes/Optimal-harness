@@ -63,6 +63,27 @@ async fn attached_text_is_durable_and_images_require_a_vision_model() {
 
 #[cfg(feature = "workspace")]
 #[tokio::test]
+async fn full_control_in_chat_is_independent_of_workspace_access() {
+    let scratch = crate::test_scratch();
+    let db = scratch.path().join("control.sqlite");
+    let mut chat = SessionConfig {
+        full_control: true,
+        ..config()
+    };
+    backend::validate(&mut chat, true, &db).await.unwrap();
+    let (tools, tracker) = backend::tools_with_tracker(&chat, &db, None, false, None)
+        .await
+        .unwrap();
+    assert!(tools.definitions().is_empty() && tracker.is_none());
+    chat.allow_shell = true;
+    assert!(backend::validate(&mut chat, true, &db).await.is_err());
+    assert!(backend::tools(&chat, &db).await.is_err());
+    chat.workspace = scratch.path().display().to_string();
+    assert!(backend::validate(&mut chat, true, &db).await.is_err());
+}
+
+#[cfg(feature = "workspace")]
+#[tokio::test]
 async fn plan_mode_creates_read_only_tools_for_a_writable_session() {
     let scratch = crate::test_scratch();
     let workspace = scratch.path().join("workspace");

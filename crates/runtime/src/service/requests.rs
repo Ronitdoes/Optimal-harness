@@ -1,6 +1,25 @@
 use super::*;
 
 impl Service {
+    pub(super) fn clear_child_approval(&self, id: i64) {
+        let control = {
+            let mut live = self.live.lock().expect("service live state");
+            live.branches.values_mut().find_map(|branch| {
+                let child = branch
+                    .activity
+                    .subagents
+                    .iter_mut()
+                    .find(|child| child.approvals.iter().any(|approval| approval.id == id))?;
+                child.approvals.retain(|approval| approval.id != id);
+                branch.child_controls.get(&child.id).cloned()
+            })
+        };
+        if let Some(control) = control {
+            control.resolved(id);
+            self.changes.send_replace(());
+        }
+    }
+
     pub(super) async fn request(&self, request: Request) -> Result<Frame> {
         match request {
             Request::List => {
@@ -122,6 +141,15 @@ impl Service {
                 )
                 .await?;
             }
+            Request::StopSubagent { key, id } => {
+                let live = self.live.lock().expect("service live state");
+                let control = live
+                    .branches
+                    .get(&key)
+                    .and_then(|branch| branch.child_controls.get(&id))
+                    .context("This subagent has already finished.")?;
+                control.cancel.cancel();
+            }
             Request::Stop { key } => {
                 let cancellation = {
                     let mut live = self.live.lock().expect("service live state");
@@ -178,6 +206,7 @@ impl Service {
             }
             Request::AnswerQuestions { key, id, answers } => {
                 let mut change = self.session_changes.lock().await;
+                self.check_interactive_input(&self.live.lock().expect("service live state"), &key)?;
                 ensure!(
                     !self.live.lock().expect("service live state").stopping,
                     "The Optimal service is shutting down."
@@ -225,6 +254,7 @@ impl Service {
                     "Finish or stop the active run before sending a planning prompt."
                 );
                 let live = self.live.lock().expect("service live state");
+                self.check_interactive_input(&live, &key)?;
                 ensure!(
                     !live
                         .branches
@@ -239,10 +269,14 @@ impl Service {
                     .context("the steering queue is unavailable")?;
             }
             Request::Resolve { id, decision } => {
-                return Ok(Frame::Decision {
-                    id,
-                    recorded: self.database.resolve(id, decision).await?,
-                });
+                let recorded = self.database.resolve(id, decision).await?;
+                self.clear_child_approval(id);
+                return Ok(Frame::Decision { id, recorded });
+            }
+            Request::ResolveAutomation { id, decision } => {
+                let recorded = self.database.resolve_automation(id, decision).await?;
+                self.clear_child_approval(id);
+                return Ok(Frame::Decision { id, recorded });
             }
             Request::Fork { key, branch } => {
                 self.database
@@ -477,16 +511,7 @@ impl Service {
                 });
             }
             Request::RevertPreview { key, event_id } => {
-                let busy = {
-                    let live = self.live.lock().expect("service live state");
-                    live.branches
-                        .values()
-                        .any(|branch| branch.controls.is_some())
-                };
-                ensure!(
-                    !busy,
-                    "Finish or stop active agent runs before reverting a message."
-                );
+                self.pause_branch_for_revert(&key).await?;
                 let plan = self
                     .database
                     .load_revert_message_plan(key, event_id)
@@ -538,20 +563,7 @@ impl Service {
                 event_id,
                 undo_files,
             } => {
-                {
-                    let mut live = self.live.lock().expect("service live state");
-                    ensure!(
-                        live.branches
-                            .values()
-                            .all(|branch| branch.controls.is_none()),
-                        "Stop the active run before reverting a message."
-                    );
-                    if let Some(branch) = live.branches.get_mut(&key)
-                        && let Some(suggestion) = branch.in_flight_suggestion.take()
-                    {
-                        suggestion.cancellation.cancel();
-                    }
-                }
+                self.pause_branch_for_revert(&key).await?;
                 if undo_files {
                     let plan = self
                         .database
@@ -715,9 +727,12 @@ fn populate_tool_details(snapshot: &mut wire::ContextSnapshot) {
     defs.push(optimal_core::planning::submit_plan_definition());
     defs.push(optimal_core::planning::discussion_definition());
     defs.push(optimal_core::questions::definition());
+    defs.push(optimal_core::subagent::definition());
     defs.extend(optimal_core::agent::context_tool_definitions());
     #[cfg(feature = "workspace")]
     defs.extend(plan_scratch::definitions());
+    #[cfg(feature = "workspace")]
+    defs.extend(extensions::definitions());
     defs.extend(catalog_tools::definitions());
 
     let by_name: std::collections::BTreeMap<&str, &optimal_core::tools::ToolDefinition> =
@@ -732,6 +747,67 @@ fn populate_tool_details(snapshot: &mut wire::ContextSnapshot) {
             if let Ok(pretty) = serde_json::to_string_pretty(&payload) {
                 snapshot.tool_details.insert(item.name.clone(), pretty);
             }
+        }
+    }
+}
+
+impl Service {
+    fn check_interactive_input(&self, live: &Live, key: &SessionKey) -> Result<()> {
+        ensure!(
+            self.interactive
+                || !live
+                    .branches
+                    .get(key)
+                    .is_some_and(|branch| branch.interactive_control && branch.controls.is_some()),
+            "Use the desktop to direct this Full control run."
+        );
+        Ok(())
+    }
+
+    async fn pause_branch_for_revert(&self, key: &SessionKey) -> Result<()> {
+        const REVERT_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + REVERT_STOP_TIMEOUT;
+        loop {
+            let mut changes = self.changes.subscribe();
+            let cancellation = {
+                let mut live = self.live.lock().expect("service live state");
+                ensure!(!live.stopping, "The Optimal service is shutting down.");
+                ensure!(
+                    live.branches
+                        .iter()
+                        .all(|(other, branch)| other == key || branch.controls.is_none()),
+                    "Finish or stop active agent runs on other branches before reverting a message."
+                );
+                if let Some(branch) = live.branches.get_mut(key) {
+                    if let Some(suggestion) = branch.in_flight_suggestion.take() {
+                        suggestion.cancellation.cancel();
+                    }
+                    branch
+                        .controls
+                        .as_ref()
+                        .map(|controls| controls.cancellation.clone())
+                } else {
+                    None
+                }
+            };
+            let Some(cancellation) = cancellation else {
+                return Ok(());
+            };
+            cancellation.cancel();
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!(
+                    "Timed out waiting for the active run to stop before reverting. Wait for it to finish and retry."
+                );
+            }
+            tokio::time::timeout(remaining, changes.changed())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Timed out waiting for the active run to stop before reverting. Wait for it to finish and retry."
+                    )
+                })?
+                .context("The Optimal service stopped before reverting.")?;
         }
     }
 }
@@ -786,5 +862,87 @@ mod tool_detail_tests {
             );
             assert!(parsed["inputSchema"].is_object());
         }
+    }
+}
+
+#[cfg(test)]
+mod revert_pause_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pause_branch_for_revert_stops_target_run_and_waits_for_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(
+            Database::open(dir.path().join("revert-pause.db"))
+                .await
+                .unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let key = SessionKey {
+            session: "revert-session".into(),
+            branch: "main".into(),
+        };
+        let other = SessionKey {
+            session: "other-session".into(),
+            branch: "main".into(),
+        };
+        let other_cancel = CancellationToken::new();
+        let (other_input, _other_rx) = RunQueue::new();
+        {
+            let mut live = service.live.lock().unwrap();
+            let branch = live.branches.entry(other.clone()).or_default();
+            branch.activity.active = true;
+            branch.controls = Some(Controls {
+                #[cfg(feature = "workspace")]
+                browser: None,
+                cancellation: other_cancel.clone(),
+                input: other_input,
+            });
+        }
+        assert!(service.pause_branch_for_revert(&key).await.is_err());
+        assert!(!other_cancel.is_cancelled());
+        {
+            let mut live = service.live.lock().unwrap();
+            live.branches.get_mut(&other).unwrap().controls = None;
+        }
+
+        let target_cancel = CancellationToken::new();
+        let (target_input, _target_rx) = RunQueue::new();
+        {
+            let mut live = service.live.lock().unwrap();
+            let branch = live.branches.entry(key.clone()).or_default();
+            branch.activity.active = true;
+            branch.controls = Some(Controls {
+                #[cfg(feature = "workspace")]
+                browser: None,
+                cancellation: target_cancel.clone(),
+                input: target_input,
+            });
+        }
+        let service_bg = service.clone();
+        let key_bg = key.clone();
+        let cancel_bg = target_cancel.clone();
+        let releaser = tokio::spawn(async move {
+            cancel_bg.cancelled().await;
+            let mut live = service_bg.live.lock().unwrap();
+            live.branches.get_mut(&key_bg).unwrap().controls = None;
+            service_bg.changes.send_replace(());
+        });
+        service.pause_branch_for_revert(&key).await.unwrap();
+        releaser.await.unwrap();
+        assert!(target_cancel.is_cancelled());
+        assert!(
+            service
+                .live
+                .lock()
+                .unwrap()
+                .branches
+                .get(&key)
+                .unwrap()
+                .controls
+                .is_none()
+        );
     }
 }

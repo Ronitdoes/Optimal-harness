@@ -6,7 +6,11 @@ mod feed;
 #[cfg(feature = "service")]
 mod history;
 mod journal;
+#[cfg(feature = "service")]
+mod subagents;
 pub use backup::backup_database;
+#[cfg(feature = "service")]
+pub(crate) use subagents::ChildRecord;
 #[cfg(feature = "service")]
 mod restore;
 #[cfg(feature = "service")]
@@ -93,7 +97,7 @@ fn store_future<'a, T: Send + 'a>(
 }
 
 const APPLICATION_ID: i64 = 0x4f50_544d;
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 const READ_WORKERS: usize = 4;
 const STATEMENT_CACHE_CAPACITY: usize = 128;
 
@@ -592,6 +596,7 @@ impl Database {
     }
 
     pub async fn fork(&self, session: &str, from: &str, branch: &str) -> Result<()> {
+        validate_name(from)?;
         validate_name(branch)?;
         let (session, from, branch) = (session.to_owned(), from.to_owned(), branch.to_owned());
         self.work(move |db| {
@@ -640,6 +645,27 @@ impl Database {
     pub async fn resolve(&self, id: i64, decision: Decision) -> Result<Decision> {
         let result = self
             .work(move |db| journal::resolve(db, id, decision))
+            .await?;
+        self.approval_updates.send_replace(());
+        Ok(result)
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) async fn resolve_automation(&self, id: i64, decision: Decision) -> Result<Decision> {
+        let result = self
+            .work(move |db| {
+                let binding: String =
+                    db.query_row("SELECT binding FROM tool_calls WHERE id=?", [id], |row| {
+                        row.get(0)
+                    })?;
+                let bound: BoundCall = serde_json::from_str(&binding)?;
+                if bound.call.requires_desktop_approval() {
+                    return Err(error(
+                        "Approve browser or computer access in the desktop window.",
+                    ));
+                }
+                journal::resolve_bound(db, id, &bound, decision).map(|(decision, _)| decision)
+            })
             .await?;
         self.approval_updates.send_replace(());
         Ok(result)
@@ -1398,6 +1424,17 @@ impl SessionStore for SqliteSessionStore {
         })
     }
 
+    fn record_rejected_proposal(
+        &mut self,
+        proposal: RejectedProposal,
+    ) -> BoxFuture<'_, StoreResult<()>> {
+        store_future(async move {
+            let run = self.run()?;
+            self.work(move |db| journal::record_rejected_proposal(db, run, proposal))
+                .await
+        })
+    }
+
     fn record_tool_correction(
         &mut self,
         correction: ToolCorrection,
@@ -1525,6 +1562,7 @@ fn create_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("sqlite/migrations/unix_edits.sql"))?;
     tx.execute_batch(include_str!("sqlite/migrations/suggestion_usage.sql"))?;
     tx.execute_batch(include_str!("sqlite/migrations/branch_rewound.sql"))?;
+    tx.execute_batch(include_str!("sqlite/migrations/subagents.sql"))?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -1746,6 +1784,10 @@ fn migrate_from_version(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<
             tx.execute_batch(include_str!("sqlite/migrations/branch_rewound.sql"))?;
         }
         tx.pragma_update(None, "user_version", 14)?;
+    }
+    if version < 15 {
+        tx.execute_batch(include_str!("sqlite/migrations/subagents.sql"))?;
+        tx.pragma_update(None, "user_version", 15)?;
     }
     Ok(())
 }

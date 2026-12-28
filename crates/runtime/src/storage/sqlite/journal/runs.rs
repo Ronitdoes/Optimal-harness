@@ -19,13 +19,56 @@ pub(in crate::storage::sqlite) fn record_tool_correction(
 ) -> Result<()> {
     let tx = immediate(db)?;
     let run = active(&tx, id)?;
+    correction_event(&tx, run, &correction)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(in crate::storage::sqlite) fn record_rejected_proposal(
+    db: &mut Connection,
+    id: i64,
+    proposal: RejectedProposal,
+) -> Result<()> {
+    let tx = immediate(db)?;
+    let run = active(&tx, id)?;
+    let prior_batch_id: Option<i64> = tx.query_row(
+        "SELECT MAX(id) FROM batches WHERE run_id=? AND closed=1",
+        [id],
+        |row| row.get(0),
+    )?;
+    let mut payload = serde_json::to_value(&proposal)?;
+    payload["prior_batch_id"] = json!(prior_batch_id);
+    let previous: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT b.id,json_group_array(c.id ORDER BY c.position)
+         FROM batches b JOIN tool_calls c ON c.batch_id=b.id
+         WHERE b.run_id=? AND b.closed=1 AND c.state='recorded'
+           AND json_extract(c.outcome,'$.status') NOT IN ('skipped','denied')
+         GROUP BY b.id ORDER BY b.id DESC LIMIT 1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    payload["prior_executed_batch_id"] = json!(previous.as_ref().map(|row| row.0));
+    payload["prior_result_ids"] = match previous {
+        Some((_, ids)) => serde_json::from_str(&ids)?,
+        None => json!([]),
+    };
+    event(&tx, run, "tool_proposal_rejected", &payload)?;
+    for correction in &proposal.corrections {
+        correction_event(&tx, run, correction)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn correction_event(tx: &Transaction<'_>, run: Run, correction: &ToolCorrection) -> Result<()> {
     let name = if correction.kind == CorrectionKind::Parse {
         "tool_parse_correction"
     } else {
         "tool_correction"
     };
-    event(&tx, run, name, &correction)?;
-    tx.commit()?;
+    event(tx, run, name, correction)?;
     Ok(())
 }
 

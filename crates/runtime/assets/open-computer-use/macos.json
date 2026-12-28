@@ -1,0 +1,110 @@
+[
+  {
+    "path": "Open Computer Use.app/Contents/CodeResources",
+    "executable": false,
+    "bytes": 1842,
+    "sha256": "2e14d73f880668a73d0de11e18cc9574ac1a71cb05e83cbdea50f1a447bcf7f6"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Info.plist",
+    "executable": false,
+    "bytes": 1207,
+    "sha256": "2fcbf73e8cda88935bd9d8943795fb2892f00c2fe987d72d0640c0776b1a0ded"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/MacOS/OpenComputerUse",
+    "executable": true,
+    "bytes": 7672672,
+    "sha256": "1ec3b8e2879000f21a0082dab83ee5cb5d12ecbc638ccde8f0434cada9016d81"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCU Guardian.app/Contents/CodeResources",
+    "executable": false,
+    "bytes": 1674,
+    "sha256": "cb1fa6c720bd91afe2aa6cf2d50f45ad545a9e707b630dac71edd6a8469d30ed"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCU Guardian.app/Contents/Info.plist",
+    "executable": false,
+    "bytes": 687,
+    "sha256": "f65688aec0a870be04e87960b2383aadbb439e5b75a1fd133a91e232f5e846ed"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCU Guardian.app/Contents/MacOS/OCUGuardian",
+    "executable": true,
+    "bytes": 7551856,
+    "sha256": "2ee221a0ff119fbc879fea124c6401d8f589b0bada76ba895f1be93e37ac39c5"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCU Guardian.app/Contents/Resources/OCUShieldLogo.png",
+    "executable": false,
+    "bytes": 654657,
+    "sha256": "cf367d379f1e6402a64951d0005ed209a7df0c2d6e2d8d6f0ca8d97ccefdea17"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCU Guardian.app/Contents/_CodeSignature/CodeResources",
+    "executable": false,
+    "bytes": 2456,
+    "sha256": "30f524568d997084a894e4d5e44fe3a171b9df282228518c9c6383263fb84b0c"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCULockAuth.bundle/Contents/CodeResources",
+    "executable": false,
+    "bytes": 1674,
+    "sha256": "94cc599d1ab2cb91e1f6cf5b2f6818a3de40b39ffd878cb0ba195ae7d765b784"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCULockAuth.bundle/Contents/Info.plist",
+    "executable": false,
+    "bytes": 492,
+    "sha256": "6f83b2bf047d94a102c94c6ceb49aaf6d0190894697f34b919aef1962525af4d"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCULockAuth.bundle/Contents/MacOS/OCULockAuth",
+    "executable": true,
+    "bytes": 205488,
+    "sha256": "89b478d0e08937b6d767ca3b499a3e98e90a01219d323958f138b75dd814e70b"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCULockAuth.bundle/Contents/_CodeSignature/CodeResources",
+    "executable": false,
+    "bytes": 2200,
+    "sha256": "6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCULockInstaller",
+    "executable": true,
+    "bytes": 6832576,
+    "sha256": "0d61540a60a4784264a20f72311b01ca28e8bd16d6278ebf1398c03a484d15fc"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/LockedUse/OCULockService",
+    "executable": true,
+    "bytes": 6940912,
+    "sha256": "6f16bc63d1593574dd9ba4348fbc74fe6dffcbf880355c589d19b44a6e613cef"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/OpenComputerUse.icns",
+    "executable": false,
+    "bytes": 1023400,
+    "sha256": "4f3a59e94a1af6468c448363fb004ad1da68d81c14d4b2d44eb6953f6c2bae2f"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/THIRD_PARTY_NOTICES.md",
+    "executable": false,
+    "bytes": 4457,
+    "sha256": "305b20c2922dd2781bb98d2b75cb317fdf6d21f8519ed476eb8e3df3000f8e79"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/Resources/official-software-cursor-window-252.png",
+    "executable": false,
+    "bytes": 27013,
+    "sha256": "a85784a3f438da110c42b509b0b27b90d47b85812274a9d329f3f27b9bd8965f"
+  },
+  {
+    "path": "Open Computer Use.app/Contents/_CodeSignature/CodeResources",
+    "executable": false,
+    "bytes": 6352,
+    "sha256": "e90d04857798db51fdb57c3d83c9d7885f77df08a033b02b2ccb848a52e5c20f"
+  }
+]

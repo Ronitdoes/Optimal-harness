@@ -44,6 +44,10 @@ const MAX_ACTIVE_RUNS: usize = 4;
 
 #[derive(Clone)]
 pub struct Service {
+    interactive: bool,
+    #[cfg(feature = "workspace")]
+    control_display:
+        Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<extensions::ComputerControl>>>,
     database: Database,
     demo: bool,
     live: Arc<Mutex<Live>>,
@@ -64,7 +68,9 @@ struct Live {
 
 #[derive(Default)]
 struct LiveBranch {
+    interactive_control: bool,
     activity: Activity,
+    child_controls: HashMap<u64, subagents::ChildControl>,
     preview: Option<Preview>,
     controls: Option<Controls>,
     suggestion_consumed_run: Option<i64>,
@@ -79,6 +85,8 @@ struct InFlightSuggestion {
 }
 
 struct Controls {
+    #[cfg(feature = "workspace")]
+    browser: Option<Arc<optimal_workspace::browser::Browser>>,
     cancellation: CancellationToken,
     input: RunInput,
 }
@@ -101,15 +109,39 @@ struct RunJob {
 
 mod client;
 mod execution;
+#[cfg(feature = "workspace")]
+pub mod extensions;
 mod jobs;
 mod plan_scratch;
 mod requests;
 mod server;
 mod shutdown;
+mod subagents;
 mod subscriptions;
 mod suggestion;
 pub use client::*;
 impl Service {
+    #[cfg(feature = "desktop")]
+    pub fn interactive(&self) -> Self {
+        Self {
+            interactive: true,
+            ..self.clone()
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn monitor_computer(&self) -> tokio::sync::mpsc::Receiver<extensions::ComputerControl> {
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        assert!(self.control_display.set(send).is_ok());
+        receive
+    }
+
+    #[cfg(feature = "workspace")]
+    pub fn browser_panel(&self, key: &SessionKey) -> Option<optimal_workspace::browser::Panel> {
+        let live = self.live.lock().expect("service live state");
+        Some(live.controls(key).ok()?.browser.as_ref()?.panel())
+    }
+
     fn suggestion_budget_allows(&self, _key: &SessionKey) -> bool {
         true
     }

@@ -995,6 +995,7 @@ fn state(db: &Connection, branch: i64) -> Result<HistoryState> {
     state.diff_artifact = diff_artifact;
     state.retired_preview = retired_preview.unwrap_or_default();
     state.active_plan = load_active_plan(db, branch)?;
+    state.subagents = super::subagents::branch_children(db, branch)?;
     Ok(state)
 }
 

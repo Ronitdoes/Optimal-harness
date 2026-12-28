@@ -20,6 +20,21 @@ pub const DEMO_ANSWER: &str =
 pub(super) trait Tools: ToolPolicy + ToolRegistry {}
 impl<T: ToolPolicy + ToolRegistry> Tools for T {}
 
+fn validate_grants(config: &SessionConfig) -> Result<()> {
+    if config.workspace.is_empty() {
+        ensure!(
+            !config.allow_write && !config.allow_shell,
+            "select a workspace before changing its grants"
+        );
+    } else {
+        ensure!(
+            !config.full_control || (config.allow_write && config.allow_shell),
+            "project full control requires writes and shell access"
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn validate(
     config: &mut SessionConfig,
     demo: bool,
@@ -60,18 +75,8 @@ pub(super) async fn validate(
         #[cfg(all(unix, feature = "workspace"))]
         open_project(config, false).await?;
     }
-    ensure!(
-        !config.full_control || (config.allow_write && config.allow_shell),
-        "full control requires writes and shell access"
-    );
-    if config.workspace.is_empty() {
-        ensure!(
-            !config.allow_write && !config.allow_shell,
-            "select a workspace before changing its grants"
-        );
-    }
     let _ = database;
-    Ok(())
+    validate_grants(config)
 }
 
 #[cfg(all(unix, feature = "workspace"))]
@@ -138,15 +143,8 @@ pub(super) async fn tools_with_tracker(
     planning: bool,
     processes: ProcessRegistryOpt,
 ) -> Result<(Box<dyn Tools>, Option<Tracker>)> {
-    ensure!(
-        !config.full_control || (config.allow_write && config.allow_shell),
-        "full control requires writes and shell access"
-    );
+    validate_grants(config)?;
     if config.workspace.is_empty() {
-        ensure!(
-            !config.allow_write && !config.allow_shell,
-            "select a workspace before changing its grants"
-        );
         return Ok((Box::new(Empty), None));
     }
     #[cfg(all(windows, feature = "workspace"))]
@@ -774,6 +772,15 @@ impl ModelProvider for Demo {
     ) -> BoxFuture<'a, std::result::Result<FinishReason, ModelError>> {
         Box::pin(async move {
             emit(ModelEvent::Started { request_id: None })?;
+            if request.tools.iter().any(|tool|tool.name==optimal_core::subagent::TOOL)
+                && request.messages.last().is_some_and(|msg|msg.role==Role::User
+                    && matches!(msg.content.as_slice(),[Content::Text {text}] if text=="Delegate the demo file")) {
+                emit(ModelEvent::ToolCallStarted {index:0,id:"demo-delegate".into(),name:"subagent".into()})?;
+                emit(ModelEvent::ToolArgumentsDelta {index:0,delta:serde_json::json!({
+                    "action":"message","agent":"writer","message":"Write the demo file"
+                }).to_string()})?;
+                return Ok(FinishReason::ToolCalls);
+            }
             #[cfg(test)]
             if request.messages.last().is_some_and(|message| {
                 message.role == Role::User

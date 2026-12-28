@@ -10,9 +10,13 @@ desktop = ["service", "workspace", "optimal-workspace/desktop"]
 default = ["persistence"]
 persistence = ["dep:rusqlite", "dep:tempfile"]
 service = ["persistence", "dep:anyhow", "dep:base64", "dep:libc", "dep:rustix", "tokio/fs", "optimal-providers/service", "optimal-providers/keychain", "optimal-workspace?/service"]
-workspace = ["service", "optimal-workspace/persistence"]
+workspace = ["service", "optimal-workspace/persistence", "dep:serde_yaml_ng", "dep:jsonschema", "dep:reqwest", "dep:flate2"]
 
 [dependencies]
+flate2 = { version = "1", optional = true }
+serde_yaml_ng = { version = "0.10", optional = true }
+jsonschema = { version = "0.37.4", default-features = false, optional = true }
+reqwest = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 optimal-core.workspace = true

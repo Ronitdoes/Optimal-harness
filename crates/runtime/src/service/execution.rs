@@ -64,7 +64,146 @@ pub(super) fn shell_instruction(shell: bool) -> &'static str {
     }
 }
 
+pub(super) fn apply_live_event(live: &mut LiveBranch, event: &RunEvent<'_>) -> bool {
+    let mut ready = false;
+    match event {
+        RunEvent::ToolBatchRejected { notice, .. } => {
+            live.preview = None;
+            live.activity.status = Some((*notice).to_owned());
+        }
+        RunEvent::Compacting { chunk, total } => {
+            live.activity.status = Some(format!("Compacting context ({chunk}/{total})"));
+        }
+        RunEvent::State(state) => {
+            let state = *state;
+            if matches!(
+                state,
+                RunState::AwaitingApproval
+                    | RunState::WaitingForUser
+                    | RunState::ExecutingTools
+                    | RunState::RecordingResults
+            ) || is_terminal_run_state(state)
+            {
+                live.activity.status = None;
+            }
+            if !is_terminal_run_state(state) {
+                live.activity.state = Some(state);
+            }
+            if state != RunState::ExecutingTools {
+                live.activity.active_tools.clear();
+            }
+            if state == RunState::WaitingForUser {
+                live.preview = None;
+            }
+            if matches!(
+                state,
+                RunState::PreparingContext | RunState::ValidatingTools
+            ) {
+                ready = true;
+            }
+        }
+        RunEvent::ToolStarted { call } => {
+            let id = call.id().to_owned();
+            if !live.activity.active_tools.iter().any(|tool| tool.id == id) {
+                live.activity.active_tools.push(wire::LiveToolCall {
+                    id,
+                    name: call.name().to_owned(),
+                    arguments: serde_json::to_string(call.arguments()).unwrap_or_default(),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+        }
+        RunEvent::ToolOutput {
+            call_id,
+            stdout,
+            stderr,
+        } => {
+            if let Some(tool) = live
+                .activity
+                .active_tools
+                .iter_mut()
+                .find(|tool| tool.id == *call_id)
+            {
+                tool.stdout = (*stdout).to_owned();
+                tool.stderr = (*stderr).to_owned();
+            }
+        }
+        RunEvent::ToolFinished { call_id } => {
+            live.activity
+                .active_tools
+                .retain(|tool| tool.id != *call_id);
+        }
+        RunEvent::PreviewStarted { id } => {
+            live.preview = Some(Preview {
+                id: *id,
+                text: String::new(),
+                reasoning: String::new(),
+                plan_draft: None,
+                next_offset: 0,
+            })
+        }
+        RunEvent::PlanDrafting { title } => {
+            if let Some(preview) = &mut live.preview {
+                preview.plan_draft = Some(wire::PlanDraft {
+                    title: title.map(str::to_owned),
+                });
+            }
+        }
+        RunEvent::PlanUpdated(_) => {
+            if let Some(preview) = &mut live.preview {
+                preview.plan_draft = None;
+            }
+        }
+        RunEvent::TextDelta(text) => {
+            if let Some(preview) = &mut live.preview {
+                preview.text.push_str(text);
+                preview.next_offset = preview.text.len();
+            }
+        }
+        RunEvent::ReasoningDelta(text) => {
+            if let Some(preview) = &mut live.preview {
+                preview.reasoning.push_str(text);
+            }
+        }
+        RunEvent::ModelEnded(ModelOutcome::Finished(FinishReason::ToolCalls))
+            if live.preview.as_ref().is_some_and(|preview| {
+                preview.text.is_empty()
+                    && preview.reasoning.is_empty()
+                    && preview.plan_draft.is_none()
+            }) =>
+        {
+            live.preview = None;
+        }
+        RunEvent::ModelEnded(
+            ModelOutcome::Failed(_)
+            | ModelOutcome::Finished(
+                FinishReason::Length | FinishReason::ContentFilter | FinishReason::Unknown(_),
+            ),
+        )
+        | RunEvent::FinalMessage(_) => live.preview = None,
+        _ => (),
+    }
+    ready
+}
+
 impl Service {
+    #[cfg(feature = "workspace")]
+    pub(super) fn attach_computer(
+        &self,
+        index: &mut extensions::Extensions,
+        config: &SessionConfig,
+        cancellation: &CancellationToken,
+    ) {
+        if let Some(display) = self.control_display.get() {
+            index.computer.attach(
+                display.clone(),
+                cancellation.clone(),
+                self.interactive && config.full_control,
+            );
+        }
+    }
+
     pub(super) async fn run(&self, job: &mut RunJob) -> Result<()> {
         let RunJob {
             key,
@@ -129,10 +268,27 @@ impl Service {
             () = cancellation.cancelled() => bail!("run cancelled"),
             ready = async { tokio::try_join!(workspace, provider) } => ready?,
         };
+        let provider: Arc<dyn optimal_core::model::ModelProvider> = provider.into();
         let capabilities = provider
             .capabilities(&config.model)
             .context("the configured model is unavailable")?;
-        if let Start::Attached { prompt, .. } = &input {
+        let explicit_browser = matches!(input, Start::Browser { .. });
+        ensure!(
+            !explicit_browser || (!planning && capabilities.supports_tools),
+            "Browser control requires a tool-capable model outside Plan mode."
+        );
+        let attach_browser = cfg!(feature = "workspace")
+            && !self.demo
+            && !planning
+            && capabilities.supports_tools
+            && matches!(
+                input,
+                Start::Browser { .. }
+                    | Start::Prompt { .. }
+                    | Start::Attached { plan: false, .. }
+                    | Start::ExecutePlan { .. }
+            );
+        if let Start::Attached { prompt, .. } | Start::Browser { prompt } = &input {
             ensure!(
                 capabilities.accepts_images()
                     || !prompt.attachments.iter().any(|attachment| {
@@ -175,6 +331,7 @@ impl Service {
             .with_run_observer(run_id_slot)
             .with_plan(execute_plan.as_ref().map(|plan| plan.id.clone()));
         let prompt = match input {
+            Start::Browser { prompt } => Some(prompt.message()),
             Start::Prompt { text } => Some(Message::text(Role::User, std::mem::take(text))),
             Start::Plan { text } => {
                 let mut msg = Message::text(Role::User, std::mem::take(text));
@@ -212,7 +369,7 @@ impl Service {
                     .history()
                     .iter()
                     .rev()
-                    .find(|message| message.role == Role::User)
+                    .find(|message| message.is_user_prompt())
                     .cloned()
                     .context("there is no previous prompt to retry")?,
             ),
@@ -251,11 +408,66 @@ impl Service {
             let shell_guidance = shell_instruction(shell);
             instructions.push(Message::text(Role::System, shell_guidance));
         }
+        let tools = subagents::Team::root(
+            self,
+            key,
+            lease,
+            config,
+            provider.clone(),
+            tools,
+            cancellation,
+        );
+        #[cfg(feature = "workspace")]
+        let tools = if !self.demo && capabilities.supports_tools {
+            let profile = self
+                .database
+                .path()
+                .parent()
+                .context("Missing profile directory")?
+                .to_owned();
+            let project = std::path::PathBuf::from(&config.workspace);
+            let host = if !planning && config.allow_shell && config.allow_write {
+                tracker.clone()
+            } else {
+                None
+            };
+            let mut index = tokio::task::spawn_blocking(move || {
+                extensions::Extensions::discover(&profile, &project, host, planning)
+            })
+            .await?;
+            if index.computer_available() {
+                self.attach_computer(&mut index, config, cancellation);
+                instructions.push(Message::text(Role::System,
+                    "When the user asks you to do something on their computer in a desktop app, load the computer-use skill and use it directly, even without a slash command. Use open_app to launch a requested app yourself, then inspect its window and complete the task. Never ask them to run commands or configure MCP. Prefer workspace tools for project files and the managed browser for web tasks. Only act on the requested app and task. Stop on denial."
+                ));
+                if index.automatic_computer() {
+                    instructions.push(Message::text(Role::System, "Full control is active for built-in Computer Use. Perform the requested desktop task directly without asking permission. Stay within the user's request."));
+                }
+            }
+            tools.with_extensions(index)
+        } else {
+            tools
+        };
+        #[cfg(feature = "workspace")]
+        let tools = if attach_browser {
+            let live = self.live.lock().expect("service live state");
+            let grant = live
+                .controls(key)?
+                .browser
+                .clone()
+                .context("Browser run ended")?;
+            if grant.shared_tab() {
+                instructions.push(Message::text(Role::System,"The user has shared the current browser tab for this task. Start with browser_observe on the existing page. Preserve their work and do not reload or navigate the shared tab unless the task calls for it; use new_tab to open additional pages and switch_tab or close_tab to manage tabs you opened. Other user tabs are private. After manual control, observe the page again."));
+            }
+            tools.with_browser(grant)
+        } else {
+            tools
+        };
         let agent = Agent {
             provider: provider.as_ref(),
             model: &config.model,
-            tools: tools.as_ref(),
-            policy: tools.as_ref(),
+            tools: &tools,
+            policy: &tools,
             instructions: &instructions,
             limits: RunLimits {
                 tokens: config.tokens.clone(),
@@ -271,125 +483,10 @@ impl Service {
                 let mut live = self.live.lock().expect("service live state");
                 self.changes.send_replace(());
                 let live = live.branches.get_mut(key).expect("active branch");
-                match event {
-                    RunEvent::ToolBatchRejected { notice } => {
-                        live.preview = None;
-                        live.activity.status = Some(notice.to_owned());
-                    }
-                    RunEvent::Compacting { chunk, total } => {
-                        live.activity.status =
-                            Some(format!("Compacting context ({chunk}/{total})"));
-                    }
-                    RunEvent::State(state) => {
-                        if matches!(
-                            state,
-                            RunState::AwaitingApproval
-                                | RunState::WaitingForUser
-                                | RunState::ExecutingTools
-                                | RunState::RecordingResults
-                        ) || is_terminal_run_state(state)
-                        {
-                            live.activity.status = None;
-                        }
-                        if !is_terminal_run_state(state) {
-                            live.activity.state = Some(state);
-                        }
-                        if state != RunState::ExecutingTools {
-                            live.activity.active_tools.clear();
-                        }
-                        if state == RunState::WaitingForUser {
-                            live.preview = None;
-                        }
-                        if matches!(
-                            state,
-                            RunState::PreparingContext | RunState::ValidatingTools
-                        ) && let Some(accepted) = accepted.take()
-                        {
-                            let _ = accepted.send(Ok(()));
-                        }
-                    }
-                    RunEvent::ToolStarted { call } => {
-                        let id = call.id().to_owned();
-                        if !live.activity.active_tools.iter().any(|tool| tool.id == id) {
-                            live.activity.active_tools.push(wire::LiveToolCall {
-                                id,
-                                name: call.name().to_owned(),
-                                arguments: serde_json::to_string(call.arguments())
-                                    .unwrap_or_default(),
-                                stdout: String::new(),
-                                stderr: String::new(),
-                            });
-                        }
-                    }
-                    RunEvent::ToolOutput {
-                        call_id,
-                        stdout,
-                        stderr,
-                    } => {
-                        if let Some(tool) = live
-                            .activity
-                            .active_tools
-                            .iter_mut()
-                            .find(|tool| tool.id == call_id)
-                        {
-                            tool.stdout = stdout.to_owned();
-                            tool.stderr = stderr.to_owned();
-                        }
-                    }
-                    RunEvent::ToolFinished { call_id } => {
-                        live.activity.active_tools.retain(|tool| tool.id != call_id);
-                    }
-                    RunEvent::PreviewStarted { id } => {
-                        live.preview = Some(Preview {
-                            id,
-                            text: String::new(),
-                            reasoning: String::new(),
-                            plan_draft: None,
-                            next_offset: 0,
-                        })
-                    }
-                    RunEvent::PlanDrafting { title } => {
-                        if let Some(preview) = &mut live.preview {
-                            preview.plan_draft = Some(wire::PlanDraft {
-                                title: title.map(str::to_owned),
-                            });
-                        }
-                    }
-                    RunEvent::PlanUpdated(_) => {
-                        if let Some(preview) = &mut live.preview {
-                            preview.plan_draft = None;
-                        }
-                    }
-                    RunEvent::TextDelta(text) => {
-                        if let Some(preview) = &mut live.preview {
-                            preview.text.push_str(text);
-                            preview.next_offset = preview.text.len();
-                        }
-                    }
-                    RunEvent::ReasoningDelta(text) => {
-                        if let Some(preview) = &mut live.preview {
-                            preview.reasoning.push_str(text);
-                        }
-                    }
-                    RunEvent::ModelEnded(ModelOutcome::Finished(FinishReason::ToolCalls))
-                        if live.preview.as_ref().is_some_and(|preview| {
-                            preview.text.is_empty()
-                                && preview.reasoning.is_empty()
-                                && preview.plan_draft.is_none()
-                        }) =>
-                    {
-                        live.preview = None;
-                    }
-                    RunEvent::ModelEnded(
-                        ModelOutcome::Failed(_)
-                        | ModelOutcome::Finished(
-                            FinishReason::Length
-                            | FinishReason::ContentFilter
-                            | FinishReason::Unknown(_),
-                        ),
-                    )
-                    | RunEvent::FinalMessage(_) => live.preview = None,
-                    _ => (),
+                if apply_live_event(live, &event)
+                    && let Some(accepted) = accepted.take()
+                {
+                    let _ = accepted.send(Ok(()));
                 }
             })
             .await;

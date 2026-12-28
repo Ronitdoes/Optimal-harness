@@ -78,7 +78,13 @@ pub(in crate::storage::sqlite) fn recover_branch(
                 || call.bound.call.name() == ASK_USER
                     && matches!(call.state, CallState::Recorded(_))
         });
-        if can_resume && !uncertain {
+        let child = db
+            .prepare_cached("SELECT 1 FROM subagents WHERE branch_id=?")?
+            .exists([run.branch])?;
+        let desktop_only = stored
+            .iter()
+            .any(|entry| entry.bound.call.requires_desktop_approval());
+        if can_resume && !uncertain && !child && !desktop_only {
             db.prepare_cached("UPDATE runs SET status='waiting' WHERE id=?")?
                 .execute([run.id])?;
             let questions = stored.iter().any(|call| call.bound.call.name() == ASK_USER);

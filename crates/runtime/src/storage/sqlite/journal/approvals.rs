@@ -180,13 +180,30 @@ pub(super) fn change_in_batch(
     state: &str,
     kind: &str,
 ) -> Result<()> {
+    if state == "invalidated" {
+        let prior_state: String =
+            db.query_row("SELECT state FROM tool_calls WHERE id=?", [id], |row| {
+                row.get(0)
+            })?;
+        let reason = if prior_state == "approved" {
+            "approved_then_invalidated"
+        } else {
+            "pending_invalidated"
+        };
+        events.push(
+            db,
+            kind,
+            &json!({"id":id,"prior_state":prior_state,"reason":reason}),
+        )?;
+    } else {
+        #[derive(Serialize)]
+        struct IdPayload {
+            id: i64,
+        }
+        events.push(db, kind, &IdPayload { id })?;
+    }
     db.prepare_cached("UPDATE tool_calls SET state=?1 WHERE id=?2")?
         .execute(params![state, id])?;
-    #[derive(Serialize)]
-    struct IdPayload {
-        id: i64,
-    }
-    events.push(db, kind, &IdPayload { id })?;
     Ok(())
 }
 
@@ -449,7 +466,20 @@ fn record_entries(
             )?;
         }
         if let Some(dispatch) = entry.dispatch {
-            events.push(tx, "tool_dispatch", &dispatch)?;
+            #[derive(Serialize)]
+            struct DispatchPayload {
+                #[serde(flatten)]
+                dispatch: ToolDispatch,
+                operation_id: Option<i64>,
+            }
+            events.push(
+                tx,
+                "tool_dispatch",
+                &DispatchPayload {
+                    dispatch,
+                    operation_id: entry.approval_id,
+                },
+            )?;
         }
     }
     Ok(())

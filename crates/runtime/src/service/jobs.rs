@@ -31,6 +31,8 @@ impl Drop for RunCleanup {
             branch.preview = None;
             branch.activity.active = false;
             branch.activity.active_tools.clear();
+            branch.activity.subagents.clear();
+            branch.child_controls.clear();
             branch.activity.last_finished_run = None;
             branch.activity.state = Some(RunState::Failed);
             branch.activity.status = Some(
@@ -59,11 +61,55 @@ impl Service {
     pub(super) async fn start_with_revision(
         &self,
         key: SessionKey,
+        input: Start,
+        expected: Option<Resume>,
+        revision: Option<String>,
+    ) -> Result<()> {
+        self.start_inner(
+            key,
+            input,
+            expected,
+            revision,
+            #[cfg(feature = "workspace")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "workspace")]
+    pub async fn start_with_tab(
+        &self,
+        key: SessionKey,
+        prompt: wire::AttachedPrompt,
+        selection: optimal_workspace::browser::TabSelection,
+    ) -> Result<()> {
+        self.start_inner(key, Start::Browser { prompt }, None, None, Some(selection))
+            .await
+    }
+
+    async fn start_inner(
+        &self,
+        key: SessionKey,
         mut input: Start,
         expected: Option<Resume>,
         mut revision: Option<String>,
+        #[cfg(feature = "workspace")] selection: Option<optimal_workspace::browser::TabSelection>,
     ) -> Result<()> {
         match &mut input {
+            Start::Browser { prompt } => {
+                ensure!(
+                    cfg!(feature = "workspace") && !self.demo,
+                    "Managed browsing requires a desktop model with tool support."
+                );
+                ensure!(
+                    !wire::parse_prompt_directives(&prompt.text).plan,
+                    "Browser control is unavailable in Plan mode."
+                );
+                check_prompt(&prompt.text)?;
+                if !prompt.attachments.is_empty() {
+                    prompt.validate()?;
+                }
+            }
             Start::Prompt { text } => {
                 let directives = wire::parse_prompt_directives(text);
                 if directives.plan {
@@ -142,6 +188,25 @@ impl Service {
             }
             _ => false,
         };
+        let browser_enabled = cfg!(feature = "workspace")
+            && !self.demo
+            && !planning
+            && matches!(
+                input,
+                Start::Browser { .. }
+                    | Start::Prompt { .. }
+                    | Start::Attached { plan: false, .. }
+                    | Start::ExecutePlan { .. }
+            );
+        #[cfg(feature = "workspace")]
+        let browser =
+            if let Some(selection) = selection {
+                Some(selection.attach().await.context(
+                    "The selected tab changed or closed. Choose Give tab to agent again.",
+                )?)
+            } else {
+                browser_enabled.then(Default::default)
+            };
         let cancellation = CancellationToken::new();
         let (controls, queue) = RunQueue::new();
         {
@@ -151,16 +216,22 @@ impl Service {
                 suggestion.cancellation.cancel();
             }
             *branch = LiveBranch {
+                interactive_control: self.interactive && configuration.full_control && !planning,
+                child_controls: HashMap::new(),
                 activity: Activity {
                     active: true,
                     planning,
+                    browser: browser_enabled,
                     state: Some(RunState::Idle),
                     status: None,
                     active_tools: Vec::new(),
+                    subagents: Vec::new(),
                     last_finished_run: None,
                 },
                 preview: None,
                 controls: Some(Controls {
+                    #[cfg(feature = "workspace")]
+                    browser,
                     cancellation: cancellation.clone(),
                     input: controls,
                 }),
@@ -202,6 +273,8 @@ impl Service {
             live.preview = None;
             live.activity.active = false;
             live.activity.active_tools.clear();
+            live.activity.subagents.clear();
+            live.child_controls.clear();
             if let Some(state) = job.terminal_state {
                 live.activity.state = Some(state);
             }
@@ -255,6 +328,8 @@ async fn dropped_run_releases_controls_and_marks_failure() {
         let branch = live.branches.entry(key.clone()).or_default();
         branch.activity.active = true;
         branch.controls = Some(Controls {
+            #[cfg(feature = "workspace")]
+            browser: None,
             cancellation: cancellation.clone(),
             input,
         });

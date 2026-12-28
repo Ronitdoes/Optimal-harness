@@ -365,6 +365,27 @@ async fn protected_file_after_answer_stops_without_replaying_or_saving_the_previ
         .map(|e| &e.payload)
         .collect();
     assert_eq!(corrections.len(), 2);
+    let rejected: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "tool_proposal_rejected")
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(rejected.len(), 2);
+    assert_ne!(rejected[0]["proposal_id"], rejected[1]["proposal_id"]);
+    assert!(rejected[0]["prior_batch_id"].is_i64());
+    assert_eq!(rejected[0]["prior_batch_id"], rejected[1]["prior_batch_id"]);
+    for proposal in rejected {
+        assert_eq!(proposal["calls"].as_array().unwrap().len(), 2);
+        assert_eq!(proposal["calls"][1]["call_id"], "fixture-1");
+        assert_eq!(
+            proposal["calls"][1]["arguments_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(proposal["corrections"][0]["kind"], "protected_file");
+    }
     for (i, record) in corrections.iter().enumerate() {
         assert_eq!(
             **record,

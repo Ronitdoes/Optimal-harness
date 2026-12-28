@@ -13,6 +13,7 @@ mod feed_and_edits;
 mod lifecycle;
 mod providers;
 mod questions;
+mod subagents;
 
 fn key() -> SessionKey {
     SessionKey {

@@ -601,7 +601,7 @@ fn resolve_revert_target(db: &Connection, key: &SessionKey, event_id: i64) -> Re
         return Err(error("message was not found on this branch"));
     };
     let message: Message = serde_json::from_str(&payload)?;
-    if message.role != Role::User {
+    if !message.is_user_prompt() {
         return Err(error("only user messages can be reverted"));
     }
     let text_parts = if message.metadata.attachments.is_empty() {
@@ -691,6 +691,14 @@ pub(in crate::storage::sqlite) fn rewind_branch_to_event(
     }
     tx.prepare_cached("UPDATE branches SET head = ?1, rewound = 1 WHERE id = ?2")?
         .execute(params![target.rewind_head, target.branch_id])?;
+    tx.prepare_cached(
+        "WITH RECURSIVE affected(id) AS (
+            SELECT c.branch_id FROM subagents c JOIN branches b ON b.id=c.branch_id
+            JOIN events e ON e.id=b.head WHERE c.parent_id=?1 AND e.sequence>=?2
+            UNION ALL SELECT c.branch_id FROM subagents c JOIN affected a ON c.parent_id=a.id
+        ) DELETE FROM subagents WHERE branch_id IN (SELECT id FROM affected)",
+    )?
+    .execute(params![target.branch_id, target.rewind_from_seq])?;
     tx.prepare_cached(
         "UPDATE runs SET status = 'cancelled'
          WHERE branch_id = ?1

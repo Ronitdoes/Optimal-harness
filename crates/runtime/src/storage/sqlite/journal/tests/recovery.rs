@@ -1,6 +1,151 @@
 use super::*;
 use std::{env, fs, process::Command};
 
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn browser_decisions_require_desktop_and_expire_on_restart() {
+    use optimal_core::browser;
+    verify_desktop_decision(
+        &browser::definitions()[1],
+        json!({"action":"navigate","url":"http://localhost:3000"}),
+    )
+    .await;
+}
+
+#[cfg(feature = "workspace")]
+#[tokio::test]
+async fn computer_use_decisions_require_desktop_and_expire_on_restart() {
+    let [_, list, call] = crate::service::extensions::definitions();
+    verify_desktop_decision(&list, json!({"server":"open-computer-use"})).await;
+    verify_desktop_decision(
+        &call,
+        json!({"server":"open-computer-use","tool":"open_app","arguments":{"app":"Fixture"}}),
+    )
+    .await;
+    verify_desktop_decision(&call, json!({"server":"open-computer-use","tool":"click","arguments":{"app":"Fixture","element_index":"7"}})).await;
+}
+
+#[cfg(feature = "service")]
+async fn verify_desktop_decision(definition: &ToolDefinition, arguments: serde_json::Value) {
+    for claimed in [false, true] {
+        let scratch = crate::test_scratch();
+        let path = scratch.path().join("browser.sqlite");
+        let (db, mut store) = setup(&path).await;
+        store.begin(spec(), false).await.unwrap();
+        let call = ToolCall {
+            id: "navigation".into(),
+            name: definition.name.clone(),
+            arguments: arguments.to_string(),
+        };
+        let bound = BoundCall {
+            call: definition.validate(&call).unwrap(),
+            manual: true,
+        };
+        let mut assistant = assistant_call();
+        assistant.content = vec![Content::ToolCall(call)];
+        let batch = store.propose(assistant, vec![bound.clone()]).await.unwrap();
+        let id = batch.calls[0].approval_id.unwrap();
+        assert!(db.resolve_automation(id, Decision::Allow).await.is_err());
+        assert_eq!(db.pending().await.unwrap().len(), 1);
+        if claimed {
+            db.resolve(id, Decision::Allow).await.unwrap();
+            store.claim_and_start(id, bound).await.unwrap();
+        }
+        drop((db, store));
+        let db = Database::open_existing(&path).await.unwrap();
+        db.recover().await.unwrap();
+        assert!(db.pending().await.unwrap().is_empty());
+        assert!(db.resolve(id, Decision::Allow).await.is_err());
+        let events = db.replay(SESSION, 0).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "tool_recorded"
+                    && e.payload["outcome"]["status"] == "outcome_unknown")
+                .count(),
+            usize::from(claimed)
+        );
+        db.recover().await.unwrap();
+        assert_eq!(db.replay(SESSION, 0).await.unwrap().len(), events.len());
+    }
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn subagent_recovery_retires_approvals_and_preserves_uncertain_dispatches_once() {
+    use crate::storage::sqlite::SessionKey;
+    use optimal_core::subagent::Settings;
+
+    for claimed in [false, true] {
+        let scratch = crate::test_scratch();
+        let path = scratch.path().join("worker.sqlite");
+        let (db, parent) = setup(&path).await;
+        drop(parent);
+        let key = SessionKey {
+            session: SESSION.into(),
+            branch: "main".into(),
+        };
+        let lease = db
+            .share_execution(&mut std::sync::Weak::new())
+            .await
+            .unwrap();
+        let child = db
+            .start_child(
+                key.clone(),
+                "worker".into(),
+                Settings {
+                    instructions: None,
+                    model: "local".into(),
+                    reasoning: Default::default(),
+                    profile: Default::default(),
+                    report: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut store = db
+            .attach_service_lazy(SESSION, &child.key.branch, lease)
+            .await
+            .unwrap();
+        store.begin(spec(), false).await.unwrap();
+        let batch = store
+            .propose(assistant_call(), vec![bound("exact.txt")])
+            .await
+            .unwrap();
+        let id = batch.calls[0].approval_id.unwrap();
+        if claimed {
+            db.resolve(id, Decision::Allow).await.unwrap();
+            store.claim_and_start(id, bound("exact.txt")).await.unwrap();
+        }
+        drop((db, store));
+
+        let db = Database::open_existing(&path).await.unwrap();
+        db.recover().await.unwrap();
+        assert!(db.pending().await.unwrap().is_empty());
+        assert!(db.resolve(id, Decision::Allow).await.is_err());
+        assert_eq!(db.children(key).await.unwrap()[0].state, "interrupted");
+        let events = db.replay(SESSION, 0).await.unwrap();
+        assert_eq!(events.last().unwrap().payload, "interrupted");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "dispatch_claimed")
+                .count(),
+            usize::from(claimed)
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "tool_recorded"
+                    && e.payload["outcome"]["status"] == "outcome_unknown")
+                .count(),
+            usize::from(claimed)
+        );
+        db.recover().await.unwrap();
+        assert_eq!(db.replay(SESSION, 0).await.unwrap().len(), events.len());
+    }
+}
+
 #[cfg(all(unix, feature = "service"))]
 #[tokio::test]
 async fn restoring_a_snapshot_retires_open_approvals_without_changing_the_original() {
