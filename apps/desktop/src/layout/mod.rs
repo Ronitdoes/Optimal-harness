@@ -9,12 +9,13 @@ pub(crate) use crate::app::{
     motion::{
         COMPACT_WIDTH, Dock, Entrances, Layout, MAX_RIGHT_WIDTH, MAX_SESSIONS_WIDTH,
         MAX_TERMINAL_HEIGHT, MIN_CONVERSATION_WIDTH, MIN_PREVIEW_WIDTH, MIN_RIGHT_WIDTH,
-        MIN_SESSIONS_WIDTH, MIN_TERMINAL_HEIGHT, MotionFrame, SESSIONS_WIDTH, SPLIT_WIDTH,
-        TERMINAL_DEFAULT_HEIGHT, reveal,
+        MIN_SESSIONS_WIDTH, MIN_TERMINAL_HEIGHT, MotionFrame, MotionKey, SESSIONS_WIDTH,
+        SPLIT_WIDTH, TERMINAL_DEFAULT_HEIGHT, collapsible, reveal, rotating_chevron,
     },
     theme::*,
 };
 pub(crate) use crate::rendering::{status::*, tool_calls::*, transcript::*};
+use crate::services::computer_control::ActiveControl;
 pub(crate) use gpui_kit::base::{
     InteractiveElementExt, ResizeHandleContext, ResizeHandleState, SelectableText, Tab, Tabs,
 };
@@ -172,5 +173,28 @@ mod prompt_preview_tests {
         let at_one = lerp_rgb_hex(MUTED, TEXT, 1.0);
         assert!((at_zero.l - base_hsla.l).abs() < 1e-3);
         assert!((at_one.l - peak_hsla.l).abs() < 1e-3);
+    }
+
+    #[test]
+    fn notice_tone_and_label_classify_cancelled_limits_and_loops() {
+        assert_eq!(format_notice_label("run cancelled".into()), "Run cancelled");
+        assert_eq!(
+            format_notice_label("Repeated tool call blocked".into()),
+            "Repeated tool call blocked"
+        );
+        assert_eq!(notice_tone("run cancelled"), NoticeTone::Warning);
+        assert_eq!(
+            notice_tone("Run limit reached. Send a follow-up to use the saved results."),
+            NoticeTone::Warning
+        );
+        assert_eq!(
+            notice_tone("Repeated tool call blocked"),
+            NoticeTone::Warning
+        );
+        assert_eq!(notice_tone("Compacting context (1/2)"), NoticeTone::Info);
+        assert_eq!(
+            notice_tone("Request failed: service unavailable"),
+            NoticeTone::Error
+        );
     }
 }

@@ -487,33 +487,6 @@ pub(crate) fn fenced(
     })
 }
 
-pub(crate) fn output(id: SharedString, label: &str, text: &str) -> Div {
-    let trimmed = text.trim_start();
-    let language = if label == "Arguments" && (trimmed.starts_with('{') || trimmed.starts_with('['))
-        || (trimmed.starts_with('{') && text.trim_end().ends_with('}'))
-    {
-        SharedString::from("json")
-    } else if label == "Git status" {
-        SharedString::from("__git_status")
-    } else if label == "Standard error" {
-        SharedString::from("__output_err")
-    } else if trimmed.starts_with("execute_command") {
-        SharedString::from("command")
-    } else {
-        SharedString::from("__output_out")
-    };
-    let language = Some(language);
-    div().w_full().min_w_0().child(CodePanel {
-        id,
-        label: label.to_owned().into(),
-        glyph: TERMINAL,
-        language,
-        text: text.to_owned().into(),
-        row: None,
-        approval: true,
-    })
-}
-
 struct CodePanel {
     approval: bool,
     id: SharedString,

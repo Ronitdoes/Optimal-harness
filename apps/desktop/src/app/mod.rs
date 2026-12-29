@@ -20,6 +20,7 @@ pub(crate) use crate::features::projects;
 pub(crate) use crate::features::questions;
 pub(crate) use crate::features::run_summary;
 pub(crate) use crate::features::sessions;
+pub(crate) use crate::features::subagents;
 pub(crate) use crate::features::terminal;
 pub(crate) use crate::rendering::code as code_view;
 pub(crate) use crate::rendering::diff as diff_view;
@@ -73,7 +74,7 @@ impl Permissions {
         let active = !config.workspace.is_empty();
         config.allow_write = active && self != Self::ReadOnly;
         config.allow_shell = active && matches!(self, Self::ShellOn | Self::FullControl);
-        config.full_control = active && self == Self::FullControl;
+        config.full_control = self == Self::FullControl;
     }
 }
 
@@ -151,6 +152,8 @@ mod permission_tests {
         assert!(Permissions::default() == Permissions::ShellOn);
         config.workspace.clear();
         Permissions::FullControl.apply(&mut config);
+        assert!(!config.allow_write && !config.allow_shell && config.full_control);
+        Permissions::default().apply(&mut config);
         assert!(!config.allow_write && !config.allow_shell && !config.full_control);
     }
 

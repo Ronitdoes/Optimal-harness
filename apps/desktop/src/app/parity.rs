@@ -20,6 +20,49 @@ pub(crate) async fn run() -> Result<()> {
     )
     .await?
     .0;
+    let skill = root.join(".optimal/skills/parity");
+    fs::create_dir_all(&skill)?;
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: parity\ndescription: Check a build\n---\nRun tests.",
+    )?;
+    let (defaults, warnings) = optimal_runtime::service::extensions::inspect(
+        &host.directory,
+        std::path::Path::new(""),
+        true,
+    );
+    ensure!(
+        warnings.is_empty()
+            && defaults.len() == 1
+            && defaults[0].name == "computer-use"
+            && !defaults[0].requires_mcp
+            && !host.directory.join("mcp.json").exists(),
+        "Computer use must be available in a fresh chat without MCP configuration"
+    );
+    fs::write(
+        host.directory.join("mcp.json"),
+        r#"{"mcp":{"fixture":{"type":"local","command":["unused"]}}}"#,
+    )?;
+    for (skills, names) in [
+        (true, &["computer-use", "parity"][..]),
+        (false, &["fixture"][..]),
+    ] {
+        let (entries, warnings) =
+            optimal_runtime::service::extensions::inspect(&host.directory, &root, skills);
+        ensure!(
+            warnings.is_empty()
+                && entries
+                    .iter()
+                    .map(|entry| entry.name.as_str())
+                    .eq(names.iter().copied()),
+            "Extension discovery failed"
+        );
+        ensure!(
+            entries
+                .iter()
+                .all(|entry| entry.requires_mcp == (entry.name == "fixture"))
+        );
+    }
     let mut config = SessionConfig {
         workspace: root.to_string_lossy().into_owned(),
         model: "optimal/demo".into(),

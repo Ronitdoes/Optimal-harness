@@ -23,6 +23,9 @@ impl Desktop {
                 ConversationRow::TaskListCard(list) => {
                     RowKey::TaskList(self.transcript.task_lists[list].created_sequence)
                 }
+                ConversationRow::Subagent { item, call } => {
+                    RowKey::Subagent(self.transcript.items[item].event_id, call)
+                }
                 ConversationRow::QuestionCard { id, .. } => RowKey::Question(id),
             });
         }
@@ -57,7 +60,9 @@ impl Desktop {
             | ConversationRow::CheckpointSummary { first, .. } => {
                 self.transcript.items[first].sequence
             }
-            ConversationRow::Message(index) | ConversationRow::ActivityItem(index) => {
+            ConversationRow::Message(index)
+            | ConversationRow::ActivityItem(index)
+            | ConversationRow::Subagent { item: index, .. } => {
                 self.transcript.items[index].sequence
             }
             ConversationRow::Activity { first, .. } => self.transcript.items[first].sequence,
@@ -182,12 +187,52 @@ impl Desktop {
         self.refresh_window(&old, anchor, viewport.following);
     }
 
-    pub(crate) fn toggle_turn_summary(&mut self, run_id: i64) {
+    pub(crate) fn toggle_turn_summary(&mut self, run_id: i64, reduced: bool) {
         self.flush_transcript_list();
-        if !self.expanded_turns.remove(&run_id) {
+        let expanding = !self.expanded_turns.remove(&run_id);
+        if expanding {
             self.expanded_turns.insert(run_id);
         }
+        self.transcript_motion.toggle(
+            crate::app::motion::MotionKey::TurnSummary(run_id),
+            expanding,
+            None,
+            false,
+            reduced,
+        );
         self.rebuild_conversation_rows();
+        if expanding && !reduced {
+            let mut stagger_ix = 0usize;
+            for row in &self.conversation_rows {
+                match *row {
+                    ConversationRow::ActivityItem(idx) => {
+                        let item = &self.transcript.items[idx];
+                        if item.run_id == Some(run_id) {
+                            self.transcript_motion.enter_staggered(
+                                crate::app::motion::MotionKey::ActivityItem(item.id),
+                                stagger_ix,
+                                Some(item.id),
+                                false,
+                            );
+                            stagger_ix += 1;
+                        }
+                    }
+                    ConversationRow::Subagent { item: idx, call } => {
+                        let item = &self.transcript.items[idx];
+                        if item.run_id == Some(run_id) {
+                            self.transcript_motion.enter_staggered(
+                                crate::app::motion::MotionKey::SubagentRow(item.event_id, call),
+                                stagger_ix,
+                                None,
+                                false,
+                            );
+                            stagger_ix += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if self.has_response_tail() {
             let tail = self.row_key_count().saturating_sub(1);
             if tail < self.list.item_count() {
@@ -196,7 +241,7 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn toggle_activity_group(&mut self, id: i64) {
+    pub(crate) fn toggle_activity_group(&mut self, id: i64, reduced: bool) {
         self.flush_transcript_list();
         let Some(index) = self.conversation_rows.iter().position(
             |row| matches!(row, ConversationRow::Activity { id: group, .. } if *group == id),
@@ -216,8 +261,9 @@ impl Desktop {
         let count = span.len();
         let children = if *expanded { count } else { 0 };
         *expanded = !*expanded;
-        let replacement = if *expanded {
-            span.map(ConversationRow::ActivityItem).collect()
+        let now_expanded = *expanded;
+        let replacement = if now_expanded {
+            span.clone().map(ConversationRow::ActivityItem).collect()
         } else {
             Vec::new()
         };
@@ -226,6 +272,24 @@ impl Desktop {
         self.list
             .splice(index + 1..index + 1 + children, count - children);
         self.list.remeasure_items(index..index + 1);
+        self.transcript_motion.toggle(
+            crate::app::motion::MotionKey::ActivityGroup(id),
+            now_expanded,
+            None,
+            false,
+            reduced,
+        );
+        if now_expanded && !reduced {
+            for (stagger_ix, item_ix) in span.enumerate() {
+                let row_id = self.transcript.items[item_ix].id;
+                self.transcript_motion.enter_staggered(
+                    crate::app::motion::MotionKey::ActivityItem(row_id),
+                    stagger_ix,
+                    Some(row_id),
+                    false,
+                );
+            }
+        }
     }
 
     pub(crate) fn remeasure_message(&self, id: i64) {
@@ -240,20 +304,49 @@ impl Desktop {
         }
     }
 
-    fn toggle_command_id(&mut self, call_id: String) {
-        self.flush_transcript_list();
-        if !self.expanded_commands.remove(&call_id) {
-            self.expanded_commands.insert(call_id);
+    pub(crate) fn remeasure_active_motion(&self, tick: &crate::app::motion::TranscriptMotionTick) {
+        for &row_id in &tick.remeasure_row_ids {
+            self.remeasure_message(row_id);
+        }
+        if tick.remeasure_tail && self.has_response_tail() {
+            let tail = self.row_key_count().saturating_sub(1);
+            if tail < self.list.item_count() {
+                self.list.remeasure_items(tail..tail + 1);
+            }
         }
     }
 
-    pub(crate) fn toggle_command(&mut self, call_id: String, row_id: i64) {
-        self.toggle_command_id(call_id);
+    fn toggle_command_id(&mut self, call_id: &str) -> bool {
+        self.flush_transcript_list();
+        if self.expanded_commands.remove(call_id) {
+            false
+        } else {
+            self.expanded_commands.insert(call_id.to_owned());
+            true
+        }
+    }
+
+    pub(crate) fn toggle_command(&mut self, call_id: String, row_id: i64, reduced: bool) {
+        let expanding = self.toggle_command_id(&call_id);
+        self.transcript_motion.toggle(
+            crate::app::motion::MotionKey::Command(call_id),
+            expanding,
+            Some(row_id),
+            false,
+            reduced,
+        );
         self.remeasure_message(row_id);
     }
 
-    pub(crate) fn toggle_live_command(&mut self, call_id: String) {
-        self.toggle_command_id(call_id);
+    pub(crate) fn toggle_live_command(&mut self, call_id: String, reduced: bool) {
+        let expanding = self.toggle_command_id(&call_id);
+        self.transcript_motion.toggle(
+            crate::app::motion::MotionKey::Command(call_id),
+            expanding,
+            None,
+            true,
+            reduced,
+        );
         if self.has_response_tail() {
             let tail = self.row_key_count().saturating_sub(1);
             self.list.remeasure_items(tail..tail + 1);
@@ -294,6 +387,43 @@ fn is_internal_planning_tool(name: &str) -> bool {
     )
 }
 
+pub(crate) fn is_subagent_launch_call(call: &optimal_core::model::ToolCall) -> Option<String> {
+    if call.name != optimal_core::subagent::TOOL {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+    if value["action"].as_str() != Some("message") {
+        return None;
+    }
+    let agent = value["agent"].as_str()?.trim();
+    if agent.is_empty() || agent == "parent" {
+        return None;
+    }
+    Some(agent.to_owned())
+}
+
+pub(crate) fn subagent_launch_calls(item: &TranscriptItem) -> Vec<(usize, String)> {
+    item.message
+        .content
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, part)| match part {
+            Content::ToolCall(call) => is_subagent_launch_call(call).map(|agent| (ix, agent)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn emit_promoted_subagents(
+    items: &[TranscriptItem],
+    index: usize,
+    rows: &mut Vec<ConversationRow>,
+) {
+    for (call, _) in subagent_launch_calls(&items[index]) {
+        rows.push(ConversationRow::Subagent { item: index, call });
+    }
+}
+
 fn final_stop_index(
     items: &[TranscriptItem],
     first_intermediate: usize,
@@ -328,7 +458,7 @@ fn final_stop_index(
 pub(super) fn record_internal_call_ids(item: &TranscriptItem, ids: &mut HashSet<String>) {
     for part in &item.message.content {
         if let Content::ToolCall(call) = part
-            && is_internal_planning_tool(&call.name)
+            && (is_internal_planning_tool(&call.name) || is_subagent_launch_call(call).is_some())
         {
             ids.insert(call.id.clone());
         }
@@ -371,6 +501,7 @@ fn collect_tool_pairing(items: &[TranscriptItem]) -> ToolPairing {
         for part in &item.message.content {
             if let Content::ToolCall(call) = part
                 && !is_internal_planning_tool(&call.name)
+                && is_subagent_launch_call(call).is_none()
             {
                 if diff_results.contains(call.id.as_str()) {
                     diff_card_calls.insert(call.id.clone());
@@ -477,7 +608,29 @@ pub(super) fn build_conversation_rows(
     let pairing = collect_tool_pairing(items);
     let mut rows = Vec::with_capacity(items.len() + cards.len());
     let mut index = 0;
+    let deduplicate_run_subagents = |rows: &mut Vec<ConversationRow>, start: usize| {
+        let mut seen = HashSet::new();
+        let mut write = start;
+        for read in start..rows.len() {
+            let keep = match rows[read] {
+                ConversationRow::Subagent { item, call } => items
+                    .get(item)
+                    .and_then(|entry| match entry.message.content.get(call) {
+                        Some(Content::ToolCall(tc)) => is_subagent_launch_call(tc),
+                        _ => None,
+                    })
+                    .is_none_or(|agent| seen.insert(agent)),
+                _ => true,
+            };
+            if keep {
+                rows[write] = rows[read];
+                write += 1;
+            }
+        }
+        rows.truncate(write);
+    };
     while index < items.len() {
+        let run_row_start = rows.len();
         let Some(run_id) = items[index].run_id else {
             emit_cards_before(items[index].sequence, &mut card_ix, &mut rows);
             append_row_with_pairing(
@@ -501,7 +654,7 @@ pub(super) fn build_conversation_rows(
             .is_some_and(|summary| !summary.files.is_empty());
         let Some(info) = runs.get(&run_id) else {
             let first_intermediate = (index..run_end)
-                .rfind(|&i| items[i].message.role == Role::User)
+                .rfind(|&i| items[i].message.is_user_prompt())
                 .map_or(index, |user_ix| user_ix + 1);
             if let Some(final_idx) =
                 final_stop_index(items, first_intermediate, run_end, &internal_calls)
@@ -533,10 +686,17 @@ pub(super) fn build_conversation_rows(
                         &pairing,
                         false,
                     );
-                    !probe.is_empty()
+                    probe
+                        .iter()
+                        .any(|row| !matches!(row, ConversationRow::Subagent { .. }))
                 });
                 if has_visible_intermediate || has_reasoning_on_final {
                     let expanded = expanded_turns.contains(&run_id);
+                    if !expanded {
+                        for i in first_intermediate..final_idx {
+                            emit_promoted_subagents(items, i, &mut rows);
+                        }
+                    }
                     rows.push(ConversationRow::TurnSummary {
                         run_id,
                         first: first_intermediate,
@@ -560,8 +720,9 @@ pub(super) fn build_conversation_rows(
                         }
                     }
                 } else {
-                    for item in &items[first_intermediate..final_idx] {
-                        emit_cards_before(item.sequence, &mut card_ix, &mut rows);
+                    for i in first_intermediate..final_idx {
+                        emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                        emit_promoted_subagents(items, i, &mut rows);
                     }
                 }
                 for i in final_idx..run_end {
@@ -583,6 +744,7 @@ pub(super) fn build_conversation_rows(
                         first: run_end - 1,
                     });
                 }
+                deduplicate_run_subagents(&mut rows, run_row_start);
                 index = run_end;
                 continue;
             }
@@ -590,7 +752,10 @@ pub(super) fn build_conversation_rows(
                 let item = &items[i];
                 crate::app::diff_view::has_cards(item)
                     || item.message.content.iter().any(|part| match part {
-                        Content::ToolCall(call) => !is_internal_planning_tool(&call.name),
+                        Content::ToolCall(call) => {
+                            !is_internal_planning_tool(&call.name)
+                                && is_subagent_launch_call(call).is_none()
+                        }
                         Content::ToolResult { call_id, .. } => {
                             !internal_calls.contains(call_id.as_str())
                         }
@@ -610,7 +775,9 @@ pub(super) fn build_conversation_rows(
                         &pairing,
                         false,
                     );
-                    !probe.is_empty()
+                    probe
+                        .iter()
+                        .any(|row| !matches!(row, ConversationRow::Subagent { .. }))
                 })
                 .count();
             if has_tool_or_reasoning || visible_non_user_count > 1 {
@@ -627,6 +794,11 @@ pub(super) fn build_conversation_rows(
                     );
                 }
                 let expanded = expanded_turns.contains(&run_id);
+                if !expanded {
+                    for i in first_intermediate..run_end {
+                        emit_promoted_subagents(items, i, &mut rows);
+                    }
+                }
                 rows.push(ConversationRow::TurnSummary {
                     run_id,
                     first: first_intermediate,
@@ -656,6 +828,7 @@ pub(super) fn build_conversation_rows(
                         first: run_end - 1,
                     });
                 }
+                deduplicate_run_subagents(&mut rows, run_row_start);
                 index = run_end;
                 continue;
             }
@@ -678,6 +851,7 @@ pub(super) fn build_conversation_rows(
                     first: run_end - 1,
                 });
             }
+            deduplicate_run_subagents(&mut rows, run_row_start);
             index = run_end;
             continue;
         };
@@ -701,12 +875,13 @@ pub(super) fn build_conversation_rows(
                     first: run_end - 1,
                 });
             }
+            deduplicate_run_subagents(&mut rows, run_row_start);
             index = run_end;
             continue;
         }
         let Some(final_id) = info.final_event_id else {
             let first_intermediate = (index..run_end)
-                .rfind(|&i| items[i].message.role == Role::User)
+                .rfind(|&i| items[i].message.is_user_prompt())
                 .map_or(index, |user_ix| user_ix + 1);
             let has_visible_intermediate = (first_intermediate..run_end).any(|i| {
                 let mut probe = Vec::new();
@@ -719,7 +894,9 @@ pub(super) fn build_conversation_rows(
                     &pairing,
                     false,
                 );
-                !probe.is_empty()
+                probe
+                    .iter()
+                    .any(|row| !matches!(row, ConversationRow::Subagent { .. }))
             });
             for i in index..first_intermediate {
                 emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
@@ -735,6 +912,11 @@ pub(super) fn build_conversation_rows(
             }
             if has_visible_intermediate {
                 let expanded = expanded_turns.contains(&run_id);
+                if !expanded {
+                    for i in first_intermediate..run_end {
+                        emit_promoted_subagents(items, i, &mut rows);
+                    }
+                }
                 rows.push(ConversationRow::TurnSummary {
                     run_id,
                     first: first_intermediate,
@@ -758,8 +940,9 @@ pub(super) fn build_conversation_rows(
                     }
                 }
             } else {
-                for item in &items[first_intermediate..run_end] {
-                    emit_cards_before(item.sequence, &mut card_ix, &mut rows);
+                for i in first_intermediate..run_end {
+                    emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                    emit_promoted_subagents(items, i, &mut rows);
                 }
             }
             emit_cards_for_run(run_id, &mut card_ix, &mut rows);
@@ -769,6 +952,7 @@ pub(super) fn build_conversation_rows(
                     first: run_end - 1,
                 });
             }
+            deduplicate_run_subagents(&mut rows, run_row_start);
             index = run_end;
             continue;
         };
@@ -792,12 +976,13 @@ pub(super) fn build_conversation_rows(
                     first: run_end - 1,
                 });
             }
+            deduplicate_run_subagents(&mut rows, run_row_start);
             index = run_end;
             continue;
         };
 
         let first_intermediate = (index..final_idx)
-            .rfind(|&i| items[i].message.role == Role::User)
+            .rfind(|&i| items[i].message.is_user_prompt())
             .map_or(index, |user_ix| user_ix + 1);
 
         for i in index..first_intermediate {
@@ -830,11 +1015,18 @@ pub(super) fn build_conversation_rows(
                 &pairing,
                 false,
             );
-            !probe.is_empty()
+            probe
+                .iter()
+                .any(|row| !matches!(row, ConversationRow::Subagent { .. }))
         });
 
         if has_visible_intermediate || has_reasoning_on_final {
             let expanded = expanded_turns.contains(&run_id);
+            if !expanded {
+                for i in first_intermediate..final_idx {
+                    emit_promoted_subagents(items, i, &mut rows);
+                }
+            }
             rows.push(ConversationRow::TurnSummary {
                 run_id,
                 first: first_intermediate,
@@ -858,8 +1050,9 @@ pub(super) fn build_conversation_rows(
                 }
             }
         } else {
-            for item in &items[first_intermediate..final_idx] {
-                emit_cards_before(item.sequence, &mut card_ix, &mut rows);
+            for i in first_intermediate..final_idx {
+                emit_cards_before(items[i].sequence, &mut card_ix, &mut rows);
+                emit_promoted_subagents(items, i, &mut rows);
             }
         }
 
@@ -882,6 +1075,7 @@ pub(super) fn build_conversation_rows(
                 first: run_end - 1,
             });
         }
+        deduplicate_run_subagents(&mut rows, run_row_start);
         index = run_end;
     }
     while let Some(card) = cards.get(card_ix) {
@@ -925,6 +1119,7 @@ fn append_row_with_pairing(
             part,
             Content::ToolCall(call)
                 if !is_internal_planning_tool(&call.name)
+                    && is_subagent_launch_call(call).is_none()
                     && !pairing.diff_card_calls.contains(&call.id)
         )
     });
@@ -948,6 +1143,7 @@ fn append_row_with_pairing(
     {
         rows.push(ConversationRow::Message(index));
     }
+    emit_promoted_subagents(items, index, rows);
     if !calls && !result {
         return None;
     }

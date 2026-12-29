@@ -8,11 +8,19 @@ impl Desktop {
     ) {
         let mods = event.keystroke.modifiers;
         let control = mods.control || mods.platform;
+        if event.keystroke.key != "escape" || mods.number_of_modifiers() != 0 {
+            self.stop_keys = Default::default();
+        }
         match (event.keystroke.key.as_str(), control) {
             ("tab", false) if mods.shift => window.focus_prev(cx),
             ("tab", false) => window.focus_next(cx),
             ("escape", _) => {
-                if self.sidebar_search_open
+                if self.subagent_popover_open {
+                    self.subagent_popover_open = false;
+                    cx.notify();
+                } else if self.subagent_view.is_some() {
+                    self.close_subagent_view(window, cx);
+                } else if self.sidebar_search_open
                     && self
                         .fields
                         .chat_search
@@ -21,8 +29,16 @@ impl Desktop {
                         .is_focused(window)
                 {
                     self.close_sidebar_search(window, cx);
-                } else {
-                    self.stop();
+                } else if (self.transcript.activity.active || cx.has_global::<ActiveControl>())
+                    && mods.number_of_modifiers() == 0
+                    && !event.is_held
+                    && self.stop_keys.press(std::time::Instant::now())
+                {
+                    if let Some(control) = cx.try_global::<ActiveControl>() {
+                        control.0.cancel();
+                    } else {
+                        self.stop();
+                    }
                 }
             }
             ("f", true) => self.open_sidebar_search(window, cx),
@@ -69,7 +85,7 @@ impl Desktop {
     }
 
     pub(crate) fn toggle_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let layout = self.layout_for(window);
+        let layout = self.layout_for(window, cx);
         if layout.compact && layout.right.is_some() {
             self.model_picker_open = false;
             self.composer_model_popover_open = false;
@@ -82,7 +98,8 @@ impl Desktop {
     }
 
     pub(crate) fn reveal_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.layout_for(window).show_conversation() {
+        if !self.layout_for(window, cx).show_conversation() {
+            self.browser_hidden = true;
             self.files.close_preview();
             self.close_run_diff_preview();
             self.close_plan_preview();

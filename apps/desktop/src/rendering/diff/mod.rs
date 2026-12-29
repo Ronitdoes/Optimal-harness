@@ -9,6 +9,7 @@ pub(crate) use side_by_side::side_by_side_body;
 use crate::app::{
     Desktop, Reply, ReplyError,
     files::{code_highlighter, highlight_code_line, source_syntax},
+    motion::{HeightCache, MotionKey, TranscriptMotion, collapsible, rotating_chevron},
     run_summary::split_dir_and_name,
     scroll,
     theme::*,
@@ -158,16 +159,41 @@ pub(crate) fn has_cards(item: &TranscriptItem) -> bool {
 }
 
 impl Desktop {
-    fn change_inline_diff(&mut self, id: i64, part: usize, action: Action) {
+    fn change_inline_diff(&mut self, id: i64, part: usize, action: Action, reduced: bool) {
         let Some(item) = self.transcript.items.iter().find(|row| row.event_id == id) else {
             return;
         };
+        let row_id = item.id;
+        let epoch = self.generation;
+        let scope = format!("inline-diff-{epoch}-{id}-{part}");
         let should_load = self
             .inline_diffs
             .cards
             .entry((id, part))
             .or_default()
             .apply(action);
+        match action {
+            Action::ToggleSnapshot => {
+                self.transcript_motion.toggle(
+                    MotionKey::InlineDiffSnapshot(scope),
+                    should_load,
+                    Some(row_id),
+                    false,
+                    reduced,
+                );
+            }
+            Action::Toggle(key) => {
+                let card_id = format!("{scope}-{:?}-{}", key.0, key.1);
+                self.transcript_motion.toggle(
+                    MotionKey::InlineDiff(card_id),
+                    should_load,
+                    Some(row_id),
+                    false,
+                    reduced,
+                );
+            }
+            Action::More | Action::Load => {}
+        }
         if should_load
             && item
                 .message
@@ -191,7 +217,7 @@ impl Desktop {
                 Reply::InlineDiff(self.generation, id),
             );
         }
-        self.remeasure_message(item.id);
+        self.remeasure_message(row_id);
     }
 
     pub(crate) fn apply_inline_diff(
@@ -280,10 +306,13 @@ impl Desktop {
                     active,
                     cards,
                     detail,
+                    &self.transcript_motion,
                     move |action, app| {
                         let _ = desktop.update(app, |this, cx| {
                             if this.generation == epoch {
-                                this.change_inline_diff(id, part, action);
+                                let reduced =
+                                    cx.reduce_motion() || crate::app::motion::reduced_motion();
+                                this.change_inline_diff(id, part, action, reduced);
                                 cx.notify();
                             }
                         });
@@ -308,6 +337,7 @@ fn group(
     result: &Value,
     state: &Cards,
     detail: Option<&Detail>,
+    motion: &TranscriptMotion,
     action: impl Fn(Action, &mut App) + Clone + 'static,
 ) -> Div {
     let summary = diff::summarize(result, state.limit());
@@ -337,7 +367,9 @@ fn group(
             (acc.0 + counts.added, acc.1 + counts.removed)
         });
     let total_files = summary.total;
-    let show_files = !git_snapshot || state.snapshot_open;
+    let snapshot_key = MotionKey::InlineDiffSnapshot(scope.to_owned());
+    let snapshot_progress = motion.progress(&snapshot_key, state.snapshot_open);
+    let show_files = !git_snapshot || motion.is_visible(&snapshot_key, state.snapshot_open);
     let file_rows: Vec<Div> = if show_files {
         summary
             .files
@@ -356,10 +388,24 @@ fn group(
                 let load = action.clone();
                 let id = format!("{scope}-{:?}-{}", file.source, file.index);
                 let label = source_label(file.source, result);
-                file_card(&id, label, file, open, patch, move |_, _, app| {
-                    toggle(Action::Toggle(key), app)
-                })
-                .when(open && patch.is_none() && archived, |card| {
+                let diff_key = MotionKey::InlineDiff(id.clone());
+                let diff_progress = motion.progress(&diff_key, open);
+                let diff_visible = motion.is_visible(&diff_key, open);
+                let diff_height = motion.measured_height(&diff_key);
+                let heights = motion.heights();
+                file_card(
+                    &id,
+                    label,
+                    file,
+                    open,
+                    diff_visible,
+                    diff_progress,
+                    diff_height,
+                    heights,
+                    patch,
+                    move |_, _, app| toggle(Action::Toggle(key), app),
+                )
+                .when(diff_visible && patch.is_none() && archived, |card| {
                     card.child(load_status(&id, detail, load))
                 })
             })
@@ -446,11 +492,7 @@ fn group(
                                     ),
                             )
                         })
-                        .child(
-                            icon(if state.snapshot_open { DOWN } else { RIGHT }, 13.)
-                                .flex_none()
-                                .text_color(rgb(MUTED)),
-                        ),
+                        .child(rotating_chevron(13., snapshot_progress, MUTED)),
                 ),
             )
         })
@@ -482,7 +524,19 @@ fn group(
                         )
                     }
                 });
-            group.child(body)
+            if git_snapshot {
+                let measured = motion.measured_height(&snapshot_key);
+                let heights = motion.heights();
+                group.child(collapsible(
+                    body,
+                    snapshot_progress,
+                    measured,
+                    snapshot_key,
+                    heights,
+                ))
+            } else {
+                group.child(body)
+            }
         })
 }
 
@@ -514,11 +568,16 @@ fn load_status(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn file_card(
     id: &str,
     label: &'static str,
     file: FileSummary,
     open: bool,
+    visible: bool,
+    progress: f32,
+    measured_height: Option<f32>,
+    heights: HeightCache,
     patch: Option<&str>,
     toggle: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -620,18 +679,23 @@ fn file_card(
         .flex_col()
         .gap(px(4.))
         .child(header_row)
-        .when_some(patch.filter(|_| open), |card, patch| {
-            card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgba(LINE))
-                    .bg(rgba(PANEL))
-                    .overflow_hidden()
-                    .child(patch_body(id.to_owned().into(), path, patch, VIEW_ROWS)),
-            )
+        .when_some(patch.filter(|_| visible), |card, patch| {
+            let panel = div()
+                .w_full()
+                .min_w_0()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgba(LINE))
+                .bg(rgba(PANEL))
+                .overflow_hidden()
+                .child(patch_body(id.to_owned().into(), path, patch, VIEW_ROWS));
+            card.child(collapsible(
+                panel,
+                progress,
+                measured_height,
+                MotionKey::InlineDiff(id.to_owned()),
+                heights,
+            ))
         })
 }
 

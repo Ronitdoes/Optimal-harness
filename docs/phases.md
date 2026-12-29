@@ -6,7 +6,7 @@ Optimal ships one native desktop executable per platform. GPUI owns the interfac
 | --- | --- |
 | [Windows build](phase-0.md) | GNU toolchain, shader compiler, native probes and filesystem guarantees |
 | [Agent and providers](phase-1.md) | Streaming, validation, bounded recovery and provider selection |
-| [Workspace](phase-2.md) | File revisions, command supervision, permissions and undo |
+| [Workspace](phase-2.md) | File revisions, command supervision, [managed browsing](phase-2.md#managed-browser), permissions and undo |
 | [Durable sessions](phase-3.md) | SQLite migrations, execution claims, branching and recovery |
 | [Desktop](phase-4.md) | Snapshot handoff, paged history, context and terminal |
 | [Deployment](phase-5.md) | Windows installation, upgrade checks and cross-platform publication |
@@ -18,8 +18,7 @@ Optimal ships one native desktop executable per platform. GPUI owns the interfac
 
 | Design note | What it covers |
 | --- | --- |
-| [Agent capabilities](design/agent-capabilities.md) | Proposed browser-first computer use plus skills and MCP, orchestrator and cost meter; not implemented |
-| [Voice dictation](design/voice-dictation.md) | Proposed in-app dictation using OS recognizers on Windows and macOS, a user-configured local engine on Linux, and system-dictation compatibility; not implemented |
+| [Agent capabilities](design/agent-capabilities.md) | Browser roadmap, native computer use, skills and MCP, orchestration and cost tracking |
 
 ## Native verification
 

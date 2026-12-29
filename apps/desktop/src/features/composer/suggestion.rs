@@ -299,14 +299,8 @@ impl Desktop {
     ) {
         self.composer_preferences.next_prompt_suggestions =
             !self.composer_preferences.next_prompt_suggestions;
-        let directory = self.connection.0.directory.clone();
-        let prefs = self.composer_preferences.clone();
-        self.runtime.spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                preferences::save_preferences(&directory, &prefs);
-            })
-            .await;
-        });
+        self.preference_writer
+            .send_replace(self.composer_preferences.clone());
         if !self.composer_preferences.next_prompt_suggestions {
             self.clear_suggestion(window, cx);
         }

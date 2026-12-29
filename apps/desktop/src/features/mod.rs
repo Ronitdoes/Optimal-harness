@@ -1,5 +1,6 @@
 pub(crate) mod approvals;
 pub(crate) mod attachments;
+pub(crate) mod browser;
 pub(crate) mod composer;
 pub(crate) mod context_view;
 pub(crate) mod files;
@@ -10,4 +11,5 @@ pub(crate) mod projects;
 pub(crate) mod questions;
 pub(crate) mod run_summary;
 pub(crate) mod sessions;
+pub(crate) mod subagents;
 pub(crate) mod terminal;

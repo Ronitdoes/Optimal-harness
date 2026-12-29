@@ -327,6 +327,10 @@ impl Desktop {
             .child(file_list)
             .when(remaining > 0, |card| {
                 let handle = entity.clone();
+                let more_progress = self.transcript_motion.progress(
+                    &crate::app::motion::MotionKey::RunSummaryMore(run_id),
+                    expanded,
+                );
                 card.child(div().h(px(1.)).w_full().bg(rgba(LINE))).child(
                     div()
                         .id(SharedString::from(format!(
@@ -346,9 +350,19 @@ impl Desktop {
                         .text_color(rgb(TEXT))
                         .on_click(move |_, _, app| {
                             handle.update(app, |this, cx| {
-                                if !this.expanded_run_summaries.remove(&run_id) {
+                                let opening = !this.expanded_run_summaries.remove(&run_id);
+                                if opening {
                                     this.expanded_run_summaries.insert(run_id);
                                 }
+                                let reduced =
+                                    cx.reduce_motion() || crate::app::motion::reduced_motion();
+                                this.transcript_motion.toggle(
+                                    crate::app::motion::MotionKey::RunSummaryMore(run_id),
+                                    opening,
+                                    None,
+                                    false,
+                                    reduced,
+                                );
                                 cx.notify();
                             });
                         })
@@ -360,10 +374,11 @@ impl Desktop {
                                 if remaining == 1 { "file" } else { "files" }
                             )
                         })
-                        .child(
-                            icon(if expanded { CHEVRON_UP } else { DOWN }, 14.)
-                                .text_color(rgb(MUTED)),
-                        ),
+                        .child(crate::app::motion::rotating_chevron(
+                            14.,
+                            more_progress,
+                            MUTED,
+                        )),
                 )
             })
     }

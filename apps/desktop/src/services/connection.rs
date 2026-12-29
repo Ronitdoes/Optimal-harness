@@ -175,7 +175,7 @@ impl Connection {
     }
 
     pub async fn open(&self) -> Result<tokio::io::DuplexStream> {
-        Ok(self.0.service.local_client())
+        Ok(self.0.service.interactive().local_client())
     }
 }
 

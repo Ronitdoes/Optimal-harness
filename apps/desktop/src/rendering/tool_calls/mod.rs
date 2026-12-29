@@ -11,7 +11,10 @@ impl Desktop {
         let paired = entry.map(|(_, res)| res);
         let args = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
         let status = paired.and_then(|res| res["status"].as_str());
-        let failed = matches!(status, Some("failed" | "denied" | "interrupted"));
+        let failed = matches!(
+            status,
+            Some("failed" | "denied" | "interrupted" | "outcome_unknown")
+        );
 
         if is_command_tool(&call.name) {
             let call_id = call.id.clone();
@@ -22,6 +25,11 @@ impl Desktop {
             let summary_cmd =
                 compact_inline_text(&raw_command).unwrap_or_else(|| raw_command.clone());
             let expanded = self.expanded_commands.contains(&call_id);
+            let motion_key = MotionKey::Command(call_id.clone());
+            let progress = self.transcript_motion.progress(&motion_key, expanded);
+            let visible = self.transcript_motion.is_visible(&motion_key, expanded);
+            let measured_height = self.transcript_motion.measured_height(&motion_key);
+            let heights = self.transcript_motion.heights();
             let exit_code = paired
                 .and_then(|res| res["result"]["exit_code"].as_i64())
                 .filter(|code| *code != 0);
@@ -57,7 +65,9 @@ impl Desktop {
                     .on_click(move |_, _, app| {
                         let call_id = toggle_call_id.clone();
                         handle.update(app, |this, cx| {
-                            this.toggle_command(call_id, row_id);
+                            let reduced =
+                                cx.reduce_motion() || crate::app::motion::reduced_motion();
+                            this.toggle_command(call_id, row_id, reduced);
                             cx.notify();
                         });
                     })
@@ -90,11 +100,7 @@ impl Desktop {
                                 .child(note),
                         )
                     })
-                    .child(
-                        icon(if expanded { DOWN } else { RIGHT }, 13.)
-                            .flex_none()
-                            .text_color(rgb(MUTED)),
-                    ),
+                    .child(rotating_chevron(13., progress, MUTED)),
             );
 
             return div()
@@ -104,7 +110,7 @@ impl Desktop {
                 .flex_col()
                 .gap(px(4.))
                 .child(header)
-                .when(expanded, |col| {
+                .when(visible, |col| {
                     let subdir = paired
                         .and_then(|res| res["result"]["working_directory"].as_str())
                         .map(str::to_owned)
@@ -139,13 +145,19 @@ impl Desktop {
                     } else {
                         None
                     };
-                    col.child(code_view::command_card(
-                        SharedString::from(format!("cmd-card-{}-{}", row.id, call.id)),
-                        cwd_label,
-                        raw_command,
-                        stdout,
-                        stderr,
-                        note,
+                    col.child(collapsible(
+                        code_view::command_card(
+                            SharedString::from(format!("cmd-card-{}-{}", row.id, call.id)),
+                            cwd_label,
+                            raw_command,
+                            stdout,
+                            stderr,
+                            note,
+                        ),
+                        progress,
+                        measured_height,
+                        motion_key,
+                        heights,
                     ))
                 })
                 .into_any_element();
@@ -289,6 +301,22 @@ impl Desktop {
         if let Some((verb, glyph, primary, context)) =
             compact_discovery_summary(call, args.as_ref())
         {
+            let primary = if status == Some("outcome_unknown") {
+                format!("{primary} · Outcome unknown")
+            } else if verb == "Computer use"
+                && let Some(outcome) = paired.and_then(|res| res["result"]["effect"].as_str())
+            {
+                let note = match outcome {
+                    "confirmed" => "Verified",
+                    "partial" => "Partly completed",
+                    "suspected_noop" => "No change detected",
+                    "refused" => "Refused",
+                    _ => "Unverified",
+                };
+                format!("{primary} · {note}")
+            } else {
+                primary
+            };
             return div()
                 .w_full()
                 .min_w_0()
@@ -343,10 +371,31 @@ impl Desktop {
                 .into_any_element();
         }
 
-        tool_call_row_interactive(call, failed, entity, paired_item.unwrap_or(row))
+        let summary = if call.name == "subagent" {
+            tool_call_summary_with(call, |slug| self.subagent_identity(slug).1)
+        } else {
+            tool_call_summary(call)
+        };
+        let summary = action_summary(call, summary, paired);
+        tool_call_row_interactive(call, summary, failed, entity, paired_item.unwrap_or(row))
             .into_any_element()
     }
 }
+fn action_summary(
+    call: &ToolCall,
+    mut summary: Option<ToolCallSummary>,
+    paired: Option<&serde_json::Value>,
+) -> Option<ToolCallSummary> {
+    if let (Some(summary), Some(result)) = (&mut summary, paired) {
+        if result["status"] == "outcome_unknown" {
+            summary.primary.push_str(" · Outcome unknown");
+        } else if call.name == optimal_core::browser::ACT && result["result"]["verified"] == false {
+            summary.primary.push_str(" · Unverified");
+        }
+    }
+    summary
+}
+
 pub(crate) fn is_command_tool(name: &str) -> bool {
     matches!(name, "execute_command")
 }
@@ -468,6 +517,42 @@ pub(crate) fn compact_discovery_summary(
 ) -> Option<(&'static str, &'static str, String, Option<String>)> {
     let args = args?;
     match call.name.as_str() {
+        "skill" => Some(("Skill", FILE, args["id"].as_str()?.to_owned(), None)),
+        "mcp_list_tools" if args["server"] == optimal_core::tools::COMPUTER_USE_SERVER => {
+            Some(("Computer use", GLOBE, "Discover tools".into(), None))
+        }
+        "mcp_list_tools" => Some((
+            "MCP tools",
+            GLOBE,
+            args["server"].as_str()?.to_owned(),
+            None,
+        )),
+        "mcp_call" if args["server"] == optimal_core::tools::COMPUTER_USE_SERVER => Some((
+            "Computer use",
+            GLOBE,
+            match args["tool"].as_str()? {
+                "open_app" => "Open app".into(),
+                "get_app_state" => "Read window".into(),
+                "type_text" => "Type text".into(),
+                "set_value" => "Set value".into(),
+                "press_key" => "Press key".into(),
+                "list_windows" => "List windows".into(),
+                "list_apps" => "List apps".into(),
+                "click" => "Click".into(),
+                "scroll" => "Scroll".into(),
+                "drag" => "Drag".into(),
+                name => name.to_owned(),
+            },
+            args["arguments"]["app"]
+                .as_str()
+                .and_then(compact_inline_text),
+        )),
+        "mcp_call" => Some((
+            "MCP",
+            GLOBE,
+            args["tool"].as_str()?.to_owned(),
+            Some(args["server"].as_str()?.to_owned()),
+        )),
         "search" => {
             let pattern = args["pattern"]
                 .as_str()
@@ -531,6 +616,13 @@ pub(crate) fn non_root_path(value: &serde_json::Value) -> Option<String> {
 }
 
 pub(crate) fn tool_call_summary(call: &ToolCall) -> Option<ToolCallSummary> {
+    tool_call_summary_with(call, str::to_owned)
+}
+
+fn tool_call_summary_with(
+    call: &ToolCall,
+    mut format_agent: impl FnMut(&str) -> String,
+) -> Option<ToolCallSummary> {
     let value = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
     let trimmed = |key: &str| {
         value[key]
@@ -654,6 +746,22 @@ pub(crate) fn tool_call_summary(call: &ToolCall) -> Option<ToolCallSummary> {
                 is_command: true,
             })
         }
+        optimal_core::browser::OBSERVE | optimal_core::browser::ACT => {
+            let action = trimmed("action")
+                .unwrap_or_else(|| "observe".into())
+                .replace('_', " ");
+            let site = trimmed("url").and_then(|url| optimal_core::browser::origin(&url));
+            Some(ToolCallSummary {
+                primary: action,
+                tooltip: site.clone(),
+                context: site.or_else(|| {
+                    value["ref"]
+                        .as_u64()
+                        .map(|index| format!("element {index}"))
+                }),
+                is_command: false,
+            })
+        }
         "http_request" => {
             let method = trimmed("method")
                 .map(|m| m.to_ascii_uppercase())
@@ -747,6 +855,31 @@ pub(crate) fn tool_call_summary(call: &ToolCall) -> Option<ToolCallSummary> {
                 is_command: false,
             })
         }
+        "subagent" => {
+            let names = trimmed("agent")
+                .map(|name| format_agent(&name))
+                .or_else(|| {
+                    value["agents"].as_array().map(|names| {
+                        names
+                            .iter()
+                            .filter_map(|n| n.as_str())
+                            .map(&mut format_agent)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                });
+            let message = trimmed("message");
+            Some(ToolCallSummary {
+                primary: [Some(trimmed("action")?), names]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                context: message.as_deref().and_then(compact_inline_text),
+                tooltip: message,
+                is_command: false,
+            })
+        }
         "manage_tasks" => {
             let action = trimmed("action")?;
             Some(ToolCallSummary {
@@ -790,12 +923,13 @@ pub(crate) fn tool_call_summary(call: &ToolCall) -> Option<ToolCallSummary> {
 
 pub(crate) fn tool_call_row_interactive(
     call: &ToolCall,
+    summary: Option<ToolCallSummary>,
     failed: bool,
     entity: &Entity<Desktop>,
     item: &TranscriptItem,
 ) -> impl IntoElement {
     div().w_full().min_w_0().flex().items_center().child(
-        tool_call_row_inner(call, failed)
+        tool_call_row_inner(call, summary, failed)
             .id(SharedString::from(format!("tool-row-{}", call.id)))
             .cursor_pointer()
             .rounded(px(6.))
@@ -806,24 +940,24 @@ pub(crate) fn tool_call_row_interactive(
 
 #[allow(dead_code)]
 pub(crate) fn tool_call_row(call: &ToolCall) -> Div {
-    tool_call_row_inner(call, false)
+    tool_call_row_inner(call, tool_call_summary(call), false)
 }
 
-fn tool_call_row_inner(call: &ToolCall, failed: bool) -> Div {
-    let summary = tool_call_summary(call);
+fn tool_call_row_inner(call: &ToolCall, summary: Option<ToolCallSummary>, failed: bool) -> Div {
     let call_id = call.id.clone();
     let label = match call.name.as_str() {
         "bg_process" => "bg".to_owned(),
         "wait_for" => "wait".to_owned(),
         "http_request" => "http".to_owned(),
+        optimal_core::browser::OBSERVE | optimal_core::browser::ACT => "browser".to_owned(),
         "batch_file_ops" => "batch edit".to_owned(),
         "read_command_output" => "read output".to_owned(),
         other => other.replace('_', " "),
     };
     let icon_path = match call.name.as_str() {
-        "http_request" => GLOBE,
+        "http_request" | optimal_core::browser::OBSERVE | optimal_core::browser::ACT => GLOBE,
         "batch_file_ops" => FILE,
-        "generate_image" | "generate_video" => SPARKLES,
+        "generate_image" | "generate_video" | "subagent" => SPARKLES,
         "manage_tasks" | "submit_plan" => PLAN_ICON,
         "read_compacted_record" | "search_compacted_history" | "read_tool_output" => INFO,
         _ => TERMINAL,
@@ -911,6 +1045,29 @@ mod tool_call_summary_tests {
             id: "call-1".into(),
             name: name.into(),
             arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn browser_rows_distinguish_unverified_input_and_lost_receipts() {
+        let click = call(optimal_core::browser::ACT, r#"{"action":"click","ref":1}"#);
+        for (result, label) in [
+            (serde_json::json!({"status":"success","result":{}}), "click"),
+            (
+                serde_json::json!({"status":"applied","result":{"verified":false}}),
+                "click · Unverified",
+            ),
+            (
+                serde_json::json!({"status":"outcome_unknown"}),
+                "click · Outcome unknown",
+            ),
+        ] {
+            assert_eq!(
+                action_summary(&click, tool_call_summary(&click), Some(&result))
+                    .unwrap()
+                    .primary,
+                label
+            );
         }
     }
 
@@ -1098,5 +1255,30 @@ mod tool_call_summary_tests {
         let argv_summary = tool_call_summary(&call("execute_command", argv_args)).unwrap();
         assert_eq!(argv_summary.primary, expected);
         assert!(argv_summary.is_command);
+
+        let single_agent = tool_call_summary_with(
+            &call("subagent", r#"{"action":"status","agent":"cmdprobe"}"#),
+            |slug| match slug {
+                "cmdprobe" => "Mira".into(),
+                "bgprobe" => "Echo".into(),
+                other => other.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(single_agent.primary, "status · Mira");
+
+        let multi_agent = tool_call_summary_with(
+            &call(
+                "subagent",
+                r#"{"action":"wait","agents":["cmdprobe","bgprobe"]}"#,
+            ),
+            |slug| match slug {
+                "cmdprobe" => "Mira".into(),
+                "bgprobe" => "Echo".into(),
+                other => other.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(multi_agent.primary, "wait · Mira, Echo");
     }
 }

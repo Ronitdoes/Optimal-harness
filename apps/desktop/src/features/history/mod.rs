@@ -5,7 +5,7 @@ mod smoke;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use rows::{diff_result_call_ids, paired_tool_entry};
+pub(crate) use rows::{diff_result_call_ids, is_subagent_launch_call, paired_tool_entry};
 
 use crate::app::{ConversationRow, Desktop, Reply, ReplyError, SMOKE_PROMPT, SmokeMode, Update};
 use gpui_kit::{App, Context, ListOffset, ListState, Pixels, WeakEntity, Window, px};
@@ -80,6 +80,7 @@ pub(crate) enum RowKey {
     Plan(i64),
     Question(i64),
     TaskList(i64),
+    Subagent(i64, usize),
     Tail,
 }
 

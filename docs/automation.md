@@ -8,6 +8,8 @@ Open a saved conversation. Enter a workflow name, a prompt and an optional repea
 
 Schedules run while Optimal is running, including when minimized. After a restart, a missed interval runs once. Schedules require a running desktop session. A run uses the current conversation's workspace settings, including Full Control if enabled. A busy session can decline a scheduled start. Reopen the panel to see the last start status.
 
+Automatic approval for built-in Computer Use applies only to runs started interactively in the desktop. Scheduled and API runs still require desktop approval for each computer operation. Scripts cannot steer or answer questions for an active interactive Full control run.
+
 Closing a busy window sends Optimal to the Windows tray or minimizes it on macOS and Linux. Reopen it from the tray, Dock or desktop task switcher to review approvals. In Automation, use **Stop background processes** to stop managed jobs, **Disable API and revoke key** to disconnect scripts or **Quit Optimal** to exit. Finish active work first.
 
 ## Desktop actions and advanced requests
@@ -38,7 +40,7 @@ Examples for the advanced request field, one request at a time. Substitute your 
 
 The API starts disabled. **Enable API and copy key** creates a random key for this launch and shows the local endpoint. Clear clipboard history after storing the key securely. Disabling the API revokes that key. Re-enabling it issues a new key.
 
-**All holders of the current key can read conversations and approve pending operations, including their own.** A shared key identifies a credential, not a specific script. Requests to resolve approvals are logged in `automation-decisions.jsonl` in the profile directory. The session journal stores the recorded decision. Disabling access does not cancel work already accepted.
+**All holders of the current key can read conversations and approve pending workspace operations, including their own.** Only the desktop composer can start [managed browsing](phase-2.md#managed-browser). Only desktop approval cards can authorize a site or approve discovery and individual calls for [computer use](phase-2.md#computer-use). The API and scheduled prompts treat `/browser` as plain text. A shared key identifies a credential, not a specific script. Requests to resolve approvals are logged in `automation-decisions.jsonl` in the profile directory. The session journal stores the recorded decision. Disabling access does not cancel work already accepted.
 
 Example from the repository root using Python and the bundled [client](../scripts/perf/desktop_api.py).
 
@@ -60,6 +62,8 @@ while True:
 ```
 
 After `start`, use `wait_run` to wait for this branch to finish or need input. It returns `active`, `state` and the branch's pending approvals. A timeout returns the latest snapshot and leaves the run active if it is still working. The default and maximum wait are five seconds. Use zero for an immediate snapshot. Only branches started in the current process have live status. Use `replay` for saved history.
+
+For [delegated work](phase-2.md#subagents), `wait_run` also returns live child approvals under the parent branch. Check `pending` even when the parent is still streaming. The requester's name is in `scope.subagent`. Inspect the exact call and resolve it by its approval ID. Stopping the parent cancels its entire tree. Session replay includes internal child branches, so filter by branch when extracting the parent's final answer.
 
 Use `stop` with the same key to cancel. Use `run_workflow` with a saved `name` or list `workflows`. Read session events with `replay` and an `after` sequence. Review the exact operation before submitting `resolve` with an integer `id` and a `decision` of `allow` or `deny`. Scripts cannot change the workspace configuration, delete sessions, shut down the service, or manage credentials through these requests.
 

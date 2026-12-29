@@ -216,6 +216,14 @@ pub fn icon(path: &'static str, size: f32) -> Div {
         .child(kit_icon(path).with_size(px(size)))
 }
 
+pub fn icon_rotated(path: &'static str, size: f32, angle_radians: f32) -> Div {
+    div().flex_none().flex().items_center().child(
+        kit_icon(path)
+            .with_size(px(size))
+            .rotate(gpui_kit::radians(angle_radians)),
+    )
+}
+
 pub fn brand_mark(size: f32) -> Icon {
     Icon::default().data(BRAND_SVG).with_size(px(size))
 }
@@ -288,7 +296,7 @@ pub fn row_button(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Bu
 
 pub fn run_button(active: bool, cx: &App) -> Button {
     let (glyph, label, hint) = if active {
-        (STOP, "Stop", "Stop run · Esc")
+        (STOP, "Stop", "Stop run · Esc ×3")
     } else {
         (UP, "Send", "Send · Enter")
     };

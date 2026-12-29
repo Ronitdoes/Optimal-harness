@@ -1,9 +1,8 @@
 use crate::layout::*;
 mod activity;
 #[cfg(test)]
-pub(crate) use activity::format_worked_duration;
-#[cfg(test)]
 pub(crate) use activity::{activity_summary, count_activity};
+pub(crate) use activity::{format_worked_duration, summarize_activity};
 
 pub(crate) fn should_hide_live_preview_text(
     collapse_live: bool,
@@ -45,11 +44,7 @@ impl Desktop {
             .is_some_and(|smoke| matches!(smoke.mode, SmokeMode::Conversation { long: true }));
         let entering_prompt = motion.prompt.filter(|_| !cx.reduce_motion());
         let count = self.list.item_count();
-        let bottom = if self.visible_run_state().is_some() {
-            px(44.)
-        } else {
-            px(12.)
-        };
+        let bottom = px(12.);
         let list_element = list(self.list.clone(), move |index, _, app| {
             let desktop = entity.read(app);
             if measure_smoke {
@@ -121,15 +116,78 @@ impl Desktop {
                     };
                     let prompt_expanded = desktop.expanded_prompts.contains(&row.id);
                     let prompt_copied = desktop.copied_prompt == Some(row.id);
+                    let assistant_footer = (row.message.role == Role::Assistant
+                        && !row
+                            .message
+                            .content
+                            .iter()
+                            .any(|part| matches!(part, Content::ToolCall(_)))
+                        && row.message.content.iter().any(|part| {
+                            matches!(part, Content::Text { text } if !text.trim().is_empty())
+                        }))
+                    .then(|| {
+                        let model_label = row.message.metadata.model.as_deref().map(|model| {
+                            let provider = row.message.metadata.provider.as_deref().unwrap_or("");
+                            desktop.model_display_name(provider, model)
+                        });
+                        let response_ms = row.message.metadata.response_ms;
+                        let completion_tokens = row
+                            .message
+                            .metadata
+                            .usage
+                            .as_ref()
+                            .map(|usage| usage.completion_tokens);
+                        AssistantFooter {
+                            meta: format_response_meta(
+                                model_label.as_deref(),
+                                response_ms,
+                                completion_tokens,
+                            ),
+                            hovered: desktop.hovered_assistant == Some(row.id),
+                            on_hover: hover_assistant_handler(&entity, row.id),
+                        }
+                    });
                     let revert_enabled = row.event_id > 0
-                        && !desktop.transcript.activity.active
                         && !desktop.submitting
                         && desktop.undoing_run.is_none()
                         && desktop.reverting_message.is_none();
+                    let open_subagent_report = row
+                        .message
+                        .metadata
+                        .subagent
+                        .then(|| match row.message.content.as_slice() {
+                            [Content::Text { text }] => text
+                                .split_once('\n')
+                                .and_then(|(_, payload)| {
+                                    serde_json::from_str::<serde_json::Value>(payload).ok()
+                                })
+                                .and_then(|data| data["agent"].as_str().map(str::to_owned)),
+                            _ => None,
+                        })
+                        .flatten()
+                        .map(|name| {
+                            let (identity, display_name) = desktop.subagent_identity(&name);
+                            let role = crate::features::subagents::humanize_subagent_name(&name);
+                            let handle = entity.clone();
+                            SubagentReportInfo {
+                                on_click: Box::new(
+                                    move |_: &ClickEvent, window: &mut Window, app: &mut App| {
+                                        let name = name.clone();
+                                        handle.update(app, |this, cx| {
+                                            this.open_subagent_by_name(&name, window, cx);
+                                        });
+                                    },
+                                ),
+                                identity,
+                                display_name,
+                                role,
+                            }
+                        });
                     transcript_row(
                         row,
                         RowMeasurement(entity.downgrade(), row.id),
                         thinking,
+                        assistant_footer,
                         prompt_expanded,
                         prompt_copied,
                         revert_enabled,
@@ -140,6 +198,7 @@ impl Desktop {
                         copy_prompt_handler(&entity, row.id),
                         revert_prompt_handler(&entity, row.event_id),
                         open_tool_detail(&entity, row),
+                        open_subagent_report,
                     )
                 }
                 (
@@ -161,7 +220,10 @@ impl Desktop {
                     .transcript
                     .questions
                     .iter()
-                    .find(|card| card.id == id)
+                    .find(|card| {
+                        card.id == id
+                            && card.status != optimal_core::questions::QuestionStatus::Pending
+                    })
                     .map_or_else(div, |card| desktop.question_card(card, &entity, app)),
                 (_, Some(ConversationRow::TaskListCard(idx))) => {
                     let list = &desktop.transcript.task_lists[idx];
@@ -176,6 +238,9 @@ impl Desktop {
                         && !desktop.transcript.runs.contains_key(&list.run_id)
                         && Some(list.run_id) == latest_run;
                     desktop.task_list_card(list, animate_active, &entity)
+                }
+                (_, Some(ConversationRow::Subagent { item, call })) => {
+                    desktop.inline_subagent_row(&entity, item, call)
                 }
                 _ => {
                     let active_run_id = desktop
@@ -271,6 +336,14 @@ impl Desktop {
                                 Some(format!(" · {live_command_count} commands"))
                             };
                             let toggle_run_id = active_run_id;
+                            let chevron_progress = active_run_id.map_or(
+                                if active_turn_expanded { 1. } else { 0. },
+                                |id| {
+                                    desktop
+                                        .transcript_motion
+                                        .progress(&MotionKey::TurnSummary(id), active_turn_expanded)
+                                },
+                            );
                             let handle = entity.clone();
                             row.child(
                                 div()
@@ -293,14 +366,13 @@ impl Desktop {
                                                 label_row.child(text)
                                             }),
                                     )
-                                    .child(icon(
-                                        if active_turn_expanded { DOWN } else { RIGHT },
-                                        13.,
-                                    ))
+                                    .child(rotating_chevron(13., chevron_progress, MUTED))
                                     .when_some(toggle_run_id, |el, run_id| {
                                         el.on_click(move |_, _, app| {
                                             handle.update(app, |this, cx| {
-                                                this.toggle_turn_summary(run_id);
+                                                let reduced = cx.reduce_motion()
+                                                    || crate::app::motion::reduced_motion();
+                                                this.toggle_turn_summary(run_id, reduced);
                                                 cx.notify();
                                             });
                                         })
@@ -308,6 +380,12 @@ impl Desktop {
                             )
                         })
                         .when_some(desktop.transcript.preview.as_ref(), |row, preview| {
+                            let reasoning_enter = desktop
+                                .transcript_motion
+                                .progress(&MotionKey::PreviewReasoning(preview.id), true);
+                            let text_enter = desktop
+                                .transcript_motion
+                                .progress(&MotionKey::PreviewText(preview.id), true);
                             row.when(show_reasoning, |row| {
                                 row.when_some(
                                     desktop.thinking(
@@ -316,14 +394,22 @@ impl Desktop {
                                         None,
                                         [preview.reasoning.as_str()],
                                     ),
-                                    |row, thinking| row.child(thinking),
+                                    |row, thinking| {
+                                        row.child(reveal(thinking, reasoning_enter, 0., 6., 0.0))
+                                    },
                                 )
                             })
                             .when(!preview.text.is_empty() && !hide_text, |row| {
-                                row.child(Markdown::new(
-                                    &preview.text,
-                                    format!("preview-{}", preview.id),
-                                    RowMeasurement(entity.downgrade(), preview.id),
+                                row.child(reveal(
+                                    div().w_full().min_w_0().child(Markdown::new(
+                                        &preview.text,
+                                        format!("preview-{}", preview.id),
+                                        RowMeasurement(entity.downgrade(), preview.id),
+                                    )),
+                                    text_enter,
+                                    0.,
+                                    6.,
+                                    0.0,
                                 ))
                             })
                             .when_some(preview.plan_draft.as_ref(), |row, draft| {
@@ -339,9 +425,23 @@ impl Desktop {
                                 let cwd_label =
                                     command_cwd_label(&desktop.workspace_name(), subdir.as_deref());
                                 let expanded = desktop.expanded_commands.contains(&tool.id);
+                                let motion_key = MotionKey::Command(tool.id.clone());
+                                let progress = desktop
+                                    .transcript_motion
+                                    .progress(&motion_key, expanded);
+                                let visible = desktop
+                                    .transcript_motion
+                                    .is_visible(&motion_key, expanded);
+                                let measured_height = desktop
+                                    .transcript_motion
+                                    .measured_height(&motion_key);
+                                let heights = desktop.transcript_motion.heights();
+                                let enter = desktop
+                                    .transcript_motion
+                                    .progress(&MotionKey::LiveCommand(tool.id.clone()), true);
                                 let toggle_id = tool.id.clone();
                                 let handle = entity.clone();
-                                Some(
+                                Some(reveal(
                                     div()
                                         .w_full()
                                         .min_w_0()
@@ -377,7 +477,11 @@ impl Desktop {
                                                     .on_click(move |_, _, app| {
                                                         let call_id = toggle_id.clone();
                                                         handle.update(app, |this, cx| {
-                                                            this.toggle_live_command(call_id);
+                                                            let reduced = cx.reduce_motion()
+                                                                || crate::app::motion::reduced_motion();
+                                                            this.toggle_live_command(
+                                                                call_id, reduced,
+                                                            );
                                                             cx.notify();
                                                         });
                                                     })
@@ -387,27 +491,33 @@ impl Desktop {
                                                             .overflow_hidden()
                                                             .child(shimmer),
                                                     )
-                                                    .child(
-                                                        icon(
-                                                            if expanded { DOWN } else { RIGHT },
-                                                            13.,
-                                                        )
-                                                        .flex_none()
-                                                        .text_color(rgb(MUTED)),
-                                                    ),
+                                                    .child(rotating_chevron(13., progress, MUTED)),
                                             ),
                                         )
-                                        .when(expanded, |col| {
-                                            col.child(code_view::command_card(
-                                                SharedString::from(format!("live-cmd-{}", tool.id)),
-                                                cwd_label,
-                                                raw_command,
-                                                tool.stdout.clone(),
-                                                tool.stderr.clone(),
-                                                None,
+                                        .when(visible, |col| {
+                                            col.child(collapsible(
+                                                code_view::command_card(
+                                                    SharedString::from(format!(
+                                                        "live-cmd-{}",
+                                                        tool.id
+                                                    )),
+                                                    cwd_label,
+                                                    raw_command,
+                                                    tool.stdout.clone(),
+                                                    tool.stderr.clone(),
+                                                    None,
+                                                ),
+                                                progress,
+                                                measured_height,
+                                                motion_key,
+                                                heights,
                                             ))
                                         }),
-                                )
+                                    enter,
+                                    0.,
+                                    6.,
+                                    0.0,
+                                ))
                             }))
                         })
                 }
@@ -510,11 +620,69 @@ pub(crate) fn compact_user_image_chip(
         .into_any_element()
 }
 
+type HoverHandler = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+pub(crate) struct SubagentReportInfo {
+    on_click: ClickHandler,
+    identity: crate::features::subagents::SubagentIdentity,
+    display_name: String,
+    role: String,
+}
+
+pub(crate) struct AssistantFooter {
+    meta: Option<String>,
+    hovered: bool,
+    on_hover: HoverHandler,
+}
+
+pub(crate) fn format_response_meta(
+    model_label: Option<&str>,
+    response_ms: Option<u64>,
+    completion_tokens: Option<u64>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(model) = model_label.map(str::trim).filter(|m| !m.is_empty()) {
+        parts.push(model.to_owned());
+    }
+    if let Some(ms) = response_ms {
+        parts.push(activity::format_worked_duration(ms));
+    }
+    if let (Some(tokens), Some(ms)) = (completion_tokens, response_ms)
+        && tokens > 0
+        && ms > 0
+    {
+        let tok_per_sec = tokens as f64 / (ms as f64 / 1000.0);
+        parts.push(format!("{tok_per_sec:.1} tok/s"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub(crate) fn hover_assistant_handler(entity: &Entity<Desktop>, id: i64) -> HoverHandler {
+    let handle = entity.clone();
+    Box::new(move |&entering, _, app| {
+        handle.update(app, |this, cx| {
+            let next = if entering {
+                Some(id)
+            } else if this.hovered_assistant == Some(id) {
+                None
+            } else {
+                return;
+            };
+            if this.hovered_assistant != next {
+                this.hovered_assistant = next;
+                cx.notify();
+            }
+        });
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transcript_row(
     row: &TranscriptItem,
     measurement: RowMeasurement,
     thinking: Option<Div>,
+    assistant_footer: Option<AssistantFooter>,
     prompt_expanded: bool,
     prompt_copied: bool,
     revert_enabled: bool,
@@ -523,8 +691,81 @@ pub(crate) fn transcript_row(
     copy_prompt: impl Fn(String, &mut Window, &mut App) + 'static,
     revert_prompt: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     show: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    open_subagent: Option<SubagentReportInfo>,
 ) -> Div {
     let index = row.id as usize;
+    if row.message.metadata.subagent
+        && let [Content::Text { text }] = row.message.content.as_slice()
+        && let Some((_, payload)) = text.split_once('\n')
+        && let Ok(data) = serde_json::from_str::<serde_json::Value>(payload)
+    {
+        let name = data["agent"].as_str().unwrap_or("Subagent");
+        let fallback_label = crate::features::subagents::humanize_subagent_name(name);
+        let state = data["state"]
+            .as_str()
+            .or_else(|| data["kind"].as_str())
+            .unwrap_or("report");
+        let detail = ["text", "message", "tool"]
+            .into_iter()
+            .find_map(|key| data[key].as_str())
+            .unwrap_or_default();
+        let preview = collapsed_prompt_preview(detail);
+        let (header_icon, header_text, on_open) = match open_subagent {
+            Some(info) => (
+                crate::features::subagents::persona_icon(info.identity, 13.).into_any_element(),
+                format!("{} · {} · {state}", info.display_name, info.role),
+                Some(info.on_click),
+            ),
+            None => (
+                icon(SPARKLES, 12.).into_any_element(),
+                format!("{fallback_label} · {state}"),
+                None,
+            ),
+        };
+        return div().w_full().child(
+            div()
+                .id(("subagent-report", index))
+                .w_full()
+                .my_2()
+                .px_3()
+                .py_2()
+                .rounded(px(9.))
+                .bg(rgba(CARD))
+                .when_some(on_open, |card, on_open| {
+                    card.cursor_pointer()
+                        .hover(|style| style.bg(rgba(HOVER)))
+                        .on_click(move |event, window, app| on_open(event, window, app))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(header_icon)
+                        .child(muted(header_text)),
+                )
+                .child(div().text_color(rgb(TEXT)).child(if prompt_expanded {
+                    detail.to_owned()
+                } else {
+                    preview.clone().unwrap_or_else(|| detail.to_owned())
+                }))
+                .when(preview.is_some(), |row| {
+                    row.child(
+                        button(
+                            ("expand-report", index),
+                            if prompt_expanded {
+                                "Show less"
+                            } else {
+                                "Show more"
+                            },
+                        )
+                        .ghost()
+                        .xsmall()
+                        .on_click(toggle_prompt),
+                    )
+                }),
+        );
+    }
     let user_text = (row.message.role == Role::User).then(|| {
         row.message
             .content
@@ -848,7 +1089,73 @@ pub(crate) fn transcript_row(
                 )
                 .on_click(show),
         ),
-        _ => div().w_full().py_3().child(body),
+        _ => {
+            if let Some(footer) = assistant_footer {
+                let copy_text = row
+                    .message
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        Content::Text { text } if !text.is_empty() => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let show_meta = footer.hovered;
+                let meta = footer.meta;
+                let on_hover = footer.on_hover;
+                div().w_full().py_3().child(
+                    div()
+                        .id(("assistant-response", index))
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .on_hover(on_hover)
+                        .child(body)
+                        .child(
+                            div()
+                                .h(px(24.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    icon_button(
+                                        ("copy-assistant", index),
+                                        if prompt_copied { CHECK } else { COPY },
+                                        if prompt_copied {
+                                            "Copied"
+                                        } else {
+                                            "Copy response"
+                                        },
+                                    )
+                                    .xsmall()
+                                    .text_color(rgb(if prompt_copied { SUCCESS } else { MUTED }))
+                                    .on_click(
+                                        move |_, window, app| {
+                                            copy_prompt(copy_text.clone(), window, app);
+                                        },
+                                    ),
+                                )
+                                .when(show_meta, |bar| {
+                                    bar.when_some(meta, |bar, text| {
+                                        bar.child(
+                                            div()
+                                                .typography(TypographyRole::SecondaryLabel)
+                                                .text_color(rgb(MUTED))
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(text),
+                                        )
+                                    })
+                                }),
+                        ),
+                )
+            } else {
+                div().w_full().py_3().child(body)
+            }
+        }
     }
 }
 

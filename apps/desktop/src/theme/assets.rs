@@ -21,6 +21,7 @@ gpui_kit::assets::icon_assets!(
         LayoutList,
         ListTodo,
         MessageSquare,
+        MousePointer2,
         ShieldAlert,
         SlidersHorizontal,
         Sparkles,

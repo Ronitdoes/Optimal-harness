@@ -182,6 +182,10 @@ impl Desktop {
             || self.submitting
     }
 
+    fn revert_busy(&self) -> bool {
+        self.undoing_run.is_some() || self.reverting_message.is_some() || self.submitting
+    }
+
     pub(crate) fn request_undo_preview(&mut self, run_id: i64, cx: &mut Context<Self>) {
         if self.mutation_busy() {
             return;
@@ -341,13 +345,17 @@ impl Desktop {
     }
 
     pub(crate) fn request_revert_preview(&mut self, event_id: i64, cx: &mut Context<Self>) {
-        if event_id <= 0 || self.mutation_busy() {
+        if event_id <= 0 || self.revert_busy() {
             return;
         }
         let Some(key) = self.selected.clone() else {
             return;
         };
-        self.notice = None;
+        self.notice = self
+            .transcript
+            .activity
+            .active
+            .then(|| "Stopping the active run before reverting…".into());
         self.send(
             Request::RevertPreview {
                 key: key.clone(),
@@ -370,7 +378,12 @@ impl Desktop {
             return;
         }
         let preview = match result {
-            Ok(Frame::RevertPreview { preview }) if preview.target_event_id == event_id => preview,
+            Ok(Frame::RevertPreview { preview }) if preview.target_event_id == event_id => {
+                if self.notice.as_deref() == Some("Stopping the active run before reverting…") {
+                    self.notice = None;
+                }
+                preview
+            }
             Ok(_) => {
                 self.notice = Some("Unexpected response while planning revert.".into());
                 return;
@@ -393,7 +406,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mutation_busy() {
+        if self.revert_busy() {
             return;
         }
         let turn_count = preview.turns.len();
@@ -493,7 +506,7 @@ impl Desktop {
         undo_files: bool,
         cx: &mut Context<Self>,
     ) {
-        if event_id <= 0 || self.mutation_busy() {
+        if event_id <= 0 || self.revert_busy() {
             return;
         }
         let Some(key) = self.selected.clone() else {
@@ -547,6 +560,7 @@ impl Desktop {
                 self.expanded_turns.clear();
                 self.expanded_commands.clear();
                 self.expanded_run_summaries.clear();
+                self.transcript_motion.clear();
                 self.copied_prompt = None;
                 self.detail = None;
                 self.detail_item = None;

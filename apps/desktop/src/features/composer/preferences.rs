@@ -25,15 +25,33 @@ pub(crate) fn load_preferences(directory: &Path) -> ComposerPreferences {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-pub(crate) fn save_preferences(directory: &Path, prefs: &ComposerPreferences) {
-    let Ok(bytes) = serde_json::to_vec(prefs) else {
-        return;
-    };
+fn save_preferences(directory: &Path, prefs: &ComposerPreferences) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(prefs)?;
     let path = directory.join(PREFERENCES_FILE);
     let temp = directory.join(format!("{PREFERENCES_FILE}.tmp"));
-    if std::fs::write(&temp, bytes).is_ok() {
-        let _ = std::fs::rename(temp, path);
-    }
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(temp, path)
+}
+
+pub(crate) fn writer(
+    runtime: &tokio::runtime::Handle,
+    directory: std::path::PathBuf,
+    updates: tokio::sync::mpsc::Sender<crate::app::Update>,
+) -> tokio::sync::watch::Sender<ComposerPreferences> {
+    let (tx, mut rx) = tokio::sync::watch::channel(ComposerPreferences::default());
+    runtime.spawn(async move {
+        while rx.changed().await.is_ok() {
+            let prefs = rx.borrow_and_update().clone();
+            let path = directory.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || save_preferences(&path, &prefs)).await,
+                Ok(Ok(()))
+            ) {
+                let _ = updates.send(crate::app::Update::PreferencesFailed).await;
+            }
+        }
+    });
+    tx
 }
 
 #[cfg(test)]
@@ -49,7 +67,7 @@ mod tests {
         let updated = ComposerPreferences {
             next_prompt_suggestions: false,
         };
-        save_preferences(dir.path(), &updated);
+        save_preferences(dir.path(), &updated).unwrap();
         assert_eq!(load_preferences(dir.path()), updated);
         assert!(!dir.path().join("preferences.json.tmp").exists());
 

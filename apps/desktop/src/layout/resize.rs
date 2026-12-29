@@ -133,7 +133,7 @@ impl Desktop {
     ) {
         let viewport = f32::from(window.viewport_size().width);
         let x = f32::from(event.event.position.x);
-        let layout = self.layout_for(window);
+        let layout = self.layout_for(window, cx);
         match *event.drag(cx) {
             ResizeTarget::Sessions => {
                 let min_center = if layout.split { SPLIT_WIDTH } else { 360. };

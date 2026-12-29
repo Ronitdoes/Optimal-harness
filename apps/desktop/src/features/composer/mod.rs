@@ -1,4 +1,6 @@
+mod extensions;
 mod menus;
+pub(crate) use extensions::ExtensionPicker;
 pub(crate) fn permission_menu() -> impl Iterator<Item = (Permissions, &'static str)> {
     menus::PERMISSION_OPTIONS
         .iter()

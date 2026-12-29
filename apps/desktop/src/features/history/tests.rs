@@ -1308,6 +1308,25 @@ fn live_toggle_stays_visible_when_expanded_without_turn_summary() {
 }
 
 #[test]
+fn formats_assistant_response_meta_for_hover_footer() {
+    use crate::rendering::transcript::format_response_meta;
+
+    assert_eq!(
+        format_response_meta(Some("Hy4.1 flash Free"), Some(75_000), Some(10_852)),
+        Some("Hy4.1 flash Free · 1m 15s · 144.7 tok/s".to_owned())
+    );
+    assert_eq!(
+        format_response_meta(Some("DeepSeek V4.1 Flash"), None, Some(200)),
+        Some("DeepSeek V4.1 Flash".to_owned())
+    );
+    assert_eq!(
+        format_response_meta(Some("Model"), Some(0), Some(0)),
+        Some("Model · <1s".to_owned())
+    );
+    assert_eq!(format_response_meta(None, None, None), None);
+}
+
+#[test]
 fn completed_intermediate_only_run_stays_folded_inside_turn_summary() {
     let mut items = vec![
         item(1, 10, Message::text(Role::User, "Run checks")),
@@ -1382,4 +1401,277 @@ fn completed_intermediate_only_run_stays_folded_inside_turn_summary() {
             ConversationRow::ActivityItem(2),
         ]
     ));
+}
+
+#[test]
+fn subagent_launch_calls_promote_outside_collapsed_turn_summary() {
+    let mut items = vec![
+        item(1, 16, Message::text(Role::User, "Audit the repo")),
+        item(
+            2,
+            32,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![
+                    Content::Text {
+                        text: "Launching audits.".into(),
+                    },
+                    Content::ToolCall(ToolCall {
+                        id: "sub-1".into(),
+                        name: "subagent".into(),
+                        arguments:
+                            r#"{"action":"message","agent":"core-audit","message":"Audit core"}"#
+                                .into(),
+                    }),
+                    Content::ToolCall(ToolCall {
+                        id: "sub-status".into(),
+                        name: "subagent".into(),
+                        arguments: r#"{"action":"status"}"#.into(),
+                    }),
+                    Content::ToolCall(ToolCall {
+                        id: "sub-parent".into(),
+                        name: "subagent".into(),
+                        arguments: r#"{"action":"message","agent":"parent","message":"done"}"#
+                            .into(),
+                    }),
+                ],
+            },
+        ),
+        item(
+            3,
+            32,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![
+                    Content::ToolResult {
+                        call_id: "sub-1".into(),
+                        result: serde_json::json!({"ok":true,"agent":"core-audit","state":"started"}),
+                    },
+                    Content::ToolResult {
+                        call_id: "sub-status".into(),
+                        result: serde_json::json!({"ok":true,"agents":[]}),
+                    },
+                    Content::ToolResult {
+                        call_id: "sub-parent".into(),
+                        result: serde_json::json!({"ok":true,"agent":"parent","state":"sent"}),
+                    },
+                ],
+            },
+        ),
+        item(4, 16, Message::text(Role::Assistant, "All done.")),
+    ];
+    for entry in &mut items {
+        entry.run_id = Some(99);
+    }
+    items[3].message.metadata.finish_reason = Some(optimal_core::model::FinishReason::Stop);
+
+    let mut runs = BTreeMap::new();
+    runs.insert(
+        99,
+        RunCompletion {
+            active_ms: 5_000,
+            final_event_id: Some(4),
+            has_intermediate: true,
+        },
+    );
+
+    let collapsed = build_conversation_rows(
+        &items,
+        &runs,
+        &BTreeMap::new(),
+        (&[], &[], &[]),
+        &BTreeSet::new(),
+        &HashMap::new(),
+    );
+    assert!(matches!(
+        collapsed.as_slice(),
+        [
+            ConversationRow::Message(0),
+            ConversationRow::Subagent { item: 1, call: 1 },
+            ConversationRow::TurnSummary {
+                run_id: 99,
+                expanded: false,
+                ..
+            },
+            ConversationRow::Message(3),
+        ]
+    ));
+    let (_, tool_count) = crate::rendering::transcript::count_activity(&items[1..3]);
+    assert_eq!(tool_count, 2);
+}
+
+#[test]
+fn turn_with_only_subagent_launch_omits_empty_turn_summary() {
+    let mut items = vec![
+        item(1, 16, Message::text(Role::User, "Delegate")),
+        item(
+            2,
+            32,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolCall(ToolCall {
+                    id: "sub-1".into(),
+                    name: "subagent".into(),
+                    arguments:
+                        r#"{"action":"message","agent":"core-audit","message":"Audit core"}"#.into(),
+                })],
+            },
+        ),
+        item(
+            3,
+            32,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![Content::ToolResult {
+                    call_id: "sub-1".into(),
+                    result: serde_json::json!({"ok":true,"agent":"core-audit","state":"started"}),
+                }],
+            },
+        ),
+        item(4, 16, Message::text(Role::Assistant, "Delegated.")),
+    ];
+    for entry in &mut items {
+        entry.run_id = Some(100);
+    }
+    items[3].message.metadata.finish_reason = Some(optimal_core::model::FinishReason::Stop);
+
+    let mut runs = BTreeMap::new();
+    runs.insert(
+        100,
+        RunCompletion {
+            active_ms: 1_000,
+            final_event_id: Some(4),
+            has_intermediate: true,
+        },
+    );
+
+    let collapsed = build_conversation_rows(
+        &items,
+        &runs,
+        &BTreeMap::new(),
+        (&[], &[], &[]),
+        &BTreeSet::new(),
+        &HashMap::new(),
+    );
+    assert!(matches!(
+        collapsed.as_slice(),
+        [
+            ConversationRow::Message(0),
+            ConversationRow::Subagent { item: 1, call: 0 },
+            ConversationRow::Message(3),
+        ]
+    ));
+}
+
+#[test]
+fn duplicate_subagent_launches_deduplicate_within_a_run_only() {
+    let make_call = |id: &str, agent: &str| {
+        Content::ToolCall(ToolCall {
+            id: id.into(),
+            name: "subagent".into(),
+            arguments: format!(
+                r#"{{"action":"message","agent":"{agent}","message":"Audit {agent}"}}"#
+            ),
+        })
+    };
+    let make_result = |id: &str, agent: &str| Content::ToolResult {
+        call_id: id.into(),
+        result: serde_json::json!({"ok":true,"agent":agent,"state":"started"}),
+    };
+    let mut items = vec![
+        item(1, 16, Message::text(Role::User, "Run 1")),
+        item(
+            2,
+            32,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![
+                    make_call("c1", "core-audit"),
+                    make_call("c2", "desktop-audit"),
+                ],
+            },
+        ),
+        item(
+            3,
+            32,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![
+                    make_result("c1", "core-audit"),
+                    make_result("c2", "desktop-audit"),
+                ],
+            },
+        ),
+        item(
+            4,
+            32,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![
+                    make_call("c3", "core-audit"),
+                    make_call("c4", "desktop-audit"),
+                ],
+            },
+        ),
+        item(
+            5,
+            32,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![
+                    make_result("c3", "core-audit"),
+                    make_result("c4", "desktop-audit"),
+                ],
+            },
+        ),
+        item(6, 16, Message::text(Role::User, "Run 2")),
+        item(
+            7,
+            32,
+            Message {
+                role: Role::Assistant,
+                metadata: MessageMetadata::default(),
+                content: vec![make_call("c5", "core-audit")],
+            },
+        ),
+        item(
+            8,
+            32,
+            Message {
+                role: Role::Tool,
+                metadata: MessageMetadata::default(),
+                content: vec![make_result("c5", "core-audit")],
+            },
+        ),
+    ];
+    for entry in &mut items[..5] {
+        entry.run_id = Some(1);
+    }
+    for entry in &mut items[5..] {
+        entry.run_id = Some(2);
+    }
+    let rows = build_conversation_rows(
+        &items,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        (&[], &[], &[]),
+        &BTreeSet::from([1]),
+        &HashMap::new(),
+    );
+    let subagent_rows: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match *row {
+            ConversationRow::Subagent { item, call } => Some((item, call)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(subagent_rows, vec![(1, 0), (1, 1), (6, 0)]);
 }

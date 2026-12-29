@@ -269,6 +269,13 @@ impl Desktop {
 
     pub(crate) fn permissions(&self) -> Option<Permissions> {
         if let Some(config) = self.selected_config() {
+            if config.workspace.is_empty() {
+                return Some(if config.full_control {
+                    Permissions::FullControl
+                } else {
+                    Permissions::default()
+                });
+            }
             if !config.allow_write {
                 return Some(Permissions::ReadOnly);
             }
@@ -284,7 +291,7 @@ impl Desktop {
     }
 
     pub(crate) fn choose_permissions(&mut self, permissions: Permissions, cx: &mut Context<Self>) {
-        if self.submitting || self.transcript.activity.active || self.workspace.is_empty() {
+        if self.submitting || self.transcript.activity.active {
             return;
         }
         if let Some(mut configuration) = self.selected_config().cloned() {

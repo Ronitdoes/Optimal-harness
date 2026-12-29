@@ -20,6 +20,56 @@ pub(crate) async fn listen(
     around: Option<i64>,
     limit: usize,
 ) {
+    listen_with(
+        connection,
+        key,
+        generation,
+        channel,
+        cursor,
+        around,
+        limit,
+        Update::Feed,
+        Update::Disconnected,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn listen_subagent(
+    connection: Connection,
+    key: SessionKey,
+    generation: u64,
+    channel: mpsc::Sender<Update>,
+    cursor: Arc<AtomicI64>,
+    around: Option<i64>,
+    limit: usize,
+) {
+    listen_with(
+        connection,
+        key,
+        generation,
+        channel,
+        cursor,
+        around,
+        limit,
+        Update::SubagentFeed,
+        Update::SubagentDisconnected,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn listen_with(
+    connection: Connection,
+    key: SessionKey,
+    generation: u64,
+    channel: mpsc::Sender<Update>,
+    cursor: Arc<AtomicI64>,
+    around: Option<i64>,
+    limit: usize,
+    map_frame: fn(u64, Box<Frame>) -> Update,
+    map_disconnected: fn(u64, String) -> Update,
+) {
     loop {
         let result = async {
             let mut stream = connection.open().await?;
@@ -38,7 +88,7 @@ pub(crate) async fn listen(
                 let frame = wire::version(wire::read(&mut stream).await?)?;
                 let feed_ended = matches!(frame, Frame::Error { .. } | Frame::SessionUnavailable);
                 if channel
-                    .send(Update::Feed(generation, Box::new(frame)))
+                    .send(map_frame(generation, Box::new(frame)))
                     .await
                     .is_err()
                     || feed_ended
@@ -53,7 +103,7 @@ pub(crate) async fn listen(
         };
         let message = format!("Reconnecting to the Optimal service · {error}");
         if channel
-            .send(Update::Disconnected(generation, message))
+            .send(map_disconnected(generation, message))
             .await
             .is_err()
         {

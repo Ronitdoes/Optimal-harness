@@ -2,7 +2,17 @@ use super::{menus::*, render::*, *};
 
 #[test]
 fn slash_commands_match_standalone_and_inline_plan_tokens() {
-    assert_eq!(SlashCommand::matching("/", 1).count(), 3);
+    assert_eq!(SlashCommand::matching("/", 1).count(), 6);
+    for command in ["/skills", "/mcp"] {
+        assert_eq!(SlashCommand::matching(command, command.len()).count(), 1);
+        let inline = format!("explain {command}");
+        assert_eq!(SlashCommand::matching(&inline, inline.len()).count(), 0);
+    }
+    assert_eq!(
+        SlashCommand::matching("/br", 3).next(),
+        Some(SlashCommand::Browser)
+    );
+    assert_eq!(SlashCommand::matching("see /br", 7).next(), None);
     assert_eq!(
         SlashCommand::matching("/mo", 3).next(),
         Some(SlashCommand::Models)
@@ -30,6 +40,33 @@ fn slash_commands_match_standalone_and_inline_plan_tokens() {
             "{prompt}"
         );
     }
+}
+
+#[test]
+fn browser_start_is_explicit_and_never_overrides_planning() {
+    use optimal_runtime::protocol::desktop::{AttachedPrompt, Start};
+    let task = |text: &str, plan| {
+        Desktop::start_prompt(
+            AttachedPrompt {
+                text: text.into(),
+                attachments: Vec::new(),
+            },
+            plan,
+        )
+    };
+    assert!(matches!(
+        task("/browser test a page", false),
+        Start::Browser { .. }
+    ));
+    assert!(matches!(
+        task("/browser test a page", true),
+        Start::Plan { .. }
+    ));
+    assert!(matches!(
+        task("Explain /browser", false),
+        Start::Prompt { .. }
+    ));
+    assert!(matches!(task("/browser/path", false), Start::Prompt { .. }));
 }
 
 #[test]

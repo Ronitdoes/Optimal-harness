@@ -463,7 +463,7 @@ impl Desktop {
     }
 
     pub(crate) fn run_status(&self, state: RunState, progress: f32) -> Div {
-        div().flex().items_start().pb_2().child(reveal(
+        div().flex_none().flex().items_center().child(reveal(
             self.status_box(state),
             progress,
             0.,
@@ -471,6 +471,84 @@ impl Desktop {
             0.2,
         ))
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NoticeTone {
+    Warning,
+    Error,
+    Info,
+}
+
+pub(crate) fn notice_tone(message: &str) -> NoticeTone {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("unavailable")
+        || lower.contains("reconnect")
+        || lower.contains("denied")
+    {
+        NoticeTone::Error
+    } else if lower.contains("compact") {
+        NoticeTone::Info
+    } else {
+        NoticeTone::Warning
+    }
+}
+
+pub(crate) fn format_notice_label(message: String) -> String {
+    if message == "run cancelled" {
+        return "Run cancelled".to_owned();
+    }
+    message
+}
+
+pub(crate) fn notice_pill(
+    message: String,
+    tone: NoticeTone,
+    progress: f32,
+    action: Option<gpui_kit::AnyElement>,
+) -> Div {
+    let dot_color = match tone {
+        NoticeTone::Warning => GOLD,
+        NoticeTone::Error => DANGER,
+        NoticeTone::Info => MUTED,
+    };
+    let text_color = match tone {
+        NoticeTone::Warning => TEXT,
+        NoticeTone::Error => DANGER,
+        NoticeTone::Info => MUTED,
+    };
+    let pill = div()
+        .max_w_full()
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .min_h(px(34.))
+        .px(px(12.))
+        .py(px(7.))
+        .rounded(px(11.))
+        .bg(rgba(CARD))
+        .border_1()
+        .border_color(rgba(LINE))
+        .shadow_sm()
+        .child(dot(dot_color))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(13.5))
+                .line_height(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(text_color))
+                .child(message),
+        )
+        .when_some(action, |pill, action| pill.child(action));
+    div()
+        .max_w_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .child(reveal(pill, progress, 0., 4., 0.2))
 }
 pub(crate) fn visible_activity_state(
     has_pending_questions: bool,

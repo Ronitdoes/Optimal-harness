@@ -37,7 +37,10 @@ syntect.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+windows-sys = { workspace = true, features = [
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_LibraryLoader",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

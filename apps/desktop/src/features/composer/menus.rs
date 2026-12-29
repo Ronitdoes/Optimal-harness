@@ -24,16 +24,29 @@ pub(super) enum SlashCommand {
     Connect,
     Models,
     Plan,
+    Browser,
+    Skills,
+    Mcp,
 }
 
 impl SlashCommand {
-    const ALL: [Self; 3] = [Self::Connect, Self::Models, Self::Plan];
+    const ALL: [Self; 6] = [
+        Self::Connect,
+        Self::Models,
+        Self::Plan,
+        Self::Browser,
+        Self::Skills,
+        Self::Mcp,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Connect => "/connect",
             Self::Models => "/models",
             Self::Plan => "/plan",
+            Self::Browser => "/browser",
+            Self::Skills => "/skills",
+            Self::Mcp => "/mcp",
         }
     }
 
@@ -43,6 +56,9 @@ impl SlashCommand {
             Self::Models => "Browse and select models",
             Self::Plan if plan_mode => "Exit Plan mode",
             Self::Plan => "Enter read-only Plan mode",
+            Self::Browser => "Open the embedded browser",
+            Self::Skills => "Choose a built-in, project or profile skill",
+            Self::Mcp => "Browse configured MCP servers",
         }
     }
 
@@ -120,7 +136,24 @@ pub(super) const PERMISSION_OPTIONS: &[PermissionOption] = &[
     PermissionOption {
         mode: Permissions::FullControl,
         title: "Full control",
-        detail: "Automatically allow file writes and commands. Commands can reach files outside the project.",
+        detail: "Allow edits, commands and built-in Computer Use without asking. Actions can affect other apps and files.",
+        icon_path: "icons/shield-alert.svg",
+        warning: true,
+    },
+];
+
+const CHAT_PERMISSIONS: &[PermissionOption] = &[
+    PermissionOption {
+        mode: Permissions::ShellOn,
+        title: "Ask before computer use",
+        detail: "Review each request to open, inspect or control a desktop app.",
+        icon_path: SHIELD,
+        warning: false,
+    },
+    PermissionOption {
+        mode: Permissions::FullControl,
+        title: "Full control",
+        detail: "Let Optimal open, inspect and control desktop apps without asking. Press Esc three times to stop.",
         icon_path: "icons/shield-alert.svg",
         warning: true,
     },
@@ -137,6 +170,7 @@ impl Desktop {
     }
 
     pub(crate) fn prompt_changed(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.filter_extensions(text);
         self.draft_has_text = !text.trim().is_empty();
         if !text.is_empty() {
             self.clear_suggestion_without_window(cx);
@@ -167,7 +201,11 @@ impl Desktop {
             }
         }
         let cursor = self.slash_cursor(text, cx);
-        self.slash_selection = SlashCommand::matching(text, cursor).next().map(|_| 0);
+        self.slash_selection = if self.extension_picker.is_none() {
+            SlashCommand::matching(text, cursor).next().map(|_| 0)
+        } else {
+            None
+        };
         self.attachment_menu_dismissed = false;
         self.at_selection = 0;
         if self.active_at_query(text, cx).is_some() {
@@ -182,6 +220,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.navigate_extensions(key, window, cx) {
+            return true;
+        }
         if key.modifiers.number_of_modifiers() == 0 && self.attachment_menu_open(window, cx) {
             let text = self.fields.prompt.read(cx).value().to_string();
             let count = self.at_menu_count(&text, cx);
@@ -298,6 +339,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.extension_picker.is_some() {
+            self.accept_extension(window, cx);
+            return true;
+        }
         let cursor = self.slash_cursor(text, cx);
         let selected = if self
             .fields
@@ -330,6 +375,23 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(command, SlashCommand::Skills | SlashCommand::Mcp) {
+            self.open_extensions(command == SlashCommand::Skills, window, cx);
+            return;
+        }
+        if command == SlashCommand::Browser {
+            if self.prompt_locked() || self.transcript.activity.active || self.plan_mode {
+                self.notice =
+                    Some("Start a new prompt outside Plan mode to use the browser.".into());
+            } else {
+                self.set_draft("/browser ".into(), window, cx);
+                self.slash_selection = None;
+                self.notice =
+                    Some("Describe the browser task. Each new site needs your approval.".into());
+            }
+            cx.notify();
+            return;
+        }
         if command == SlashCommand::Plan && !self.toggle_plan_mode(cx) {
             return;
         }
@@ -640,14 +702,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = self.permissions();
-        let name = if self.workspace.is_empty() {
-            "No workspace grants"
+        let options = if self.workspace.is_empty() {
+            CHAT_PERMISSIONS
         } else {
             PERMISSION_OPTIONS
-                .iter()
-                .find(|option| Some(option.mode) == selected)
-                .map_or("Read only", |option| option.title)
         };
+        let name = options
+            .iter()
+            .find(|option| Some(option.mode) == selected)
+            .map_or(options[0].title, |option| option.title);
         let view = cx.weak_entity();
         let trigger = if compact {
             icon_button("composer-permissions", SHIELD, name).small()
@@ -670,16 +733,8 @@ impl Desktop {
                 };
                 let desktop = desktop.read(cx);
                 let selected = desktop.permissions();
-                let locked = desktop.workspace.is_empty()
-                    || desktop.submitting
-                    || desktop.transcript.activity.active;
-                let status_hint = if desktop.workspace.is_empty() {
-                    Some("No workspace")
-                } else if desktop.submitting || desktop.transcript.activity.active {
-                    Some("Running")
-                } else {
-                    None
-                };
+                let locked = desktop.submitting || desktop.transcript.activity.active;
+                let status_hint = locked.then_some("Running");
                 div()
                     .w(px(396.))
                     .flex()
@@ -706,7 +761,7 @@ impl Desktop {
                                 )
                             }),
                     )
-                    .children(PERMISSION_OPTIONS.iter().map(|option| {
+                    .children(options.iter().map(|option| {
                         let mode = option.mode;
                         let is_selected = selected == Some(mode);
                         let title_color = if option.warning {
@@ -781,7 +836,11 @@ impl Desktop {
                     .child(
                         div().px(px(10.)).py(px(6.)).text_size(px(12.5)).line_height(px(16.))
                             .text_color(rgb(MUTED))
-                            .child("File tools can read sensitive local files outside the project. Commands run as you and can change live files."),
+                            .child(if desktop.workspace.is_empty() {
+                                "Project file tools and shell commands are off in this chat."
+                            } else {
+                                "File tools can read sensitive local files outside the project. Commands run as you and can change live files."
+                            }),
                     )
             })
     }

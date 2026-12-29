@@ -24,7 +24,7 @@ When you're ready to make changes, leave Plan mode and ask for a patch. With the
 permissions, you approve the edit and the test command separately. Open **Inspect output**
 to check the exit status and see the diff alongside your staged and unstaged changes.
 
-Press **Enter** to steer the active run or **Escape** to stop it. Stopping leaves completed
+Press **Enter** to steer the active run or **Esc three times** within 1.5 seconds to stop it. Stopping leaves completed
 changes in place. File undo checks for intervening edits before restoring a previous version.
 
 After a run finishes in a focused window with an empty composer, Optimal can suggest a next
@@ -154,10 +154,24 @@ sha256sum -c 'optimal-<version>-linux-amd64.deb.sha256'
 
 Enter **/connect** to choose a provider and **/models** to select a model. GitHub Copilot uses a device sign-in code. To try Optimal without credentials, open **Models and providers → Automation → Run offline demo**.
 
+## Use an app on your computer
+
+Ask a tool-capable model to “Open Notepad and type hello.” Optimal can launch the installed app, inspect its window and type into a blank document. You can also select **computer-use** from **/skills**. [Computer Use](docs/phase-2.md#computer-use) works in a regular chat without a project, extra profile, commands or MCP setup.
+
+The built-in Cua driver targets one window and uses background input so you can keep working in another app. Opening an app can bring it forward. Optimal checks the result of each action, marks uncertain changes as unverified and pauses for protected prompts or conflicting user input. Some apps cannot accept background input.
+
+The default mode asks before each desktop operation. Choose **Full control** in the shield menu to let Optimal complete the task without approval prompts. An animated cursor and **Optimal agent has control** indicator appear during control. Press **Esc three times** within 1.5 seconds or choose **Stop** to take back control and cancel the run. On Linux, press Esc in Optimal. Opened apps stay open.
+
 ## Work with a project
 
 - Select a project and start a chat. Use **@** for project files and **+** for attachments. Available media types depend on your model.
 - Enter **/plan** to inspect files and Git changes with edits and shell commands disabled.
+- Enter **/skills** to search built-in, project and profile skills. Add a `SKILL.md` with a name and description under `.optimal/skills/<name>/` to teach a reusable workflow. [Skill format and discovery](docs/phase-2.md#skills)
+- Enter **/mcp** to browse servers configured in your profile’s `mcp.json`. Optimal supports local stdio and Streamable HTTP. Selecting an entry drafts a prompt. Connecting and calling tools each require approval, including in Full control. [MCP setup](docs/phase-2.md#mcp-servers)
+- Click the **globe** beside the terminal button to [open the browser](docs/phase-2.md#managed-browser) without starting a chat. Enter an address or use **+** to open another tab. Optimal uses an installed Chrome, Edge, Brave or Chromium with a temporary profile. The globe hides and reopens the pane. **×** closes the manual browser and clears its profile.
+- To share the current tab for one task, select **Give tab to agent**, review the site in the prompt box and send your instructions with a tool-capable model. **Take over** pauses the agent for manual input. **Return to agent** resumes it. When the task finishes or you press **Stop**, you keep the open tabs.
+- For a fresh browser that closes with the task, close the manual browser and start a prompt with **/browser**. Try `/browser Open http://localhost:3000 and compare the home and search pages in separate tabs.` Review each new site before allowing access.
+- Ask a tool-capable model to [delegate work to named subagents](docs/phase-2.md#subagents). For example, “Have two read-only subagents review the parser and its tests in parallel. Compare their findings.” Each child has its own conversation, uses the same project and respects the chat’s permissions. You can stop an individual child above the composer. Additional model requests count toward provider usage.
 - Review file diffs, tool output and pending approvals. Reopen conversations from the sidebar.
 - Open the integrated terminal from the toolbar or press **Ctrl + backtick**. Switch between PowerShell and cmd on Windows or your default shell and sh on macOS and Linux. Switching restarts the terminal. Commands you type there run independently of the agent permission menu.
 - Open **Automation** to save prompts, schedule runs, manage the local API or run an advanced JSON request. See [desktop automation](docs/automation.md) for background behavior and scripts.
@@ -169,12 +183,12 @@ untouched, select **Read only**.
 
 <img src="docs/media/permissions.gif" width="680" alt="Opening the permission menu in Optimal and switching from Ask before edits and commands to Read only">
 
-| Mode | File changes | Agent commands |
-| --- | --- | --- |
-| Read only | Off | Off |
-| Ask before edits | Ask each time | Off |
-| **Ask before edits and commands** (default) | Ask each time | Ask each time |
-| Full control | Automatic | Automatic |
+| Project mode | File changes | Agent commands | Built-in Computer Use |
+| --- | --- | --- | --- |
+| Read only | Off | Off | Off |
+| Ask before edits | Ask each time | Off | Off |
+| **Ask before edits and commands** (default) | Ask each time | Ask each time | Ask each time |
+| Full control | Automatic | Automatic | Automatic for desktop chats |
 
 ![Optimal on Windows waiting for permission to write optimal-demo.txt, with the proposed contents and Allow and Deny buttons visible](docs/media/approval.png)
 

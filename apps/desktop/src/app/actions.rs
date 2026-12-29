@@ -58,6 +58,8 @@ impl Desktop {
     }
 
     pub(crate) fn connect_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_keys = Default::default();
+        self.tab_selection = None;
         self.feed.cancel();
         self.feed = CancellationToken::new();
         self.cursor = Arc::new(AtomicI64::new(if self.history.seeded {
@@ -201,6 +203,39 @@ impl Desktop {
         }
         let directives = optimal_runtime::protocol::desktop::parse_prompt_directives(&text);
         let plan_turn = self.plan_mode || directives.plan;
+        if let Some(selection) = &self.tab_selection {
+            if !selection.is_current() {
+                self.tab_selection = None;
+                self.notice = Some(
+                    "The page changed. Choose Give tab to agent again to share the current tab."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
+            if plan_turn || self.transcript.activity.active {
+                self.notice = Some("Tab sharing needs a new prompt outside Plan mode.".into());
+                cx.notify();
+                return;
+            }
+        } else if self.manual_browser.is_some()
+            && directives.text.split_whitespace().next() == Some("/browser")
+        {
+            self.notice = Some(
+                "Choose Give tab to agent in the browser, or close it to start a fresh /browser run."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if directives.text.split_whitespace().next() == Some("/browser")
+            && (plan_turn || self.transcript.activity.active || directives.text == "/browser")
+        {
+            self.notice =
+                Some("Use /browser followed by a task in a new prompt outside Plan mode.".into());
+            cx.notify();
+            return;
+        }
         if self.prompt_locked()
             || self.attachment_picker_open
             || (directives.text.is_empty() && self.attachments.is_empty())
@@ -242,6 +277,7 @@ impl Desktop {
             attachments: std::mem::take(&mut self.attachments),
         };
         self.pending_prompt = Some((id, prompt.clone(), plan_turn));
+        self.pending_tab = self.tab_selection.take();
         self.plan_mode = false;
         let mut message = prompt.message();
         message.metadata.plan = plan_turn;
@@ -274,6 +310,12 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.submitting = true;
+        if let Some(selection) = self.pending_tab.take() {
+            self.browser_hidden = false;
+            self.send_tab_prompt(key, prompt, selection);
+            cx.notify();
+            return;
+        }
         let request =
             if self.transcript.activity.active && !plan_mode && prompt.attachments.is_empty() {
                 Request::Steer {
@@ -290,8 +332,33 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(crate) fn send_tab_prompt(
+        &self,
+        key: SessionKey,
+        prompt: AttachedPrompt,
+        selection: optimal_workspace::browser::TabSelection,
+    ) {
+        let service = self.connection.0.service.interactive();
+        let channel = self.channel.clone();
+        self.runtime.spawn(async move {
+            let result = service
+                .start_with_tab(key.clone(), prompt, selection)
+                .await
+                .map(|()| Frame::Accepted)
+                .map_err(|error| ReplyError {
+                    message: error.to_string(),
+                    unavailable: false,
+                });
+            let _ = channel
+                .send(Update::Reply(Reply::Prompt(key), Box::new(result)))
+                .await;
+        });
+    }
+
     pub(crate) fn start_prompt(prompt: AttachedPrompt, plan_mode: bool) -> Start {
-        if !prompt.attachments.is_empty() {
+        if !plan_mode && prompt.text.split_whitespace().next() == Some("/browser") {
+            Start::Browser { prompt }
+        } else if !prompt.attachments.is_empty() {
             Start::Attached {
                 prompt,
                 plan: plan_mode,
@@ -304,6 +371,7 @@ impl Desktop {
     }
 
     pub(crate) fn restore_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_tab = None;
         if let Some((id, mut prompt, was_plan)) = self.pending_prompt.take()
             && let Some(index) = self.local_prompts.iter().position(|prompt| prompt.id == id)
         {
@@ -363,6 +431,9 @@ impl Desktop {
     }
 
     pub(crate) fn set_draft_workspace(&mut self, workspace: String) {
+        if self.workspace != workspace && self.new_permissions == Permissions::FullControl {
+            self.new_permissions = Permissions::default();
+        }
         self.workspace = workspace;
     }
 

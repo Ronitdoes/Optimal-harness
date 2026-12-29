@@ -32,6 +32,7 @@ struct SessionView {
     list: ListState,
     submitting: bool,
     pending_prompt: Option<(i64, AttachedPrompt, bool)>,
+    pending_tab: Option<optimal_workspace::browser::TabSelection>,
     local_prompts: Vec<TranscriptItem>,
     prepared: Option<(SessionKey, SessionConfig)>,
     workspace: String,
@@ -48,6 +49,8 @@ struct SessionView {
     diff_preview: Option<crate::app::run_summary::DiffPreview>,
     plan_preview: Option<crate::app::planning::PlanPreview>,
     context_preview: Option<crate::app::context_view::ContextViewState>,
+    subagent_popover_open: bool,
+    subagent_view: Option<crate::app::subagents::SubagentView>,
     notice: Option<String>,
 }
 
@@ -126,6 +129,7 @@ impl Desktop {
             list: mem::replace(&mut self.list, Self::conversation_list()),
             submitting: mem::take(&mut self.submitting),
             pending_prompt: self.pending_prompt.take(),
+            pending_tab: self.pending_tab.take(),
             local_prompts: mem::take(&mut self.local_prompts),
             prepared: self.prepared_draft.take(),
             workspace: self.workspace.clone(),
@@ -142,6 +146,8 @@ impl Desktop {
             diff_preview: self.diff_preview.take(),
             plan_preview: self.plan_preview.take(),
             context_preview: self.context_preview.take(),
+            subagent_popover_open: mem::take(&mut self.subagent_popover_open),
+            subagent_view: self.subagent_view.take(),
             notice: self.notice.take(),
         };
         if self.selected.is_none()
@@ -183,7 +189,9 @@ impl Desktop {
         self.revising_plan = None;
         self.resolving_plan = None;
         self.copied_prompt = None;
+        self.hovered_assistant = None;
         self.motion.cancel_prompt();
+        self.transcript_motion.clear();
         self.model_picker_open = false;
         self.composer_model_popover_open = false;
         let mut draft = String::new();
@@ -206,6 +214,7 @@ impl Desktop {
             self.list = saved.list;
             self.submitting = saved.submitting;
             self.pending_prompt = saved.pending_prompt;
+            self.pending_tab = saved.pending_tab;
             self.local_prompts = saved.local_prompts;
             self.prepared_draft = saved.prepared;
             self.workspace = saved.workspace;
@@ -222,6 +231,8 @@ impl Desktop {
             self.diff_preview = saved.diff_preview;
             self.plan_preview = saved.plan_preview;
             self.context_preview = saved.context_preview;
+            self.subagent_popover_open = saved.subagent_popover_open;
+            self.subagent_view = saved.subagent_view;
             self.notice = saved.notice;
         }
         if !self.history.seeded
@@ -302,6 +313,8 @@ impl Desktop {
             saved.diff_preview = None;
             saved.plan_preview = None;
             saved.context_preview = None;
+            saved.subagent_popover_open = false;
+            saved.subagent_view = None;
             if !saved.local_prompts.is_empty() {
                 saved.list.splice(0..0, saved.local_prompts.len());
             }
@@ -382,6 +395,10 @@ impl Desktop {
                 self.projects.reveal(&config.workspace);
                 if *send_draft && let Some((_, prompt, plan_mode)) = saved.pending_prompt.clone() {
                     saved.submitting = true;
+                    if let Some(selection) = saved.pending_tab.take() {
+                        self.send_tab_prompt(key.clone(), prompt, selection);
+                        return true;
+                    }
                     let input = Self::start_prompt(prompt, plan_mode);
                     self.send(
                         Request::Start {
@@ -478,12 +495,15 @@ impl Desktop {
                 saved.submitting = false;
                 saved.pending_prompt = None;
                 saved.local_prompts.clear();
+                saved.pending_tab = None;
                 saved.detail = None;
                 saved.artifact = None;
                 saved.artifact_loading = false;
                 saved.diff_preview = None;
                 saved.plan_preview = None;
                 saved.context_preview = None;
+                saved.subagent_popover_open = false;
+                saved.subagent_view = None;
                 saved.draft.clone_from(prompt_text);
                 saved.notice = None;
             }
@@ -550,6 +570,7 @@ impl Desktop {
 
 impl SessionView {
     fn restore_prompt(&mut self) {
+        self.pending_tab = None;
         if let Some((id, mut prompt, was_plan)) = self.pending_prompt.take()
             && let Some(index) = self.local_prompts.iter().position(|prompt| prompt.id == id)
         {

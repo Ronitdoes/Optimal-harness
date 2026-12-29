@@ -35,6 +35,8 @@ impl Desktop {
         let files_selected = self.right_pane == RightPane::Files && !self.model_picker_open;
         div()
             .h(px(44.))
+            .w_full()
+            .overflow_hidden()
             .flex_none()
             .flex()
             .items_center()
@@ -82,7 +84,7 @@ impl Desktop {
                         )
                     }),
             )
-            .children(self.session_tabs(window, show_sessions, cx))
+            .children(self.session_tabs(window, show_sessions, sessions_width, cx))
             .child(
                 div()
                     .id("titlebar-drag")
@@ -127,6 +129,15 @@ impl Desktop {
                             })),
                     )
                     .child(
+                        icon_button("toggle-browser-pane", GLOBE, "Open or hide browser")
+                            .size(px(30.))
+                            .selected(self.browser_open(cx))
+                            .toggled(self.browser_open(cx))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_browser(window, cx)),
+                            ),
+                    )
+                    .child(
                         icon_button("toggle-terminal", TERMINAL, "Toggle terminal (Ctrl+`)")
                             .size(px(30.))
                             .selected(self.terminal_open)
@@ -140,6 +151,7 @@ impl Desktop {
                 bar.child(
                     div()
                         .flex()
+                        .flex_none()
                         .h_full()
                         .child(caption_button(
                             "minimize",
@@ -168,14 +180,15 @@ impl Desktop {
         &self,
         window: &Window,
         show_sidebar: bool,
+        sessions_width: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         const MIN_TAB: f32 = 144.;
         const MAX_TAB: f32 = 256.;
         const GAP: f32 = 4.;
         const OVERFLOW: f32 = 30.;
-        let chrome = if show_sidebar { 416. } else { 354. } + 3. * CAPTION_BUTTON_WIDTH;
-        let available = f32::from(window.viewport_size().width) - chrome;
+        let chrome = titlebar_chrome_width(show_sidebar, sessions_width, cfg!(windows));
+        let available = (f32::from(window.viewport_size().width) - chrome).max(MIN_TAB);
         let tabs: Vec<_> = self.open_sessions.iter().filter(|tab| tab.shown).collect();
         if tabs.is_empty() {
             return None;
@@ -445,4 +458,42 @@ pub(crate) fn caption_button(
             }
         })
         .child(icon(path, 18.))
+}
+
+fn titlebar_chrome_width(
+    show_sidebar: bool,
+    sessions_width: f32,
+    has_caption_buttons: bool,
+) -> f32 {
+    const BRAND_AND_TOGGLE_WITH_NEW_CHAT: f32 = 256.;
+    const RIGHT_ICONS_AND_DRAG: f32 = 130.;
+    const SAFETY_MARGIN: f32 = 16.;
+    let left = if show_sidebar {
+        sessions_width.max(0.) + 4.
+    } else {
+        BRAND_AND_TOGGLE_WITH_NEW_CHAT
+    };
+    let caption = if has_caption_buttons {
+        3. * CAPTION_BUTTON_WIDTH
+    } else {
+        0.
+    };
+    left + RIGHT_ICONS_AND_DRAG + caption + SAFETY_MARGIN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titlebar_chrome_tracks_sidebar_and_keeps_windows_controls_visible() {
+        let default_win = titlebar_chrome_width(true, SESSIONS_WIDTH, true);
+        assert!(default_win >= SESSIONS_WIDTH + 4. + 106. + 24. + 3. * CAPTION_BUTTON_WIDTH);
+        let wide_win = titlebar_chrome_width(true, MAX_SESSIONS_WIDTH, true);
+        assert_eq!(wide_win - default_win, MAX_SESSIONS_WIDTH - SESSIONS_WIDTH);
+        let collapsed_win = titlebar_chrome_width(false, 0., true);
+        assert!(collapsed_win >= 141. + 210. + 24. + 3. * CAPTION_BUTTON_WIDTH);
+        let mac = titlebar_chrome_width(true, SESSIONS_WIDTH, false);
+        assert_eq!(default_win - mac, 3. * CAPTION_BUTTON_WIDTH);
+    }
 }

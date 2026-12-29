@@ -31,7 +31,7 @@ User prompt bubbles show icon-only **Revert to this message** and **Copy prompt*
 |---|---|
 | Enter | Send a prompt or steer the active run |
 | Shift+Enter | Insert a new line |
-| Escape | Stop the active run |
+| Esc three times within 1.5 seconds | Stop the active run. During [Computer Use](phase-2.md#computer-use), stop the run controlling the desktop even if another chat is selected. |
 | Ctrl+R | Retry the latest user prompt |
 | Ctrl+Shift+R | Continue an interrupted run or suspended approval |
 | Ctrl+L | Focus the prompt |
@@ -54,7 +54,9 @@ The service uses the journal sequence as the history cursor and an index that fo
 
 Archived patch results keep the first 32 file headers in the history page. Expanding a card or choosing **Show more files** retrieves the captured patch for that event on demand.
 
-The service migrates older profiles to [schema version 14](phase-3.md) (adding `suggestion_usage` and `branches.rewound` without creating visible messages or history events) and builds missing history indexes. Very large histories can extend that first startup. A page can contain fewer messages when it reaches the transport budget. Individual records exceeding the desktop IPC limit receive a display notice and stay in the journal.
+The service migrates older profiles to [schema version 15](phase-3.md) and builds missing history indexes. Very large histories can extend that first startup. A page can contain fewer messages when it reaches the transport budget. Individual records exceeding the desktop IPC limit receive a display notice and stay in the journal.
+
+Active [subagents](phase-2.md#subagents) appear above the composer with their name, model, current state or tool, and an individual **Stop** button. A child approval card names the requester and shows the exact tool arguments. Reconnecting restores live workers and pending decisions. The transcript labels automatic reports separately from your prompts. A report received through an explicit wait appears in that tool's result.
 
 ## Offline verification
 

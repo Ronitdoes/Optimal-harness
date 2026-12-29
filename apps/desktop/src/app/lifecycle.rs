@@ -142,6 +142,7 @@ impl Desktop {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.clear_suggestion(window, cx);
+                cx.notify();
             }
             this.prompt_ripple.update(cx, |_, cx| cx.notify());
         })
@@ -169,7 +170,13 @@ impl Desktop {
         .detach();
         let recent_models = model_picker::recent::load_recent(&connection.0.directory);
         let composer_preferences = composer::preferences::load_preferences(&connection.0.directory);
+        let preference_writer = composer::preferences::writer(
+            &runtime,
+            connection.0.directory.clone(),
+            channel.clone(),
+        );
         let this = Self {
+            stop_keys: Default::default(),
             question_drafts: BTreeMap::new(),
             connection,
             runtime,
@@ -186,6 +193,7 @@ impl Desktop {
             workspace_files_loading: false,
             _slash_keys: slash_keys,
             slash_selection: None,
+            extension_picker: None,
             plan_mode: false,
             sessions: Vec::new(),
             sessions_loaded: false,
@@ -209,6 +217,7 @@ impl Desktop {
             expanded_turns: BTreeSet::new(),
             expanded_commands: HashSet::new(),
             copied_prompt: None,
+            hovered_assistant: None,
             list: Self::conversation_list(),
             transcript_dirty_from: None,
             transcript_wheel: Default::default(),
@@ -241,6 +250,7 @@ impl Desktop {
             layout: None,
             pane_widths: motion::PaneWidths::default(),
             motion: motion::DesktopMotion::default(),
+            transcript_motion: motion::TranscriptMotion::default(),
             prompt_ripple: cx.new(|_| composer::PromptRipple::default()),
             status_loader: cx.new(|_| view::StatusLoader::default()),
             status_shimmer: cx.new(|_| {
@@ -329,6 +339,11 @@ impl Desktop {
             reverting_message: None,
             diff_preview: None,
             plan_preview: None,
+            browser: None,
+            browser_hidden: false,
+            manual_browser: None,
+            tab_selection: None,
+            pending_tab: None,
             context_preview: None,
             plan_contents: HashMap::new(),
             revising_plan: None,
@@ -337,8 +352,13 @@ impl Desktop {
             terminal_open: false,
             terminal_height: motion::TERMINAL_DEFAULT_HEIGHT,
             terminal: None,
+            subagent_popover_open: false,
+            subagent_view: None,
+            expanded_approval: None,
+            active_approval_index: 0,
             notice: None,
             composer_preferences,
+            preference_writer,
             suggestion: composer::suggestion::SuggestionState::Idle,
             suggestion_dismissed_run: None,
             next_suggestion_request_id: 0,
@@ -357,6 +377,11 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.feed.cancel();
+        if let Some(browser) = self.manual_browser.take() {
+            self.runtime.spawn(async move {
+                browser.finish().await;
+            });
+        }
     }
 }
 
@@ -556,6 +581,11 @@ pub fn run() -> Result<()> {
         .run(move |app: &mut App| {
             gpui_kit::init(app);
             theme::init(app);
+            crate::services::computer_control::listen(
+                app,
+                &handle,
+                connection.0.service.monitor_computer(),
+            );
             app.on_window_closed(|app, _| {
                 if app.windows().is_empty() {
                     app.quit();

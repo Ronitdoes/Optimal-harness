@@ -62,6 +62,10 @@ pub(crate) enum ConversationRow {
     ActivityItem(usize),
     PlanCard(usize),
     TaskListCard(usize),
+    Subagent {
+        item: usize,
+        call: usize,
+    },
     QuestionCard {
         id: i64,
         sequence: i64,
@@ -96,6 +100,7 @@ pub(crate) struct Race {
 }
 
 pub(crate) enum Update {
+    PreferencesFailed,
     CredentialChanged {
         provider: String,
         result: Result<bool, String>,
@@ -104,6 +109,8 @@ pub(crate) enum Update {
     Reply(Reply, Box<std::result::Result<Frame, ReplyError>>),
     Feed(u64, Box<Frame>),
     Disconnected(u64, String),
+    SubagentFeed(u64, Box<Frame>),
+    SubagentDisconnected(u64, String),
     HistoryRetry(u64),
     SessionPoll,
     WorkspaceFiles {
@@ -153,6 +160,12 @@ pub(crate) enum Permissions {
 }
 
 pub(crate) struct Desktop {
+    pub(crate) stop_keys: crate::services::computer_control::StopKeys,
+    pub(crate) browser: Option<Entity<crate::features::browser::BrowserPane>>,
+    pub(crate) browser_hidden: bool,
+    pub(crate) manual_browser: Option<Arc<optimal_workspace::browser::Browser>>,
+    pub(crate) tab_selection: Option<optimal_workspace::browser::TabSelection>,
+    pub(crate) pending_tab: Option<optimal_workspace::browser::TabSelection>,
     pub(crate) question_drafts: BTreeMap<i64, questions::Draft>,
     pub(crate) connection: Connection,
     pub(crate) runtime: Handle,
@@ -169,6 +182,7 @@ pub(crate) struct Desktop {
     pub(crate) workspace_files_loading: bool,
     pub(crate) _slash_keys: gpui_kit::Subscription,
     pub(crate) slash_selection: Option<usize>,
+    pub(crate) extension_picker: Option<composer::ExtensionPicker>,
     pub(crate) plan_mode: bool,
     pub(crate) sessions: Vec<SessionEntry>,
     pub(crate) sessions_loaded: bool,
@@ -192,6 +206,7 @@ pub(crate) struct Desktop {
     pub(crate) expanded_turns: BTreeSet<i64>,
     pub(crate) expanded_commands: HashSet<String>,
     pub(crate) copied_prompt: Option<i64>,
+    pub(crate) hovered_assistant: Option<i64>,
     pub(crate) list: ListState,
     pub(crate) transcript_dirty_from: Option<usize>,
     pub(crate) transcript_wheel: scroll::Wheel,
@@ -224,6 +239,7 @@ pub(crate) struct Desktop {
     pub(crate) layout: Option<motion::Layout>,
     pub(crate) pane_widths: motion::PaneWidths,
     pub(crate) motion: motion::DesktopMotion,
+    pub(crate) transcript_motion: motion::TranscriptMotion,
     pub(crate) prompt_ripple: Entity<composer::PromptRipple>,
     pub(crate) status_loader: Entity<view::StatusLoader>,
     pub(crate) status_shimmer: Entity<view::ShimmerText>,
@@ -281,10 +297,16 @@ pub(crate) struct Desktop {
     pub(crate) terminal: Option<Entity<terminal::TerminalPane>>,
     pub(crate) notice: Option<String>,
     pub(crate) composer_preferences: composer::preferences::ComposerPreferences,
+    pub(crate) preference_writer:
+        tokio::sync::watch::Sender<composer::preferences::ComposerPreferences>,
     pub(crate) suggestion: composer::suggestion::SuggestionState,
     pub(crate) suggestion_dismissed_run: Option<(SessionKey, i64)>,
     pub(crate) next_suggestion_request_id: u64,
     pub(crate) suggestion_placeholder_dirty: bool,
+    pub(crate) subagent_popover_open: bool,
+    pub(crate) subagent_view: Option<subagents::SubagentView>,
+    pub(crate) expanded_approval: Option<i64>,
+    pub(crate) active_approval_index: usize,
     pub(crate) smoke: Option<Smoke>,
     pub(crate) smoke_started: bool,
     pub(crate) preview_renders: usize,

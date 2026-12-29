@@ -2,6 +2,9 @@ use super::*;
 impl Desktop {
     pub(crate) fn handle(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
+            Update::PreferencesFailed => {
+                self.notice = Some("Composer settings could not be saved.".into());
+            }
             Update::CredentialChanged { provider, result } => {
                 self.key_pending = false;
                 self.notice = Some(match result {
@@ -69,7 +72,15 @@ impl Desktop {
                 }
             }
             Update::Reply(Reply::History(key, epoch, cursor), result) => {
-                self.apply_history_reply(key, epoch, cursor, *result);
+                if self
+                    .subagent_view
+                    .as_ref()
+                    .is_some_and(|view| view.key == key && view.generation == epoch)
+                {
+                    self.apply_subagent_history_reply(key, epoch, cursor, *result, cx);
+                } else {
+                    self.apply_history_reply(key, epoch, cursor, *result);
+                }
             }
             Update::Reply(Reply::InlineDiff(epoch, event_id), result) => {
                 self.apply_inline_diff(epoch, event_id, *result);
@@ -122,6 +133,12 @@ impl Desktop {
                 self.feed_notice = Some(message);
                 self.sync_transcript_list(rows_before, false);
             }
+            Update::SubagentDisconnected(epoch, message) => {
+                self.handle_subagent_disconnected(epoch, message);
+            }
+            Update::SubagentFeed(epoch, frame) => {
+                self.handle_subagent_feed(epoch, *frame, cx);
+            }
             Update::Feed(epoch, frame) if epoch == self.generation => match *frame {
                 Frame::SessionUnavailable => {
                     if let Some(key) = self.selected.clone() {
@@ -170,6 +187,7 @@ impl Desktop {
                                 let running = self.is_session_running(&selected);
                                 self.sync_session_active(&selected, running);
                             }
+                            self.sync_live_subagents();
                             if let Some(preview) = &self.diff_preview
                                 && run_summary::should_close_diff_preview(
                                     preview.run_id,

@@ -318,6 +318,13 @@ impl Host {
             _ => {
                 let request: Request = serde_json::from_value(body)?;
                 match &request {
+                    Request::Start {
+                        input: Start::Browser { .. },
+                        ..
+                    }
+                    | Request::ResolveAutomation { .. } => {
+                        bail!("Use the desktop controls for this action.")
+                    }
                     Request::Shutdown
                     | Request::Handshake
                     | Request::Subscribe { .. }
@@ -360,7 +367,13 @@ impl Host {
                     }
                     _ => {}
                 }
-                self.exchange(request).await
+                self.exchange(match request {
+                    Request::Resolve { id, decision } => {
+                        Request::ResolveAutomation { id, decision }
+                    }
+                    other => other,
+                })
+                .await
             }
         }
     }

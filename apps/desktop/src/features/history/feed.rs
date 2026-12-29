@@ -103,6 +103,7 @@ impl Desktop {
                     self.history = Default::default();
                     self.conversation_rows.clear();
                     self.expanded_turns.clear();
+                    self.transcript_motion.clear();
                     self.list.reset(0);
                 }
                 self.transcript.apply_window_state(through, *state)?;
@@ -178,6 +179,7 @@ impl Desktop {
             Frame::WindowCommit { item } => {
                 let item = TranscriptItem::from(item);
                 if self.transcript.observe_window_commit(&item)? {
+                    self.sync_subagent_report_metadata(&item);
                     self.commit_item(item);
                 }
             }
@@ -285,9 +287,24 @@ impl Desktop {
             self.merge_items(vec![item], false, None);
         } else {
             let needs_rebuild = item.message.role == Role::Tool || item.run_id.is_some();
+            let animate_enter =
+                item.message.role == Role::Tool
+                    || item.message.content.iter().any(|part| {
+                        matches!(part, Content::ToolCall(_) | Content::Reasoning { .. })
+                    });
+            let committed_id = item.id;
             self.history.bytes += item.bytes;
             let index = self.transcript.items.len();
             self.transcript.items.push(item);
+            if animate_enter {
+                self.transcript_motion.enter(
+                    crate::app::motion::MotionKey::ActivityItem(committed_id),
+                    crate::app::motion::RevealKind::Enter,
+                    Some(committed_id),
+                    false,
+                    crate::app::motion::reduced_motion(),
+                );
+            }
             if needs_rebuild {
                 self.rebuild_conversation_rows();
                 return;
@@ -360,7 +377,7 @@ impl Desktop {
     }
 
     fn confirm_prompt(&mut self, sequence: i64, id: i64, message: &Message) {
-        if message.role == Role::User
+        if message.is_user_prompt()
             && let Some(index) = self.local_prompts.iter().position(|prompt| {
                 sequence > prompt.sequence && prompt.message.content == message.content
             })

@@ -1,11 +1,11 @@
 # Optimal agent capabilities — design notes
 
-Status: brainstorm + agreed first-slice design. Nothing here is implemented yet.
+See [managed browsing](../phase-2.md#managed-browser) for embedded tabs and manual handoff, and [computer use](../phase-2.md#computer-use) for the built-in skill and bundled Cua driver. This document describes the broader design. A managed browser download fallback, persistent screenshot artifacts and in-process native desktop drivers remain proposals.
 
 Scope of these notes:
 
 1. **Computer use** — the first pillar we drilled into, with an agreed browser-first slice.
-2. **Skills and MCP** — brainstorm.
+2. **Skills and MCP** — [current support](../phase-2.md#skills) and proposed extensions.
 3. **Orchestrator** — brainstorm.
 4. **Cost in the context window** — brainstorm.
 5. **Additional features, sequencing, and constraints** from `AGENTS.md`.
@@ -21,8 +21,8 @@ Grounding for all four pillars:
 - `crates/workspace` owns paths, Git, processes, undo, revision checks and native platform mechanics for Windows and Unix.
 - Sessions have branches and forks. Automation (saved workflows, schedules, authenticated local API) submits work to the same runtime.
 - `TokenUsage` already records prompt/completion/cached/cache-creation tokens per model attempt, including hidden compaction calls, and stores an optional provider-reported `cost`. The `usage` table exists. The context viewer shows tokens, breakdown and cache metrics.
-- There is **no pricing catalog**, **no skills**, **no MCP client**, and **no subagent/orchestrator** today.
-- Tools currently return JSON text (`ToolOutcome`), and provider adapters only encode image content on user-role messages. Screenshot observations therefore need a small contract extension.
+- The embedded service supports [skills](../phase-2.md#skills), [MCP tools](../phase-2.md#mcp-servers) and [named subagents](../phase-2.md#subagents). A pricing catalog remains a proposal.
+- Tools return JSON text (`ToolOutcome`). Browser screenshots use a temporary user-role image after the tool result for compatible models.
 
 ---
 
@@ -209,7 +209,9 @@ Native design notes already agreed:
 
 ---
 
-## 2. Skills and MCP (brainstorm)
+## 2. Skills and MCP
+
+The [workspace guide](../phase-2.md#skills) describes the shipped tool contracts. The following design goals include future work such as persistent connections, OAuth, project server trust and binary artifacts.
 
 ### Skills
 
