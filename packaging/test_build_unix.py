@@ -90,12 +90,28 @@ class PackageTests(unittest.TestCase):
                 package.build_dmg(work, self.binary, "1.2.3", work / "test.dmg", identity,
                                   "example" if signed else None)
             self.assertEqual(requested[-1][:2], ("hdiutil", "detach"))
+            create_cmd = next(cmd for cmd in requested if cmd[:2] == ("hdiutil", "create"))
+            self.assertIn("-size", create_cmd)
+            self.assertRegex(create_cmd[create_cmd.index("-size") + 1], r"^[1-9]\d*m$")
             self.assertEqual(any(cmd[0] == "xcrun" for cmd in requested), signed)
             if signed:
                 steps = [cmd[:3] for cmd in requested if cmd[0] == "xcrun"]
                 self.assertEqual(steps, [("xcrun", "notarytool", "submit"),
                                          ("xcrun", "stapler", "staple"),
                                          ("xcrun", "stapler", "validate")])
+
+    def test_dmg_size_pads_payload_and_skips_symlinks(self):
+        volume = self.work / "dmg-volume"
+        payload = volume / "Optimal.app" / "Contents" / "MacOS"
+        payload.mkdir(parents=True)
+        (payload / "optimal-desktop").write_bytes(b"x" * (40 * 1024 * 1024))
+        with patch.object(Path, "is_symlink", autospec=True,
+                          side_effect=lambda path: path.name == "Applications"):
+            (volume / "Applications").write_bytes(b"x" * 1024)
+            self.assertEqual(package.dmg_size_mb(volume), 144)
+        empty = self.work / "empty-volume"
+        empty.mkdir()
+        self.assertEqual(package.dmg_size_mb(empty), 64)
 
     def test_digest_covers_final_bytes(self):
         dest = self.work / "dist"

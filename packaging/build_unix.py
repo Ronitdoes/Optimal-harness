@@ -205,6 +205,15 @@ def stage_app(app, binary, version):
     return contents
 
 
+def dmg_size_mb(volume):
+    total_bytes = sum(
+        path.stat().st_size for path in volume.rglob("*")
+        if not path.is_symlink() and path.is_file()
+    )
+    mib = 1024 * 1024
+    return max(64, (total_bytes * 2 + mib - 1) // mib + 64)
+
+
 def build_dmg(work, binary, version, artifact, identity, profile, smoke=False, history=None):
     volume = work / "volume"
     app = volume / "Optimal.app"
@@ -215,8 +224,8 @@ def build_dmg(work, binary, version, artifact, identity, profile, smoke=False, h
     run("codesign", "--force", "--options", "runtime", *signing, app)
     run("codesign", "--verify", "--strict", app)
     (volume / "Applications").symlink_to("/Applications", target_is_directory=True)
-    run("hdiutil", "create", "-srcfolder", volume, "-volname", "Optimal",
-        "-format", "UDZO", artifact)
+    run("hdiutil", "create", "-srcfolder", volume, "-size", f"{dmg_size_mb(volume)}m",
+        "-volname", "Optimal", "-format", "UDZO", artifact)
     if identity:
         run("codesign", *signing, artifact)
         reply = json.loads(run("xcrun", "notarytool", "submit", artifact, "--keychain-profile",

@@ -92,7 +92,12 @@ jobs:
       - name: Build and smoke test disk image
         if: runner.os == 'macOS'
         run: |
+          df -h /
+          rm -rf "$HOME/Library/Android" "$HOME/.dotnet" "$HOME/Library/Developer/CoreSimulator/Caches"/* "$HOME/Library/Developer/Xcode/DerivedData"/*
           command -v rsvg-convert || brew install librsvg
+          rm -rf "$(brew --cache)"
+          df -h /
+          trap 'df -h /; du -sh target/release target/dist 2>/dev/null || true' EXIT
           python3 -B packaging/build_unix.py --mac-smoke
       - run: shasum -a 256 -c ./*.sha256
         working-directory: target/dist/preview
