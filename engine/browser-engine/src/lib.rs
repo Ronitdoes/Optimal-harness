@@ -8,8 +8,36 @@ pub mod protocol;
 use protocol::{EngineMsg, HostMsg, MAX_CONTROL_LINE_BYTES, PROTOCOL_VERSION, read_bounded_line};
 use std::io::{self, BufReader, Write};
 
+#[cfg(all(windows, feature = "cef"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RunWinMain(
+    h_instance: *mut std::ffi::c_void,
+    _lp_cmd_line: *mut u16,
+    _n_cmd_show: i32,
+    sandbox_info: *mut std::ffi::c_void,
+    _version_info: *mut std::ffi::c_void,
+) -> i32 {
+    let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+    let main_args = cef::MainArgs {
+        instance: h_instance.cast(),
+    };
+    let exit_code = cef::execute_process(Some(&main_args), None, sandbox_info.cast());
+    if exit_code >= 0 {
+        return exit_code;
+    }
+    run_browser_with_args(sandbox_info, Some(main_args))
+}
+
 #[cfg(feature = "cef")]
 pub fn run_browser(windows_sandbox_info: *mut std::ffi::c_void) -> i32 {
+    run_browser_with_args(windows_sandbox_info, None)
+}
+
+#[cfg(feature = "cef")]
+fn run_browser_with_args(
+    windows_sandbox_info: *mut std::ffi::c_void,
+    main_args_override: Option<cef::MainArgs>,
+) -> i32 {
     use std::{sync::mpsc, thread, time::Duration};
 
     let (in_tx, in_rx) = mpsc::sync_channel::<HostMsg>(64);
@@ -61,6 +89,7 @@ pub fn run_browser(windows_sandbox_info: *mut std::ffi::c_void) -> i32 {
         allow_persistent_profile,
         out_tx,
         windows_sandbox_info,
+        main_args_override,
     );
     loop {
         runtime.pump();

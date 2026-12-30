@@ -147,6 +147,7 @@ impl Runtime {
         allow_persistent: bool,
         out_tx: std::sync::mpsc::SyncSender<EngineMsg>,
         windows_sandbox_info: *mut std::ffi::c_void,
+        main_args_override: Option<cef::MainArgs>,
     ) -> Self {
         let cookie_key = if cfg!(target_os = "macos") {
             Some(CookieKey::Mock)
@@ -175,12 +176,16 @@ impl Runtime {
         #[cfg(unix)]
         let argv = [c_exe.as_ptr()];
         #[cfg(unix)]
-        let main_args = cef::MainArgs {
-            argc: 1,
-            argv: argv.as_ptr() as *mut *mut _,
+        let main_args = {
+            let _ = main_args_override;
+            cef::MainArgs {
+                argc: 1,
+                argv: argv.as_ptr() as *mut *mut _,
+            }
         };
         #[cfg(windows)]
-        let main_args = cef::args::Args::new().as_main_args().clone();
+        let main_args =
+            main_args_override.unwrap_or_else(|| cef::args::Args::new().as_main_args().clone());
 
         #[cfg(target_os = "linux")]
         let helper_path = std::env::current_exe().ok().map(|exe| {
@@ -202,7 +207,7 @@ impl Runtime {
                 .unwrap_or_default(),
             windowless_rendering_enabled: 1,
             external_message_pump: 1,
-            no_sandbox: 0,
+            no_sandbox: i32::from(cfg!(windows) && windows_sandbox_info.is_null()),
             root_cache_path: CefString::from(profile.root.to_string_lossy().as_ref()),
             cache_path: CefString::from(profile.cache.to_string_lossy().as_ref()),
             persist_session_cookies: 1,

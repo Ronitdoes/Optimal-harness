@@ -13,21 +13,47 @@ $CefVersion = [regex]::Match($Lock, 'name = "cef-dll-sys"\r?\nversion = "[^"]+\+
 if (-not $EngineVersion -or -not $CefVersion) { throw 'Missing ENGINE_VERSION or cef-dll-sys version.' }
 
 $Release = Join-Path $Engine 'target\release'
+$SearchRoots = @($Release)
+if ($env:CEF_PATH) { $SearchRoots += $env:CEF_PATH }
+$SearchRoots += (Join-Path $Engine 'target\cef')
+$SearchRoots += (Join-Path $Engine 'target\release\build')
+
+$CefDll = $null
+foreach ($root in $SearchRoots) {
+    if ($root -and (Test-Path -LiteralPath $root -PathType Container)) {
+        $CefDll = Get-ChildItem -Path $root -Recurse -Filter 'libcef.dll' -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+        if ($CefDll) { break }
+    }
+}
+if (-not $CefDll) { throw "Could not locate libcef.dll under: $($SearchRoots -join ', ')" }
+$CefDir = Split-Path -Parent $CefDll
+Write-Output "Using CEF runtime dir: $CefDir"
+
 $Stage = Join-Path $Out 'stage-windows-x64'
 $Bundle = Join-Path $Stage 'browser-engine'
 if (Test-Path -LiteralPath $Stage) { Remove-Item -Recurse -Force -LiteralPath $Stage }
 New-Item -ItemType Directory -Force -Path $Bundle | Out-Null
 
-$Exe = Join-Path $Bundle 'optimal-browser-engine.exe'
-Copy-Item -LiteralPath (Join-Path $Release 'optimal-browser-engine.exe') -Destination $Exe
-foreach ($pattern in @('*.dll', '*.pak', '*.dat', '*.bin')) {
-    Get-ChildItem -Path $Release -Filter $pattern -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ne 'optimal_browser_engine.dll' } |
-        Copy-Item -Destination $Bundle
+foreach ($item in @('libcef.dll', 'chrome_elf.dll', 'dxcompiler.dll', 'dxil.dll', 'resources.pak', 'icudtl.dat', 'chrome_100_percent.pak', 'chrome_200_percent.pak', 'v8_context_snapshot.bin', 'snapshot_blob.bin', 'vk_swiftshader.dll', 'vk_swiftshader_icd.json', 'vulkan-1.dll', 'd3dcompiler_47.dll', 'libEGL.dll', 'libGLESv2.dll', 'CREDITS.html', 'LICENSE.txt')) {
+    $src = Join-Path $CefDir $item
+    if (Test-Path -LiteralPath $src -PathType Leaf) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $Bundle $item)
+    }
 }
-$Locales = Join-Path $Release 'locales'
+$Locales = Join-Path $CefDir 'locales'
 if (Test-Path -LiteralPath $Locales -PathType Container) {
     Copy-Item -Recurse -LiteralPath $Locales -Destination (Join-Path $Bundle 'locales')
+}
+
+$Bootstrap = Join-Path $CefDir 'bootstrap.exe'
+$DllSrc = Join-Path $Release 'optimal_browser_engine.dll'
+$ExeDst = Join-Path $Bundle 'optimal-browser-engine.exe'
+if ((Test-Path -LiteralPath $Bootstrap -PathType Leaf) -and (Test-Path -LiteralPath $DllSrc -PathType Leaf)) {
+    Copy-Item -LiteralPath $Bootstrap -Destination $ExeDst
+    Copy-Item -LiteralPath $DllSrc -Destination (Join-Path $Bundle 'optimal-browser-engine.dll')
+} else {
+    Copy-Item -LiteralPath (Join-Path $Release 'optimal-browser-engine.exe') -Destination $ExeDst
 }
 
 $editbin = (Get-Command editbin.exe -ErrorAction SilentlyContinue).Source
@@ -42,8 +68,14 @@ if (-not $editbin) {
     }
 }
 if ($editbin) {
-    & $editbin /NOLOGO /STACK:8388608 $Exe
+    & $editbin /NOLOGO /STACK:8388608 $ExeDst
     if ($LASTEXITCODE -ne 0) { throw 'editbin failed' }
+}
+
+foreach ($required in @('optimal-browser-engine.exe', 'libcef.dll', 'chrome_elf.dll', 'icudtl.dat')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Bundle $required) -PathType Leaf)) {
+        throw "Missing required staged runtime file: $required"
+    }
 }
 
 $ArchiveName = "optimal-browser-engine-$EngineVersion-windows-x64.tar.zst"
@@ -53,6 +85,7 @@ if (Test-Path -LiteralPath $ArchivePath) { Remove-Item -Force -LiteralPath $Arch
 if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
 
 $Size = (Get-Item -LiteralPath $ArchivePath).Length
+if ($Size -lt 20000000) { throw "Packaged archive unexpectedly small: $Size bytes" }
 $Sha256 = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -LiteralPath "$ArchivePath.sha256" -Value "$Sha256  $ArchiveName" -Encoding ascii
 

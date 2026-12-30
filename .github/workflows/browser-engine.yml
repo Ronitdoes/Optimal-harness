@@ -20,11 +20,13 @@ jobs:
         run: |
           rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal
           "RUSTUP_TOOLCHAIN=1.100.0-x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
+          "CEF_PATH=$env:GITHUB_WORKSPACE\engine\browser-engine\target\cef" >> $env:GITHUB_ENV
       - name: Configure Linux toolchain
         if: runner.os == 'Linux'
         run: |
           rustup toolchain install 1.100.0-x86_64-unknown-linux-gnu --profile minimal
           echo "RUSTUP_TOOLCHAIN=1.100.0-x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+          echo "CEF_PATH=$GITHUB_WORKSPACE/engine/browser-engine/target/cef" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y build-essential cmake zstd binutils libnss3-dev libatk1.0-dev libatk-bridge2.0-dev libcups2-dev libdrm-dev libxkbcommon-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrandr-dev libgbm-dev libasound2-dev
       - name: Configure macOS toolchain
@@ -32,13 +34,14 @@ jobs:
         run: |
           rustup toolchain install 1.100.0-aarch64-apple-darwin --profile minimal
           echo "RUSTUP_TOOLCHAIN=1.100.0-aarch64-apple-darwin" >> "$GITHUB_ENV"
+          echo "CEF_PATH=$GITHUB_WORKSPACE/engine/browser-engine/target/cef" >> "$GITHUB_ENV"
           command -v zstd || brew install zstd
       - name: Test pure-Rust engine modules
         working-directory: engine/browser-engine
         run: cargo test --locked --no-default-features
       - name: Build CEF sidecar
         working-directory: engine/browser-engine
-        run: cargo build --locked --release --bins
+        run: cargo build --locked --release --lib --bins
       - name: Package Windows sidecar
         if: runner.os == 'Windows'
         run: pwsh -NoProfile -File engine/browser-engine/scripts/package-windows.ps1

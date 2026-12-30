@@ -10,6 +10,19 @@ engine_version=$(sed -n 's/^pub const ENGINE_VERSION: u32 = \([0-9]*\);$/\1/p' "
 cef_version=$(grep -A1 '^name = "cef-dll-sys"$' "$engine/Cargo.lock" | sed -n 's/^version = ".*+\(.*\)"$/\1/p')
 [ -n "$engine_version" ] && [ -n "$cef_version" ]
 
+cef_so=""
+for root in "$release" "${CEF_PATH:-}" "$engine/target/cef" "$HOME/.local/share/cef" "$engine/target/release/build"; do
+  [ -n "$root" ] && [ -d "$root" ] || continue
+  found=$(find "$root" -name 'libcef.so' -type f -print -quit 2>/dev/null || true)
+  if [ -n "$found" ]; then
+    cef_so="$found"
+    break
+  fi
+done
+[ -n "$cef_so" ] || { echo "Could not locate libcef.so" >&2; exit 1; }
+cef_dir=$(dirname "$cef_so")
+echo "Using CEF runtime dir: $cef_dir"
+
 stage="$out/stage-linux-x64"
 bundle="$stage/browser-engine"
 rm -rf "$stage"
@@ -17,15 +30,15 @@ mkdir -p "$bundle"
 
 cp "$release/optimal-browser-engine" "$bundle/"
 cp "$release/optimal-browser-engine-helper" "$bundle/"
-for file in "$release"/*.so "$release"/*.so.* "$release"/*.pak "$release"/*.dat "$release"/*.bin; do
+for file in "$cef_dir"/*.so "$cef_dir"/*.so.* "$cef_dir"/*.pak "$cef_dir"/*.dat "$cef_dir"/*.bin "$cef_dir"/*.json; do
   [ -f "$file" ] || continue
-  base=$(basename "$file")
-  [ "$base" = "liboptimal_browser_engine.so" ] && continue
   cp "$file" "$bundle/"
 done
-if [ -d "$release/locales" ]; then
-  cp -r "$release/locales" "$bundle/locales"
+if [ -d "$cef_dir/locales" ]; then
+  cp -r "$cef_dir/locales" "$bundle/locales"
 fi
+
+[ -f "$bundle/libcef.so" ] && [ -x "$bundle/optimal-browser-engine" ] && [ -x "$bundle/optimal-browser-engine-helper" ]
 
 if command -v readelf >/dev/null 2>&1; then
   readelf -dV "$bundle/optimal-browser-engine" | grep -Eo 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -uV | tail -n 1 || true
@@ -37,6 +50,7 @@ rm -f "$archive_path"
 tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 -C "$stage" -cf - browser-engine | zstd -T2 -10 -o "$archive_path"
 
 size=$(stat -c %s "$archive_path")
+[ "$size" -ge 20000000 ] || { echo "Packaged archive unexpectedly small: $size bytes" >&2; exit 1; }
 sha256=$(sha256sum "$archive_path" | cut -d' ' -f1)
 printf '%s  %s\n' "$sha256" "$archive_name" > "${archive_path}.sha256"
 printf '{"schema":1,"artifact":"optimal-browser-engine","engine_version":%s,"cef_version":"%s","targets":{"linux-x64":{"url":"%s","size":%s,"sha256":"%s"}}}\n' \
