@@ -245,6 +245,9 @@ impl ProcessRegistry {
             (ShellInvocation::Cmd { command, unicode }, None) => {
                 runner::command_line(&program, Arguments::Cmd(command, *unicode))?
             }
+            (ShellInvocation::PowerShell { .. }, Some((cmd_path, _))) => {
+                runner::command_line(&program, Arguments::Cmd(cmd_path, false))?
+            }
             (ShellInvocation::PowerShell { .. } | ShellInvocation::Argv { .. }, _) => {
                 runner::command_line(&program, Arguments::Argv(&argv))?
             }

@@ -478,7 +478,10 @@ mod tests {
             stop: Some(runner::CommandStop::Timeout),
         };
         let timeout_result = history.result(command);
+        #[cfg(windows)]
         assert_eq!(timeout_result["truncated"], true);
+        #[cfg(not(windows))]
+        assert_eq!(timeout_result["truncated"], false);
         assert_eq!(timeout_result["capture_truncated"], false);
 
         let full = history.result(Command {
@@ -599,8 +602,16 @@ mod tests {
             #[cfg(windows)]
             stop: Some(runner::CommandStop::Timeout),
         });
-        assert_eq!(timeout_result["succeeded"], false);
-        assert_eq!(timeout_result["truncation_reason"], "command_timeout");
+        #[cfg(windows)]
+        {
+            assert_eq!(timeout_result["succeeded"], false);
+            assert_eq!(timeout_result["truncation_reason"], "command_timeout");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(timeout_result["succeeded"], false);
+            assert!(timeout_result.get("truncation_reason").is_none());
+        }
 
         let ok_result = history.result(Command {
             stdout: "ok".into(),
