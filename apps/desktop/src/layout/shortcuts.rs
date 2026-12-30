@@ -12,6 +12,9 @@ impl Desktop {
             self.stop_keys = Default::default();
         }
         match (event.keystroke.key.as_str(), control) {
+            ("tab", true) if mods.control && !mods.alt && !mods.platform => {
+                self.cycle_session_tab(!mods.shift, window, cx)
+            }
             ("tab", false) if mods.shift => window.focus_prev(cx),
             ("tab", false) => window.focus_next(cx),
             ("escape", _) => {

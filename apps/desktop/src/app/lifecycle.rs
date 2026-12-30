@@ -64,9 +64,9 @@ impl Desktop {
         let slash_keys = cx.intercept_keystrokes(move |event, window, cx| {
             if matches!(
                 event.keystroke.key.as_str(),
-                "up" | "down" | "tab" | "escape"
+                "up" | "down" | "tab" | "Tab" | "escape"
             ) {
-                if event.keystroke.key == "tab"
+                if event.keystroke.key.eq_ignore_ascii_case("tab")
                     && event.keystroke.modifiers.control
                     && !event.keystroke.modifiers.alt
                     && !event.keystroke.modifiers.platform

@@ -648,11 +648,12 @@ fn next_shown_tab_index(tabs: &[bool], active: Option<usize>, forward: bool) -> 
     let pos = active
         .and_then(|current| shown.iter().position(|&index| index == current))
         .unwrap_or(0);
-    if forward {
-        (pos + 1 < shown.len()).then(|| shown[pos + 1])
+    let next_pos = if forward {
+        (pos + 1) % shown.len()
     } else {
-        (pos > 0).then(|| shown[pos - 1])
-    }
+        (pos + shown.len() - 1) % shown.len()
+    };
+    Some(shown[next_pos])
 }
 
 #[cfg(test)]
@@ -661,7 +662,7 @@ mod tests {
     use gpui_kit::ListOffset;
 
     #[test]
-    fn ctrl_tab_cycles_only_shown_tabs_without_wrapping() {
+    fn ctrl_tab_cycles_only_shown_tabs_and_wraps_around() {
         assert_eq!(next_shown_tab_index(&[], None, true), None);
         assert_eq!(next_shown_tab_index(&[true], Some(0), true), None);
         assert_eq!(next_shown_tab_index(&[true, false], Some(0), true), None);
@@ -669,10 +670,10 @@ mod tests {
         let tabs = [true, false, true, true, false];
         assert_eq!(next_shown_tab_index(&tabs, Some(0), true), Some(2));
         assert_eq!(next_shown_tab_index(&tabs, Some(2), true), Some(3));
-        assert_eq!(next_shown_tab_index(&tabs, Some(3), true), None);
+        assert_eq!(next_shown_tab_index(&tabs, Some(3), true), Some(0));
         assert_eq!(next_shown_tab_index(&tabs, Some(3), false), Some(2));
         assert_eq!(next_shown_tab_index(&tabs, Some(2), false), Some(0));
-        assert_eq!(next_shown_tab_index(&tabs, Some(0), false), None);
+        assert_eq!(next_shown_tab_index(&tabs, Some(0), false), Some(3));
     }
 
     #[test]
