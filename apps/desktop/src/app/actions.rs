@@ -242,16 +242,12 @@ impl Desktop {
         {
             return;
         }
-        if self.transcript.activity.active && (plan_turn || !self.attachments.is_empty()) {
-            self.notice = Some(
-                if plan_turn {
-                    "Finish or stop the active run before sending a planning prompt."
-                } else {
-                    "Finish or stop the active run before sending attachments."
-                }
-                .into(),
-            );
-            cx.notify();
+        if self.transcript.activity.active {
+            let prompt = AttachedPrompt {
+                text: directives.text,
+                attachments: std::mem::take(&mut self.attachments),
+            };
+            self.queue_prompt(prompt, plan_turn, window, cx);
             return;
         }
         if !self.transcript.activity.active
@@ -312,6 +308,17 @@ impl Desktop {
         plan_mode: bool,
         cx: &mut Context<Self>,
     ) {
+        self.dispatch_prompt(key, prompt, plan_mode, false, cx);
+    }
+
+    pub(crate) fn dispatch_prompt(
+        &mut self,
+        key: SessionKey,
+        prompt: AttachedPrompt,
+        plan_mode: bool,
+        steer: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.submitting = true;
         if let Some(selection) = self.pending_tab.take() {
             self.browser_hidden = false;
@@ -319,18 +326,17 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let request =
-            if self.transcript.activity.active && !plan_mode && prompt.attachments.is_empty() {
-                Request::Steer {
-                    key: key.clone(),
-                    text: prompt.text,
-                }
-            } else {
-                Request::Start {
-                    key: key.clone(),
-                    input: Self::start_prompt(prompt, plan_mode),
-                }
-            };
+        let request = if steer && !plan_mode && prompt.attachments.is_empty() {
+            Request::Steer {
+                key: key.clone(),
+                text: prompt.text,
+            }
+        } else {
+            Request::Start {
+                key: key.clone(),
+                input: Self::start_prompt(prompt, plan_mode),
+            }
+        };
         self.send(request, Reply::Prompt(key));
         cx.notify();
     }

@@ -9,6 +9,8 @@ pub(crate) fn permission_menu() -> impl Iterator<Item = (Permissions, &'static s
 mod model_popover;
 pub(crate) mod preferences;
 mod prompt_history;
+mod queue;
+pub(crate) use queue::{QueuedMessage, queue_can_auto_dispatch};
 mod render;
 mod ripple;
 pub(crate) mod suggestion;

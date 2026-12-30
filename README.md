@@ -1,81 +1,19 @@
 # Optimal
 
-A native coding agent for Windows, macOS and Linux. Review file changes, run commands
-and steer a conversation while the model responds. Optimal stores your sessions locally
-and runs the agent and desktop interface in one Rust process.
+**Six scripted tasks. Fastest on all six.**
 
-[Download](https://github.com/Ronitdoes/Optimal-harness/releases) · [Installation](#install-and-connect) · [Windows benchmarks](#windows-benchmarks) · [Build from source](#build-from-source)
+Optimal is a local-first coding agent for Windows, macOS and Linux. Reproduce a bug, file it and test the fix from one chat.
 
-![Optimal on Windows showing four projects, the pricing discussion, price.test.js, workspace files and three passing tests in PowerShell](docs/media/workspace.png)
-
-*An example storefront project in Optimal for Windows. The chats are sample data. The integrated terminal shows a real Node.js test run.*
-
-## Review a change
-
-Choose **New**, select a project and type `@` to include a file. Here the question is
-why a storefront treats a price of zero as missing.
-
-![Typing a question in Optimal and selecting price.js from the project file picker](docs/media/mention.gif)
-
-Start with `/plan` to investigate. The agent can read files, search the project and inspect
-Git changes. Plan mode blocks edits and shell commands even in a Full control session.
-
-When you're ready to make changes, leave Plan mode and ask for a patch. With the default
-permissions, you approve the edit and the test command separately. Open **Inspect output**
-to check the exit status and see the diff alongside your staged and unstaged changes.
-
-Press **Enter** to steer the active run or **Esc three times** within 1.5 seconds to stop it. Stopping leaves completed
-changes in place. File undo checks for intervening edits before restoring a previous version.
-
-After a run finishes in a focused window with an empty composer, Optimal can suggest a next
-prompt as ghost text. Press **Tab** to insert it as editable draft text or **Escape** to
-dismiss it; toggle **Next-prompt suggestions** in the model popover footer.
-
-## Give Optimal project instructions
-
-Put an `AGENTS.md` file at the root of the project you open in Optimal. For example,
-you can tell the agent which test command to use and which generated files to leave alone.
-Add `src/AGENTS.md` for conventions specific to `src/`. Mention a relative file path such
-as `src/price.js` in your prompt to include that directory's guidance from the first turn.
-
-Optimal refreshes the files before each model turn. Open **Context → Setup & rules →
-Project instructions** to see the sources and estimated tokens used by the last request.
-The selected model receives the included text, so keep secrets out of these files.
-Project guidance cannot grant tool permissions or override approvals.
-See [discovery and limits](docs/phase-2.md#project-instructions).
-
-## Inspect the context window
-
-Click the context indicator beside the model name to see how much of the window the
-conversation uses. The panel breaks down messages, system instructions and tool definitions.
-It shares the preview area with the file viewer, so the workspace tree and terminal stay in place.
-
-![Context showing the Cache chart and token use for files, shell, thinking, HTTP and media, planning, notices and messages](docs/media/context.png)
-
-*This 23-turn demo uses simulated token counts and cache activity to show how the panel works.*
-
-## Why switch
-
-| When you want to… | What Optimal gives you |
-| --- | --- |
-| Review a patch alongside your own work | Separate labels for proposed edits, staged changes and unstaged changes. Expand one file, inspect line numbers or copy its patch. |
-| Protect an edit you made while the agent was working | File tools check the expected revision before writing. Turn-level undo checks for intervening edits before restoring files. |
-| See what uses the context window | The Context panel shows token usage, cache activity and tool definitions. Open a schema when you need its details. |
-| Try another approach | Fork a conversation to explore an alternative while keeping the original discussion. Both branches can still affect the same working files. |
-| Resume interrupted work | A local SQLite journal retains messages, approvals and tool results. If the app lost a result after starting an operation, inspect the outcome before retrying. |
-| Choose a model for each task | Connect OpenRouter, GitHub Copilot or a compatible endpoint. Adjust reasoning effort when the selected model supports it. |
-
-**Local-first storage still leaves you in charge of what you share.** Conversations live on
-your machine. A remote provider receives the prompts and context sent to its model, which
-can include file contents and command output. Read the [permission guide](#session-permissions)
-before opening a sensitive project.
+[Download](https://github.com/Ronitdoes/Optimal-harness/releases) · [Quick start](#install-and-connect) · [Permissions](#session-permissions) · [Build](#build-from-source) · [Benchmarks](#windows-benchmarks)
 
 ## Windows benchmarks
 
-Optimal had the lowest median time on each of six scripted tasks among the four native
-Windows harnesses tested. Its geometric mean was about one fifth of Pi's.
+![Median time on six scripted tasks comparing Optimal, Pi, OMP and OpenCode](docs/media/tasks.png)
 
-![Median task times for Optimal, Pi, OMP and OpenCode. Optimal ranged from 76.30 ms for parallel reads to 181.20 ms for exploration.](docs/media/tasks.png)
+Optimal 0.1.7 had the lowest median time on all six tasks. The benchmark measures agent overhead with a scripted model.
+
+<details>
+<summary>Historical results for Optimal 0.1.7 with a scripted model</summary>
 
 | Harness | Mean task time¹ | Cold start | Peak working set | Cancel |
 | --- | ---: | ---: | ---: | ---: |
@@ -101,38 +39,54 @@ with 10,000 saved messages, Optimal's sampled working set peaked at **130.20 MiB
 paging and streaming. Expand the Optimal group in Task Manager to see the desktop process
 separately from PowerShell, Cargo, Clippy and other tools it launched.
 
-## Automate a recurring review
+</details>
 
-Set a saved conversation to **Read only**, then open **Models and providers → Automation**.
-Name a workflow **Test coverage review** and give it a focused prompt.
+## Browser Use
 
-> Review the current Git diff. For each changed behavior, point to a matching test or describe
-> one missing case. Include file paths. Skip formatting-only changes.
+**Does the discount stick?** Watch Optimal apply `TRAIL20` to an $80 cart and verify the $64 total at checkout.
 
-Choose **Run now** to check the first result. Set the repeat interval to **60 minutes** for
-an hourly review, or leave it blank for manual use. Results stay with the conversation.
+![Optimal’s browser pane showing Agent browsing and Take over as the cursor enters TRAIL20, clicks Apply and verifies the $64 total](docs/media/browser-use.gif)
 
-Schedules run while the desktop is running, including while minimized. After a restart,
-a missed interval runs once. Check the conversation's current permissions before scheduling.
-For scripts, see the [authenticated local API](docs/automation.md#local-scripts).
+Click the **globe**, open a page and choose **Give tab to agent**. Use **Take over** to step in and **Return to agent** to resume. For a fresh session, close the browser with **×** and start with [`/browser`](docs/phase-2.md#managed-browser).
 
+## Computer Use
 
-## Honest trade-offs
+> File a high-priority bug with steps to reproduce the checkout issue.
 
-- Shell commands run as your user — Optimal tracks project file undo, not arbitrary shell side effects.
-- File tools can read, write, and delete outside the selected folder (within OS permissions and `.env` rules).
-- Windows installers are unsigned and macOS disk images are not notarized.
+![Optimal’s cursor moves between desktop issue fields, marks it high priority and creates issue 128](docs/media/computer-use.gif)
+
+Choose **computer-use** from [`/skills`](docs/phase-2.md#computer-use) or ask a tool-capable model to open an app. No project required.
+
+Choose **Stop** or press **Esc three times** within 1.5 seconds to cancel (in Optimal on Linux). Opened apps stay open.
+
+*Both demos use scripted tool calls on local sample apps. Cursor motion is smoothed for playback.*
+
+## Code and review
+
+| Attach a file with `@` | Choose a permission level |
+| --- | --- |
+| ![Picking price.js in chat](docs/media/mention.gif) | ![Switching to Read only](docs/media/permissions.gif) |
+
+Switch chats with **Ctrl+Tab**, inspect changes with **/plan**, or ask [subagents](docs/phase-2.md#subagents) to review code in parallel.
+
+[Project skills](docs/phase-2.md#skills) · [MCP servers](docs/phase-2.md#mcp-servers) · [Schedules and local API](docs/automation.md)
 
 ## Install and connect
 
-Check [GitHub Releases](https://github.com/Ronitdoes/Optimal-harness/releases) for the packages published for your version. Download the package and its matching `.sha256` file. If a package is missing, see [Build from source](#build-from-source).
+1. [Download a release](https://github.com/Ronitdoes/Optimal-harness/releases) and its matching `.sha256` file.
+2. Verify the package, install it and open Optimal.
+3. Use **/connect** to choose a provider and **/models** to pick a model.
+
+**Try it offline** with **Models and providers → Automation → Run offline demo**.
+
+<details>
+<summary>Supported systems, installers and checksums</summary>
 
 | Target | Package | Installation |
 | --- | --- | --- |
 | Windows 11 x64, build 26100 or later | `optimal-<version>-windows-x64-setup.exe` | Run Setup and open Optimal from Start. |
 | macOS 15 or later on Apple silicon | `optimal-<version>-macos-arm64.dmg` | Open the image and drag Optimal to Applications. |
 | Ubuntu 24.04 amd64 with Wayland | `optimal-<version>-linux-amd64.deb` | Run `sudo apt install ./optimal-<version>-linux-amd64.deb` with the actual filename. |
-
 
 Before installing, verify your download from its directory. Substitute the actual version. In PowerShell, compare the result with the value in the checksum file.
 
@@ -152,38 +106,9 @@ On Ubuntu, run the following from the download directory.
 sha256sum -c 'optimal-<version>-linux-amd64.deb.sha256'
 ```
 
-Enter **/connect** to choose a provider and **/models** to select a model. GitHub Copilot uses a device sign-in code. To try Optimal without credentials, open **Models and providers → Automation → Run offline demo**.
+</details>
 
-## Use an app on your computer
-
-Ask a tool-capable model to “Open Notepad and type hello.” Optimal can launch the installed app, inspect its window and type into a blank document. You can also select **computer-use** from **/skills**. [Computer Use](docs/phase-2.md#computer-use) works in a regular chat without a project, extra profile, commands or MCP setup. On Windows, repeated edits and checkbox clicks can use a faster check of the window’s immediate controls.
-
-For an existing Brave or Chrome window, try “Read the heading on the current page in Brave.” Keep the page visible so Windows can expose its controls. Optimal uses the selected window without requiring a browser extension.
-
-The built-in Cua driver targets one window and uses background input so you can keep working in another app. Opening an app can bring it forward. Optimal checks each action and uses the fresh window state for the next step when available. You can ask it to append text to a plain field. It marks uncertain changes as unverified and pauses for protected prompts or conflicting user input. Some apps cannot accept background input.
-
-The default mode asks before each desktop operation. Choose **Full control** in the shield menu to let Optimal complete the task without approval prompts. A compact **Optimal has control** badge shows an animated cursor. Press **Esc three times** within 1.5 seconds or choose **Stop** to take back control and cancel the run. On Linux, press Esc in Optimal. Opened apps stay open.
-
-## Work with a project
-
-- Select a project and start a chat. Use **@** for project files and **+** for attachments. Available media types depend on your model.
-- Enter **/plan** to inspect files and Git changes with edits and shell commands disabled.
-- Enter **/skills** to search built-in, project and profile skills. Add a `SKILL.md` with a name and description under `.optimal/skills/<name>/` to teach a reusable workflow. [Skill format and discovery](docs/phase-2.md#skills)
-- Enter **/mcp** to browse servers configured in your profile’s `mcp.json`. Optimal supports local stdio and Streamable HTTP. Selecting an entry drafts a prompt. Connecting and calling tools each require approval, including in Full control. [MCP setup](docs/phase-2.md#mcp-servers)
-- Click the **globe** beside the terminal button to [open the browser](docs/phase-2.md#managed-browser) without starting a chat. Enter an address or use **+** to open another tab. Optimal uses an installed Chrome, Edge, Brave or Chromium with a temporary profile. The globe hides and reopens the pane. **×** closes the manual browser and clears its profile.
-- To share the current tab for one task, select **Give tab to agent**, review the site in the prompt box and send your instructions with a tool-capable model. **Take over** pauses the agent for manual input. **Return to agent** resumes it. When the task finishes or you press **Stop**, you keep the open tabs.
-- For a fresh browser that closes with the task, close the manual browser and start a prompt with **/browser**. Try `/browser Open http://localhost:3000 and compare the home and search pages in separate tabs.` Review each new site before allowing access.
-- Ask a tool-capable model to [delegate work to named subagents](docs/phase-2.md#subagents). For example, “Have two read-only subagents review the parser and its tests in parallel. Compare their findings.” Each child has its own conversation, uses the same project and respects the chat’s permissions. You can stop an individual child above the composer. Additional model requests count toward provider usage.
-- Review file diffs, tool output and pending approvals. Reopen conversations from the sidebar.
-- Open the integrated terminal from the toolbar or press **Ctrl + backtick**. Switch between PowerShell and cmd on Windows or your default shell and sh on macOS and Linux. Switching restarts the terminal. Commands you type there run independently of the agent permission menu.
-- Open **Automation** to save prompts, schedule runs, manage the local API or run an advanced JSON request. See [desktop automation](docs/automation.md) for background behavior and scripts.
-
-### Session permissions
-
-Choose the permission level in the composer. For a review that should leave files
-untouched, select **Read only**.
-
-<img src="docs/media/permissions.gif" width="680" alt="Opening the permission menu in Optimal and switching from Ask before edits and commands to Read only">
+## Session permissions
 
 | Project mode | File changes | Agent commands | Built-in Computer Use |
 | --- | --- | --- | --- |
@@ -192,13 +117,16 @@ untouched, select **Read only**.
 | **Ask before edits and commands** (default) | Ask each time | Ask each time | Ask each time |
 | Full control | Automatic | Automatic | Automatic for desktop chats |
 
-![Optimal on Windows waiting for permission to write optimal-demo.txt, with the proposed contents and Allow and Deny buttons visible](docs/media/approval.png)
+**Full control** also skips site approvals for ordinary HTTP(S) browsing in interactive desktop runs outside Plan mode. [Browser limits](docs/phase-2.md#managed-browser)
 
-*The offline demo pauses before writing a file. You can check the destination and contents before choosing Allow or Deny.*
+**File tools can read, write and delete files outside the project without another folder prompt.** Contents may reach the model and remain in history. Shell commands run as you, and file undo cannot reverse their effects. The interactive terminal runs independently of agent permissions.
 
-Selecting a project sets the working directory. **File tools can read, write, and delete local files outside it without a folder prompt.** Their contents can reach the model and remain in history. Operating system permissions and protected-file checks still apply. Use local NTFS on Windows, APFS on macOS or ext4 on Ubuntu. The app can refuse links, special files and unsafe replacements.
+<details>
+<summary>Inspect context usage</summary>
 
-Shell commands run as your user. They can change live files outside the project, and file undo cannot reverse shell effects. Scheduled workflows inherit the saved conversation’s permissions.
+![Context showing the Cache chart and token use for files, shell, thinking, HTTP and media, planning, notices and messages](docs/media/context.png)
+
+</details>
 
 ### Back up and restore conversations
 
@@ -213,6 +141,9 @@ optimal-desktop --data-dir restored-profile
 ## Build from source
 
 Use Rust 1.100.0, the checked-in lockfile and Python 3.11 or later for package verification. Run the build on the target OS.
+
+<details>
+<summary>Build and verify on Windows, macOS or Ubuntu</summary>
 
 ### Windows x64
 
@@ -251,3 +182,5 @@ See [architecture](docs/architecture.md), [engineering guides](docs/phases.md) a
 Run `cargo run --locked -p optimal-desktop -- --parity-smoke` to check permissions, file access, commands, terminal input, scheduling, local API startup and restore in a temporary profile. This uses an offline model.
 
 The [Rust workspace workflow](.github/workflows/workspace.yml) tests Linux and Windows on pull requests and pushes to main. Run it manually to build the Debian package and smoke-test the macOS disk image. Build the Windows installer from the same commit and verify all three checksums before publishing.
+
+</details>

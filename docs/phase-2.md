@@ -29,7 +29,7 @@ Normal desktop runs with a tool-capable model outside Plan mode (including execu
 
 Sharing a tab grants its current origin when you send the prompt. Outside **Full control**, each new origin needs approval, and the browser pane stays open while you review **Allow** or **Deny** (side by side in split view, or above the approval bar on narrow windows). In interactive desktop **Full control** runs outside Plan mode, the managed browser permits HTTP(S) navigation, redirects and actions without asking, including shared tabs for that run. Plan mode, child agents, retries, resume, schedules, the automation API, non-HTTP(S) schemes, password/file/OTP inputs and human verification gates remain restricted or paused.
 
-During agent browsing, an amber **Optimal** cursor glides over the page preview with click ripples, scroll pulses, typing/key feedback and a compact action label that flips away from viewport edges. It persists across tab switches and clears immediately when you click **Take over**.
+During agent browsing, a lime pointer with a white outline follows the same short glide as the Computer Use cursor. Ripples mark clicks and scrolling. A label shows the current action and flips away from the edges of the preview. The cursor persists across tab switches and clears immediately when you click **Take over**.
 
 #### Take over the browser
 

@@ -710,6 +710,12 @@ impl Desktop {
                             .max_w(px(CONVERSATION_WIDTH))
                             .flex_none()
                             .pb_2()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .when_some(self.queued_messages_panel(cx), |dock, panel| {
+                                dock.child(panel)
+                            })
                             .child(self.composer_or_question(
                                 layout.stacked,
                                 motion.question,

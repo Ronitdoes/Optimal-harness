@@ -9,19 +9,27 @@ use gpui_kit::{
 use optimal_workspace::browser::{AgentCursor, CursorAction};
 use std::time::{Duration, Instant};
 
-const CURSOR_OUTLINE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28"><path d="M5.5 3.5 L5.5 22.8 L10.2 18.4 L13.4 25.0 L16.3 23.6 L13.2 17.2 L19.4 17.2 Z" fill="black" stroke="black" stroke-width="2.6" stroke-linejoin="round"/></svg>"#;
-const CURSOR_FILL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28"><path d="M5.5 3.5 L5.5 22.8 L10.2 18.4 L13.4 25.0 L16.3 23.6 L13.2 17.2 L19.4 17.2 Z" fill="black"/></svg>"#;
+macro_rules! pointer_svg {
+    ($stroke:literal) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 5 Q7 3 9 4.5 L24 17 Q25.5 18.5 23 19 L15 20 L8.5 26 Q7 27 7 25 Z" fill="black" stroke="black" stroke-linejoin="round" stroke-width=""#,
+            $stroke,
+            r#""/></svg>"#
+        )
+        .as_bytes()
+    };
+}
 
-const CURSOR_VIEWBOX: f32 = 28.;
-const CURSOR_SIZE: f32 = 24.;
-const HOTSPOT_X: f32 = 5.5 * (CURSOR_SIZE / CURSOR_VIEWBOX);
-const HOTSPOT_Y: f32 = 3.5 * (CURSOR_SIZE / CURSOR_VIEWBOX);
-const CURSOR_FILL: u32 = 0xf0df55;
-const CURSOR_OUTLINE: u32 = 0x201c15;
+const CURSOR_VIEWBOX: f32 = 32.;
+const CURSOR_SIZE: f32 = 26.;
+const HOTSPOT_X: f32 = 7. * (CURSOR_SIZE / CURSOR_VIEWBOX);
+const HOTSPOT_Y: f32 = 4. * (CURSOR_SIZE / CURSOR_VIEWBOX);
+const CURSOR_FILL: u32 = 0xb8dc36;
+const CURSOR_OUTLINE: u32 = 0xffffff;
 const PILL_BG: u32 = 0x231e19eb;
 const PILL_BORDER: u32 = 0x504941ff;
 const PILL_TEXT: u32 = 0xfafafa;
-const MOVE_DURATION: Duration = Duration::from_millis(220);
+const MOVE_DURATION: Duration = Duration::from_millis(80);
 const PULSE_DURATION: Duration = Duration::from_millis(480);
 const PRESS_DURATION: Duration = Duration::from_millis(160);
 const MAX_PULSES: usize = 4;
@@ -293,50 +301,25 @@ impl CursorState {
                 );
             }
         }
-        let pointer = div()
+        let mut pointer = div()
             .absolute()
             .left(px(cx - hotspot_x))
-            .top(px(cy - hotspot_y + press * 1.4))
-            .size(px(size))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.8))
-                    .top(px(1.6))
-                    .size(px(size))
-                    .child(
-                        Icon::default()
-                            .data(CURSOR_OUTLINE_SVG)
-                            .with_size(px(size))
-                            .text_color(rgba(0x00000066)),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(0.))
-                    .size(px(size))
-                    .child(
-                        Icon::default()
-                            .data(CURSOR_OUTLINE_SVG)
-                            .with_size(px(size))
-                            .text_color(rgb(CURSOR_OUTLINE)),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(0.))
-                    .size(px(size))
-                    .child(
-                        Icon::default()
-                            .data(CURSOR_FILL_SVG)
-                            .with_size(px(size))
-                            .text_color(rgb(CURSOR_FILL)),
-                    ),
+            .top(px(cy - hotspot_y))
+            .size(px(size));
+        for (svg, color) in [
+            (pointer_svg!("10"), rgba((CURSOR_FILL << 8) | 0x28)),
+            (pointer_svg!("3"), rgb(CURSOR_OUTLINE)),
+            (pointer_svg!("0"), rgb(CURSOR_FILL)),
+        ] {
+            pointer = pointer.child(
+                div().absolute().inset_0().child(
+                    Icon::default()
+                        .data(svg)
+                        .with_size(px(size))
+                        .text_color(color),
+                ),
             );
+        }
         let (flip_left, flip_up) = pill_flip(nx, ny);
         let mut pill = div()
             .absolute()
@@ -423,7 +406,7 @@ mod tests {
             false,
             start + MOVE_DURATION,
         );
-        let mid = state.position(start + MOVE_DURATION + Duration::from_millis(110), false);
+        let mid = state.position(start + MOVE_DURATION + MOVE_DURATION / 2, false);
         assert!(mid.0 > 0.1 && mid.0 < 0.6);
         assert!(mid.1 > 0.2 && mid.1 < 0.6);
         assert_eq!(
@@ -431,6 +414,20 @@ mod tests {
             (0.6, 0.6)
         );
         assert_eq!(state.position(start, true), (0.6, 0.6));
+    }
+
+    #[test]
+    fn browser_glide_reaches_target_within_computer_use_glide() {
+        let start = Instant::now();
+        let mut state = CursorState::default();
+        state.update(
+            &cursor(900., 400., 1, 0, 0, CursorAction::Move),
+            false,
+            start,
+        );
+        let arrival = start + Duration::from_millis(80);
+        assert_eq!(state.position(arrival, false), (0.9, 0.8));
+        assert!(!state.animating(arrival, false));
     }
 
     #[test]

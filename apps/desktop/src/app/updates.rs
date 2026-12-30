@@ -174,14 +174,18 @@ impl Desktop {
                                 || self.has_awaiting_plan()
                             {
                                 self.clear_suggestion(window, cx);
-                            } else if was_connected
-                                && !is_window_start
-                                && was_active
-                                && !is_active
-                                && let Some(finished) = self.transcript.activity.last_finished_run
-                                && let Some(selected) = self.selected.clone()
+                            } else if was_connected && !is_window_start && was_active && !is_active
                             {
-                                self.maybe_request_suggestion(selected, finished, window, cx);
+                                if !self.queued_messages.is_empty() {
+                                    if crate::features::composer::queue_can_auto_dispatch(self) {
+                                        self.dispatch_next_queued(cx);
+                                    }
+                                } else if let Some(finished) =
+                                    self.transcript.activity.last_finished_run
+                                    && let Some(selected) = self.selected.clone()
+                                {
+                                    self.maybe_request_suggestion(selected, finished, window, cx);
+                                }
                             }
                             if let Some(selected) = self.selected.clone() {
                                 let running = self.is_session_running(&selected);

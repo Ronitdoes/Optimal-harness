@@ -605,25 +605,17 @@ impl Desktop {
                                     .gap_1()
                                     .flex_none()
                                     .child(self.permission_picker(compact, cx))
-                                    .when(
-                                        active
-                                            && self.draft_has_text
-                                            && self.attachments.is_empty()
-                                            && !self.plan_mode,
-                                        |bar| {
-                                            bar.child(
-                                                button("steer", "Steer")
-                                                    .small()
-                                                    .disabled(locked)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.submit(window, cx);
-                                                            this.focus_prompt(window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                        },
-                                    )
+                                    .when(active && has_draft, |bar| {
+                                        bar.child(
+                                            button("queue-message", "Queue")
+                                                .small()
+                                                .disabled(locked || self.attachment_picker_open)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.submit(window, cx);
+                                                    this.focus_prompt(window, cx);
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         run_button(active, cx)
                                             .disabled(

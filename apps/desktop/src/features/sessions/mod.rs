@@ -21,6 +21,8 @@ struct SessionView {
     draft: String,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<String>,
+    queued_messages: std::collections::VecDeque<crate::features::composer::QueuedMessage>,
+    queued_expanded: bool,
     attachments: Vec<PromptAttachment>,
     plan_mode: bool,
     transcript: Transcript,
@@ -120,6 +122,8 @@ impl Desktop {
             draft: self.fields.prompt.read(cx).value().to_string(),
             prompt_history_index: self.prompt_history_index.take(),
             prompt_history_draft: self.prompt_history_draft.take(),
+            queued_messages: mem::take(&mut self.queued_messages),
+            queued_expanded: mem::replace(&mut self.queued_expanded, true),
             attachments: mem::take(&mut self.attachments),
             plan_mode: mem::take(&mut self.plan_mode),
             transcript: mem::take(&mut self.transcript),
@@ -202,6 +206,8 @@ impl Desktop {
         self.prompt_history_index = None;
         self.prompt_history_draft = None;
         self.prompt_history_applied_text = None;
+        self.queued_messages.clear();
+        self.queued_expanded = true;
         if let Some(saved) = self
             .open_sessions
             .iter_mut()
@@ -211,6 +217,8 @@ impl Desktop {
             draft = saved.draft;
             self.prompt_history_index = saved.prompt_history_index;
             self.prompt_history_draft = saved.prompt_history_draft;
+            self.queued_messages = saved.queued_messages;
+            self.queued_expanded = saved.queued_expanded;
             self.attachments = saved.attachments;
             self.plan_mode = saved.plan_mode;
             self.transcript = saved.transcript;

@@ -5,6 +5,7 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         ArrowLeftRight,
+        ArrowRight,
         Brain,
         Circle,
         CircleCheck,
@@ -22,10 +23,12 @@ gpui_kit::assets::icon_assets!(
         ListTodo,
         MessageSquare,
         MousePointer2,
+        Pencil,
         ShieldAlert,
         SlidersHorizontal,
         Sparkles,
         TextWrap,
+        Trash,
         Wrench
     ]
 );
