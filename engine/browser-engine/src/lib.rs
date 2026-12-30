@@ -1,6 +1,7 @@
 pub mod agent;
 #[cfg(feature = "cef")]
 mod cef_runtime;
+pub mod linux_sandbox;
 pub mod policy;
 pub mod profile;
 pub mod protocol;
@@ -21,11 +22,22 @@ pub unsafe extern "C" fn RunWinMain(
     let main_args = cef::MainArgs {
         instance: cef::sys::HINSTANCE(h_instance.cast()),
     };
-    let exit_code = cef::execute_process(Some(&main_args), None, sandbox_info.cast());
+    let mut app = cef_runtime::subprocess_app();
+    let exit_code = cef::execute_process(Some(&main_args), Some(&mut app), sandbox_info.cast());
     if exit_code >= 0 {
         return exit_code;
     }
     run_browser_with_args(sandbox_info, Some(main_args))
+}
+
+#[cfg(feature = "cef")]
+pub fn run_helper(windows_sandbox_info: *mut std::ffi::c_void) -> i32 {
+    cef_runtime::run_helper(windows_sandbox_info)
+}
+
+#[cfg(not(feature = "cef"))]
+pub fn run_helper(_windows_sandbox_info: *mut std::ffi::c_void) -> i32 {
+    1
 }
 
 #[cfg(feature = "cef")]
@@ -38,6 +50,11 @@ fn run_browser_with_args(
     windows_sandbox_info: *mut std::ffi::c_void,
     main_args_override: Option<cef::MainArgs>,
 ) -> i32 {
+    #[cfg(unix)]
+    if std::env::args_os().any(|arg| arg.to_string_lossy().starts_with("--type=")) {
+        return cef_runtime::run_helper(windows_sandbox_info);
+    }
+
     use std::{sync::mpsc, thread, time::Duration};
 
     let (in_tx, in_rx) = mpsc::sync_channel::<HostMsg>(64);
@@ -56,7 +73,7 @@ fn run_browser_with_args(
         let _ = in_tx.send(HostMsg::Shutdown);
     });
 
-    thread::spawn(move || {
+    let writer = thread::spawn(move || {
         let mut stdout = io::stdout().lock();
         while let Ok(msg) = out_rx.recv() {
             let Ok(mut bytes) = serde_json::to_vec(&msg) else {
@@ -81,6 +98,8 @@ fn run_browser_with_args(
         let _ = out_tx.try_send(EngineMsg::Error {
             message: "Unsupported IPC protocol version.".into(),
         });
+        drop(out_tx);
+        let _ = writer.join();
         return 1;
     }
 
@@ -103,6 +122,8 @@ fn run_browser_with_args(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    drop(runtime);
+    let _ = writer.join();
     0
 }
 

@@ -141,6 +141,49 @@ pub struct Runtime {
     _loader: cef::library_loader::LibraryLoader,
 }
 
+pub fn subprocess_app() -> App {
+    OptimalCefApp::new(None)
+}
+
+#[cfg(unix)]
+fn unix_args() -> (Vec<std::ffi::CString>, Vec<*const std::ffi::c_char>) {
+    use std::os::unix::ffi::OsStrExt;
+    let c_args: Vec<std::ffi::CString> = std::env::args_os()
+        .filter_map(|arg| std::ffi::CString::new(arg.as_bytes()).ok())
+        .collect();
+    let argv: Vec<*const std::ffi::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+    (c_args, argv)
+}
+
+pub fn run_helper(windows_sandbox_info: *mut std::ffi::c_void) -> i32 {
+    #[cfg(target_os = "macos")]
+    let _loader = {
+        let exe = std::env::current_exe().expect("current_exe");
+        let loader = cef::library_loader::LibraryLoader::new(&exe, false);
+        if !loader.load() {
+            return 1;
+        }
+        loader
+    };
+    let _ = cef::api_hash(sys::CEF_API_VERSION_LAST, 0);
+    #[cfg(unix)]
+    let (_c_args, argv) = unix_args();
+    #[cfg(unix)]
+    let main_args = cef::MainArgs {
+        argc: argv.len() as i32,
+        argv: argv.as_ptr() as *mut *mut _,
+    };
+    #[cfg(windows)]
+    let main_args = cef::args::Args::new().as_main_args().clone();
+    let mut app = subprocess_app();
+    let exit_code = cef::execute_process(
+        Some(&main_args),
+        Some(&mut app),
+        windows_sandbox_info.cast(),
+    );
+    exit_code.max(0)
+}
+
 impl Runtime {
     pub fn initialize(
         profile_dir: Option<&std::path::Path>,
@@ -150,11 +193,22 @@ impl Runtime {
         main_args_override: Option<cef::MainArgs>,
     ) -> Self {
         let cookie_key = if cfg!(target_os = "macos") {
-            Some(CookieKey::Mock)
+            let use_mock = std::env::var_os("OPTIMAL_BROWSER_MOCK_KEYCHAIN")
+                .is_some_and(|v| v == "1")
+                || !cfg!(feature = "macos-keychain");
+            Some(if use_mock {
+                CookieKey::Mock
+            } else {
+                CookieKey::Keychain
+            })
         } else {
             None
         };
         let profile = Profile::open(profile_dir, allow_persistent, cookie_key);
+        #[cfg(target_os = "linux")]
+        let linux_sandbox = crate::linux_sandbox::probe();
+        #[cfg(target_os = "linux")]
+        eprintln!("{}", linux_sandbox.diagnostic_line());
 
         #[cfg(target_os = "macos")]
         let loader = {
@@ -167,19 +221,12 @@ impl Runtime {
         let _ = cef::api_hash(sys::CEF_API_VERSION_LAST, 0);
 
         #[cfg(unix)]
-        let exe_str = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.into_os_string().into_string().ok())
-            .unwrap_or_else(|| "optimal-browser-engine".into());
-        #[cfg(unix)]
-        let c_exe = std::ffi::CString::new(exe_str).unwrap();
-        #[cfg(unix)]
-        let argv = [c_exe.as_ptr()];
+        let (_c_args, argv) = unix_args();
         #[cfg(unix)]
         let main_args = {
             let _ = main_args_override;
             cef::MainArgs {
-                argc: 1,
+                argc: argv.len() as i32,
                 argv: argv.as_ptr() as *mut *mut _,
             }
         };
@@ -207,6 +254,9 @@ impl Runtime {
                 .unwrap_or_default(),
             windowless_rendering_enabled: 1,
             external_message_pump: 1,
+            #[cfg(target_os = "linux")]
+            no_sandbox: i32::from(!linux_sandbox.is_enabled()),
+            #[cfg(not(target_os = "linux"))]
             no_sandbox: i32::from(cfg!(windows) && windows_sandbox_info.is_null()),
             root_cache_path: CefString::from(profile.root.to_string_lossy().as_ref()),
             cache_path: CefString::from(profile.cache.to_string_lossy().as_ref()),
@@ -982,6 +1032,10 @@ impl Drop for Runtime {
             }
         }
         self.tabs.clear();
+        for _ in 0..20 {
+            cef::do_message_loop_work();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         cef::shutdown();
         let _ = self.profile.persistent;
     }
@@ -1020,7 +1074,15 @@ wrap_app! {
             cmd.append_switch(Some(&"noerrdialogs".into()));
             cmd.append_switch(Some(&"hide-crash-restore-bubble".into()));
             #[cfg(target_os = "macos")]
-            cmd.append_switch(Some(&"use-mock-keychain".into()));
+            if std::env::var_os("OPTIMAL_BROWSER_MOCK_KEYCHAIN").is_some_and(|v| v == "1")
+                || !cfg!(feature = "macos-keychain")
+            {
+                cmd.append_switch(Some(&"use-mock-keychain".into()));
+            }
+            #[cfg(target_os = "linux")]
+            if !crate::linux_sandbox::probe().is_enabled() {
+                cmd.append_switch(Some(&"no-sandbox".into()));
+            }
             #[cfg(target_os = "linux")]
             cmd.append_switch_with_value(Some(&"password-store".into()), Some(&"basic".into()));
             cmd.append_switch_with_value(

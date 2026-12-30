@@ -234,7 +234,12 @@ pub struct SidecarManifest {
     pub artifact: String,
     pub engine_version: u32,
     pub cef_version: String,
+    #[serde(default)]
     pub targets: BTreeMap<String, SidecarTarget>,
+    #[serde(default)]
+    pub cef_targets: BTreeMap<String, SidecarTarget>,
+    #[serde(default)]
+    pub wrapper_targets: BTreeMap<String, SidecarTarget>,
 }
 
 impl SidecarManifest {
@@ -248,22 +253,34 @@ impl SidecarManifest {
         if self.engine_version == 0 || self.cef_version.trim().is_empty() {
             return Err("missing sidecar version metadata");
         }
-        if self.targets.is_empty() {
+        if self.cef_version.contains(['/', '\\']) || self.cef_version.contains("..") {
+            return Err("invalid sidecar cef_version");
+        }
+        let has_combined = !self.targets.is_empty();
+        let has_split = !self.cef_targets.is_empty() && !self.wrapper_targets.is_empty();
+        if !has_combined && !has_split {
             return Err("sidecar manifest contains no targets");
         }
-        for (target, entry) in &self.targets {
-            if target.trim().is_empty() || entry.size == 0 {
-                return Err("invalid sidecar target entry");
-            }
-            if !is_valid_sha256_hex(&entry.sha256) {
-                return Err("invalid sidecar target sha256");
-            }
-            if !entry.url.starts_with("https://") && !is_safe_relative_archive(&entry.url) {
-                return Err("invalid sidecar target url");
-            }
-        }
+        validate_target_map(&self.targets)?;
+        validate_target_map(&self.cef_targets)?;
+        validate_target_map(&self.wrapper_targets)?;
         Ok(())
     }
+}
+
+fn validate_target_map(map: &BTreeMap<String, SidecarTarget>) -> Result<(), &'static str> {
+    for (target, entry) in map {
+        if target.trim().is_empty() || entry.size == 0 {
+            return Err("invalid sidecar target entry");
+        }
+        if !is_valid_sha256_hex(&entry.sha256) {
+            return Err("invalid sidecar target sha256");
+        }
+        if !entry.url.starts_with("https://") && !is_safe_relative_archive(&entry.url) {
+            return Err("invalid sidecar target url");
+        }
+    }
+    Ok(())
 }
 
 pub fn sidecar_enabled() -> bool {
@@ -271,23 +288,28 @@ pub fn sidecar_enabled() -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("cef"))
 }
 
-pub fn locate_sidecar(data_dir: &Path) -> Option<PathBuf> {
+pub(super) fn sidecar_binary_in(root: &Path) -> PathBuf {
     #[cfg(windows)]
-    let candidate = data_dir
-        .join("browser-engine")
-        .join("optimal-browser-engine.exe");
+    let candidate = root.join("optimal-browser-engine.exe");
     #[cfg(target_os = "macos")]
-    let candidate = data_dir
-        .join("browser-engine")
+    let candidate = root
         .join("Optimal Browser Engine.app")
         .join("Contents")
         .join("MacOS")
         .join("optimal-browser-engine");
     #[cfg(all(unix, not(target_os = "macos")))]
-    let candidate = data_dir
-        .join("browser-engine")
-        .join("optimal-browser-engine");
-    candidate.is_file().then_some(candidate)
+    let candidate = root.join("optimal-browser-engine");
+    candidate
+}
+
+pub fn locate_sidecar(data_dir: &Path) -> Option<PathBuf> {
+    let base = data_dir.join("browser-engine");
+    let versioned = sidecar_binary_in(&base.join(SIDECAR_ENGINE_VERSION.to_string()));
+    if versioned.is_file() {
+        return Some(versioned);
+    }
+    let legacy = sidecar_binary_in(&base);
+    legacy.is_file().then_some(legacy)
 }
 
 fn is_valid_sha256_hex(value: &str) -> bool {
@@ -348,8 +370,36 @@ mod tests {
                     sha256: sha.clone(),
                 },
             )]),
+            cef_targets: BTreeMap::new(),
+            wrapper_targets: BTreeMap::new(),
         };
         assert_eq!(manifest.validate(), Ok(()));
+
+        let split = SidecarManifest {
+            targets: BTreeMap::new(),
+            cef_targets: BTreeMap::from([(
+                "windows-x64".into(),
+                SidecarTarget {
+                    url: "optimal-cef-158.0.7-windows-x64.tar.zst".into(),
+                    size: 2048,
+                    sha256: sha.clone(),
+                },
+            )]),
+            wrapper_targets: BTreeMap::from([(
+                "windows-x64".into(),
+                SidecarTarget {
+                    url: "optimal-browser-wrapper-1-windows-x64.tar.zst".into(),
+                    size: 512,
+                    sha256: sha.clone(),
+                },
+            )]),
+            ..manifest.clone()
+        };
+        assert_eq!(split.validate(), Ok(()));
+
+        let mut bad_cef = split.clone();
+        bad_cef.cef_version = "../escape".into();
+        assert!(bad_cef.validate().is_err());
 
         manifest.targets.get_mut("windows-x64").unwrap().url = "../evil.tar.zst".into();
         assert!(manifest.validate().is_err());
@@ -361,29 +411,22 @@ mod tests {
     }
 
     #[test]
-    fn locate_sidecar_checks_expected_binary() {
+    fn locate_sidecar_checks_versioned_then_legacy_binary() {
         let root = tempfile::tempdir().unwrap();
         assert!(locate_sidecar(root.path()).is_none());
-        #[cfg(windows)]
-        let path = root
-            .path()
-            .join("browser-engine")
-            .join("optimal-browser-engine.exe");
-        #[cfg(target_os = "macos")]
-        let path = root
-            .path()
-            .join("browser-engine")
-            .join("Optimal Browser Engine.app")
-            .join("Contents")
-            .join("MacOS")
-            .join("optimal-browser-engine");
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let path = root
-            .path()
-            .join("browser-engine")
-            .join("optimal-browser-engine");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"bin").unwrap();
-        assert_eq!(locate_sidecar(root.path()), Some(path));
+        let legacy = sidecar_binary_in(&root.path().join("browser-engine"));
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"legacy").unwrap();
+        assert_eq!(locate_sidecar(root.path()), Some(legacy));
+
+        let versioned = sidecar_binary_in(
+            &root
+                .path()
+                .join("browser-engine")
+                .join(SIDECAR_ENGINE_VERSION.to_string()),
+        );
+        std::fs::create_dir_all(versioned.parent().unwrap()).unwrap();
+        std::fs::write(&versioned, b"versioned").unwrap();
+        assert_eq!(locate_sidecar(root.path()), Some(versioned));
     }
 }

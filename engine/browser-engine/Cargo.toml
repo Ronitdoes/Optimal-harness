@@ -23,6 +23,7 @@ path = "src/bin/optimal_browser_engine_helper.rs"
 [features]
 default = ["cef"]
 cef = ["dep:cef", "dep:cef-dll-sys", "dep:png", "dep:base64"]
+macos-keychain = []
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
