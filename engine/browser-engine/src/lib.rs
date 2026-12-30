@@ -76,11 +76,15 @@ fn run_browser_with_args(
     let writer = thread::spawn(move || {
         let mut stdout = io::stdout().lock();
         while let Ok(msg) = out_rx.recv() {
+            let done = matches!(msg, EngineMsg::Closed);
             let Ok(mut bytes) = serde_json::to_vec(&msg) else {
+                if done {
+                    break;
+                }
                 continue;
             };
             bytes.push(b'\n');
-            if stdout.write_all(&bytes).is_err() || stdout.flush().is_err() {
+            if stdout.write_all(&bytes).is_err() || stdout.flush().is_err() || done {
                 break;
             }
         }

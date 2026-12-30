@@ -49,17 +49,25 @@ jobs:
         run: cargo build --locked --release --bins
       - name: Package Windows sidecar
         if: runner.os == 'Windows'
-        run: pwsh -NoProfile -File engine/browser-engine/scripts/package-windows.ps1
+        run: |
+          pwsh -NoProfile -File engine/browser-engine/scripts/package-windows.ps1
+          pwsh -NoProfile -File engine/browser-engine/scripts/package-windows.ps1 -Out engine/browser-engine/target/dist/wrapper -Component wrapper
       - name: Package Linux sidecar
         if: runner.os == 'Linux'
-        run: bash engine/browser-engine/scripts/package-linux.sh
+        run: |
+          bash engine/browser-engine/scripts/package-linux.sh
+          bash engine/browser-engine/scripts/package-linux.sh engine/browser-engine/target/dist/wrapper wrapper
       - name: Package macOS sidecar
         if: runner.os == 'macOS'
-        run: bash engine/browser-engine/scripts/package-macos.sh
+        run: |
+          bash engine/browser-engine/scripts/package-macos.sh
+          bash engine/browser-engine/scripts/package-macos.sh engine/browser-engine/target/dist/wrapper wrapper
       - name: Verify checksum (Unix)
         if: runner.os != 'Windows'
         working-directory: engine/browser-engine/target/dist
-        run: shasum -a 256 -c ./*.sha256
+        run: |
+          shasum -a 256 -c ./*.sha256
+          (cd wrapper && shasum -a 256 -c ./*.sha256)
       - uses: actions/upload-artifact@v4
         with:
           name: optimal-browser-engine-${{ matrix.os }}
@@ -67,4 +75,12 @@ jobs:
             engine/browser-engine/target/dist/*.tar.zst
             engine/browser-engine/target/dist/*.sha256
             engine/browser-engine/target/dist/index.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optimal-browser-wrapper-${{ matrix.os }}
+          path: |
+            engine/browser-engine/target/dist/wrapper/*.tar.zst
+            engine/browser-engine/target/dist/wrapper/*.sha256
+            engine/browser-engine/target/dist/wrapper/index.json
           if-no-files-found: error

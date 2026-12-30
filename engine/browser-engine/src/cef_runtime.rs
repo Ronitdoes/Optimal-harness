@@ -72,15 +72,33 @@ ServiceWorkerPaymentApps,TranslationAPI,LanguageDetectionAPI,OptimizationHints,\
 OptimizationHintsFetching,Translate,FencedFrames";
 
 #[derive(Clone)]
-pub struct Out(std::sync::mpsc::SyncSender<EngineMsg>);
+pub struct Out(Arc<Mutex<Option<std::sync::mpsc::SyncSender<EngineMsg>>>>);
 
 impl Out {
+    pub fn new(tx: std::sync::mpsc::SyncSender<EngineMsg>) -> Self {
+        Self(Arc::new(Mutex::new(Some(tx))))
+    }
+
     pub fn send(&self, msg: EngineMsg) {
-        let _ = self.0.send(msg);
+        let tx = self.0.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(msg);
+        }
+    }
+
+    pub fn try_send(&self, msg: EngineMsg) {
+        let tx = self.0.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let _ = tx.try_send(msg);
+        }
     }
 
     pub fn try_send_frame(&self, msg: EngineMsg) {
-        let _ = self.0.try_send(msg);
+        self.try_send(msg);
+    }
+
+    pub fn close(&self) {
+        self.0.lock().unwrap().take();
     }
 }
 
@@ -278,7 +296,7 @@ impl Runtime {
         );
         assert_eq!(ok, 1, "cef::initialize failed");
 
-        let out = Out(out_tx);
+        let out = Out::new(out_tx);
         out.send(EngineMsg::Ready {
             protocol_version: PROTOCOL_VERSION,
             engine_version: ENGINE_VERSION,
@@ -1036,6 +1054,7 @@ impl Drop for Runtime {
             cef::do_message_loop_work();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        self.out.close();
         cef::shutdown();
         let _ = self.profile.persistent;
     }
@@ -1220,7 +1239,7 @@ wrap_life_span_handler! {
             let url = target_url
                 .map(|raw| raw.to_string())
                 .unwrap_or_default();
-            self.out.send(EngineMsg::PopupBlocked {
+            self.out.try_send(EngineMsg::PopupBlocked {
                 tab_id: self.tab_id,
                 url,
                 user_gesture: user_gesture != 0,
@@ -1252,7 +1271,7 @@ wrap_jsdialog_handler! {
             if let Some(cb) = callback {
                 cb.cont(0, None);
             }
-            self.out.send(EngineMsg::Notice {
+            self.out.try_send(EngineMsg::Notice {
                 tab_id: self.tab_id,
                 message: "Dialog dismissed".into(),
             });
@@ -1317,7 +1336,7 @@ wrap_request_handler! {
                 self.policy.origin.lock().unwrap().permits_subframe(&url)
             };
             if !allowed {
-                self.out.send(EngineMsg::Notice {
+                self.out.try_send(EngineMsg::Notice {
                     tab_id: self.tab_id,
                     message: "Navigation blocked by origin policy.".into(),
                 });
