@@ -1,7 +1,7 @@
 use crate::{
     agent::{
         AgentState, build_observe_script, build_point_script, build_search_script, key_spec,
-        wrap_reply_script,
+        next_nonce, wrap_reply_script,
     },
     policy::{OriginPolicy, is_about_blank},
     profile::{CookieKey, Profile},
@@ -112,6 +112,7 @@ enum PendingKind {
 
 struct PendingAgent {
     request_id: u64,
+    nonce: String,
     tab_id: u64,
     kind: PendingKind,
 }
@@ -119,6 +120,7 @@ struct PendingAgent {
 struct AgentReply {
     tab_id: u64,
     request_id: u64,
+    nonce: String,
     payload: String,
 }
 
@@ -506,11 +508,16 @@ impl Runtime {
                     self.send_agent_err(request_id, "stale_observation", "No main frame.");
                     return;
                 };
-                let script =
-                    wrap_reply_script(request_id, &build_observe_script(offset, text_offset));
+                let nonce = next_nonce(request_id);
+                let script = wrap_reply_script(
+                    request_id,
+                    &nonce,
+                    &build_observe_script(offset, text_offset),
+                );
                 let script_url = CefString::from("optimal-agent-observe.js");
                 self.pending_agent = Some(PendingAgent {
                     request_id,
+                    nonce,
                     tab_id,
                     kind: PendingKind::Observe { screenshot },
                 });
@@ -660,10 +667,13 @@ impl Runtime {
                             self.send_agent_err(request_id, "stale_observation", "No main frame.");
                             return;
                         };
-                        let script = wrap_reply_script(request_id, &build_search_script(&text));
+                        let nonce = next_nonce(request_id);
+                        let script =
+                            wrap_reply_script(request_id, &nonce, &build_search_script(&text));
                         let script_url = CefString::from("optimal-agent-search.js");
                         self.pending_agent = Some(PendingAgent {
                             request_id,
+                            nonce,
                             tab_id,
                             kind: PendingKind::Search,
                         });
@@ -693,11 +703,13 @@ impl Runtime {
                             self.send_agent_err(request_id, "stale_observation", "No main frame.");
                             return;
                         };
+                        let nonce = next_nonce(request_id);
                         let script =
-                            wrap_reply_script(request_id, &build_point_script(index, kind));
+                            wrap_reply_script(request_id, &nonce, &build_point_script(index, kind));
                         let script_url = CefString::from("optimal-agent-point.js");
                         self.pending_agent = Some(PendingAgent {
                             request_id,
+                            nonce,
                             tab_id,
                             kind: PendingKind::Point { action },
                         });
@@ -713,10 +725,9 @@ impl Runtime {
     }
 
     fn finish_agent_reply(&mut self, reply: AgentReply) {
-        let Some(pending) = self
-            .pending_agent
-            .take_if(|p| p.request_id == reply.request_id && p.tab_id == reply.tab_id)
-        else {
+        let Some(pending) = self.pending_agent.take_if(|p| {
+            p.request_id == reply.request_id && p.tab_id == reply.tab_id && p.nonce == reply.nonce
+        }) else {
             return;
         };
         let Ok(value) = serde_json::from_str::<Value>(&reply.payload) else {
@@ -1044,13 +1055,19 @@ wrap_v8_handler! {
                 .and_then(|v| v.as_ref())
                 .map(|v| v.int_value().max(0) as u64)
                 .unwrap_or(0);
-            let payload = args
+            let nonce = args
                 .get(1)
                 .and_then(|v| v.as_ref())
                 .filter(|v| v.is_string() != 0)
                 .map(|v| CefString::from(&v.string_value()).to_string())
                 .unwrap_or_default();
-            if request_id == 0 || payload.len() > 512 * 1024 {
+            let payload = args
+                .get(2)
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| CefString::from(&v.string_value()).to_string())
+                .unwrap_or_default();
+            if request_id == 0 || nonce.len() != 32 || payload.len() > 512 * 1024 {
                 return 1;
             }
             if let Some(frame) = cef::v8_context_get_current_context()
@@ -1061,7 +1078,8 @@ wrap_v8_handler! {
                 && let Some(list) = msg.argument_list()
             {
                 list.set_string(0, Some(&CefString::from(request_id.to_string().as_str())));
-                list.set_string(1, Some(&CefString::from(payload.as_str())));
+                list.set_string(1, Some(&CefString::from(nonce.as_str())));
+                list.set_string(2, Some(&CefString::from(payload.as_str())));
                 frame.send_process_message(sys::cef_process_id_t::PID_BROWSER.into(), Some(&mut msg));
             }
             1
@@ -1425,17 +1443,19 @@ wrap_client! {
                 return 0;
             }
             if let Some(args) = msg.argument_list()
-                && args.size() >= 2
+                && args.size() >= 3
             {
                 let request_id = CefString::from(&args.string(0))
                     .to_string()
                     .parse::<u64>()
                     .unwrap_or(0);
-                let payload = CefString::from(&args.string(1)).to_string();
-                if request_id > 0 && payload.len() <= 512 * 1024 {
+                let nonce = CefString::from(&args.string(1)).to_string();
+                let payload = CefString::from(&args.string(2)).to_string();
+                if request_id > 0 && nonce.len() == 32 && payload.len() <= 512 * 1024 {
                     let _ = self.inner.agent_reply_tx.try_send(AgentReply {
                         tab_id: self.inner.tab_id,
                         request_id,
+                        nonce,
                         payload,
                     });
                 }

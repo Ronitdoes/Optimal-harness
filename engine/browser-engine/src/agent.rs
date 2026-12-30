@@ -5,6 +5,12 @@ use crate::{
 use serde_json::{Value, json};
 use url::Url;
 
+use std::{
+    collections::hash_map::RandomState,
+    hash::BuildHasher,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 pub const MAX_ELEMENTS: usize = 80;
 pub const MAX_STEPS: usize = 120;
 const PAGE_SCRIPT: &str = include_str!("page.js");
@@ -89,9 +95,19 @@ pub fn build_search_script(text: &str) -> String {
     format!("({PAGE_SCRIPT})({args})")
 }
 
-pub fn wrap_reply_script(request_id: u64, expression: &str) -> String {
+pub fn next_nonce(request_id: u64) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let a = RandomState::new().hash_one((request_id, nanos));
+    let b = RandomState::new().hash_one((nanos, request_id.wrapping_mul(0x9e3779b97f4a7c15)));
+    format!("{a:016x}{b:016x}")
+}
+
+pub fn wrap_reply_script(request_id: u64, nonce: &str, expression: &str) -> String {
+    let nonce_json = json!(nonce);
     format!(
-        "(() => {{ try {{ const r = {expression}; if (typeof window.__optimal_agent_reply === 'function') {{ window.__optimal_agent_reply({request_id}, JSON.stringify(r ?? null)); }} }} catch (e) {{ if (typeof window.__optimal_agent_reply === 'function') {{ window.__optimal_agent_reply({request_id}, JSON.stringify({{error: 'script_error'}})); }} }} }})()"
+        "(() => {{ try {{ const r = {expression}; if (typeof window.__optimal_agent_reply === 'function') {{ window.__optimal_agent_reply({request_id}, {nonce_json}, JSON.stringify(r ?? null)); }} }} catch (e) {{ if (typeof window.__optimal_agent_reply === 'function') {{ window.__optimal_agent_reply({request_id}, {nonce_json}, JSON.stringify({{error: 'script_error'}})); }} }} }})()"
     )
 }
 
@@ -270,9 +286,13 @@ mod tests {
         assert!(point.contains("\"index\":4"));
         assert!(point.contains("\"action\":\"click\""));
 
-        let wrapped = wrap_reply_script(7, &build_search_script("hello"));
-        assert!(wrapped.contains("__optimal_agent_reply(7,"));
+        let wrapped = wrap_reply_script(7, "abc123", &build_search_script("hello"));
+        assert!(wrapped.contains("__optimal_agent_reply(7, \"abc123\","));
         assert!(wrapped.contains("\"search\":\"hello\""));
+        let n1 = next_nonce(1);
+        let n2 = next_nonce(1);
+        assert_eq!(n1.len(), 32);
+        assert_ne!(n1, n2);
     }
 
     #[test]

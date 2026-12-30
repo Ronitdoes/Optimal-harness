@@ -7,6 +7,7 @@ mod panel;
 mod profile;
 mod protocol;
 mod sidecar;
+pub mod sidecar_install;
 pub mod sidecar_protocol;
 mod tabs;
 pub use panel::{AgentCursor, Control, CursorAction, Panel, PanelState, TabInfo};
