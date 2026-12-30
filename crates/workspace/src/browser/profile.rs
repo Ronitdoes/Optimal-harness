@@ -7,8 +7,16 @@ use std::{
 const LOCK_FILE: &str = "engine.lock";
 
 pub(super) enum ProfileLease {
-    Persistent { path: PathBuf, _lock: File },
+    Persistent { path: PathBuf, lock: File },
     Temporary(tempfile::TempDir),
+}
+
+impl Drop for ProfileLease {
+    fn drop(&mut self) {
+        if let Self::Persistent { lock, .. } = self {
+            let _ = lock.unlock();
+        }
+    }
 }
 
 impl ProfileLease {
@@ -31,7 +39,7 @@ pub(super) fn open_profile(preferred: Option<&Path>) -> io::Result<ProfileLease>
     {
         return Ok(ProfileLease::Persistent {
             path: dir.to_path_buf(),
-            _lock: lock,
+            lock,
         });
     }
     let temp = tempfile::Builder::new()
@@ -53,7 +61,7 @@ pub fn clear_profile_data(dir: &Path) -> io::Result<()> {
         ));
     }
     let lock_path = dir.join(LOCK_FILE);
-    let _guard = match fs::symlink_metadata(&lock_path) {
+    let guard = match fs::symlink_metadata(&lock_path) {
         Ok(_) => {
             let file = File::options().read(true).write(true).open(&lock_path)?;
             file.try_lock().map_err(|_| {
@@ -67,20 +75,26 @@ pub fn clear_profile_data(dir: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path == lock_path {
-            continue;
+    let result = (|| {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path == lock_path {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
         }
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
-        }
+        Ok(())
+    })();
+    if let Some(file) = guard {
+        let _ = file.unlock();
     }
-    Ok(())
+    result
 }
 
 fn try_acquire_lock(dir: &Path) -> io::Result<Option<File>> {
