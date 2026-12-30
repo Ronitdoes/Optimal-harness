@@ -1,12 +1,16 @@
 use super::{
-    Backend, CHANNEL_CAPACITY, Event, Failure, LaunchOptions, Result, TabInfo,
-    panel::{Control, Display},
+    Backend, CHANNEL_CAPACITY, Event, Failure, LaunchOptions, Result, STEP_TIMEOUT, Step, TabInfo,
+    panel::{AgentCursor, Control, CursorAction, Display},
     sidecar_protocol::{
-        MAX_FRAME_LINE_BYTES, SIDECAR_PROTOCOL_VERSION, SidecarEngineMsg, SidecarFrameFormat,
-        SidecarHostMsg,
+        MAX_FRAME_LINE_BYTES, MAX_SCREENSHOT_BASE64_BYTES, MAX_SCREENSHOTS_PER_RUN,
+        SIDECAR_PROTOCOL_VERSION, SidecarAgentAction, SidecarAgentRequest, SidecarEngineMsg,
+        SidecarFrameFormat, SidecarHostMsg,
     },
 };
-use optimal_core::browser;
+use optimal_core::{
+    browser::{self, Action, Request},
+    tools::{ToolFailureCode, ToolOutcome},
+};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
@@ -16,9 +20,16 @@ use std::{
         mpsc::{Receiver, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+struct PendingStep {
+    request_id: u64,
+    step: Step,
+    capture: bool,
+    deadline: Instant,
+}
 
 pub(super) struct SidecarBackend {
     child: Child,
@@ -29,6 +40,12 @@ pub(super) struct SidecarBackend {
     active_tab: u64,
     manual_origin_allowed: bool,
     origins: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    next_request_id: u64,
+    pending_step: Option<PendingStep>,
+    screenshots: usize,
+    cursor_seq: u64,
+    click_seq: u64,
+    scroll_seq: u64,
 }
 
 impl SidecarBackend {
@@ -60,6 +77,12 @@ impl SidecarBackend {
             active_tab: 0,
             manual_origin_allowed: options.automatic,
             origins: options.origins,
+            next_request_id: 0,
+            pending_step: None,
+            screenshots: 0,
+            cursor_seq: 0,
+            click_seq: 0,
+            scroll_seq: 0,
         };
         let profile_dir = options
             .profile_dir
@@ -145,6 +168,76 @@ impl SidecarBackend {
                     state.cursor = None;
                     state.verification_required = Some(reason);
                 });
+            }
+            SidecarEngineMsg::Cursor {
+                x,
+                y,
+                viewport_w,
+                viewport_h,
+                action,
+                ..
+            } => {
+                if !self.display.manual() && x.is_finite() && y.is_finite() {
+                    let action = parse_cursor_action(&action);
+                    self.cursor_seq += 1;
+                    if action == CursorAction::Click {
+                        self.click_seq += 1;
+                    } else if action == CursorAction::Scroll {
+                        self.scroll_seq += 1;
+                    }
+                    let cursor = AgentCursor {
+                        x,
+                        y,
+                        viewport_w: viewport_w.max(1.0),
+                        viewport_h: viewport_h.max(1.0),
+                        seq: self.cursor_seq,
+                        click_seq: self.click_seq,
+                        scroll_seq: self.scroll_seq,
+                        action,
+                    };
+                    self.display
+                        .0
+                        .send_modify(|state| state.cursor = Some(cursor));
+                }
+            }
+            SidecarEngineMsg::AgentStepResult {
+                request_id,
+                ok,
+                result,
+                error_code,
+                error_message,
+                screenshot_b64,
+            } => {
+                if let Some(pending) = self
+                    .pending_step
+                    .take_if(|entry| entry.request_id == request_id)
+                {
+                    let outcome = if ok {
+                        let mut result = result;
+                        if pending.capture {
+                            if self.screenshots >= MAX_SCREENSHOTS_PER_RUN {
+                                result["screenshot"] =
+                                    serde_json::json!("Run screenshot limit reached");
+                            } else if let Some(b64) = screenshot_b64
+                                && b64.len() <= MAX_SCREENSHOT_BASE64_BYTES
+                            {
+                                self.screenshots += 1;
+                                *pending.step.image.lock().unwrap() =
+                                    Some((pending.step.id, format!("data:image/png;base64,{b64}")));
+                                result["screenshot"] =
+                                    serde_json::json!("Attached for the next model request only");
+                            }
+                        }
+                        ToolOutcome::Success { result }
+                    } else {
+                        ToolOutcome::Failed {
+                            message: error_message
+                                .unwrap_or_else(|| "Browser action failed.".into()),
+                            code: Some(parse_failure_code(error_code.as_deref())),
+                        }
+                    };
+                    let _ = pending.step.reply.send(outcome);
+                }
             }
             SidecarEngineMsg::Error { message } => {
                 self.display
@@ -241,14 +334,177 @@ impl SidecarBackend {
         };
         let _ = self.send(msg);
     }
+    fn start_step(&mut self, step: Step) {
+        if self.display.manual() {
+            let _ = step.reply.send(Failure::Stale.outcome());
+            return;
+        }
+        if step.cancel.is_cancelled() || self.stop.is_cancelled() {
+            let _ = step.reply.send(Failure::Cancelled.outcome());
+            return;
+        }
+        if self.pending_step.is_some() {
+            let _ = step.reply.send(Failure::Busy.outcome());
+            return;
+        }
+        let capture = matches!(
+            step.request,
+            Request::Observe {
+                screenshot: true,
+                ..
+            }
+        );
+        let request = to_sidecar_request(&step.request);
+        self.next_request_id += 1;
+        let request_id = self.next_request_id;
+        if self
+            .send(SidecarHostMsg::AgentStep {
+                request_id,
+                request,
+            })
+            .is_err()
+        {
+            let _ = step.reply.send(Failure::Closed.outcome());
+            return;
+        }
+        self.pending_step = Some(PendingStep {
+            request_id,
+            step,
+            capture,
+            deadline: Instant::now() + STEP_TIMEOUT,
+        });
+    }
+
+    fn poll_pending_step(&mut self) {
+        let outcome = match self.pending_step.as_ref() {
+            Some(pending) if pending.step.cancel.is_cancelled() || self.stop.is_cancelled() => {
+                Some(Failure::Cancelled.outcome())
+            }
+            Some(pending) if Instant::now() >= pending.deadline => Some(Failure::Timeout.outcome()),
+            _ => None,
+        };
+        if let Some(outcome) = outcome
+            && let Some(pending) = self.pending_step.take()
+        {
+            let _ = pending.step.reply.send(outcome);
+        }
+    }
+}
+
+fn to_sidecar_request(request: &Request) -> SidecarAgentRequest {
+    match request {
+        Request::Observe {
+            offset,
+            text_offset,
+            screenshot,
+        } => SidecarAgentRequest::Observe {
+            offset: *offset,
+            text_offset: *text_offset,
+            screenshot: *screenshot,
+        },
+        Request::Act(action) => SidecarAgentRequest::Act {
+            action: match action {
+                Action::Navigate { url } => SidecarAgentAction::Navigate { url: url.clone() },
+                Action::NewTab { url } => SidecarAgentAction::NewTab { url: url.clone() },
+                Action::SwitchTab {
+                    observation_id,
+                    tab_id,
+                } => SidecarAgentAction::SwitchTab {
+                    observation_id: observation_id.clone(),
+                    tab_id: *tab_id,
+                },
+                Action::CloseTab {
+                    observation_id,
+                    tab_id,
+                } => SidecarAgentAction::CloseTab {
+                    observation_id: observation_id.clone(),
+                    tab_id: *tab_id,
+                },
+                Action::Click {
+                    observation_id,
+                    r#ref,
+                } => SidecarAgentAction::Click {
+                    observation_id: observation_id.clone(),
+                    r#ref: *r#ref,
+                },
+                Action::Hover {
+                    observation_id,
+                    r#ref,
+                } => SidecarAgentAction::Hover {
+                    observation_id: observation_id.clone(),
+                    r#ref: *r#ref,
+                },
+                Action::Type {
+                    observation_id,
+                    r#ref,
+                    text,
+                } => SidecarAgentAction::Type {
+                    observation_id: observation_id.clone(),
+                    r#ref: *r#ref,
+                    text: text.clone(),
+                },
+                Action::PressKey {
+                    observation_id,
+                    r#ref,
+                    key,
+                } => SidecarAgentAction::PressKey {
+                    observation_id: observation_id.clone(),
+                    r#ref: *r#ref,
+                    key: key.clone(),
+                },
+                Action::Scroll {
+                    observation_id,
+                    direction,
+                } => SidecarAgentAction::Scroll {
+                    observation_id: observation_id.clone(),
+                    direction: direction.clone(),
+                },
+                Action::WaitFor {
+                    observation_id,
+                    text,
+                } => SidecarAgentAction::WaitFor {
+                    observation_id: observation_id.clone(),
+                    text: text.clone(),
+                },
+                Action::Back { observation_id } => SidecarAgentAction::Back {
+                    observation_id: observation_id.clone(),
+                },
+                Action::Forward { observation_id } => SidecarAgentAction::Forward {
+                    observation_id: observation_id.clone(),
+                },
+            },
+        },
+    }
+}
+
+fn parse_cursor_action(action: &str) -> CursorAction {
+    match action {
+        "click" => CursorAction::Click,
+        "hover" => CursorAction::Hover,
+        "type" => CursorAction::Type,
+        "key" => CursorAction::Key,
+        "scroll" => CursorAction::Scroll,
+        _ => CursorAction::Move,
+    }
+}
+
+fn parse_failure_code(code: Option<&str>) -> ToolFailureCode {
+    match code {
+        Some("stale_observation") => ToolFailureCode::PreviewStale,
+        Some("blocked_target" | "origin_blocked") => ToolFailureCode::PermissionDenied,
+        Some("limit_exceeded") => ToolFailureCode::LimitExceeded,
+        Some("timeout") => ToolFailureCode::CommandTimeout,
+        _ => ToolFailureCode::ScopeUnavailable,
+    }
 }
 
 impl Backend for SidecarBackend {
-    fn run(&mut self, first: Option<super::Step>) {
+    fn run(&mut self, first: Option<Step>) {
         if let Some(step) = first {
-            let _ = step.reply.send(Failure::Unavailable.outcome());
+            self.start_step(step);
         }
         while !self.stop.is_cancelled() {
+            self.poll_pending_step();
             let Ok(event) = self.events.recv_timeout(Duration::from_millis(50)) else {
                 if self.child.try_wait().ok().flatten().is_some() {
                     break;
@@ -265,15 +521,16 @@ impl Backend for SidecarBackend {
                         break;
                     }
                 }
-                Event::Step(step) => {
-                    let _ = step.reply.send(Failure::Unavailable.outcome());
-                }
+                Event::Step(step) => self.start_step(step),
                 Event::Attach(request) => {
                     let _ = request.reply.send(false);
                 }
                 Event::Release(_) | Event::Open => {}
                 Event::Closed => break,
             }
+        }
+        if let Some(pending) = self.pending_step.take() {
+            let _ = pending.step.reply.send(Failure::Closed.outcome());
         }
         let _ = self.send(SidecarHostMsg::Shutdown);
         let _ = self.child.kill();
@@ -351,6 +608,12 @@ mod tests {
             active_tab: 0,
             manual_origin_allowed: false,
             origins: Default::default(),
+            next_request_id: 0,
+            pending_step: None,
+            screenshots: 0,
+            cursor_seq: 0,
+            click_seq: 0,
+            scroll_seq: 0,
         };
         drop(event_tx);
 
@@ -397,5 +660,86 @@ mod tests {
             engine_version: 1,
             persistent_profile: true,
         }));
+    }
+
+    #[test]
+    fn cursor_and_agent_step_results_update_state_and_images() {
+        let (tx, rx) = tokio::sync::watch::channel(Default::default());
+        let display = Display(tx);
+        let (_event_tx, event_rx) = std::sync::mpsc::sync_channel(4);
+        let (msg_tx, msg_rx) = std::sync::mpsc::sync_channel(4);
+        let mut child = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap()
+        } else {
+            Command::new("true").spawn().unwrap()
+        };
+        let _ = child.wait();
+        let mut backend = SidecarBackend {
+            child,
+            input: msg_tx,
+            events: event_rx,
+            display,
+            stop: CancellationToken::new(),
+            active_tab: 1,
+            manual_origin_allowed: false,
+            origins: Default::default(),
+            next_request_id: 0,
+            pending_step: None,
+            screenshots: 0,
+            cursor_seq: 0,
+            click_seq: 0,
+            scroll_seq: 0,
+        };
+
+        assert!(backend.handle_engine_msg(SidecarEngineMsg::Cursor {
+            tab_id: 1,
+            x: 120.0,
+            y: 240.0,
+            viewport_w: 1000.0,
+            viewport_h: 800.0,
+            action: "click".into(),
+        }));
+        let cursor = rx.borrow().cursor.clone().unwrap();
+        assert_eq!(cursor.action, CursorAction::Click);
+        assert_eq!(cursor.click_seq, 1);
+
+        let image = Arc::new(std::sync::Mutex::new(None));
+        let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
+        backend.start_step(Step {
+            grant: None,
+            image: image.clone(),
+            id: "call-1".into(),
+            request: Request::Observe {
+                offset: 0,
+                text_offset: 0,
+                screenshot: true,
+            },
+            cancel: CancellationToken::new(),
+            reply,
+        });
+        assert!(matches!(
+            msg_rx.try_recv().unwrap(),
+            SidecarHostMsg::AgentStep { request_id: 1, .. }
+        ));
+        assert!(
+            backend.handle_engine_msg(SidecarEngineMsg::AgentStepResult {
+                request_id: 1,
+                ok: true,
+                result: serde_json::json!({"observation_id": "cef-1"}),
+                error_code: None,
+                error_message: None,
+                screenshot_b64: Some("AQID".into()),
+            })
+        );
+        let outcome = reply_rx.try_recv().unwrap();
+        assert!(matches!(outcome, ToolOutcome::Success { .. }));
+        assert_eq!(
+            image
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, url)| (id.as_str(), url.as_str())),
+            Some(("call-1", "data:image/png;base64,AQID"))
+        );
     }
 }

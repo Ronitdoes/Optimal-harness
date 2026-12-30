@@ -1,33 +1,47 @@
 use crate::{
+    agent::{
+        AgentState, build_observe_script, build_point_script, build_search_script, key_spec,
+        wrap_reply_script,
+    },
     policy::{OriginPolicy, is_about_blank},
     profile::{CookieKey, Profile},
-    protocol::{ENGINE_VERSION, EngineMsg, FrameFormat, HostMsg, PROTOCOL_VERSION, Tab},
+    protocol::{
+        AgentAction, AgentRequest, ENGINE_VERSION, EngineMsg, FrameFormat, HostMsg,
+        MAX_SCREENSHOT_BASE64_BYTES, PROTOCOL_VERSION, Tab,
+    },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cef::rc::Rc as _;
 use cef::{
-    App, Browser, BrowserHost, BrowserProcessHandler, BrowserSettings, Callback, CefString, Client,
-    CommandLine, DisplayHandler, Frame, ImplApp, ImplBrowser, ImplBrowserHost,
-    ImplBrowserProcessHandler, ImplCommandLine, ImplDisplayHandler, ImplFrame, ImplJsdialogHandler,
-    ImplLifeSpanHandler, ImplLoadHandler, ImplRenderHandler, ImplRequest, ImplRequestHandler,
-    ImplResourceRequestHandler, JsdialogHandler, JsdialogType, LifeSpanHandler, LoadHandler,
-    MouseButtonType, MouseEvent, PaintElementType, PopupFeatures, Rect, RenderHandler, Request,
-    RequestHandler, ResourceRequestHandler, ReturnValue, ScreenInfo, Settings, WindowInfo,
-    WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapDisplayHandler,
-    WrapJsdialogHandler, WrapLifeSpanHandler, WrapLoadHandler, WrapRenderHandler,
-    WrapRequestHandler, WrapResourceRequestHandler, sys, wrap_app, wrap_browser_process_handler,
-    wrap_display_handler, wrap_jsdialog_handler, wrap_life_span_handler, wrap_load_handler,
-    wrap_render_handler, wrap_request_handler, wrap_resource_request_handler,
+    App, Browser, BrowserProcessHandler, BrowserSettings, Callback, CefString, Client, CommandLine,
+    DisplayHandler, Frame, ImplApp, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler,
+    ImplClient, ImplCommandLine, ImplDisplayHandler, ImplFrame, ImplJsdialogHandler,
+    ImplLifeSpanHandler, ImplListValue, ImplLoadHandler, ImplProcessMessage, ImplRenderHandler,
+    ImplRenderProcessHandler, ImplRequest, ImplRequestHandler, ImplResourceRequestHandler,
+    ImplV8Context, ImplV8Handler, ImplV8Value, JsdialogHandler, JsdialogType, LifeSpanHandler,
+    LoadHandler, MouseButtonType, MouseEvent, PaintElementType, PopupFeatures, ProcessId,
+    ProcessMessage, Rect, RenderHandler, RenderProcessHandler, Request, RequestHandler,
+    ResourceRequestHandler, ReturnValue, ScreenInfo, Settings, V8Context, V8Handler, V8Value,
+    WindowInfo, WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient,
+    WrapDisplayHandler, WrapJsdialogHandler, WrapLifeSpanHandler, WrapLoadHandler,
+    WrapRenderHandler, WrapRenderProcessHandler, WrapRequestHandler, WrapResourceRequestHandler,
+    WrapV8Handler, sys, wrap_app, wrap_browser_process_handler, wrap_client, wrap_display_handler,
+    wrap_jsdialog_handler, wrap_life_span_handler, wrap_load_handler, wrap_render_handler,
+    wrap_render_process_handler, wrap_request_handler, wrap_resource_request_handler,
+    wrap_v8_handler,
 };
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender},
     },
 };
 
 const MAX_PAINT_DIMENSION: i32 = 4096;
+const AGENT_REPLY_MSG: &str = "optimal.agent_reply";
 
 const STRIPPED_SWITCHES: &[&str] = &[
     "remote-debugging-port",
@@ -87,6 +101,25 @@ struct ManagedTab {
     title: String,
     url: String,
     view: Arc<Mutex<ViewSize>>,
+    last_png: Arc<Mutex<Option<String>>>,
+}
+
+enum PendingKind {
+    Observe { screenshot: bool },
+    Point { action: AgentAction },
+    Search,
+}
+
+struct PendingAgent {
+    request_id: u64,
+    tab_id: u64,
+    kind: PendingKind,
+}
+
+struct AgentReply {
+    tab_id: u64,
+    request_id: u64,
+    payload: String,
 }
 
 pub struct Runtime {
@@ -98,6 +131,10 @@ pub struct Runtime {
     next_tab_id: u64,
     visible: bool,
     view_size: (u32, u32, f32),
+    agent: AgentState,
+    pending_agent: Option<PendingAgent>,
+    agent_reply_tx: SyncSender<AgentReply>,
+    agent_reply_rx: Receiver<AgentReply>,
     #[cfg(target_os = "macos")]
     _loader: cef::library_loader::LibraryLoader,
 }
@@ -191,6 +228,8 @@ impl Runtime {
             persistent_profile: profile.persistent,
         });
 
+        let (agent_reply_tx, agent_reply_rx) = std::sync::mpsc::sync_channel(16);
+
         Self {
             profile,
             policy: Arc::new(SharedPolicy {
@@ -203,13 +242,20 @@ impl Runtime {
             next_tab_id: 1,
             visible: true,
             view_size: (1100, 800, 1.0),
+            agent: AgentState::default(),
+            pending_agent: None,
+            agent_reply_tx,
+            agent_reply_rx,
             #[cfg(target_os = "macos")]
             _loader: loader,
         }
     }
 
-    pub fn pump(&self) {
+    pub fn pump(&mut self) {
         cef::do_message_loop_work();
+        while let Ok(reply) = self.agent_reply_rx.try_recv() {
+            self.finish_agent_reply(reply);
+        }
     }
 
     pub fn handle(&mut self, msg: HostMsg) -> bool {
@@ -388,14 +434,447 @@ impl Runtime {
                     }
                 }
             }
-            HostMsg::TakeOver => self.policy.manual.store(true, Ordering::Release),
-            HostMsg::Resume => self.policy.manual.store(false, Ordering::Release),
+            HostMsg::AgentStep {
+                request_id,
+                request,
+            } => self.handle_agent_step(request_id, request),
+            HostMsg::TakeOver => {
+                self.policy.manual.store(true, Ordering::Release);
+                self.agent.invalidate();
+                self.pending_agent = None;
+            }
+            HostMsg::Resume => {
+                self.policy.manual.store(false, Ordering::Release);
+                self.agent.invalidate();
+            }
             HostMsg::Shutdown => {
                 self.out.send(EngineMsg::Closed);
                 return false;
             }
         }
         true
+    }
+
+    fn send_agent_err(&self, request_id: u64, code: &str, message: &str) {
+        self.out.send(EngineMsg::AgentStepResult {
+            request_id,
+            ok: false,
+            result: Value::Null,
+            error_code: Some(code.into()),
+            error_message: Some(message.into()),
+            screenshot_b64: None,
+        });
+    }
+
+    fn emit_cursor(&self, tab_id: u64, x: f32, y: f32, action: &str) {
+        let (vw, vh, _) = self.view_size;
+        self.out.send(EngineMsg::Cursor {
+            tab_id,
+            x,
+            y,
+            viewport_w: vw.max(1) as f32,
+            viewport_h: vh.max(1) as f32,
+            action: action.into(),
+        });
+    }
+
+    fn handle_agent_step(&mut self, request_id: u64, request: AgentRequest) {
+        if self.policy.manual.load(Ordering::Acquire) {
+            self.send_agent_err(request_id, "stale_observation", "Manual control is active.");
+            return;
+        }
+        if self.pending_agent.is_some() {
+            self.send_agent_err(request_id, "busy", "Another browser step is pending.");
+            return;
+        }
+        if let Err(msg) = self.agent.take_step() {
+            self.send_agent_err(request_id, "limit_exceeded", msg);
+            return;
+        }
+        match request {
+            AgentRequest::Observe {
+                offset,
+                text_offset,
+                screenshot,
+            } => {
+                let tab_id = self.active_tab;
+                let Some(tab) = self.tabs.get(&tab_id) else {
+                    self.send_agent_err(request_id, "stale_observation", "No active tab.");
+                    return;
+                };
+                let Some(frame) = tab.browser.main_frame() else {
+                    self.send_agent_err(request_id, "stale_observation", "No main frame.");
+                    return;
+                };
+                let script =
+                    wrap_reply_script(request_id, &build_observe_script(offset, text_offset));
+                let script_url = CefString::from("optimal-agent-observe.js");
+                self.pending_agent = Some(PendingAgent {
+                    request_id,
+                    tab_id,
+                    kind: PendingKind::Observe { screenshot },
+                });
+                frame.execute_java_script(
+                    Some(&CefString::from(script.as_str())),
+                    Some(&script_url),
+                    1,
+                );
+            }
+            AgentRequest::Act { action } => {
+                let origin_policy = self.policy.origin.lock().unwrap().clone();
+                if let Err(code) = self.agent.validate_action(&action, &origin_policy, false) {
+                    self.send_agent_err(request_id, code, code);
+                    return;
+                }
+                match action {
+                    AgentAction::Navigate { url } => {
+                        if self.active_tab == 0 {
+                            self.open_tab(&url);
+                        } else if let Some(tab) = self.tabs.get_mut(&self.active_tab)
+                            && let Some(frame) = tab.browser.main_frame()
+                        {
+                            frame.load_url(Some(&CefString::from(url.as_str())));
+                            tab.url = url.clone();
+                            self.emit_tabs();
+                        }
+                        self.agent.invalidate();
+                        self.out.send(EngineMsg::AgentStepResult {
+                            request_id,
+                            ok: true,
+                            result: json!({"navigated": url, "active_tab": self.active_tab}),
+                            error_code: None,
+                            error_message: None,
+                            screenshot_b64: None,
+                        });
+                    }
+                    AgentAction::NewTab { url } => {
+                        self.open_tab(&url);
+                        self.agent.invalidate();
+                        self.out.send(EngineMsg::AgentStepResult {
+                            request_id,
+                            ok: true,
+                            result: json!({"opened": url, "active_tab": self.active_tab}),
+                            error_code: None,
+                            error_message: None,
+                            screenshot_b64: None,
+                        });
+                    }
+                    AgentAction::SwitchTab { tab_id, .. } => {
+                        if self.tabs.contains_key(&tab_id) {
+                            self.active_tab = tab_id;
+                            self.agent.invalidate();
+                            self.emit_tabs();
+                            self.out.send(EngineMsg::AgentStepResult {
+                                request_id,
+                                ok: true,
+                                result: json!({"active_tab": self.active_tab}),
+                                error_code: None,
+                                error_message: None,
+                                screenshot_b64: None,
+                            });
+                        } else {
+                            self.send_agent_err(request_id, "stale_observation", "Tab not found.");
+                        }
+                    }
+                    AgentAction::CloseTab { tab_id, .. } => {
+                        if self.tabs.len() <= 1 {
+                            self.send_agent_err(
+                                request_id,
+                                "limit_exceeded",
+                                "Keep at least one tab open.",
+                            );
+                            return;
+                        }
+                        if let Some(tab) = self.tabs.remove(&tab_id) {
+                            if let Some(host) = tab.browser.host() {
+                                host.close_browser(1);
+                            }
+                            if self.active_tab == tab_id {
+                                self.active_tab = self.tabs.keys().next().copied().unwrap_or(0);
+                            }
+                            self.agent.invalidate();
+                            self.emit_tabs();
+                            self.out.send(EngineMsg::AgentStepResult {
+                                request_id,
+                                ok: true,
+                                result: json!({"closed": tab_id, "active_tab": self.active_tab}),
+                                error_code: None,
+                                error_message: None,
+                                screenshot_b64: None,
+                            });
+                        } else {
+                            self.send_agent_err(request_id, "stale_observation", "Tab not found.");
+                        }
+                    }
+                    AgentAction::Back { .. } | AgentAction::Forward { .. } => {
+                        if let Some(tab) = self.tabs.get(&self.active_tab) {
+                            if matches!(action, AgentAction::Back { .. }) {
+                                tab.browser.go_back();
+                            } else {
+                                tab.browser.go_forward();
+                            }
+                            self.agent.invalidate();
+                            self.out.send(EngineMsg::AgentStepResult {
+                                request_id,
+                                ok: true,
+                                result: json!({"active_tab": self.active_tab}),
+                                error_code: None,
+                                error_message: None,
+                                screenshot_b64: None,
+                            });
+                        } else {
+                            self.send_agent_err(request_id, "stale_observation", "No active tab.");
+                        }
+                    }
+                    AgentAction::Scroll { direction, .. } => {
+                        let tab_id = self.active_tab;
+                        let (vw, vh, _) = self.view_size;
+                        let x = (vw.max(1) as i32) / 2;
+                        let y = (vh.max(1) as i32) / 2;
+                        let dy = if direction == "down" { -520 } else { 520 };
+                        self.emit_cursor(tab_id, x as f32, y as f32, "scroll");
+                        if let Some(tab) = self.tabs.get(&tab_id)
+                            && let Some(host) = tab.browser.host()
+                        {
+                            let event = MouseEvent { x, y, modifiers: 0 };
+                            host.send_mouse_wheel_event(Some(&event), 0, dy);
+                            self.out.send(EngineMsg::AgentStepResult {
+                                request_id,
+                                ok: true,
+                                result: json!({"scrolled": direction}),
+                                error_code: None,
+                                error_message: None,
+                                screenshot_b64: None,
+                            });
+                        } else {
+                            self.send_agent_err(request_id, "stale_observation", "No active tab.");
+                        }
+                    }
+                    AgentAction::WaitFor { text, .. } => {
+                        let tab_id = self.active_tab;
+                        let Some(tab) = self.tabs.get(&tab_id) else {
+                            self.send_agent_err(request_id, "stale_observation", "No active tab.");
+                            return;
+                        };
+                        let Some(frame) = tab.browser.main_frame() else {
+                            self.send_agent_err(request_id, "stale_observation", "No main frame.");
+                            return;
+                        };
+                        let script = wrap_reply_script(request_id, &build_search_script(&text));
+                        let script_url = CefString::from("optimal-agent-search.js");
+                        self.pending_agent = Some(PendingAgent {
+                            request_id,
+                            tab_id,
+                            kind: PendingKind::Search,
+                        });
+                        frame.execute_java_script(
+                            Some(&CefString::from(script.as_str())),
+                            Some(&script_url),
+                            1,
+                        );
+                    }
+                    action @ (AgentAction::Click { .. }
+                    | AgentAction::Hover { .. }
+                    | AgentAction::Type { .. }
+                    | AgentAction::PressKey { .. }) => {
+                        let (index, kind) = match &action {
+                            AgentAction::Click { r#ref, .. } => (*r#ref, "click"),
+                            AgentAction::Hover { r#ref, .. } => (*r#ref, "hover"),
+                            AgentAction::Type { r#ref, .. } => (*r#ref, "type"),
+                            AgentAction::PressKey { r#ref, .. } => (*r#ref, "press_key"),
+                            _ => unreachable!(),
+                        };
+                        let tab_id = self.active_tab;
+                        let Some(tab) = self.tabs.get(&tab_id) else {
+                            self.send_agent_err(request_id, "stale_observation", "No active tab.");
+                            return;
+                        };
+                        let Some(frame) = tab.browser.main_frame() else {
+                            self.send_agent_err(request_id, "stale_observation", "No main frame.");
+                            return;
+                        };
+                        let script =
+                            wrap_reply_script(request_id, &build_point_script(index, kind));
+                        let script_url = CefString::from("optimal-agent-point.js");
+                        self.pending_agent = Some(PendingAgent {
+                            request_id,
+                            tab_id,
+                            kind: PendingKind::Point { action },
+                        });
+                        frame.execute_java_script(
+                            Some(&CefString::from(script.as_str())),
+                            Some(&script_url),
+                            1,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_agent_reply(&mut self, reply: AgentReply) {
+        let Some(pending) = self
+            .pending_agent
+            .take_if(|p| p.request_id == reply.request_id && p.tab_id == reply.tab_id)
+        else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&reply.payload) else {
+            self.send_agent_err(
+                pending.request_id,
+                "stale_observation",
+                "Invalid page reply.",
+            );
+            return;
+        };
+        match pending.kind {
+            PendingKind::Observe { screenshot } => {
+                if !value.is_object() {
+                    self.send_agent_err(
+                        pending.request_id,
+                        "stale_observation",
+                        "Page observation unavailable.",
+                    );
+                    return;
+                }
+                let tabs_json = Value::Array(
+                    self.tabs
+                        .values()
+                        .map(|tab| {
+                            json!({
+                                "tab_id": tab.id,
+                                "title": tab.title,
+                                "url": tab.url.chars().take(400).collect::<String>(),
+                            })
+                        })
+                        .collect(),
+                );
+                let (snapshot, gate) =
+                    self.agent
+                        .finalize_observation(value, self.active_tab, tabs_json);
+                if let Some(reason) = gate {
+                    self.policy.manual.store(true, Ordering::Release);
+                    self.out.send(EngineMsg::VerificationRequired {
+                        tab_id: pending.tab_id,
+                        reason: reason.into(),
+                    });
+                }
+                let screenshot_b64 = if screenshot {
+                    self.tabs
+                        .get(&pending.tab_id)
+                        .and_then(|tab| tab.last_png.lock().unwrap().clone())
+                        .filter(|b64| self.agent.can_attach_screenshot(b64.len()))
+                } else {
+                    None
+                };
+                self.out.send(EngineMsg::AgentStepResult {
+                    request_id: pending.request_id,
+                    ok: true,
+                    result: snapshot,
+                    error_code: None,
+                    error_message: None,
+                    screenshot_b64,
+                });
+            }
+            PendingKind::Search => {
+                let found = value == Value::Bool(true);
+                self.out.send(EngineMsg::AgentStepResult {
+                    request_id: pending.request_id,
+                    ok: found,
+                    result: json!({"found": found}),
+                    error_code: (!found).then(|| "timeout".into()),
+                    error_message: (!found).then(|| "Text not found.".into()),
+                    screenshot_b64: None,
+                });
+            }
+            PendingKind::Point { action } => {
+                if value["error"] == "blocked_target" {
+                    self.send_agent_err(pending.request_id, "blocked_target", "Target blocked.");
+                    return;
+                }
+                let (Some(x), Some(y)) = (value["x"].as_f64(), value["y"].as_f64()) else {
+                    self.send_agent_err(
+                        pending.request_id,
+                        "stale_observation",
+                        "Target moved or disappeared.",
+                    );
+                    return;
+                };
+                let Some(tab) = self.tabs.get(&pending.tab_id) else {
+                    self.send_agent_err(pending.request_id, "stale_observation", "Tab closed.");
+                    return;
+                };
+                let Some(host) = tab.browser.host() else {
+                    self.send_agent_err(
+                        pending.request_id,
+                        "stale_observation",
+                        "No browser host.",
+                    );
+                    return;
+                };
+                match action {
+                    AgentAction::Click { .. } => {
+                        self.emit_cursor(pending.tab_id, x as f32, y as f32, "click");
+                        let event = MouseEvent {
+                            x: x as i32,
+                            y: y as i32,
+                            modifiers: 0,
+                        };
+                        host.send_mouse_move_event(Some(&event), 0);
+                        host.send_mouse_click_event(Some(&event), MouseButtonType::LEFT, 0, 1);
+                        host.send_mouse_click_event(Some(&event), MouseButtonType::LEFT, 1, 1);
+                    }
+                    AgentAction::Hover { .. } => {
+                        self.emit_cursor(pending.tab_id, x as f32, y as f32, "hover");
+                        let event = MouseEvent {
+                            x: x as i32,
+                            y: y as i32,
+                            modifiers: 0,
+                        };
+                        host.send_mouse_move_event(Some(&event), 0);
+                    }
+                    AgentAction::Type { text, .. } => {
+                        self.emit_cursor(pending.tab_id, x as f32, y as f32, "type");
+                        host.ime_commit_text(Some(&CefString::from(text.as_str())), None, 0);
+                    }
+                    AgentAction::PressKey { key, .. } => {
+                        let Some(spec) = key_spec(&key) else {
+                            self.send_agent_err(
+                                pending.request_id,
+                                "blocked_target",
+                                "Unsupported key.",
+                            );
+                            return;
+                        };
+                        self.emit_cursor(pending.tab_id, x as f32, y as f32, "key");
+                        let mut event = cef::KeyEvent {
+                            windows_key_code: spec.vk,
+                            type_: sys::cef_key_event_type_t::KEYEVENT_RAWKEYDOWN.into(),
+                            ..Default::default()
+                        };
+                        host.send_key_event(Some(&event));
+                        if let Some(ch) = spec.ch {
+                            event.character = ch as u16;
+                            event.unmodified_character = ch as u16;
+                            event.type_ = sys::cef_key_event_type_t::KEYEVENT_CHAR.into();
+                            host.send_key_event(Some(&event));
+                        }
+                        event.type_ = sys::cef_key_event_type_t::KEYEVENT_KEYUP.into();
+                        host.send_key_event(Some(&event));
+                    }
+                    _ => {}
+                }
+                self.agent.invalidate();
+                self.out.send(EngineMsg::AgentStepResult {
+                    request_id: pending.request_id,
+                    ok: true,
+                    result: json!({"acted": true}),
+                    error_code: None,
+                    error_message: None,
+                    screenshot_b64: None,
+                });
+            }
+        }
     }
 
     fn open_tab(&mut self, url: &str) {
@@ -420,8 +899,15 @@ impl Runtime {
             height: self.view_size.1,
             scale: self.view_size.2,
         }));
-        let mut client =
-            TabClient::new(tab_id, view.clone(), self.policy.clone(), self.out.clone());
+        let last_png = Arc::new(Mutex::new(None));
+        let mut client = TabClient::new(
+            tab_id,
+            view.clone(),
+            last_png.clone(),
+            self.policy.clone(),
+            self.out.clone(),
+            self.agent_reply_tx.clone(),
+        );
         let window_info = WindowInfo {
             windowless_rendering_enabled: 1,
             ..Default::default()
@@ -447,6 +933,7 @@ impl Runtime {
                     title: String::new(),
                     url: url.to_owned(),
                     view,
+                    last_png,
                 },
             );
             self.active_tab = tab_id;
@@ -532,6 +1019,88 @@ wrap_app! {
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(OptimalProcessHandler::new())
+        }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(OptimalRenderProcessHandler::new())
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct AgentReplyV8Handler {}
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&cef::CefStringUtf16>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut cef::CefStringUtf16>,
+        ) -> ::std::os::raw::c_int {
+            let Some(args) = arguments else { return 1 };
+            let request_id = args
+                .first()
+                .and_then(|v| v.as_ref())
+                .map(|v| v.int_value().max(0) as u64)
+                .unwrap_or(0);
+            let payload = args
+                .get(1)
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| CefString::from(&v.string_value()).to_string())
+                .unwrap_or_default();
+            if request_id == 0 || payload.len() > 512 * 1024 {
+                return 1;
+            }
+            if let Some(frame) = cef::v8_context_get_current_context()
+                .and_then(|ctx| ctx.frame())
+                .filter(|frame| frame.is_main() != 0)
+                && let Some(mut msg) =
+                    cef::process_message_create(Some(&CefString::from(AGENT_REPLY_MSG)))
+                && let Some(list) = msg.argument_list()
+            {
+                list.set_string(0, Some(&CefString::from(request_id.to_string().as_str())));
+                list.set_string(1, Some(&CefString::from(payload.as_str())));
+                frame.send_process_message(sys::cef_process_id_t::PID_BROWSER.into(), Some(&mut msg));
+            }
+            1
+        }
+    }
+}
+
+wrap_render_process_handler! {
+    struct OptimalRenderProcessHandler {}
+    impl RenderProcessHandler {
+        fn on_context_created(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            context: Option<&mut V8Context>,
+        ) {
+            let (Some(frame), Some(ctx)) = (frame, context) else {
+                return;
+            };
+            if frame.is_main() == 0 {
+                return;
+            }
+            if ctx.enter() == 0 {
+                return;
+            }
+            if let Some(global) = ctx.global() {
+                let mut handler = AgentReplyV8Handler::new();
+                if let Some(func) = cef::v8_value_create_function(
+                    Some(&CefString::from("__optimal_agent_reply")),
+                    Some(&mut handler),
+                ) {
+                    global.set_value_bykey(
+                        Some(&CefString::from("__optimal_agent_reply")),
+                        Some(&func),
+                        sys::cef_v8_propertyattribute_t::V8_PROPERTY_ATTRIBUTE_NONE.into(),
+                    );
+                }
+            }
+            let _ = ctx.exit();
         }
     }
 }
@@ -690,6 +1259,7 @@ wrap_render_handler! {
     struct TabRenderHandler {
         tab_id: u64,
         view: Arc<Mutex<ViewSize>>,
+        last_png: Arc<Mutex<Option<String>>>,
         out: Out,
     }
     impl RenderHandler {
@@ -746,12 +1316,16 @@ wrap_render_handler! {
             if let Ok(mut writer) = encoder.write_header()
                 && writer.write_image_data(&rgba).is_ok()
             {
+                let data_b64 = STANDARD.encode(&encoded_png);
+                if data_b64.len() <= MAX_SCREENSHOT_BASE64_BYTES {
+                    *self.last_png.lock().unwrap() = Some(data_b64.clone());
+                }
                 self.out.try_send_frame(EngineMsg::Frame {
                     tab_id: self.tab_id,
                     width: width as u32,
                     height: height as u32,
                     format: FrameFormat::Png,
-                    data_b64: STANDARD.encode(&encoded_png),
+                    data_b64,
                 });
             }
         }
@@ -769,6 +1343,8 @@ wrap_load_handler! {
 }
 
 struct TabClient {
+    tab_id: u64,
+    agent_reply_tx: SyncSender<AgentReply>,
     life_span: LifeSpanHandler,
     jsdialog: JsdialogHandler,
     request: RequestHandler,
@@ -778,12 +1354,21 @@ struct TabClient {
 }
 
 impl TabClient {
-    fn new(tab_id: u64, view: Arc<Mutex<ViewSize>>, policy: Arc<SharedPolicy>, out: Out) -> Client {
+    fn new(
+        tab_id: u64,
+        view: Arc<Mutex<ViewSize>>,
+        last_png: Arc<Mutex<Option<String>>>,
+        policy: Arc<SharedPolicy>,
+        out: Out,
+        agent_reply_tx: SyncSender<AgentReply>,
+    ) -> Client {
         let state = Self {
+            tab_id,
+            agent_reply_tx,
             life_span: TabLifeSpanHandler::new(tab_id, out.clone()),
             jsdialog: TabDialogHandler::new(tab_id, out.clone()),
             request: TabRequestHandler::new(tab_id, policy, out.clone()),
-            render: TabRenderHandler::new(tab_id, view, out),
+            render: TabRenderHandler::new(tab_id, view, last_png, out),
             display: TabDisplayHandler::new(),
             load: TabLoadHandler::new(),
         };
@@ -791,7 +1376,7 @@ impl TabClient {
     }
 }
 
-cef::wrap_client! {
+wrap_client! {
     struct TabCefClient {
         inner: TabClient,
     }
@@ -813,6 +1398,44 @@ cef::wrap_client! {
         }
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(self.inner.load.clone())
+        }
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            if source_process != ProcessId::from(sys::cef_process_id_t::PID_RENDERER) {
+                return 0;
+            }
+            let (Some(frame), Some(msg)) = (frame, message) else {
+                return 0;
+            };
+            if frame.is_main() == 0 {
+                return 0;
+            }
+            let name = CefString::from(&msg.name()).to_string();
+            if name != AGENT_REPLY_MSG {
+                return 0;
+            }
+            if let Some(args) = msg.argument_list()
+                && args.size() >= 2
+            {
+                let request_id = CefString::from(&args.string(0))
+                    .to_string()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                let payload = CefString::from(&args.string(1)).to_string();
+                if request_id > 0 && payload.len() <= 512 * 1024 {
+                    let _ = self.inner.agent_reply_tx.try_send(AgentReply {
+                        tab_id: self.inner.tab_id,
+                        request_id,
+                        payload,
+                    });
+                }
+            }
+            1
         }
     }
 }

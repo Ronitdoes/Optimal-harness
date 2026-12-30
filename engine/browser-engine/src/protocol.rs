@@ -5,12 +5,78 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const ENGINE_VERSION: u32 = 1;
 pub const MAX_CONTROL_LINE_BYTES: usize = 512 * 1024;
 pub const MAX_FRAME_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SCREENSHOT_BASE64_BYTES: usize = 512 * 1024;
+pub const MAX_SCREENSHOTS_PER_RUN: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrameFormat {
     Png,
     Bgra8Premul,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentAction {
+    Navigate {
+        url: String,
+    },
+    NewTab {
+        url: String,
+    },
+    SwitchTab {
+        observation_id: String,
+        tab_id: u64,
+    },
+    CloseTab {
+        observation_id: String,
+        tab_id: u64,
+    },
+    Click {
+        observation_id: String,
+        r#ref: usize,
+    },
+    Hover {
+        observation_id: String,
+        r#ref: usize,
+    },
+    Type {
+        observation_id: String,
+        r#ref: usize,
+        text: String,
+    },
+    PressKey {
+        observation_id: String,
+        r#ref: usize,
+        key: String,
+    },
+    Scroll {
+        observation_id: String,
+        direction: String,
+    },
+    WaitFor {
+        observation_id: String,
+        text: String,
+    },
+    Back {
+        observation_id: String,
+    },
+    Forward {
+        observation_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentRequest {
+    Observe {
+        offset: usize,
+        text_offset: usize,
+        screenshot: bool,
+    },
+    Act {
+        action: AgentAction,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,6 +146,10 @@ pub enum HostMsg {
     SetVisible {
         visible: bool,
     },
+    AgentStep {
+        request_id: u64,
+        request: AgentRequest,
+    },
     TakeOver,
     Resume,
     Shutdown,
@@ -123,6 +193,22 @@ pub enum EngineMsg {
     VerificationRequired {
         tab_id: u64,
         reason: String,
+    },
+    Cursor {
+        tab_id: u64,
+        x: f32,
+        y: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+        action: String,
+    },
+    AgentStepResult {
+        request_id: u64,
+        ok: bool,
+        result: serde_json::Value,
+        error_code: Option<String>,
+        error_message: Option<String>,
+        screenshot_b64: Option<String>,
     },
     Error {
         message: String,

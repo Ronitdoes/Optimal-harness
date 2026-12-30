@@ -1,3 +1,4 @@
+pub mod agent;
 #[cfg(feature = "cef")]
 mod cef_runtime;
 pub mod policy;
