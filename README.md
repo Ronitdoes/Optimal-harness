@@ -156,11 +156,13 @@ Enter **/connect** to choose a provider and **/models** to select a model. GitHu
 
 ## Use an app on your computer
 
-Ask a tool-capable model to “Open Notepad and type hello.” Optimal can launch the installed app, inspect its window and type into a blank document. You can also select **computer-use** from **/skills**. [Computer Use](docs/phase-2.md#computer-use) works in a regular chat without a project, extra profile, commands or MCP setup.
+Ask a tool-capable model to “Open Notepad and type hello.” Optimal can launch the installed app, inspect its window and type into a blank document. You can also select **computer-use** from **/skills**. [Computer Use](docs/phase-2.md#computer-use) works in a regular chat without a project, extra profile, commands or MCP setup. On Windows, repeated edits and checkbox clicks can use a faster check of the window’s immediate controls.
 
-The built-in Cua driver targets one window and uses background input so you can keep working in another app. Opening an app can bring it forward. Optimal checks the result of each action, marks uncertain changes as unverified and pauses for protected prompts or conflicting user input. Some apps cannot accept background input.
+For an existing Brave or Chrome window, try “Read the heading on the current page in Brave.” Keep the page visible so Windows can expose its controls. Optimal uses the selected window without requiring a browser extension.
 
-The default mode asks before each desktop operation. Choose **Full control** in the shield menu to let Optimal complete the task without approval prompts. An animated cursor and **Optimal agent has control** indicator appear during control. Press **Esc three times** within 1.5 seconds or choose **Stop** to take back control and cancel the run. On Linux, press Esc in Optimal. Opened apps stay open.
+The built-in Cua driver targets one window and uses background input so you can keep working in another app. Opening an app can bring it forward. Optimal checks each action and uses the fresh window state for the next step when available. You can ask it to append text to a plain field. It marks uncertain changes as unverified and pauses for protected prompts or conflicting user input. Some apps cannot accept background input.
+
+The default mode asks before each desktop operation. Choose **Full control** in the shield menu to let Optimal complete the task without approval prompts. A compact **Optimal has control** badge shows an animated cursor. Press **Esc three times** within 1.5 seconds or choose **Stop** to take back control and cancel the run. On Linux, press Esc in Optimal. Opened apps stay open.
 
 ## Work with a project
 

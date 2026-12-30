@@ -10,6 +10,13 @@ mod platform;
 #[path = "unix.rs"]
 mod platform;
 
+#[cfg(windows)]
+mod controls;
+#[cfg(windows)]
+pub use controls::{
+    Control, DirectControls, RendererState, direct_controls, request_renderer_accessibility,
+};
+
 mod availability;
 pub use availability::{Availability, availability};
 
@@ -27,6 +34,21 @@ pub enum LaunchError {
     Cancelled,
     TimedOut,
     Unknown,
+}
+
+pub fn app_key(name: &str) -> String {
+    let lower = name.to_lowercase();
+    #[cfg(windows)]
+    match lower.as_str() {
+        "windows notepad" => return "notepad".into(),
+        "brave browser" => return "brave".into(),
+        "google chrome" => return "chrome".into(),
+        "microsoft edge" | "edge" => return "msedge".into(),
+        "paint" => return "mspaint".into(),
+        "vlc media player" => return "vlc".into(),
+        _ => {}
+    }
+    lower
 }
 
 pub fn valid_name(name: &str) -> bool {

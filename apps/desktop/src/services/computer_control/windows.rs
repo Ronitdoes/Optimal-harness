@@ -12,10 +12,11 @@ use windows_sys::{
 };
 
 const CLASS: *const u16 = w!("OptimalComputerControl");
-const LABEL: *const u16 = w!("Optimal agent has control");
+const LABEL: *const u16 = w!("Optimal has control");
 const HOTKEY: i32 = 1;
 const KEY_COLOR: u32 = 0xff00ff;
 const ACCENT: u32 = 0xf0df55;
+const BACKGROUND: u32 = 0x231e19;
 const POLL_MS: u32 = 25;
 
 fn px(value: i32) -> i32 {
@@ -68,6 +69,50 @@ impl Overlay {
     }
 }
 
+fn icon_rect() -> RECT {
+    RECT {
+        left: px(10),
+        top: px(4),
+        right: px(42),
+        bottom: px(36),
+    }
+}
+
+unsafe fn draw_cursor(dc: HDC, elapsed: Duration) {
+    let (dx, dy, ripple) = badge_cursor(elapsed);
+    let scale = px(32) as f32 / 32.;
+    let point = |x: f32, y: f32| POINT {
+        x: px(10) + (x * scale).round() as i32,
+        y: px(4) + (y * scale).round() as i32,
+    };
+    unsafe {
+        SetDCBrushColor(dc, BACKGROUND);
+        FillRect(dc, &icon_rect(), GetStockObject(DC_BRUSH));
+        if ripple > 0. && ripple < 1. {
+            let radius = 8. * ripple;
+            let a = point(12. - radius, 9. - radius);
+            let b = point(12. + radius, 9. + radius);
+            let fade =
+                |start: u32, end: u32| (start as f32 + (end - start) as f32 * (1. - ripple)) as u32;
+            SetDCPenColor(dc, fade(25, 85) | fade(30, 223) << 8 | fade(35, 240) << 16);
+            Ellipse(dc, a.x, a.y, b.x, b.y);
+        }
+        let points = [
+            (0., 0.),
+            (3., 15.),
+            (6., 11.),
+            (10., 17.),
+            (13., 15.),
+            (9., 9.),
+            (15., 8.),
+        ]
+        .map(|(x, y)| point(8. + dx + x, 12. + dy + y));
+        SetDCBrushColor(dc, ACCENT);
+        SetDCPenColor(dc, ACCENT);
+        Polygon(dc, points.as_ptr(), points.len() as i32);
+    }
+}
+
 unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if msg != WM_PAINT {
@@ -80,15 +125,21 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
         let brush = GetStockObject(DC_BRUSH);
         let old = SelectObject(dc, brush);
         let pen = SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, KEY_COLOR);
-        FillRect(dc, &rect, brush);
-        if rect.right > rect.bottom {
-            SetDCPenColor(dc, 0x555044);
-            SetDCBrushColor(dc, 0x25211d);
-            RoundRect(dc, 0, 0, rect.right, rect.bottom, px(40), px(40));
-            SetDCBrushColor(dc, ACCENT);
-            SetDCPenColor(dc, ACCENT);
-            Ellipse(dc, px(17), px(17), px(27), px(27));
+        let badge = rect.right > rect.bottom;
+        let icon = icon_rect();
+        let icon_only = badge
+            && paint.rcPaint.left >= icon.left
+            && paint.rcPaint.right <= icon.right
+            && paint.rcPaint.top >= icon.top
+            && paint.rcPaint.bottom <= icon.bottom;
+        if !icon_only {
+            SetDCBrushColor(dc, KEY_COLOR);
+            FillRect(dc, &rect, brush);
+        }
+        if badge && !icon_only {
+            SetDCPenColor(dc, 0x504941);
+            SetDCBrushColor(dc, BACKGROUND);
+            RoundRect(dc, 0, 0, rect.right, rect.bottom, rect.bottom, rect.bottom);
             let font = CreateFontW(
                 -px(14),
                 0,
@@ -108,19 +159,16 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             let previous = SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, 0xffffff);
-            rect.left = px(37);
+            rect.left = px(46);
             DrawTextW(dc, LABEL, -1, &mut rect, DT_SINGLELINE | DT_VCENTER);
-            SetTextColor(dc, ACCENT);
-            rect.right -= px(18);
-            DrawTextW(
-                dc,
-                w!("Esc ×3 to take back"),
-                -1,
-                &mut rect,
-                DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
-            );
             SelectObject(dc, previous);
             DeleteObject(font);
+        }
+        if badge {
+            draw_cursor(
+                dc,
+                Duration::from_millis(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u64),
+            );
         } else {
             let points = [
                 (1, 1),
@@ -210,14 +258,13 @@ pub(super) fn show(mut control: ComputerControl) {
     }) {
         return;
     }
-    let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - px(366)) / 2;
-    let default = (x - px(31), px(24));
-    let Some(badge) = Overlay::create(LABEL, x, px(14), 366, 44) else {
+    let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - px(BADGE_WIDTH)) / 2;
+    let Some(badge) = Overlay::create(LABEL, x, px(14), BADGE_WIDTH, BADGE_HEIGHT) else {
         return;
     };
-    let Some(pointer) = Overlay::create(w!("Optimal cursor"), default.0, default.1, 30, 32) else {
-        return;
-    };
+    let mut pointer: Option<Overlay> = None;
+    let started = Instant::now();
+    let icon = icon_rect();
     unsafe {
         if RegisterHotKey(badge.0, HOTKEY, MOD_NOREPEAT, VK_ESCAPE as u32) == 0 {
             return;
@@ -229,27 +276,36 @@ pub(super) fn show(mut control: ComputerControl) {
                 match control.cursor.has_changed() {
                     Err(_) => break,
                     Ok(true) => {
-                        if control.native_cursor {
-                            control.cursor.borrow_and_update();
-                            ShowWindow(pointer.0, SW_HIDE);
-                            continue;
+                        let target = *control.cursor.borrow_and_update();
+                        if let Some((x, y)) =
+                            target.filter(|_| !control.native_cursor).and_then(anchor)
+                        {
+                            if let Some(pointer) = &pointer {
+                                SetWindowPos(
+                                    pointer.0,
+                                    HWND_TOPMOST,
+                                    x,
+                                    y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            } else {
+                                pointer = Overlay::create(w!("Optimal cursor"), x, y, 30, 32);
+                            }
+                        } else {
+                            pointer = None;
                         }
-                        let (x, y) = control
-                            .cursor
-                            .borrow_and_update()
-                            .and_then(anchor)
-                            .unwrap_or(default);
-                        SetWindowPos(
-                            pointer.0,
-                            HWND_TOPMOST,
-                            x,
-                            y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
                     }
                     Ok(false) => {}
+                }
+                let elapsed = if crate::app::motion::reduced_motion() {
+                    0
+                } else {
+                    (started.elapsed().as_millis() % CURSOR_PERIOD_MS) as isize
+                };
+                if SetWindowLongPtrW(badge.0, GWLP_USERDATA, elapsed) != elapsed {
+                    InvalidateRect(badge.0, &icon, 0);
                 }
                 MsgWaitForMultipleObjectsEx(0, null(), POLL_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {

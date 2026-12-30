@@ -11,7 +11,7 @@ use windows::Win32::{
     },
 };
 
-struct Apartment;
+pub(super) struct Apartment;
 
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -29,7 +29,7 @@ fn installed_app(
             .map_err(|_| LaunchError::Unavailable)?;
     let entries: IEnumShellItems = unsafe { folder.BindToHandler(None, &BHID_EnumItems) }
         .map_err(|_| LaunchError::Unavailable)?;
-    let wanted = name.to_lowercase();
+    let wanted = app_key(name);
     let mut selected = None;
     for _ in 0..MAX_ENTRIES {
         check(cancel, deadline)?;
@@ -43,9 +43,7 @@ fn installed_app(
         };
         let label = unsafe { text.to_string() };
         unsafe { CoTaskMemFree(Some(text.0.cast())) };
-        if label.is_ok_and(|label| label.to_lowercase() == wanted)
-            && selected.replace(item).is_some()
-        {
+        if label.is_ok_and(|label| app_key(&label) == wanted) && selected.replace(item).is_some() {
             return Err(LaunchError::Ambiguous);
         }
     }

@@ -55,8 +55,6 @@ fn call(name: &str, args: Value) -> (ToolCall, ValidatedCall) {
 }
 
 const COMPUTER: &str = "open-computer-use";
-#[cfg(windows)]
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../audit/skill-speed/live.rs"));
 const DESKTOP_SERVER: &str = r#"
 import json, sys
 def read():

@@ -9,6 +9,17 @@ mod windows;
 
 const ESCAPE_WINDOW: Duration = Duration::from_millis(1500);
 
+const BADGE_WIDTH: i32 = 196;
+const BADGE_HEIGHT: i32 = 40;
+const CURSOR_PERIOD_MS: u128 = 2000;
+
+fn badge_cursor(elapsed: Duration) -> (f32, f32, f32) {
+    let phase = (elapsed.as_millis() % CURSOR_PERIOD_MS) as f32 / CURSOR_PERIOD_MS as f32;
+    let travel = (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5;
+    let ripple = ((phase - 0.5) * 4.0).clamp(0.0, 1.0);
+    (4.0 * travel, -3.0 * travel, ripple)
+}
+
 pub(crate) struct ActiveControl(pub(crate) tokio_util::sync::CancellationToken);
 impl gpui_kit::Global for ActiveControl {}
 
@@ -70,6 +81,15 @@ pub(crate) fn listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_glides_to_the_click_and_returns_to_rest() {
+        let frame = |ms| badge_cursor(Duration::from_millis(ms));
+        assert_eq!(frame(0), (0., 0., 0.));
+        assert_eq!(frame(1000), (4., -3., 0.));
+        assert_eq!(frame(1250).2, 0.5);
+        assert_eq!(frame(2000), frame(0));
+    }
 
     #[test]
     fn stop_needs_three_presses_in_one_window_and_resets() {

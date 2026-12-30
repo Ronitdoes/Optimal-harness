@@ -1,47 +1,67 @@
 use super::*;
 use gpui_kit::{
     AsyncApp, Bounds, Context, FontWeight, IntoElement, Render, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, rgb, size,
+    WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, rgb, rgba, size,
 };
 use tokio_util::sync::CancellationToken;
 
 struct Badge {
     stop: CancellationToken,
     keys: StopKeys,
+    started: Instant,
 }
 
 impl Render for Badge {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shortcut = if cfg!(target_os = "macos") {
-            "Esc ×3 to take back"
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let elapsed = if cx.reduce_motion() || crate::app::motion::reduced_motion() {
+            Duration::ZERO
         } else {
-            "Esc ×3 in Optimal"
+            window.request_animation_frame();
+            self.started.elapsed()
         };
+        let (dx, dy, ripple) = badge_cursor(elapsed);
+        let radius = 8. * ripple;
         div()
+            .id("take-back")
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .gap_3()
-            .rounded(px(22.))
-            .bg(rgb(0x1d2125))
-            .text_color(rgb(0xffffff))
+            .gap_2()
+            .rounded(px(20.))
+            .border_1()
+            .border_color(rgb(0x414950))
+            .bg(rgb(0x191e23))
+            .text_color(rgb(0xf5f8fa))
             .text_size(px(14.))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(crate::theme::icon("icons/mouse-pointer-2.svg", 20.).text_color(rgb(0x55dff0)))
-            .child("Optimal agent has control")
-            .child(div().text_color(rgb(0x55dff0)).child(shortcut))
             .child(
                 div()
-                    .id("take-back")
-                    .cursor_pointer()
-                    .rounded(px(12.))
-                    .bg(rgb(0x363e45))
-                    .px_3()
-                    .py_1()
-                    .child("Stop")
-                    .on_click(cx.listener(|this, _, _, _| this.stop.cancel())),
+                    .relative()
+                    .size(px(24.))
+                    .when(ripple > 0. && ripple < 1., |icon| {
+                        icon.child(
+                            div()
+                                .absolute()
+                                .left(px(7. - radius))
+                                .top(px(4. - radius))
+                                .size(px(2. * radius))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgba(0x55dff000 | ((1. - ripple) * 210.) as u32)),
+                        )
+                    })
+                    .child(
+                        crate::theme::icon("icons/mouse-pointer-2.svg", 20.)
+                            .absolute()
+                            .left(px(dx))
+                            .top(px(4. + dy))
+                            .text_color(rgb(0x55dff0)),
+                    ),
             )
+            .child("Optimal has control")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, _| this.stop.cancel()))
             .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, _| {
                 if event.keystroke.key == "escape"
                     && !event.is_held
@@ -80,7 +100,11 @@ pub(super) async fn show(
 ) {
     let stop = control.stop.clone();
     let opened = cx.update(|app| {
-        let mut bounds = Bounds::centered(None, size(px(448.), px(44.)), app);
+        let mut bounds = Bounds::centered(
+            None,
+            size(px(BADGE_WIDTH as f32), px(BADGE_HEIGHT as f32)),
+            app,
+        );
         if let Some(display) = app.primary_display() {
             bounds.origin.y = display.bounds().origin.y + px(42.);
         }
@@ -104,6 +128,7 @@ pub(super) async fn show(
                 });
                 app.new(|_| Badge {
                     stop,
+                    started: Instant::now(),
                     keys: StopKeys::default(),
                 })
             },

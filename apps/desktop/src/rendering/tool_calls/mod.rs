@@ -304,6 +304,10 @@ impl Desktop {
             let primary = if status == Some("outcome_unknown") {
                 format!("{primary} · Outcome unknown")
             } else if verb == "Computer use"
+                && let Some(counts) = paired.and_then(window_counts)
+            {
+                format!("{primary} · {counts}")
+            } else if verb == "Computer use"
                 && let Some(outcome) = paired.and_then(|res| res["result"]["effect"].as_str())
             {
                 let note = match outcome {
@@ -381,6 +385,22 @@ impl Desktop {
             .into_any_element()
     }
 }
+fn window_counts(result: &serde_json::Value) -> Option<String> {
+    let data = &result["result"];
+    let (returned, total) = (data["returned"].as_u64()?, data["total"].as_u64()?);
+    let mut summary = format!("{returned} of {total} rows");
+    if data["web_content_observed"] == false {
+        summary.push_str(" · Page not observed");
+    }
+    if let Some(hidden) = data["redacted"].as_u64().filter(|n| *n > 0) {
+        summary.push_str(&format!(" · {hidden} private"));
+    }
+    if data["truncated"] == true {
+        summary.push_str(" · Truncated");
+    }
+    Some(summary)
+}
+
 fn action_summary(
     call: &ToolCall,
     mut summary: Option<ToolCallSummary>,
@@ -533,6 +553,7 @@ pub(crate) fn compact_discovery_summary(
             match args["tool"].as_str()? {
                 "open_app" => "Open app".into(),
                 "get_app_state" => "Read window".into(),
+                "type_text" if args["arguments"]["position"] == "end" => "Append text".into(),
                 "type_text" => "Type text".into(),
                 "set_value" => "Set value".into(),
                 "press_key" => "Press key".into(),
@@ -1046,6 +1067,33 @@ mod tool_call_summary_tests {
             name: name.into(),
             arguments: arguments.into(),
         }
+    }
+
+    #[test]
+    fn desktop_read_summary_omits_values_and_shows_privacy_and_limits() {
+        let result = serde_json::json!({"result":{"total":78,"returned":2,"redacted":1,"truncated":true,"controls":{"5":{"label":"fixture"}}}});
+        assert_eq!(
+            window_counts(&result).as_deref(),
+            Some("2 of 78 rows · 1 private · Truncated")
+        );
+        assert!(window_counts(&serde_json::json!({"result":{"effect":"confirmed"}})).is_none());
+        let args = serde_json::json!({"server":"open-computer-use","tool":"type_text","arguments":{"position":"end"}});
+        assert_eq!(
+            compact_discovery_summary(&call("mcp_call", &args.to_string()), Some(&args))
+                .unwrap()
+                .2,
+            "Append text"
+        );
+    }
+
+    #[test]
+    fn a_window_with_only_browser_chrome_reports_the_missing_page() {
+        let result =
+            serde_json::json!({"result":{"total":25,"returned":1,"web_content_observed":false}});
+        assert_eq!(
+            window_counts(&result).as_deref(),
+            Some("1 of 25 rows · Page not observed")
+        );
     }
 
     #[test]

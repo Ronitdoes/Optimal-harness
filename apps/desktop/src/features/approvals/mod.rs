@@ -629,6 +629,8 @@ pub(crate) fn approval_summary(
                 }
                 let note = if name == "mcp_list_tools" {
                     "List the available Computer Use tools. Each desktop observation and action needs separate approval."
+                } else if tool == "type_text" && input.is_some_and(|v| v["position"] == "end") {
+                    "Append text by replacing this field with its checked current value plus the new text. The result goes to the model and chat history."
                 } else if input.is_some_and(|v| v["include_screenshot"] == true) {
                     "Share window text and a screenshot with the model. Text stays in chat history. The image stays out of the local journal."
                 } else {
@@ -756,6 +758,9 @@ mod tests {
         let args = json!({"server":"open-computer-use","tool":"type_text","arguments":{"app":"Fixture","window_id":357}});
         let (_, target, _) = approval_summary("mcp_call", args.as_object().unwrap());
         assert_eq!(target, "Fixture · type_text · window 357");
+        let append = json!({"server":"open-computer-use","tool":"type_text","arguments":{"app":"Fixture","window_id":357,"position":"end"}});
+        let (_, _, note) = approval_summary("mcp_call", append.as_object().unwrap());
+        assert!(note.unwrap().contains("Append text by replacing"));
         let args = json!({"server":"open-computer-use","tool":"get_app_state","arguments":{"app":"Fixture","include_screenshot":true}});
         let (_, target, note) = approval_summary("mcp_call", args.as_object().unwrap());
         assert_eq!(target, "Fixture · get_app_state");

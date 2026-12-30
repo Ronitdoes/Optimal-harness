@@ -332,7 +332,7 @@ impl Controller {
         self.launched
             .lock()
             .expect("desktop launches")
-            .contains(&app.to_lowercase())
+            .contains(&desktop_app::app_key(app))
     }
 
     async fn open_app(&self, app: &str, cancel: &CancellationToken) -> ToolOutcome {
@@ -348,7 +348,7 @@ impl Controller {
             self.launched
                 .lock()
                 .expect("desktop launches")
-                .insert(app.to_lowercase());
+                .insert(desktop_app::app_key(app));
         }
         match result {
             Ok(()) => ToolOutcome::Success {
@@ -562,6 +562,21 @@ fn screenshot(result: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn alternate_display_names_cannot_repeat_a_launch() {
+        let controller = Controller::default();
+        controller
+            .launched
+            .lock()
+            .unwrap()
+            .insert(desktop_app::app_key("Google Chrome"));
+        assert!(controller.launch_requested("Chrome"));
+        assert!(controller.launch_requested("GOOGLE CHROME"));
+        assert!(!controller.launch_requested("Chrome Beta"));
+        assert!(!controller.launch_requested("Brave"));
+    }
 
     #[test]
     fn cursor_uses_only_the_observed_window_and_valid_coordinates() {

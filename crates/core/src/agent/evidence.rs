@@ -111,6 +111,15 @@ pub(super) fn fingerprint(
         normalized["observation_id"] = Value::from(browser_tab);
     } else if let Some(app) = launch_app(name, args) {
         normalized["arguments"]["app"] = Value::String(app.to_lowercase());
+    } else if name == "mcp_call"
+        && normalized["server"] == crate::tools::COMPUTER_USE_SERVER
+        && normalized["tool"] == "type_text"
+        && let Some(input) = normalized["arguments"].as_object_mut()
+    {
+        input.remove("value");
+        if input.get("position").is_some_and(|p| p == "caret") {
+            input.remove("position");
+        }
     }
     normalized.sort_all_objects();
     hash.update(serde_json::to_vec(&normalized).expect("JSON arguments"));
@@ -644,6 +653,19 @@ mod tests {
         let object = key(json!({"X-Test":"One"}));
         assert_eq!(object, key(json!(r#"{"x-test":"One"}"#)));
         assert_ne!(object, key(json!({"x-test":"one"})));
+    }
+
+    #[test]
+    fn expected_text_cannot_bypass_an_uncertain_insertion() {
+        let input = json!({"server":"open-computer-use","tool":"type_text","arguments":{"element_index":"1","text":"abc"}});
+        let key = |v: &Value| fingerprint("mcp_call", v.as_object().unwrap(), None);
+        let mut with_expected = input.clone();
+        with_expected["arguments"]["value"] = json!("012abc");
+        with_expected["arguments"]["position"] = json!("caret");
+        assert_eq!(key(&input), key(&with_expected));
+        let mut other = input.clone();
+        other["arguments"]["text"] = json!("different");
+        assert_ne!(key(&input), key(&other));
     }
 
     #[test]
