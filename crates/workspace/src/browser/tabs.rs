@@ -93,6 +93,20 @@ impl Driver {
             let session = args["sessionId"].as_str().ok_or(Failure::Protocol)?;
             opening.push((target.into(), session.into()));
         } else {
+            if let Some(url) = args["targetInfo"]["url"]
+                .as_str()
+                .filter(|url| browser::origin(url).is_some())
+            {
+                let url = url.to_owned();
+                self.display.0.send_modify(|state| {
+                    state.popup_blocked = Some(url);
+                    state.notice = Some("Pop-up blocked.".into());
+                });
+            } else {
+                self.display
+                    .0
+                    .send_modify(|state| state.notice = Some("Pop-up blocked.".into()));
+            }
             self.send("Target.closeTarget", json!({"targetId":target}))?;
         }
         Ok(())

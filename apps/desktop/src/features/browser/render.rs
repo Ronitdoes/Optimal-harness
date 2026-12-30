@@ -251,6 +251,76 @@ impl BrowserPane {
                         )
                     }),
             )
+            .when(
+                !self.current_url().is_empty()
+                    && optimal_core::browser::origin(self.current_url()).is_some(),
+                |bar| {
+                    let url = self.current_url().to_owned();
+                    bar.child(
+                        button("browser-open-external", "Open externally")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                let _ = optimal_workspace::browser::open_in_system_browser(&url);
+                            })),
+                    )
+                },
+            )
+    }
+
+    fn popup_banner(&self, url: &str, cx: &mut Context<Self>) -> Div {
+        let open_url = url.to_owned();
+        let external_url = url.to_owned();
+        let can_open_tab = self.state.manual && !self.state.shared();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .bg(rgba(CARD))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(GOLD))
+                    .child(format!("Pop-up blocked: {url}")),
+            )
+            .when(can_open_tab, |bar| {
+                bar.child(
+                    button("popup-open-tab", "Open tab")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(
+                                Control::Navigate {
+                                    url: open_url.clone(),
+                                    new_tab: true,
+                                },
+                                cx,
+                            );
+                            this.send(Control::DismissPopup, cx);
+                        })),
+                )
+            })
+            .child(
+                button("popup-open-external", "Open externally")
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = optimal_workspace::browser::open_in_system_browser(&external_url);
+                        this.send(Control::DismissPopup, cx);
+                    })),
+            )
+            .child(
+                button("popup-dismiss", "Dismiss")
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.send(Control::DismissPopup, cx))),
+            )
     }
 }
 
@@ -262,6 +332,7 @@ impl Render for BrowserPane {
         } else {
             self.state.notice.as_deref()
         };
+        let popup_url = self.state.popup_blocked.clone();
         div()
             .size_full()
             .flex()
@@ -274,6 +345,9 @@ impl Render for BrowserPane {
                 ready || self.state.independent() && !self.state.closed,
                 |body| body.child(self.tabs(cx)).child(self.address_bar(cx)),
             )
+            .when_some(popup_url, |body, url| {
+                body.child(self.popup_banner(&url, cx))
+            })
             .when_some(notice, |body, text| {
                 body.child(
                     div()

@@ -8,6 +8,15 @@ pub const SIDECAR_PROTOCOL_VERSION: u32 = 1;
 pub const SIDECAR_ENGINE_VERSION: u32 = 1;
 pub const SIDECAR_MANIFEST_SCHEMA: u32 = 1;
 pub const SIDECAR_ARTIFACT_NAME: &str = "optimal-browser-engine";
+pub const MAX_CONTROL_LINE_BYTES: usize = 512 * 1024;
+pub const MAX_FRAME_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarFrameFormat {
+    Png,
+    Bgra8Premul,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -96,6 +105,13 @@ pub enum SidecarEngineMsg {
         engine_version: u32,
         persistent_profile: bool,
     },
+    Frame {
+        tab_id: u64,
+        width: u32,
+        height: u32,
+        format: SidecarFrameFormat,
+        data_b64: String,
+    },
     TabsChanged {
         active_tab: u64,
         tabs: Vec<SidecarTab>,
@@ -162,6 +178,11 @@ impl SidecarManifest {
         }
         Ok(())
     }
+}
+
+pub fn sidecar_enabled() -> bool {
+    std::env::var_os("OPTIMAL_BROWSER_ENGINE")
+        .is_some_and(|value| value.eq_ignore_ascii_case("cef"))
 }
 
 pub fn locate_sidecar(data_dir: &Path) -> Option<PathBuf> {

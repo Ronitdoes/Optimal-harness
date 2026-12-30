@@ -6,6 +6,7 @@ mod page;
 mod panel;
 mod profile;
 mod protocol;
+mod sidecar;
 pub mod sidecar_protocol;
 mod tabs;
 pub use panel::{AgentCursor, Control, CursorAction, Panel, PanelState, TabInfo};
@@ -306,6 +307,32 @@ impl Drop for Browser {
     }
 }
 
+pub fn open_in_system_browser(url: &str) -> std::io::Result<()> {
+    if browser::origin(url).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "only HTTP and HTTPS addresses can be opened in the system browser",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+        Ok(())
+    }
+}
+
 trait Backend {
     fn run(&mut self, first: Option<Step>);
 }
@@ -341,7 +368,7 @@ fn serve(
         }
         return;
     }
-    let mut backend: Box<dyn Backend> = match Driver::launch(LaunchOptions {
+    let options = LaunchOptions {
         events,
         sender,
         origins,
@@ -350,13 +377,32 @@ fn serve(
         display,
         automatic,
         profile_dir,
-    }) {
-        Ok(d) => Box::new(d),
-        Err(error) => {
-            if let Some(step) = first {
-                let _ = step.reply.send(error.outcome());
+    };
+    let mut backend: Box<dyn Backend> = if sidecar_protocol::sidecar_enabled()
+        && let Some(binary) = options
+            .profile_dir
+            .as_deref()
+            .and_then(|dir| dir.parent())
+            .and_then(sidecar_protocol::locate_sidecar)
+    {
+        match sidecar::SidecarBackend::launch(binary, options) {
+            Ok(backend) => Box::new(backend),
+            Err(error) => {
+                if let Some(step) = first {
+                    let _ = step.reply.send(error.outcome());
+                }
+                return;
             }
-            return;
+        }
+    } else {
+        match Driver::launch(options) {
+            Ok(d) => Box::new(d),
+            Err(error) => {
+                if let Some(step) = first {
+                    let _ = step.reply.send(error.outcome());
+                }
+                return;
+            }
         }
     };
     backend.run(first);

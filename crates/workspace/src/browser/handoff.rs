@@ -23,7 +23,7 @@ pub(super) struct Loan {
 pub(super) struct Handoff {
     selection: TabSelection,
     loan: Loan,
-    reply: oneshot::Sender<bool>,
+    pub(super) reply: oneshot::Sender<bool>,
 }
 
 impl Browser {

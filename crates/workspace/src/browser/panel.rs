@@ -37,6 +37,7 @@ pub struct PanelState {
     pub frame: Option<Arc<str>>,
     pub cursor: Option<AgentCursor>,
     pub verification_required: Option<String>,
+    pub popup_blocked: Option<String>,
     pub notice: Option<String>,
     pub(super) generation: u64,
 }
@@ -74,6 +75,7 @@ pub enum Control {
     Back,
     Forward,
     Reload,
+    DismissPopup,
     Pointer {
         x: f64,
         y: f64,
@@ -97,7 +99,7 @@ pub enum Control {
 
 pub(super) struct Command {
     generation: u64,
-    input: Control,
+    pub(super) input: Control,
 }
 
 #[derive(Clone)]
@@ -215,6 +217,12 @@ impl Driver {
 
     pub(super) fn handle_control(&mut self, command: Command) {
         let input = command.input;
+        if matches!(input, Control::DismissPopup) {
+            self.display
+                .0
+                .send_if_modified(|state| state.popup_blocked.take().is_some());
+            return;
+        }
         if let Control::Visible(visible) = input {
             if self.tabs.visible != visible {
                 self.tabs.visible = visible;

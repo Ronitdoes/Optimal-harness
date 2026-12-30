@@ -33,6 +33,7 @@ data flow and [engineering guides](docs/phases.md) for detailed procedures.
 | Requests, run ownership, subscriptions and shutdown | [Runtime service](crates/runtime/src/service/) | Coordinate the libraries. Desktop actions, schedules and authorized scripts should reach the same operation. |
 | Journal, approvals, execution claims, migration and restore | [SQLite store](crates/runtime/src/storage/sqlite.rs) | Persist through the store. Keep one writer per profile and preserve old sessions. |
 | Input, rendering, interactive terminal and local API | [Desktop](apps/desktop/src/) | Keep UI state here. Render service results without duplicating permission or retry decisions. |
+| Managed browser sidecar (CEF runtime, frames and IPC) | [Browser engine](engine/browser-engine/) | Standalone crate outside the root workspace so `optimal-desktop` stays on Windows GNU and workspace crates carry no CEF dependency. |
 | Behavior spanning crates | [Integration tests](tests/integration/) | Exercise the public contracts with controlled model responses and temporary stores. |
 
 Providers and workspace depend only on core within the workspace. Keep

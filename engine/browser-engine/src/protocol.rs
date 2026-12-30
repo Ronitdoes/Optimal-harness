@@ -1,0 +1,195 @@
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Read};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const ENGINE_VERSION: u32 = 1;
+pub const MAX_CONTROL_LINE_BYTES: usize = 512 * 1024;
+pub const MAX_FRAME_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameFormat {
+    Png,
+    Bgra8Premul,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostMsg {
+    Hello {
+        protocol_version: u32,
+        profile_dir: Option<String>,
+        allow_persistent_profile: bool,
+    },
+    SetOriginPolicy {
+        automatic: bool,
+        allowed_origins: Vec<String>,
+    },
+    OpenTab {
+        url: String,
+    },
+    SwitchTab {
+        tab_id: u64,
+    },
+    CloseTab {
+        tab_id: u64,
+    },
+    Navigate {
+        tab_id: u64,
+        url: String,
+    },
+    Back {
+        tab_id: u64,
+    },
+    Forward {
+        tab_id: u64,
+    },
+    Reload {
+        tab_id: u64,
+    },
+    Pointer {
+        tab_id: u64,
+        x: f64,
+        y: f64,
+        pressed: Option<bool>,
+        held: bool,
+        count: u8,
+    },
+    Scroll {
+        tab_id: u64,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+    },
+    Key {
+        tab_id: u64,
+        key: String,
+        text: String,
+        modifiers: u8,
+    },
+    Paste {
+        tab_id: u64,
+        text: String,
+    },
+    Resize {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
+    SetVisible {
+        visible: bool,
+    },
+    TakeOver,
+    Resume,
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineMsg {
+    Ready {
+        protocol_version: u32,
+        engine_version: u32,
+        persistent_profile: bool,
+    },
+    Frame {
+        tab_id: u64,
+        width: u32,
+        height: u32,
+        format: FrameFormat,
+        data_b64: String,
+    },
+    TabsChanged {
+        active_tab: u64,
+        tabs: Vec<Tab>,
+    },
+    PopupBlocked {
+        tab_id: u64,
+        url: String,
+        user_gesture: bool,
+    },
+    Notice {
+        tab_id: u64,
+        message: String,
+    },
+    VerificationRequired {
+        tab_id: u64,
+        reason: String,
+    },
+    Error {
+        message: String,
+    },
+    Closed,
+}
+
+pub fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let count = reader
+        .by_ref()
+        .take(max_bytes as u64 + 1)
+        .read_until(b'\n', &mut buf)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes || (!buf.ends_with(b"\n") && buf.len() == max_bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ipc line exceeded limit",
+        ));
+    }
+    while buf.last().is_some_and(|byte| matches!(byte, b'\n' | b'\r')) {
+        buf.pop();
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ipc line is not utf-8"))?;
+    Ok(Some(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn round_trips_host_and_engine_messages() {
+        let host = HostMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            profile_dir: Some("profile".into()),
+            allow_persistent_profile: true,
+        };
+        let encoded = serde_json::to_string(&host).unwrap();
+        assert_eq!(serde_json::from_str::<HostMsg>(&encoded).unwrap(), host);
+
+        let engine = EngineMsg::Frame {
+            tab_id: 1,
+            width: 320,
+            height: 200,
+            format: FrameFormat::Png,
+            data_b64: "AQID".into(),
+        };
+        let encoded = serde_json::to_string(&engine).unwrap();
+        assert_eq!(serde_json::from_str::<EngineMsg>(&encoded).unwrap(), engine);
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_lines() {
+        let mut cursor = Cursor::new(b"{\"type\":\"shutdown\"}\n");
+        let line = read_bounded_line(&mut cursor, 64).unwrap().unwrap();
+        assert_eq!(line, "{\"type\":\"shutdown\"}");
+        assert!(read_bounded_line(&mut cursor, 64).unwrap().is_none());
+
+        let mut oversized = Cursor::new(vec![b'a'; 65]);
+        assert!(read_bounded_line(&mut oversized, 64).is_err());
+    }
+}
