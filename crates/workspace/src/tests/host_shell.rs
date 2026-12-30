@@ -814,9 +814,12 @@ async fn shell_output_pages_reconstruct_both_streams_and_expire_with_the_run() {
 
 #[tokio::test]
 async fn argv_cmd_echo_powershell_stderr_and_non_git_error_work() {
-    let scratch = scratch();
-    let non_git = tempfile::tempdir().unwrap();
-    let run = workspace(scratch.path()).start_run();
+    let dir = scratch();
+    let non_git = match std::env::var_os("OPTIMAL_TEST_SCRATCH_ROOT") {
+        Some(root) => tempfile::tempdir_in(root).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let run = workspace(dir.path()).start_run();
 
     let argv_cmd = result(
         tool(

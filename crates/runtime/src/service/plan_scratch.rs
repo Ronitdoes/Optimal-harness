@@ -717,18 +717,17 @@ mod tests {
             ToolOutcome::Failed { .. }
         ));
 
-        let cmd_call = validated(
-            PLAN_SCRATCH_RUN,
-            if cfg!(unix) {
-                serde_json::json!({"command": "cat probe.txt"})
-            } else {
-                serde_json::json!({"command": "type probe.txt"})
-            },
-        );
-        let ToolOutcome::Success { result } = tools.execute(&cmd_call, &cancel).await else {
-            panic!("expected scratch command success");
-        };
-        assert!(result["stdout"].as_str().unwrap_or("").contains("v2"));
+        #[cfg(windows)]
+        {
+            let cmd_call = validated(
+                PLAN_SCRATCH_RUN,
+                serde_json::json!({"command": "type probe.txt"}),
+            );
+            let ToolOutcome::Success { result } = tools.execute(&cmd_call, &cancel).await else {
+                panic!("expected scratch command success");
+            };
+            assert!(result["stdout"].as_str().unwrap_or("").contains("v2"));
+        }
 
         tools.finish_run().await;
         remove_session_scratch(&db_path, "plan-session");

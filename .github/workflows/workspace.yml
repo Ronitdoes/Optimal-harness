@@ -55,9 +55,9 @@ jobs:
       - name: Run workspace test suites
         if: runner.os == 'Windows'
         run: |
-          cargo test --locked -p optimal-core -p optimal-providers -p optimal-workspace -p optimal-runtime -p optimal-desktop --all-targets -- --skip windows::tests::host_shell::powershell_timeout_keeps_partial_output_written_before_the_deadline
+          cargo test --locked -p optimal-core -p optimal-providers -p optimal-workspace -p optimal-runtime -p optimal-desktop --all-targets -- --test-threads=1 --skip windows::tests::host_shell::powershell_timeout_keeps_partial_output_written_before_the_deadline
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p optimal-core -p optimal-providers -p optimal-workspace -p optimal-runtime -p optimal-desktop --all-targets -- --exact windows::tests::host_shell::powershell_timeout_keeps_partial_output_written_before_the_deadline
+          cargo test --locked -p optimal-core -p optimal-providers -p optimal-workspace -p optimal-runtime -p optimal-desktop --all-targets -- --test-threads=1 --exact windows::tests::host_shell::powershell_timeout_keeps_partial_output_written_before_the_deadline
 
   package:
     if: github.event_name == 'workflow_dispatch'
