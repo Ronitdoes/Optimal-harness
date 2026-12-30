@@ -39,9 +39,14 @@ jobs:
       - name: Test pure-Rust engine modules
         working-directory: engine/browser-engine
         run: cargo test --locked --no-default-features
-      - name: Build CEF sidecar
+      - name: Build CEF sidecar (Windows)
+        if: runner.os == 'Windows'
         working-directory: engine/browser-engine
-        run: cargo build --locked --release --lib --bins
+        run: cargo build --locked --release --lib
+      - name: Build CEF sidecar (Unix)
+        if: runner.os != 'Windows'
+        working-directory: engine/browser-engine
+        run: cargo build --locked --release --bins
       - name: Package Windows sidecar
         if: runner.os == 'Windows'
         run: pwsh -NoProfile -File engine/browser-engine/scripts/package-windows.ps1

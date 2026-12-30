@@ -1,5 +1,6 @@
 use super::{
-    Backend, CHANNEL_CAPACITY, Event, Failure, LaunchOptions, Result, STEP_TIMEOUT, Step, TabInfo,
+    Backend, CHANNEL_CAPACITY, Event, Failure, Handoff, LaunchOptions, Loan, Result, STEP_TIMEOUT,
+    Step, TabInfo,
     panel::{AgentCursor, Control, CursorAction, Display},
     sidecar_protocol::{
         MAX_FRAME_LINE_BYTES, MAX_SCREENSHOT_BASE64_BYTES, MAX_SCREENSHOTS_PER_RUN,
@@ -32,6 +33,8 @@ struct PendingStep {
 }
 
 pub(super) struct SidecarBackend {
+    standalone: bool,
+    loan: Option<Loan>,
     child: Child,
     input: SyncSender<SidecarHostMsg>,
     events: Receiver<Event>,
@@ -68,14 +71,17 @@ impl SidecarBackend {
             .name("browser-sidecar-write".into())
             .spawn(move || write_loop(stdin, rx))
             .map_err(|_| Failure::Unavailable)?;
+        let standalone = options.display.0.borrow().standalone;
         let backend = Self {
+            standalone,
+            loan: None,
             child,
             input,
             events: options.events,
             display: options.display,
             stop: options.stop,
             active_tab: 0,
-            manual_origin_allowed: options.automatic,
+            manual_origin_allowed: !standalone && options.automatic,
             origins: options.origins,
             next_request_id: 0,
             pending_step: None,
@@ -250,6 +256,14 @@ impl SidecarBackend {
     }
 
     fn handle_control(&mut self, control: Control) {
+        if self.loan.is_some()
+            && matches!(
+                control,
+                Control::Switch(_) | Control::Close(_) | Control::Navigate { new_tab: true, .. }
+            )
+        {
+            return;
+        }
         let tab_id = self.active_tab;
         let msg = match control {
             Control::DismissPopup => {
@@ -334,7 +348,83 @@ impl SidecarBackend {
         };
         let _ = self.send(msg);
     }
+    fn attach(&mut self, request: Handoff) -> bool {
+        let Handoff {
+            selection,
+            loan,
+            reply,
+        } = request;
+        if !self.standalone
+            || self.loan.is_some()
+            || !selection.matches(&self.display.0.borrow())
+            || loan.stop.is_cancelled()
+        {
+            let _ = reply.send(false);
+            return false;
+        }
+        let id = loan.id;
+        let shared_tab = selection.tab;
+        let automatic = loan.automatic;
+        self.origins.lock().unwrap().insert(selection.origin);
+        self.loan = Some(Loan {
+            shared_tab,
+            agent_tabs: std::collections::BTreeSet::from([shared_tab]),
+            ..loan
+        });
+        let shared_tabs = vec![shared_tab];
+        self.display.0.send_modify(|state| {
+            state.grant = Some(id);
+            state.shared_tabs = shared_tabs;
+            state.manual = false;
+            state.cursor = None;
+            state.verification_required = None;
+            state.generation += 1;
+            state.notice = None;
+        });
+        let allowed_origins = self.origins.lock().unwrap().iter().cloned().collect();
+        let _ = self.send(SidecarHostMsg::SetOriginPolicy {
+            automatic,
+            allowed_origins,
+        });
+        let _ = self.send(SidecarHostMsg::Resume);
+        if reply.send(true).is_err() {
+            self.detach(id);
+            return false;
+        }
+        true
+    }
+
+    fn detach(&mut self, id: u64) {
+        if self.loan.as_ref().is_some_and(|loan| loan.id == id) {
+            self.loan = None;
+            self.origins.lock().unwrap().clear();
+            if let Some(pending) = self.pending_step.take() {
+                let _ = pending.step.reply.send(Failure::Cancelled.outcome());
+            }
+            self.display.0.send_modify(|state| {
+                state.grant = None;
+                state.shared_tabs.clear();
+                state.manual = true;
+                state.cursor = None;
+                state.verification_required = None;
+                state.generation += 1;
+                state.notice = None;
+            });
+            let _ = self.send(SidecarHostMsg::TakeOver);
+            let _ = self.send(SidecarHostMsg::SetOriginPolicy {
+                automatic: false,
+                allowed_origins: Vec::new(),
+            });
+        }
+    }
+
     fn start_step(&mut self, step: Step) {
+        if (self.standalone && self.loan.is_none())
+            || step.grant != self.loan.as_ref().map(|loan| loan.id)
+        {
+            let _ = step.reply.send(ToolOutcome::Denied);
+            return;
+        }
         if self.display.manual() {
             let _ = step.reply.send(Failure::Stale.outcome());
             return;
@@ -504,6 +594,12 @@ impl Backend for SidecarBackend {
             self.start_step(step);
         }
         while !self.stop.is_cancelled() {
+            if let Some(loan) = &self.loan
+                && loan.stop.is_cancelled()
+            {
+                let id = loan.id;
+                self.detach(id);
+            }
             self.poll_pending_step();
             let Ok(event) = self.events.recv_timeout(Duration::from_millis(50)) else {
                 if self.child.try_wait().ok().flatten().is_some() {
@@ -523,9 +619,12 @@ impl Backend for SidecarBackend {
                 }
                 Event::Step(step) => self.start_step(step),
                 Event::Attach(request) => {
-                    let _ = request.reply.send(false);
+                    if self.attach(request) {
+                        self.screenshots = 0;
+                    }
                 }
-                Event::Release(_) | Event::Open => {}
+                Event::Release(id) => self.detach(id),
+                Event::Open => {}
                 Event::Closed => break,
             }
         }
@@ -600,6 +699,8 @@ mod tests {
         };
         let _ = child.wait();
         let mut backend = SidecarBackend {
+            standalone: false,
+            loan: None,
             child,
             input: msg_tx,
             events: event_rx,
@@ -675,6 +776,8 @@ mod tests {
         };
         let _ = child.wait();
         let mut backend = SidecarBackend {
+            standalone: false,
+            loan: None,
             child,
             input: msg_tx,
             events: event_rx,
@@ -741,5 +844,111 @@ mod tests {
                 .map(|(id, url)| (id.as_str(), url.as_str())),
             Some(("call-1", "data:image/png;base64,AQID"))
         );
+    }
+
+    #[test]
+    fn shared_tab_attach_step_and_release_enforce_grant() {
+        let mut owner = crate::browser::Browser::default();
+        owner.standalone = true;
+        let owner = Arc::new(owner);
+        let initial = crate::browser::PanelState {
+            standalone: true,
+            manual: true,
+            active: 2,
+            tabs: vec![TabInfo {
+                id: 2,
+                title: "Shared".into(),
+                url: "https://example.com/form".into(),
+            }],
+            ..Default::default()
+        };
+        owner.display.0.send_replace(initial.clone());
+        let selection = owner.select_tab(&initial).unwrap();
+        let (msg_tx, msg_rx) = std::sync::mpsc::sync_channel(8);
+        let (_event_tx, event_rx) = std::sync::mpsc::sync_channel(4);
+        let mut child = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap()
+        } else {
+            Command::new("true").spawn().unwrap()
+        };
+        let _ = child.wait();
+        let mut backend = SidecarBackend {
+            standalone: true,
+            loan: None,
+            child,
+            input: msg_tx,
+            events: event_rx,
+            display: owner.display.clone(),
+            stop: CancellationToken::new(),
+            active_tab: 2,
+            manual_origin_allowed: false,
+            origins: owner.origins.clone(),
+            next_request_id: 0,
+            pending_step: None,
+            screenshots: 0,
+            cursor_seq: 0,
+            click_seq: 0,
+            scroll_seq: 0,
+        };
+
+        let (reply, mut attached) = tokio::sync::oneshot::channel();
+        assert!(backend.attach(Handoff {
+            selection,
+            loan: Loan {
+                id: 77,
+                shared_tab: 2,
+                agent_tabs: std::collections::BTreeSet::new(),
+                automatic: true,
+                stop: CancellationToken::new(),
+            },
+            reply,
+        }));
+        assert!(attached.try_recv().unwrap());
+        assert!(!owner.display.0.borrow().manual);
+        assert!(
+            owner
+                .origins
+                .lock()
+                .unwrap()
+                .contains("https://example.com")
+        );
+        assert!(matches!(
+            msg_rx.try_recv().unwrap(),
+            SidecarHostMsg::SetOriginPolicy {
+                automatic: true,
+                ..
+            }
+        ));
+        assert!(matches!(msg_rx.try_recv().unwrap(), SidecarHostMsg::Resume));
+
+        let (wrong_reply, mut wrong_rx) = tokio::sync::oneshot::channel();
+        backend.start_step(Step {
+            grant: Some(99),
+            image: Default::default(),
+            id: "wrong".into(),
+            request: Request::Observe {
+                offset: 0,
+                text_offset: 0,
+                screenshot: false,
+            },
+            cancel: CancellationToken::new(),
+            reply: wrong_reply,
+        });
+        assert!(matches!(wrong_rx.try_recv().unwrap(), ToolOutcome::Denied));
+
+        backend.detach(77);
+        assert!(owner.display.0.borrow().manual);
+        assert!(owner.origins.lock().unwrap().is_empty());
+        assert!(matches!(
+            msg_rx.try_recv().unwrap(),
+            SidecarHostMsg::TakeOver
+        ));
+        assert!(matches!(
+            msg_rx.try_recv().unwrap(),
+            SidecarHostMsg::SetOriginPolicy {
+                automatic: false,
+                ..
+            }
+        ));
     }
 }

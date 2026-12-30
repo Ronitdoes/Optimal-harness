@@ -6,10 +6,10 @@ use std::sync::{
 
 pub struct TabSelection {
     owner: Weak<Browser>,
-    tab: u64,
+    pub(super) tab: u64,
     generation: u64,
     url: String,
-    origin: String,
+    pub(super) origin: String,
 }
 
 pub(super) struct Loan {
@@ -21,8 +21,8 @@ pub(super) struct Loan {
 }
 
 pub(super) struct Handoff {
-    selection: TabSelection,
-    loan: Loan,
+    pub(super) selection: TabSelection,
+    pub(super) loan: Loan,
     pub(super) reply: oneshot::Sender<bool>,
 }
 
@@ -86,7 +86,7 @@ impl TabSelection {
             .upgrade()
             .is_some_and(|owner| self.matches(&owner.display.0.borrow()))
     }
-    fn matches(&self, state: &PanelState) -> bool {
+    pub(super) fn matches(&self, state: &PanelState) -> bool {
         state.independent()
             && state.manual
             && !state.closed

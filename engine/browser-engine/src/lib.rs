@@ -19,7 +19,7 @@ pub unsafe extern "C" fn RunWinMain(
 ) -> i32 {
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let main_args = cef::MainArgs {
-        instance: h_instance.cast(),
+        instance: cef::sys::HINSTANCE(h_instance.cast()),
     };
     let exit_code = cef::execute_process(Some(&main_args), None, sandbox_info.cast());
     if exit_code >= 0 {
