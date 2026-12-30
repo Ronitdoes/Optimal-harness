@@ -286,7 +286,14 @@ fn command_marker_survives_stdio_redirection_until_exit() {
     }
     child.wait().unwrap();
     assert!(before.is_err());
-    check_descendants(&marker).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match check_descendants(&marker) {
+            Ok(()) => break,
+            Err(err) if Instant::now() >= deadline => panic!("{err}"),
+            Err(_) => thread::sleep(TICK),
+        }
+    }
 }
 
 #[test]

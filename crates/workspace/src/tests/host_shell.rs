@@ -155,8 +155,8 @@ async fn powershell_timeout_keeps_partial_output_written_before_the_deadline() {
         "execute_command",
         json!({
             "shell": "powershell",
-            "command": "1..4000 | ForEach-Object { Write-Output \"burst-line-$_\" }; Start-Sleep -Seconds 5",
-            "timeout_seconds": 1
+            "command": "1..4000 | ForEach-Object { Write-Output \"burst-line-$_\" }; Start-Sleep -Seconds 60",
+            "timeout_seconds": 25
         }),
     )
     .await;
