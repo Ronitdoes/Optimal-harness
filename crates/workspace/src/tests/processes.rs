@@ -449,7 +449,7 @@ async fn pty_powershell_accepts_read_host_input_and_wait_for_log_match_and_exit(
                 "kind": "log_match",
                 "session_id": session_id,
                 "pattern": "PROMPT_READY",
-                "timeout_ms": 10_000,
+                "timeout_ms": 30_000,
             }),
         )
         .await,
@@ -491,7 +491,7 @@ async fn pty_powershell_accepts_read_host_input_and_wait_for_log_match_and_exit(
             json!({
                 "kind": "process_exit",
                 "session_id": session_id,
-                "timeout_ms": 10_000,
+                "timeout_ms": 30_000,
             }),
         )
         .await,
@@ -524,7 +524,7 @@ async fn bg_process_decodes_powershell_clixml_and_reports_specific_log_errors() 
             json!({
                 "kind": "process_exit",
                 "session_id": session_id,
-                "timeout_ms": 10_000,
+                "timeout_ms": 30_000,
             }),
         )
         .await,

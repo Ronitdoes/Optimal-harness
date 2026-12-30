@@ -275,12 +275,15 @@ fn detached_request(redirect_streams: bool) -> ValidatedCall {
 #[test]
 fn command_marker_survives_stdio_redirection_until_exit() {
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "exec sleep 5 </dev/null >/dev/null 2>&1"]);
+    cmd.args(["-c", "exec sleep 5 </dev/null >/dev/null 2>&1"])
+        .process_group(0);
     let marker = watch_descendants(&mut cmd).unwrap();
     let mut child = cmd.spawn().unwrap();
     drop(cmd);
     let before = check_descendants(&marker);
-    child.kill().unwrap();
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
     child.wait().unwrap();
     assert!(before.is_err());
     check_descendants(&marker).unwrap();
