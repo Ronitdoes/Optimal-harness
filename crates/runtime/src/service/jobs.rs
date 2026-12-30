@@ -211,9 +211,12 @@ impl Service {
             )
         } else {
             browser_enabled.then(|| {
-                Arc::new(optimal_workspace::browser::Browser::with_full_control(
-                    automatic_browser,
-                ))
+                Arc::new(
+                    optimal_workspace::browser::Browser::with_full_control_and_profile(
+                        automatic_browser,
+                        self.browser_profile_dir(),
+                    ),
+                )
             })
         };
         let cancellation = CancellationToken::new();

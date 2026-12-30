@@ -1,0 +1,282 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+pub const SIDECAR_PROTOCOL_VERSION: u32 = 1;
+pub const SIDECAR_ENGINE_VERSION: u32 = 1;
+pub const SIDECAR_MANIFEST_SCHEMA: u32 = 1;
+pub const SIDECAR_ARTIFACT_NAME: &str = "optimal-browser-engine";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SidecarHostMsg {
+    Hello {
+        protocol_version: u32,
+        profile_dir: Option<String>,
+        allow_persistent_profile: bool,
+    },
+    SetOriginPolicy {
+        automatic: bool,
+        allowed_origins: Vec<String>,
+    },
+    OpenTab {
+        url: String,
+    },
+    SwitchTab {
+        tab_id: u64,
+    },
+    CloseTab {
+        tab_id: u64,
+    },
+    Navigate {
+        tab_id: u64,
+        url: String,
+    },
+    Back {
+        tab_id: u64,
+    },
+    Forward {
+        tab_id: u64,
+    },
+    Reload {
+        tab_id: u64,
+    },
+    Pointer {
+        tab_id: u64,
+        x: f64,
+        y: f64,
+        pressed: Option<bool>,
+        held: bool,
+        count: u8,
+    },
+    Scroll {
+        tab_id: u64,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+    },
+    Key {
+        tab_id: u64,
+        key: String,
+        text: String,
+        modifiers: u8,
+    },
+    Paste {
+        tab_id: u64,
+        text: String,
+    },
+    Resize {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
+    SetVisible {
+        visible: bool,
+    },
+    TakeOver,
+    Resume,
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SidecarTab {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SidecarEngineMsg {
+    Ready {
+        protocol_version: u32,
+        engine_version: u32,
+        persistent_profile: bool,
+    },
+    TabsChanged {
+        active_tab: u64,
+        tabs: Vec<SidecarTab>,
+    },
+    PopupBlocked {
+        tab_id: u64,
+        url: String,
+        user_gesture: bool,
+    },
+    Notice {
+        tab_id: u64,
+        message: String,
+    },
+    VerificationRequired {
+        tab_id: u64,
+        reason: String,
+    },
+    Error {
+        message: String,
+    },
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarTarget {
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarManifest {
+    pub schema: u32,
+    pub artifact: String,
+    pub engine_version: u32,
+    pub cef_version: String,
+    pub targets: BTreeMap<String, SidecarTarget>,
+}
+
+impl SidecarManifest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema != SIDECAR_MANIFEST_SCHEMA {
+            return Err("unsupported sidecar manifest schema");
+        }
+        if self.artifact != SIDECAR_ARTIFACT_NAME {
+            return Err("unexpected sidecar artifact name");
+        }
+        if self.engine_version == 0 || self.cef_version.trim().is_empty() {
+            return Err("missing sidecar version metadata");
+        }
+        if self.targets.is_empty() {
+            return Err("sidecar manifest contains no targets");
+        }
+        for (target, entry) in &self.targets {
+            if target.trim().is_empty() || entry.size == 0 {
+                return Err("invalid sidecar target entry");
+            }
+            if !is_valid_sha256_hex(&entry.sha256) {
+                return Err("invalid sidecar target sha256");
+            }
+            if !entry.url.starts_with("https://") && !is_safe_relative_archive(&entry.url) {
+                return Err("invalid sidecar target url");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn locate_sidecar(data_dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidate = data_dir
+        .join("browser-engine")
+        .join("optimal-browser-engine.exe");
+    #[cfg(target_os = "macos")]
+    let candidate = data_dir
+        .join("browser-engine")
+        .join("Optimal Browser Engine.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("optimal-browser-engine");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidate = data_dir
+        .join("browser-engine")
+        .join("optimal-browser-engine");
+    candidate.is_file().then_some(candidate)
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_safe_relative_archive(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("://")
+        && !value.starts_with(['/', '\\'])
+        && !value.contains("..")
+        && !value.contains('\\')
+        && value.ends_with(".tar.zst")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_messages_round_trip() {
+        let host = SidecarHostMsg::Hello {
+            protocol_version: SIDECAR_PROTOCOL_VERSION,
+            profile_dir: Some("/tmp/profile".into()),
+            allow_persistent_profile: true,
+        };
+        let encoded = serde_json::to_string(&host).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SidecarHostMsg>(&encoded).unwrap(),
+            host
+        );
+
+        let engine = SidecarEngineMsg::PopupBlocked {
+            tab_id: 2,
+            url: "https://example.com/auth".into(),
+            user_gesture: true,
+        };
+        let encoded = serde_json::to_string(&engine).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SidecarEngineMsg>(&encoded).unwrap(),
+            engine
+        );
+    }
+
+    #[test]
+    fn manifest_validation_accepts_valid_and_rejects_bad_entries() {
+        let sha = "a".repeat(64);
+        let mut manifest = SidecarManifest {
+            schema: SIDECAR_MANIFEST_SCHEMA,
+            artifact: SIDECAR_ARTIFACT_NAME.into(),
+            engine_version: SIDECAR_ENGINE_VERSION,
+            cef_version: "158.0.7".into(),
+            targets: BTreeMap::from([(
+                "windows-x64".into(),
+                SidecarTarget {
+                    url: "optimal-browser-engine-1-windows-x64.tar.zst".into(),
+                    size: 1024,
+                    sha256: sha.clone(),
+                },
+            )]),
+        };
+        assert_eq!(manifest.validate(), Ok(()));
+
+        manifest.targets.get_mut("windows-x64").unwrap().url = "../evil.tar.zst".into();
+        assert!(manifest.validate().is_err());
+
+        manifest.targets.get_mut("windows-x64").unwrap().url =
+            "https://example.com/a.tar.zst".into();
+        manifest.targets.get_mut("windows-x64").unwrap().sha256 = "short".into();
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn locate_sidecar_checks_expected_binary() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(locate_sidecar(root.path()).is_none());
+        #[cfg(windows)]
+        let path = root
+            .path()
+            .join("browser-engine")
+            .join("optimal-browser-engine.exe");
+        #[cfg(target_os = "macos")]
+        let path = root
+            .path()
+            .join("browser-engine")
+            .join("Optimal Browser Engine.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("optimal-browser-engine");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let path = root
+            .path()
+            .join("browser-engine")
+            .join("optimal-browser-engine");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"bin").unwrap();
+        assert_eq!(locate_sidecar(root.path()), Some(path));
+    }
+}

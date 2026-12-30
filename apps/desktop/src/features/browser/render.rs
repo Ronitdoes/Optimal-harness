@@ -85,13 +85,15 @@ impl BrowserPane {
             })
             .when(self.state.independent(), |bar| {
                 bar.child(
-                    icon_button(
-                        "close-manual-browser",
-                        CLOSE,
-                        "Close browser and clear temporary profile",
-                    )
-                    .small()
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Close))),
+                    button("clear-browser-data", "Clear data")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ClearData))),
+                )
+                .child(
+                    icon_button("close-manual-browser", CLOSE, "Close browser")
+                        .small()
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Close))),
                 )
             })
             .when(!self.state.independent(), |bar| {

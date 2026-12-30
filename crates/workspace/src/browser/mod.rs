@@ -4,10 +4,13 @@ pub use handoff::TabSelection;
 use handoff::{Handoff, Loan};
 mod page;
 mod panel;
+mod profile;
 mod protocol;
+pub mod sidecar_protocol;
 mod tabs;
 pub use panel::{AgentCursor, Control, CursorAction, Panel, PanelState, TabInfo};
 use panel::{Command, Display};
+pub use profile::clear_profile_data;
 use tabs::Tabs;
 #[cfg(test)]
 mod tests;
@@ -130,6 +133,7 @@ struct Worker {
 pub struct Browser {
     standalone: bool,
     automatic: bool,
+    profile_dir: Option<std::path::PathBuf>,
     grant: Option<u64>,
     image: ObservationImage,
     origins: Arc<Mutex<BTreeSet<String>>>,
@@ -140,8 +144,16 @@ pub struct Browser {
 
 impl Browser {
     pub fn with_full_control(automatic: bool) -> Self {
+        Self::with_full_control_and_profile(automatic, None)
+    }
+
+    pub fn with_full_control_and_profile(
+        automatic: bool,
+        profile_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         let mut browser = Self::default();
         browser.automatic = automatic;
+        browser.profile_dir = profile_dir;
         browser
     }
 
@@ -156,10 +168,19 @@ impl Browser {
         let display = self.display.clone();
         let origins = self.origins.clone();
         let automatic = self.automatic;
+        let profile_dir = self.profile_dir.clone();
         let thread = thread::Builder::new()
             .name("optimal-browser".into())
             .spawn(move || {
-                serve(events, sender, origins, stop, display.clone(), automatic);
+                serve(
+                    events,
+                    sender,
+                    origins,
+                    stop,
+                    display.clone(),
+                    automatic,
+                    profile_dir,
+                );
                 display.close();
             })
             .ok()?;
@@ -285,6 +306,10 @@ impl Drop for Browser {
     }
 }
 
+trait Backend {
+    fn run(&mut self, first: Option<Step>);
+}
+
 fn serve(
     events: Receiver<Event>,
     sender: SyncSender<Event>,
@@ -292,6 +317,7 @@ fn serve(
     stop: CancellationToken,
     display: Display,
     automatic: bool,
+    profile_dir: Option<std::path::PathBuf>,
 ) {
     static CONTROLLER: Mutex<()> = Mutex::new(());
     let first = match events.recv() {
@@ -315,9 +341,17 @@ fn serve(
         }
         return;
     }
-    let mut driver = match Driver::launch(events, sender, origins, stop, cancel, display, automatic)
-    {
-        Ok(d) => d,
+    let mut backend: Box<dyn Backend> = match Driver::launch(LaunchOptions {
+        events,
+        sender,
+        origins,
+        stop,
+        cancel,
+        display,
+        automatic,
+        profile_dir,
+    }) {
+        Ok(d) => Box::new(d),
         Err(error) => {
             if let Some(step) = first {
                 let _ = step.reply.send(error.outcome());
@@ -325,7 +359,18 @@ fn serve(
             return;
         }
     };
-    driver.run(first);
+    backend.run(first);
+}
+
+struct LaunchOptions {
+    events: Receiver<Event>,
+    sender: SyncSender<Event>,
+    origins: Arc<Mutex<BTreeSet<String>>>,
+    stop: CancellationToken,
+    cancel: CancellationToken,
+    display: Display,
+    automatic: bool,
+    profile_dir: Option<std::path::PathBuf>,
 }
 
 struct Driver {
@@ -337,7 +382,7 @@ struct Driver {
     deferred: VecDeque<Event>,
     must_observe: bool,
     _process: native::BrowserProcess,
-    _profile: tempfile::TempDir,
+    _profile: profile::ProfileLease,
     events: Receiver<Event>,
     output: SyncSender<Vec<u8>>,
     stop: CancellationToken,
@@ -365,7 +410,7 @@ struct Document {
     context: i64,
 }
 
-impl Driver {
+impl Backend for Driver {
     fn run(&mut self, first: Option<Step>) {
         if let Some(step) = first {
             self.deferred.push_front(Event::Step(step));
@@ -497,6 +542,9 @@ impl Driver {
             self.cancel = CancellationToken::new();
         }
     }
+}
+
+impl Driver {
     fn check(&self) -> Result<()> {
         if self.stop.is_cancelled() || self.cancel.is_cancelled() {
             return Err(Failure::Cancelled);

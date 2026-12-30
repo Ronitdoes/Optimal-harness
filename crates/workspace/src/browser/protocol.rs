@@ -27,20 +27,20 @@ fn pump(input: std::fs::File, sender: SyncSender<Event>) {
 }
 
 impl Driver {
-    pub(super) fn launch(
-        events: Receiver<Event>,
-        sender: SyncSender<Event>,
-        origins: Arc<Mutex<BTreeSet<String>>>,
-        stop: CancellationToken,
-        cancel: CancellationToken,
-        display: Display,
-        automatic: bool,
-    ) -> Result<Self> {
+    pub(super) fn launch(options: LaunchOptions) -> Result<Self> {
+        let LaunchOptions {
+            events,
+            sender,
+            origins,
+            stop,
+            cancel,
+            display,
+            automatic,
+            profile_dir,
+        } = options;
         let program = native::installed().ok_or(Failure::Unavailable)?;
-        let profile = tempfile::Builder::new()
-            .prefix("optimal-browser-")
-            .tempdir()
-            .map_err(|_| Failure::Unavailable)?;
+        let profile =
+            profile::open_profile(profile_dir.as_deref()).map_err(|_| Failure::Unavailable)?;
         let (process, input, mut write) =
             native::launch(&program, profile.path()).map_err(|_| Failure::Unavailable)?;
         let (output, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CAPACITY);

@@ -22,6 +22,7 @@ use std::{sync::Arc, time::Duration};
 
 enum PaneEvent {
     Share,
+    ClearData,
     Close,
     Hide,
     Stop,
@@ -53,7 +54,9 @@ impl Desktop {
         } else if self.manual_browser.is_none()
             && !(self.transcript.activity.active && self.transcript.activity.browser)
         {
-            self.manual_browser = Some(optimal_workspace::browser::Browser::open_manual());
+            let profile_dir = self.connection.0.service.browser_profile_dir();
+            self.manual_browser =
+                Some(optimal_workspace::browser::Browser::open_manual_with_profile(profile_dir));
             self.browser_hidden = false;
         } else {
             self.notice =
@@ -132,6 +135,27 @@ impl Desktop {
         cx.subscribe_in(&pane, window, |this, pane, event, window, cx| {
             match event {
                 PaneEvent::Share => this.share_current_tab(pane.read(cx).state.clone(), window, cx),
+                PaneEvent::ClearData => {
+                    let profile_dir = this.connection.0.service.browser_profile_dir();
+                    let browser = this.manual_browser.take();
+                    this.tab_selection = None;
+                    this.notice = Some("Clearing browser profile data.".into());
+                    if let Some(profile_dir) = profile_dir {
+                        this.runtime.spawn(async move {
+                            if let Some(browser) = browser {
+                                browser.finish().await;
+                            }
+                            let _ = tokio::task::spawn_blocking(move || {
+                                optimal_workspace::browser::clear_profile_data(&profile_dir)
+                            })
+                            .await;
+                        });
+                    } else if let Some(browser) = browser {
+                        this.runtime.spawn(async move {
+                            browser.finish().await;
+                        });
+                    }
+                }
                 PaneEvent::Close => {
                     if let Some(browser) = this.manual_browser.take() {
                         this.tab_selection = None;

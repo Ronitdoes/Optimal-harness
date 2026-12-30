@@ -142,6 +142,11 @@ impl Service {
         Some(live.controls(key).ok()?.browser.as_ref()?.panel())
     }
 
+    #[cfg(feature = "workspace")]
+    pub fn browser_profile_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.database.path().parent()?.join("browser-profile"))
+    }
+
     fn suggestion_budget_allows(&self, _key: &SessionKey) -> bool {
         true
     }

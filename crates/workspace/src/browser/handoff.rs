@@ -28,8 +28,13 @@ pub(super) struct Handoff {
 
 impl Browser {
     pub fn open_manual() -> Arc<Self> {
+        Self::open_manual_with_profile(None)
+    }
+
+    pub fn open_manual_with_profile(profile_dir: Option<std::path::PathBuf>) -> Arc<Self> {
         let mut browser = Self::default();
         browser.standalone = true;
+        browser.profile_dir = profile_dir;
         let browser = Arc::new(browser);
         browser.display.0.send_modify(|s| {
             s.standalone = true;
@@ -106,6 +111,7 @@ impl TabSelection {
             grant: Some(id),
             standalone: false,
             automatic,
+            profile_dir: owner.profile_dir.clone(),
             worker: owner.worker.clone(),
             display: owner.display.clone(),
             origins: owner.origins.clone(),
