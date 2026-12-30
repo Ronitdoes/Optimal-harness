@@ -160,7 +160,11 @@ impl BrowserPane {
                                         ),
                                     );
                                 }
+                                let was_none = this.bounds.is_none();
                                 this.bounds = Some(bounds);
+                                if was_none && !this.state.manual && this.state.cursor.is_some() {
+                                    window.request_animation_frame();
+                                }
                             });
                         },
                         |_, (), _, _| {},

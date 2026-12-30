@@ -43,6 +43,32 @@ async fn navigation_grants_are_scoped_and_cancelled_before_launch() {
     ));
 }
 
+#[tokio::test]
+async fn full_control_skips_origin_approvals_while_blocking_non_http() {
+    let default_driver = Browser::default();
+    assert!(!default_driver.is_automatic());
+    let first = call(json!({"action":"navigate","url":"http://localhost:8090/"}));
+    let second = call(json!({"action":"new_tab","url":"https://example.org/"}));
+    assert!(default_driver.requires_approval(&first));
+    assert!(default_driver.requires_approval(&second));
+
+    let full = Browser::with_full_control(true);
+    assert!(full.is_automatic());
+    assert!(!full.requires_approval(&first));
+    assert!(!full.requires_approval(&second));
+    assert!(browser::origin("file:///etc/passwd").is_none());
+    assert!(browser::origin("javascript:alert(1)").is_none());
+    assert!(browser::origin("chrome://settings").is_none());
+    assert!(browser::origin("https://user:pass@example.org/").is_none());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        full.execute(&first, &cancel).await,
+        ToolOutcome::Interrupted { .. }
+    ));
+    assert!(full.worker.lock().unwrap().is_none());
+}
+
 async fn success(driver: &Browser, args: Value) -> Value {
     let result = driver
         .execute(&call(args.clone()), &CancellationToken::new())
@@ -179,8 +205,27 @@ async fn managed_browser_loopback() {
             .borrow()
             .cursor
             .as_ref()
-            .is_some_and(|cursor| cursor.click_seq >= 1)
+            .is_some_and(|cursor| {
+                cursor.click_seq >= 1 && cursor.action == CursorAction::Click
+            })
     );
+    let scrolled = success(
+        &driver,
+        json!({"action":"scroll","observation_id":clicked["observation_id"],"direction":"down"}),
+    )
+    .await;
+    assert!(
+        driver
+            .panel()
+            .state
+            .borrow()
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| {
+                cursor.scroll_seq >= 1 && cursor.action == CursorAction::Scroll
+            })
+    );
+    let clicked = scrolled;
     let password = call(
         json!({"action":"type","observation_id":clicked["observation_id"],"ref":3,"text":"test"}),
     );
@@ -444,7 +489,14 @@ async fn manual_tab_handoff(url: &str, other: &str) {
     assert_eq!(returned.active, 2);
     assert_eq!(returned.tabs.len(), 2);
     assert!(owner.requires_approval(&call(json!({"action":"navigate","url":url}))));
-    let next = owner.select_tab(&returned).unwrap().attach().await.unwrap();
+    let next = owner
+        .select_tab(&returned)
+        .unwrap()
+        .attach_with_full_control(true)
+        .await
+        .unwrap();
+    assert!(next.is_automatic());
+    assert!(!next.requires_approval(&call(json!({"action":"navigate","url":other}))));
     assert_eq!(
         grant
             .execute(&call(json!({})), &CancellationToken::new())
@@ -457,6 +509,8 @@ async fn manual_tab_handoff(url: &str, other: &str) {
     );
     drop(next);
     panel_wait(&mut panel, |s| s.independent() && s.manual).await;
+    assert!(!owner.is_automatic());
+    assert!(owner.requires_approval(&call(json!({"action":"navigate","url":url}))));
     owner.finish().await;
     assert!(panel.state.borrow().closed);
 }

@@ -2,6 +2,9 @@ use super::*;
 
 const SCRIPT: &str = include_str!("page.js");
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const CURSOR_GLIDE_PAUSE: Duration = Duration::from_millis(180);
+const CURSOR_CLICK_DWELL: Duration = Duration::from_millis(120);
+const CURSOR_MOVE_THRESHOLD: f64 = 4.0;
 
 impl Driver {
     pub(super) fn capture(&mut self, snapshot: &Value) -> Result<String> {
@@ -113,6 +116,7 @@ impl Driver {
                 "Site requested {gate}. Agent control has been paused for human verification. Do not attempt to solve, bypass, or retry this gate. Observe again after the user returns control."
             ));
             if !self.independent() {
+                self.cursor_pos = None;
                 self.display.0.send_modify(|state| {
                     state.manual = true;
                     state.cursor = None;
@@ -128,6 +132,14 @@ impl Driver {
         self.display
             .0
             .send_if_modified(|state| state.verification_required.take().is_some());
+        if !self.display.manual() && self.cursor_seq == 0 {
+            let (vw, vh) = self.tabs.viewport;
+            self.set_cursor(
+                vw.max(1) as f64 * 0.5,
+                vh.max(1) as f64 * 0.5,
+                CursorAction::Move,
+            );
+        }
         self.document = Some(Document { id, url, context });
         Ok(snapshot)
     }
@@ -149,6 +161,16 @@ impl Driver {
             return Err(Failure::Stale);
         }
         Ok(point)
+    }
+
+    fn cursor_needs_glide(&self, x: f64, y: f64) -> bool {
+        if !self.tabs.visible || self.display.manual() {
+            return false;
+        }
+        match self.cursor_pos {
+            Some((prev_x, prev_y)) => (x - prev_x).hypot(y - prev_y) > CURSOR_MOVE_THRESHOLD,
+            None => true,
+        }
     }
 
     fn key(&mut self, key: &str) -> Result<()> {
@@ -249,19 +271,31 @@ impl Driver {
             match action {
                 Type { text, .. } => {
                     if let Some((x, y)) = cursor_xy {
-                        self.set_cursor(x, y, false);
+                        self.set_cursor(x, y, CursorAction::Type);
                     }
                     self.dispatch("Input.insertText", json!({"text":text}))?;
                 }
                 PressKey { key, .. } => {
                     if let Some((x, y)) = cursor_xy {
-                        self.set_cursor(x, y, false);
+                        self.set_cursor(x, y, CursorAction::Key);
                     }
                     self.key(&key)?;
                 }
                 Click { .. } | Hover { .. } => {
                     if let Some((x, y)) = cursor_xy {
-                        self.set_cursor(x, y, false);
+                        let glide = self.cursor_needs_glide(x, y);
+                        self.set_cursor(
+                            x,
+                            y,
+                            if kind == "click" {
+                                CursorAction::Move
+                            } else {
+                                CursorAction::Hover
+                            },
+                        );
+                        if glide {
+                            self.pump_for(CURSOR_GLIDE_PAUSE)?;
+                        }
                     }
                     self.dispatch(
                         "Input.dispatchMouseEvent",
@@ -273,13 +307,16 @@ impl Driver {
                             return Err(Failure::Stale);
                         }
                         if let Some((x, y)) = cursor_xy {
-                            self.set_cursor(x, y, true);
+                            self.set_cursor(x, y, CursorAction::Click);
                         }
                         for event in ["mousePressed", "mouseReleased"] {
                             self.dispatch("Input.dispatchMouseEvent",json!({
                                 "type":event,"x":point["x"],"y":point["y"],
                                 "button":"left","buttons":if event=="mousePressed"{1}else{0},"clickCount":1
                             }))?;
+                        }
+                        if self.tabs.visible && !self.display.manual() {
+                            self.pump_for(CURSOR_CLICK_DWELL)?;
                         }
                     }
                 }
@@ -295,7 +332,11 @@ impl Driver {
             }
             match action {
                 Scroll { direction, .. } => {
-                    self.dispatch("Input.dispatchMouseEvent",json!({"type":"mouseWheel","x":40,"y":40,"deltaX":0,"deltaY":if direction=="down"{520}else{-520}}))?;
+                    let (vw, vh) = self.tabs.viewport;
+                    let x = vw.max(1) as f64 * 0.5;
+                    let y = vh.max(1) as f64 * 0.5;
+                    self.set_cursor(x, y, CursorAction::Scroll);
+                    self.dispatch("Input.dispatchMouseEvent",json!({"type":"mouseWheel","x":x,"y":y,"deltaX":0,"deltaY":if direction=="down"{520}else{-520}}))?;
                 }
                 WaitFor { text, .. } => {
                     self.deadline = self.deadline.min(Instant::now() + WAIT_TIMEOUT);

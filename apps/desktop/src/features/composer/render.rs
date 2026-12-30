@@ -293,7 +293,7 @@ impl Desktop {
                 let interpolated = ws_h
                     .zip(ap_h)
                     .map(|(from, to)| from + (to - from) * approval_morph);
-                let ws_opacity = (1. - approval_morph / 0.45).clamp(0., 1.);
+                let ws_opacity = (1. - approval_morph / 0.4).clamp(0., 1.);
                 let ap_opacity = ((approval_morph - 0.15) / 0.85).clamp(0., 1.);
                 let ws_el = observe_header(
                     crate::app::motion::MotionKey::ComposerWorkspaceHeader,
@@ -313,7 +313,7 @@ impl Desktop {
                             .absolute()
                             .left_0()
                             .right_0()
-                            .top(px(-4. * approval_morph))
+                            .top(px(-8. * approval_morph))
                             .opacity(ws_opacity)
                             .child(ws_el),
                     )
@@ -325,7 +325,7 @@ impl Desktop {
                                 el.absolute()
                                     .left_0()
                                     .right_0()
-                                    .top(px(4. * (1. - approval_morph)))
+                                    .top(px(8. * (1. - approval_morph)))
                             })
                             .opacity(ap_opacity)
                             .child(ap_el),
@@ -336,7 +336,7 @@ impl Desktop {
                     crate::app::motion::MotionKey::ComposerWorkspaceHeader,
                     workspace_header,
                 );
-                crate::app::motion::reveal(ws_el, 1. - approval_morph, 0., -4., 0.)
+                crate::app::motion::reveal(ws_el, 1. - approval_morph, 0., -8., 0.)
             }
         };
         div()
@@ -391,7 +391,7 @@ impl Desktop {
                         )
                     })
                     .when(
-                        active && self.browser_ready(cx) && self.transcript.pending.is_empty(),
+                        active && self.browser_ready(cx),
                         |composer| {
                             let is_open = self.browser_open(cx);
                             composer.child(

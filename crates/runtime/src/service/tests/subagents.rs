@@ -519,6 +519,51 @@ async fn plain_desktop_prompt_loads_the_skill_but_cannot_grant_itself_access() {
 
 #[cfg(feature = "workspace")]
 #[tokio::test]
+async fn only_interactive_full_control_automates_the_browser() {
+    use optimal_core::{browser, tools::ToolPolicy};
+    let scratch = crate::test_scratch();
+    let db = Database::open(scratch.path().join("browser-auto.sqlite"))
+        .await
+        .unwrap();
+    let nav = browser::definitions()[1]
+        .validate(&ToolCall {
+            id: "nav".into(),
+            name: browser::ACT.into(),
+            arguments: json!({"action":"navigate","url":"https://example.org/"}).to_string(),
+        })
+        .unwrap();
+    let new_tab = browser::definitions()[1]
+        .validate(&ToolCall {
+            id: "tab".into(),
+            name: browser::ACT.into(),
+            arguments: json!({"action":"new_tab","url":"http://localhost:3000/"}).to_string(),
+        })
+        .unwrap();
+    for (interactive, full, automatic) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let config = SessionConfig {
+            full_control: full,
+            ..config()
+        };
+        let (team, _, _, mut service) = configured_team(db.clone(), config.clone()).await;
+        service.interactive = interactive;
+        let browser_automatic = service.interactive && config.full_control;
+        let grant = Arc::new(optimal_workspace::browser::Browser::with_full_control(
+            browser_automatic,
+        ));
+        let team = team.with_browser(grant);
+        assert_eq!(team.approval_scope()["browser_automatic"], automatic);
+        assert_eq!(team.requires_approval(&nav), !automatic);
+        assert_eq!(team.requires_approval(&new_tab), !automatic);
+        team.finish_run().await;
+    }
+}
+
+#[cfg(feature = "workspace")]
+#[tokio::test]
 async fn only_interactive_full_control_automates_the_bundled_computer() {
     use optimal_core::tools::ToolPolicy;
     let profile = crate::test_scratch();

@@ -136,7 +136,7 @@ pub(super) const PERMISSION_OPTIONS: &[PermissionOption] = &[
     PermissionOption {
         mode: Permissions::FullControl,
         title: "Full control",
-        detail: "Allow edits, commands and built-in Computer Use without asking. Actions can affect other apps and files.",
+        detail: "Allow edits, commands, managed browser navigation and built-in Computer Use without asking. Actions can affect other apps, sites and files.",
         icon_path: "icons/shield-alert.svg",
         warning: true,
     },
@@ -153,7 +153,7 @@ const CHAT_PERMISSIONS: &[PermissionOption] = &[
     PermissionOption {
         mode: Permissions::FullControl,
         title: "Full control",
-        detail: "Let Optimal open, inspect and control desktop apps without asking. Press Esc three times to stop.",
+        detail: "Let Optimal browse the web and open, inspect or control desktop apps without asking. Press Esc three times to stop Computer Use.",
         icon_path: "icons/shield-alert.svg",
         warning: true,
     },
@@ -170,6 +170,11 @@ impl Desktop {
     }
 
     pub(crate) fn prompt_changed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.prompt_history_applied_text.as_deref() != Some(text) {
+            self.prompt_history_index = None;
+            self.prompt_history_draft = None;
+            self.prompt_history_applied_text = None;
+        }
         self.filter_extensions(text);
         self.draft_has_text = !text.trim().is_empty();
         if !text.is_empty() {

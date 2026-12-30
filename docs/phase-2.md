@@ -27,7 +27,9 @@ Normal desktop runs with a tool-capable model outside Plan mode (including execu
 
 **Allow** grants access to the displayed origin (scheme, host and port) for this run. The agent can read the page, enter text, click buttons and submit forms there. Use a test account and avoid secrets. A site can send network requests, including requests to other sites. Page data, tool arguments and results can reach your provider and remain in conversation history. Website actions cannot be undone by restoring a file or conversation. **Deny** prevents the requested navigation.
 
-Sharing a tab grants its current origin when you send the prompt. Each new origin needs approval. A later task needs a new handoff or its own `/browser` prefix. Full control, Plan mode, child agents, retries, resume, schedules and the automation API do not grant browser access.
+Sharing a tab grants its current origin when you send the prompt. Outside **Full control**, each new origin needs approval, and the browser pane stays open while you review **Allow** or **Deny** (side by side in split view, or above the approval bar on narrow windows). In interactive desktop **Full control** runs outside Plan mode, the managed browser permits HTTP(S) navigation, redirects and actions without asking, including shared tabs for that run. Plan mode, child agents, retries, resume, schedules, the automation API, non-HTTP(S) schemes, password/file/OTP inputs and human verification gates remain restricted or paused.
+
+During agent browsing, an amber **Optimal** cursor glides over the page preview with click ripples, scroll pulses, typing/key feedback and a compact action label that flips away from viewport edges. It persists across tab switches and clears immediately when you click **Take over**.
 
 #### Take over the browser
 

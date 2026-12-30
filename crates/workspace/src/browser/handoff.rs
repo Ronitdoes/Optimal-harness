@@ -16,6 +16,7 @@ pub(super) struct Loan {
     pub id: u64,
     pub shared_tab: u64,
     pub agent_tabs: BTreeSet<u64>,
+    pub automatic: bool,
     pub stop: CancellationToken,
 }
 
@@ -93,6 +94,10 @@ impl TabSelection {
     }
 
     pub async fn attach(self) -> Option<Arc<Browser>> {
+        self.attach_with_full_control(false).await
+    }
+
+    pub async fn attach_with_full_control(self, automatic: bool) -> Option<Arc<Browser>> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let owner = self.owner.upgrade()?;
@@ -100,6 +105,7 @@ impl TabSelection {
         let handle = Arc::new(Browser {
             grant: Some(id),
             standalone: false,
+            automatic,
             worker: owner.worker.clone(),
             display: owner.display.clone(),
             origins: owner.origins.clone(),
@@ -112,6 +118,7 @@ impl TabSelection {
                 id,
                 shared_tab: 0,
                 agent_tabs: BTreeSet::new(),
+                automatic,
                 stop: handle.stop.clone(),
             },
             reply,
@@ -135,6 +142,12 @@ impl TabSelection {
 impl Driver {
     pub(super) fn independent(&self) -> bool {
         self.standalone && self.loan.is_none()
+    }
+
+    pub(super) fn automatic(&self) -> bool {
+        self.loan
+            .as_ref()
+            .map_or(!self.standalone && self.automatic, |loan| loan.automatic)
     }
 
     pub(super) fn tab_accessible(&self, id: u64) -> bool {
@@ -198,6 +211,7 @@ impl Driver {
         self.must_observe = true;
         self.blocked_origin = None;
         self.notices.clear();
+        self.cursor_pos = None;
         let shared_tabs = self
             .loan
             .as_ref()

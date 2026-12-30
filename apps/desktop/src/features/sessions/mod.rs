@@ -2,7 +2,7 @@ use crate::app::{
     ConversationRow, Desktop, Permissions, Reply, ReplyError, RightPane, SessionConfig, SessionKey,
     Transcript, TranscriptItem,
 };
-use gpui_kit::{Context, FollowMode, ListAlignment, ListState, Window, px};
+use gpui_kit::{Context, Focusable, FollowMode, ListAlignment, ListState, Window, px};
 use optimal_core::model::{ReasoningSetting, TokenLimits};
 use optimal_runtime::protocol::desktop::{AttachedPrompt, Frame, PromptAttachment, Request};
 use std::{
@@ -19,6 +19,8 @@ pub(crate) struct SessionTab {
 
 struct SessionView {
     draft: String,
+    prompt_history_index: Option<usize>,
+    prompt_history_draft: Option<String>,
     attachments: Vec<PromptAttachment>,
     plan_mode: bool,
     transcript: Transcript,
@@ -116,6 +118,8 @@ impl Desktop {
         let bookmark = self.scroll_bookmark();
         let outgoing = SessionView {
             draft: self.fields.prompt.read(cx).value().to_string(),
+            prompt_history_index: self.prompt_history_index.take(),
+            prompt_history_draft: self.prompt_history_draft.take(),
             attachments: mem::take(&mut self.attachments),
             plan_mode: mem::take(&mut self.plan_mode),
             transcript: mem::take(&mut self.transcript),
@@ -195,6 +199,9 @@ impl Desktop {
         self.model_picker_open = false;
         self.composer_model_popover_open = false;
         let mut draft = String::new();
+        self.prompt_history_index = None;
+        self.prompt_history_draft = None;
+        self.prompt_history_applied_text = None;
         if let Some(saved) = self
             .open_sessions
             .iter_mut()
@@ -202,6 +209,8 @@ impl Desktop {
             .and_then(|tab| tab.saved.take())
         {
             draft = saved.draft;
+            self.prompt_history_index = saved.prompt_history_index;
+            self.prompt_history_draft = saved.prompt_history_draft;
             self.attachments = saved.attachments;
             self.plan_mode = saved.plan_mode;
             self.transcript = saved.transcript;
@@ -246,6 +255,9 @@ impl Desktop {
                 .map(|(_, anchor)| anchor);
         }
         self.evict_inactive_history();
+        if self.prompt_history_index.is_some() {
+            self.prompt_history_applied_text = Some(draft.clone());
+        }
         self.set_draft(draft, window, cx);
         self.connect_session(window, cx);
     }
@@ -318,6 +330,33 @@ impl Desktop {
             if !saved.local_prompts.is_empty() {
                 saved.list.splice(0..0, saved.local_prompts.len());
             }
+        }
+    }
+
+    pub(crate) fn cycle_session_tab(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let flags: Vec<bool> = self.open_sessions.iter().map(|tab| tab.shown).collect();
+        let active = self
+            .open_sessions
+            .iter()
+            .position(|tab| tab.key == self.selected);
+        let Some(target) = next_shown_tab_index(&flags, active, forward) else {
+            return;
+        };
+        let prompt_focused = self
+            .fields
+            .prompt
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let key = self.open_sessions[target].key.clone();
+        self.switch_session(key, window, cx);
+        if prompt_focused {
+            self.focus_prompt(window, cx);
         }
     }
 
@@ -505,6 +544,8 @@ impl Desktop {
                 saved.subagent_popover_open = false;
                 saved.subagent_view = None;
                 saved.draft.clone_from(prompt_text);
+                saved.prompt_history_index = None;
+                saved.prompt_history_draft = None;
                 saved.notice = None;
             }
             (Reply::RevertMessage(_, event_id), Err(error)) => {
@@ -595,10 +636,44 @@ impl SessionView {
     }
 }
 
+fn next_shown_tab_index(tabs: &[bool], active: Option<usize>, forward: bool) -> Option<usize> {
+    let shown: Vec<usize> = tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &visible)| visible.then_some(index))
+        .collect();
+    if shown.len() < 2 {
+        return None;
+    }
+    let pos = active
+        .and_then(|current| shown.iter().position(|&index| index == current))
+        .unwrap_or(0);
+    if forward {
+        (pos + 1 < shown.len()).then(|| shown[pos + 1])
+    } else {
+        (pos > 0).then(|| shown[pos - 1])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::ListOffset;
+
+    #[test]
+    fn ctrl_tab_cycles_only_shown_tabs_without_wrapping() {
+        assert_eq!(next_shown_tab_index(&[], None, true), None);
+        assert_eq!(next_shown_tab_index(&[true], Some(0), true), None);
+        assert_eq!(next_shown_tab_index(&[true, false], Some(0), true), None);
+
+        let tabs = [true, false, true, true, false];
+        assert_eq!(next_shown_tab_index(&tabs, Some(0), true), Some(2));
+        assert_eq!(next_shown_tab_index(&tabs, Some(2), true), Some(3));
+        assert_eq!(next_shown_tab_index(&tabs, Some(3), true), None);
+        assert_eq!(next_shown_tab_index(&tabs, Some(3), false), Some(2));
+        assert_eq!(next_shown_tab_index(&tabs, Some(2), false), Some(0));
+        assert_eq!(next_shown_tab_index(&tabs, Some(0), false), None);
+    }
 
     #[test]
     fn streaming_remeasurement_preserves_a_reader_inside_the_tail_row() {

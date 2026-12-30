@@ -65,6 +65,10 @@ impl ToolPolicy for Team {
         let mut scope = self.shared.tools.approval_scope();
         #[cfg(feature = "workspace")]
         self.extensions.bind_scope(&mut scope);
+        #[cfg(feature = "workspace")]
+        if let Some(browser) = &self.browser {
+            scope["browser_automatic"] = json!(browser.is_automatic());
+        }
         if self.parent.is_some() {
             scope["subagent"] = json!(self.path);
             scope["profile"] = json!(self.settings.profile);

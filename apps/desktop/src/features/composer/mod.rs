@@ -8,6 +8,7 @@ pub(crate) fn permission_menu() -> impl Iterator<Item = (Permissions, &'static s
 }
 mod model_popover;
 pub(crate) mod preferences;
+mod prompt_history;
 mod render;
 mod ripple;
 pub(crate) mod suggestion;

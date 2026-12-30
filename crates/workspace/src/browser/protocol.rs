@@ -34,6 +34,7 @@ impl Driver {
         stop: CancellationToken,
         cancel: CancellationToken,
         display: Display,
+        automatic: bool,
     ) -> Result<Self> {
         let program = native::installed().ok_or(Failure::Unavailable)?;
         let profile = tempfile::Builder::new()
@@ -60,6 +61,7 @@ impl Driver {
         let standalone = display.0.borrow().standalone;
         let mut driver = Self {
             standalone,
+            automatic: !standalone && automatic,
             loan: None,
             display,
             tabs: Tabs::default(),
@@ -84,6 +86,8 @@ impl Driver {
             notices: Vec::new(),
             cursor_seq: 0,
             click_seq: 0,
+            scroll_seq: 0,
+            cursor_pos: None,
         };
         driver.call("Browser.setDownloadBehavior", json!({"behavior":"deny"}))?;
         driver.call("Browser.grantPermissions", json!({"permissions":[]}))?;

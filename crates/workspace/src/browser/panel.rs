@@ -2,6 +2,17 @@ use super::*;
 use std::sync::Weak;
 use tokio::sync::watch;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorAction {
+    #[default]
+    Move,
+    Click,
+    Hover,
+    Type,
+    Key,
+    Scroll,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentCursor {
     pub x: f32,
@@ -10,6 +21,8 @@ pub struct AgentCursor {
     pub viewport_h: f32,
     pub seq: u64,
     pub click_seq: u64,
+    pub scroll_seq: u64,
+    pub action: CursorAction,
 }
 
 #[derive(Clone, Default)]
@@ -160,31 +173,40 @@ impl Driver {
             if reset {
                 state.generation += 1;
                 state.frame = None;
-                state.cursor = None;
+                if state.manual {
+                    state.cursor = None;
+                }
                 state.verification_required = None;
                 state.notice = None;
             }
         });
     }
 
-    pub(super) fn set_cursor(&mut self, x: f64, y: f64, click: bool) {
+    pub(super) fn set_cursor(&mut self, x: f64, y: f64, action: CursorAction) {
         if self.display.manual() || !x.is_finite() || !y.is_finite() {
             return;
         }
         let (vw, vh) = self.tabs.viewport;
         let vw = vw.max(1) as f32;
         let vh = vh.max(1) as f32;
+        let clamped_x = (x as f32).clamp(0., vw);
+        let clamped_y = (y as f32).clamp(0., vh);
         self.cursor_seq += 1;
-        if click {
+        if action == CursorAction::Click {
             self.click_seq += 1;
+        } else if action == CursorAction::Scroll {
+            self.scroll_seq += 1;
         }
+        self.cursor_pos = Some((clamped_x as f64, clamped_y as f64));
         let cursor = AgentCursor {
-            x: (x as f32).clamp(0., vw),
-            y: (y as f32).clamp(0., vh),
+            x: clamped_x,
+            y: clamped_y,
             viewport_w: vw,
             viewport_h: vh,
             seq: self.cursor_seq,
             click_seq: self.click_seq,
+            scroll_seq: self.scroll_seq,
+            action,
         };
         self.display.0.send_modify(|state| {
             state.cursor = Some(cursor);
@@ -234,8 +256,11 @@ impl Driver {
             }
             self.document = None;
             self.must_observe = true;
+            let manual = matches!(input, Control::TakeOver);
+            if manual {
+                self.cursor_pos = None;
+            }
             self.display.0.send_modify(|s| {
-                let manual = matches!(input, Control::TakeOver);
                 s.manual = manual;
                 if manual {
                     s.cursor = None;

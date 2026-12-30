@@ -66,11 +66,26 @@ impl Desktop {
                 event.keystroke.key.as_str(),
                 "up" | "down" | "tab" | "escape"
             ) {
+                if event.keystroke.key == "tab"
+                    && event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.platform
+                {
+                    let forward = !event.keystroke.modifiers.shift;
+                    let _ = desktop.update(cx, |this, cx| {
+                        this.cycle_session_tab(forward, window, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
                 let _ = desktop.update(cx, |this, cx| {
                     if this.navigate_model_popover(&event.keystroke, window, cx) {
                         return;
                     }
                     if this.navigate_slash_menu(&event.keystroke, window, cx) {
+                        return;
+                    }
+                    if this.navigate_prompt_history(&event.keystroke, window, cx) {
                         return;
                     }
                     if event.keystroke.modifiers.number_of_modifiers() == 0
@@ -183,6 +198,9 @@ impl Desktop {
             channel,
             fields,
             draft_has_text: false,
+            prompt_history_index: None,
+            prompt_history_draft: None,
+            prompt_history_applied_text: None,
             attachments: Vec::new(),
             inline_file_tags: std::collections::HashSet::new(),
             attachment_picker_open: false,

@@ -164,7 +164,7 @@ impl Desktop {
     }
 
     pub(crate) fn browser_open(&self, cx: &gpui_kit::App) -> bool {
-        self.browser_ready(cx) && !self.browser_hidden && self.transcript.pending.is_empty()
+        self.browser_ready(cx) && !self.browser_hidden
     }
 
     pub(crate) fn browser_preview(&self, cx: &gpui_kit::App) -> Option<Div> {

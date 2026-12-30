@@ -291,6 +291,9 @@ impl Desktop {
         });
         self.motion.show_prompt(id);
         self.sync_transcript_list(self.conversation_rows.len(), false);
+        self.prompt_history_index = None;
+        self.prompt_history_draft = None;
+        self.prompt_history_applied_text = None;
         self.set_draft(String::new(), window, cx);
         self.scroll_to_bottom(cx);
         self.notice = None;

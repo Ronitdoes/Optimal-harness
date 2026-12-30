@@ -387,7 +387,7 @@ impl Desktop {
                                         .text_color(rgb(TEXT))
                                         .child(operation.name().to_owned()),
                                 )
-                                .when(!target.is_empty() && !compact, |row| {
+                                .when(!target.is_empty(), |row| {
                                     row.child(
                                         div()
                                             .flex_none()
@@ -470,11 +470,44 @@ impl Desktop {
                                             cx.notify();
                                         }))
                                         .child(rotating_chevron(13., details_progress, MUTED)),
-                                )
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(rgba(LINE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(MUTED))
+                                .child(if compact {
+                                    "Approve?"
+                                } else {
+                                    "Needs your approval"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .child(
                                     button(("deny", id as usize), "Deny")
-                                        .ghost()
-                                        .xsmall()
+                                        .secondary()
+                                        .min_w(px(86.))
+                                        .px_4()
                                         .on_click(resolve_approval(
                                             desktop.clone(),
                                             id,
@@ -484,7 +517,8 @@ impl Desktop {
                                 .child(
                                     button(("allow", id as usize), "Allow")
                                         .primary()
-                                        .xsmall()
+                                        .min_w(px(86.))
+                                        .px_4()
                                         .on_click(resolve_approval(
                                             desktop.clone(),
                                             id,

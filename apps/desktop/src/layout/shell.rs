@@ -141,14 +141,34 @@ impl Render for Desktop {
             };
             reveal(panel, motion.dock_body, 12., 0., 0.72)
         });
-        let editor = self
-            .browser_preview(cx)
+        let browser_editor = self.browser_preview(cx);
+        let is_browser = browser_editor.is_some();
+        let editor = browser_editor
             .or_else(|| self.run_diff_preview(cx))
             .or_else(|| self.plan_preview(cx))
             .or_else(|| self.context_preview(cx))
             .or_else(|| self.file_preview(cx))
             .map(|editor| {
-                reveal(editor, motion.preview, 16., 0., 0.68).track_focus(&self.focus.preview)
+                let editor =
+                    reveal(editor, motion.preview, 16., 0., 0.68).track_focus(&self.focus.preview);
+                if is_browser
+                    && !layout.show_conversation()
+                    && let Some(approvals) =
+                        self.pending_approvals_panel(motion.approval_details, cx)
+                {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .overflow_hidden()
+                        .child(div().flex_1().min_h_0().w_full().flex().child(editor))
+                        .child(div().flex_none().w_full().px_2().child(approvals))
+                } else {
+                    editor
+                }
             });
         let show_sessions = motion.sessions_width > 0.01;
         let show_conversation = layout.show_conversation();

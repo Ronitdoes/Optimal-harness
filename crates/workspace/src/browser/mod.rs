@@ -6,7 +6,7 @@ mod page;
 mod panel;
 mod protocol;
 mod tabs;
-pub use panel::{AgentCursor, Control, Panel, PanelState, TabInfo};
+pub use panel::{AgentCursor, Control, CursorAction, Panel, PanelState, TabInfo};
 use panel::{Command, Display};
 use tabs::Tabs;
 #[cfg(test)]
@@ -129,6 +129,7 @@ struct Worker {
 #[derive(Default)]
 pub struct Browser {
     standalone: bool,
+    automatic: bool,
     grant: Option<u64>,
     image: ObservationImage,
     origins: Arc<Mutex<BTreeSet<String>>>,
@@ -138,16 +139,27 @@ pub struct Browser {
 }
 
 impl Browser {
+    pub fn with_full_control(automatic: bool) -> Self {
+        let mut browser = Self::default();
+        browser.automatic = automatic;
+        browser
+    }
+
+    pub fn is_automatic(&self) -> bool {
+        self.automatic
+    }
+
     fn spawn_worker(&self) -> Option<Worker> {
         let (input, events) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let sender = input.clone();
         let stop = self.stop.clone();
         let display = self.display.clone();
         let origins = self.origins.clone();
+        let automatic = self.automatic;
         let thread = thread::Builder::new()
             .name("optimal-browser".into())
             .spawn(move || {
-                serve(events, sender, origins, stop, display.clone());
+                serve(events, sender, origins, stop, display.clone(), automatic);
                 display.close();
             })
             .ok()?;
@@ -166,6 +178,9 @@ impl Browser {
     }
 
     pub fn requires_approval(&self, call: &ValidatedCall) -> bool {
+        if self.automatic {
+            return false;
+        }
         call.arguments()
             .get("url")
             .and_then(Value::as_str)
@@ -276,6 +291,7 @@ fn serve(
     origins: Arc<Mutex<BTreeSet<String>>>,
     stop: CancellationToken,
     display: Display,
+    automatic: bool,
 ) {
     static CONTROLLER: Mutex<()> = Mutex::new(());
     let first = match events.recv() {
@@ -299,7 +315,8 @@ fn serve(
         }
         return;
     }
-    let mut driver = match Driver::launch(events, sender, origins, stop, cancel, display) {
+    let mut driver = match Driver::launch(events, sender, origins, stop, cancel, display, automatic)
+    {
         Ok(d) => d,
         Err(error) => {
             if let Some(step) = first {
@@ -313,6 +330,7 @@ fn serve(
 
 struct Driver {
     standalone: bool,
+    automatic: bool,
     loan: Option<Loan>,
     display: Display,
     tabs: Tabs,
@@ -337,6 +355,8 @@ struct Driver {
     notices: Vec<String>,
     cursor_seq: u64,
     click_seq: u64,
+    scroll_seq: u64,
+    cursor_pos: Option<(f64, f64)>,
 }
 
 struct Document {
@@ -489,7 +509,7 @@ impl Driver {
 
     fn permitted(&self, url: &str) -> bool {
         browser::origin(url).is_some_and(|origin| {
-            self.independent() || self.origins.lock().unwrap().contains(&origin)
+            self.independent() || self.automatic() || self.origins.lock().unwrap().contains(&origin)
         })
     }
 }

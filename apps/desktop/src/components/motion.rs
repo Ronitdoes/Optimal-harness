@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const DOCK_DURATION: Duration = Duration::from_millis(240);
 const ENTER_DURATION: Duration = Duration::from_millis(200);
 const COMPOSER_MORPH_DURATION: Duration = Duration::from_millis(240);
-const APPROVAL_MORPH_DURATION: Duration = Duration::from_millis(260);
+const APPROVAL_MORPH_DURATION: Duration = Duration::from_millis(340);
 const DISCLOSURE_DURATION: Duration = Duration::from_millis(220);
 const ACTIVITY_ENTER_DURATION: Duration = Duration::from_millis(240);
 const PREVIEW_ENTER_DURATION: Duration = Duration::from_millis(200);
@@ -1224,13 +1224,13 @@ mod tests {
         assert!(mid_open.approval > 0. && mid_open.approval < 1.);
         assert_eq!(mid_open.approval_details, 0.);
 
-        let expand_start = sample(&mut motion, 400, true, true, false);
+        let expand_start = sample(&mut motion, 480, true, true, false);
         assert_eq!(expand_start.approval, 1.);
-        let expand_mid = sample(&mut motion, 510, true, true, false);
+        let expand_mid = sample(&mut motion, 590, true, true, false);
         assert!(expand_mid.animating);
         assert!(expand_mid.approval_details > 0. && expand_mid.approval_details < 1.);
 
-        let snapped = sample(&mut motion, 520, false, false, true);
+        let snapped = sample(&mut motion, 600, false, false, true);
         assert!(!snapped.animating);
         assert_eq!(snapped.approval, 0.);
         assert_eq!(snapped.approval_details, 0.);

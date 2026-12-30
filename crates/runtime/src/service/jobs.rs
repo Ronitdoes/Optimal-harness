@@ -198,15 +198,24 @@ impl Service {
                     | Start::Attached { plan: false, .. }
                     | Start::ExecutePlan { .. }
             );
+        let automatic_browser = self.interactive && configuration.full_control && !planning;
         #[cfg(feature = "workspace")]
-        let browser =
-            if let Some(selection) = selection {
-                Some(selection.attach().await.context(
-                    "The selected tab changed or closed. Choose Give tab to agent again.",
-                )?)
-            } else {
-                browser_enabled.then(Default::default)
-            };
+        let browser = if let Some(selection) = selection {
+            Some(
+                selection
+                    .attach_with_full_control(automatic_browser)
+                    .await
+                    .context(
+                        "The selected tab changed or closed. Choose Give tab to agent again.",
+                    )?,
+            )
+        } else {
+            browser_enabled.then(|| {
+                Arc::new(optimal_workspace::browser::Browser::with_full_control(
+                    automatic_browser,
+                ))
+            })
+        };
         let cancellation = CancellationToken::new();
         let (controls, queue) = RunQueue::new();
         {
