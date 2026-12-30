@@ -15,15 +15,15 @@ use cef::rc::Rc as _;
 use cef::{
     App, Browser, BrowserProcessHandler, BrowserSettings, Callback, CefString, Client, CommandLine,
     DisplayHandler, Frame, ImplApp, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler,
-    ImplClient, ImplCommandLine, ImplDisplayHandler, ImplFrame, ImplJsdialogHandler,
-    ImplLifeSpanHandler, ImplListValue, ImplLoadHandler, ImplProcessMessage, ImplRenderHandler,
-    ImplRenderProcessHandler, ImplRequest, ImplRequestHandler, ImplResourceRequestHandler,
-    ImplV8Context, ImplV8Handler, ImplV8Value, JsdialogHandler, JsdialogType, LifeSpanHandler,
-    LoadHandler, MouseButtonType, MouseEvent, PaintElementType, PopupFeatures, ProcessId,
-    ProcessMessage, Rect, RenderHandler, RenderProcessHandler, Request, RequestHandler,
-    ResourceRequestHandler, ReturnValue, ScreenInfo, Settings, V8Context, V8Handler, V8Value,
-    WindowInfo, WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient,
-    WrapDisplayHandler, WrapJsdialogHandler, WrapLifeSpanHandler, WrapLoadHandler,
+    ImplClient, ImplCommandLine, ImplDisplayHandler, ImplFrame, ImplJsdialogCallback,
+    ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue, ImplLoadHandler, ImplProcessMessage,
+    ImplRenderHandler, ImplRenderProcessHandler, ImplRequest, ImplRequestHandler,
+    ImplResourceRequestHandler, ImplV8Context, ImplV8Handler, ImplV8Value, JsdialogHandler,
+    JsdialogType, LifeSpanHandler, LoadHandler, MouseButtonType, MouseEvent, PaintElementType,
+    PopupFeatures, ProcessId, ProcessMessage, Rect, RenderHandler, RenderProcessHandler, Request,
+    RequestHandler, ResourceRequestHandler, ReturnValue, ScreenInfo, Settings, V8Context,
+    V8Handler, V8Value, WindowInfo, WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler,
+    WrapClient, WrapDisplayHandler, WrapJsdialogHandler, WrapLifeSpanHandler, WrapLoadHandler,
     WrapRenderHandler, WrapRenderProcessHandler, WrapRequestHandler, WrapResourceRequestHandler,
     WrapV8Handler, sys, wrap_app, wrap_browser_process_handler, wrap_client, wrap_display_handler,
     wrap_jsdialog_handler, wrap_life_span_handler, wrap_load_handler, wrap_render_handler,
@@ -192,7 +192,7 @@ impl Runtime {
         #[cfg(not(target_os = "linux"))]
         let helper_path: Option<String> = None;
 
-        let mut app = OptimalCefApp::new(helper_path);
+        let mut app = OptimalCefApp::new(helper_path.clone());
         let settings = Settings {
             browser_subprocess_path: helper_path
                 .as_deref()
@@ -1089,13 +1089,13 @@ wrap_render_process_handler! {
             }
             if let Some(global) = ctx.global() {
                 let mut handler = AgentReplyV8Handler::new();
-                if let Some(func) = cef::v8_value_create_function(
+                if let Some(mut func) = cef::v8_value_create_function(
                     Some(&CefString::from("__optimal_agent_reply")),
                     Some(&mut handler),
                 ) {
                     global.set_value_bykey(
                         Some(&CefString::from("__optimal_agent_reply")),
-                        Some(&func),
+                        Some(&mut func),
                         sys::cef_v8_propertyattribute_t::V8_PROPERTY_ATTRIBUTE_NONE.into(),
                     );
                 }
@@ -1310,12 +1310,16 @@ wrap_render_handler! {
                 rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
             }
             let mut encoded_png = Vec::new();
-            let mut encoder = png::Encoder::new(&mut encoded_png, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            if let Ok(mut writer) = encoder.write_header()
-                && writer.write_image_data(&rgba).is_ok()
-            {
+            let encoded = {
+                let mut encoder = png::Encoder::new(&mut encoded_png, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .and_then(|mut writer| writer.write_image_data(&rgba))
+                    .is_ok()
+            };
+            if encoded {
                 let data_b64 = STANDARD.encode(&encoded_png);
                 if data_b64.len() <= MAX_SCREENSHOT_BASE64_BYTES {
                     *self.last_png.lock().unwrap() = Some(data_b64.clone());
@@ -1342,6 +1346,7 @@ wrap_load_handler! {
     impl LoadHandler {}
 }
 
+#[derive(Clone)]
 struct TabClient {
     tab_id: u64,
     agent_reply_tx: SyncSender<AgentReply>,
