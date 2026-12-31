@@ -14,8 +14,11 @@ fn call(args: Value) -> ValidatedCall {
         .unwrap()
 }
 
+static BROWSER_SLOT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn browser_capacity_is_released_when_the_worker_exits() {
+    let _slot_guard = BROWSER_SLOT_TEST_LOCK.lock().await;
     let owners = [(); 4].map(|_| Browser::default());
     for owner in &owners {
         *owner.worker.lock().unwrap() = Some(owner.spawn_worker().unwrap());
@@ -75,6 +78,7 @@ fn stub_worker(owner: &Arc<Browser>, tabs: Vec<TabInfo>, active: u64) -> Worker 
 
 #[tokio::test]
 async fn lru_idle_browser_is_suspended_and_active_runs_are_never_interrupted() {
+    let _slot_guard = BROWSER_SLOT_TEST_LOCK.lock().await;
     let a = Browser::conversation(None);
     let b = Browser::conversation(None);
     let c = Browser::conversation(None);
