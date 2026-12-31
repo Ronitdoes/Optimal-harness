@@ -107,6 +107,7 @@ pub(crate) enum Update {
     },
     Automation(String),
     BrowserNotice(String),
+    ManualBrowserOpened(std::result::Result<Arc<optimal_workspace::browser::Browser>, String>),
     Reply(Reply, Box<std::result::Result<Frame, ReplyError>>),
     Feed(u64, Box<Frame>),
     Disconnected(u64, String),

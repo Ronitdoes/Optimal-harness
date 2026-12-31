@@ -581,6 +581,11 @@ pub(crate) fn approval_summary(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> (&'static str, String, Option<String>) {
     match name {
+        optimal_core::browser::OBSERVE => (
+            "Browser",
+            "Inspect the current tab and continue on its site for this run".into(),
+            None,
+        ),
         optimal_core::browser::ACT => {
             let action = args
                 .get("action")

@@ -200,6 +200,15 @@ impl Service {
             );
         let automatic_browser = self.interactive && configuration.full_control && !planning;
         #[cfg(feature = "workspace")]
+        let mut browser_owner = self
+            .live
+            .lock()
+            .expect("service live state")
+            .branches
+            .get(&key)
+            .and_then(|branch| branch.browser_owner.clone())
+            .filter(|owner| !owner.panel().state.borrow().closed);
+        #[cfg(feature = "workspace")]
         let browser = if let Some(selection) = selection {
             Some(
                 selection
@@ -209,6 +218,11 @@ impl Service {
                         "The selected tab changed or closed. Choose Give tab to agent again.",
                     )?,
             )
+        } else if browser_enabled && self.interactive {
+            let owner = browser_owner.get_or_insert_with(|| {
+                optimal_workspace::browser::Browser::conversation(self.browser_profile_dir())
+            });
+            Some(owner.conversation_run(automatic_browser))
         } else {
             browser_enabled.then(|| {
                 Arc::new(
@@ -228,6 +242,8 @@ impl Service {
                 suggestion.cancellation.cancel();
             }
             *branch = LiveBranch {
+                #[cfg(feature = "workspace")]
+                browser_owner,
                 interactive_control: self.interactive && configuration.full_control && !planning,
                 child_controls: HashMap::new(),
                 activity: Activity {

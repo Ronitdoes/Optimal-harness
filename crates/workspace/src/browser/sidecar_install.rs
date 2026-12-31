@@ -147,7 +147,7 @@ pub fn verify_archive(path: &Path, target: &SidecarTarget) -> io::Result<()> {
         }
         hasher.update(&buffer[..count]);
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = optimal_core::hex_lower(hasher.finalize().as_slice());
     if !digest.eq_ignore_ascii_case(&target.sha256) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -694,7 +694,7 @@ mod tests {
         let archive = dir.path().join("engine.tar.zst");
         let payload = b"optimal-sidecar-fixture";
         std::fs::write(&archive, payload).unwrap();
-        let sha = format!("{:x}", Sha256::digest(payload));
+        let sha = optimal_core::hex_lower(Sha256::digest(payload).as_slice());
         let manifest = SidecarManifest {
             schema: SIDECAR_MANIFEST_SCHEMA,
             artifact: SIDECAR_ARTIFACT_NAME.into(),

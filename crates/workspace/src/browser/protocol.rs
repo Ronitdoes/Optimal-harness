@@ -37,6 +37,8 @@ impl Driver {
             display,
             automatic,
             profile_dir,
+            restore,
+            restore_guard,
         } = options;
         let program = native::installed().ok_or(Failure::Unavailable)?;
         let profile =
@@ -113,12 +115,20 @@ impl Driver {
             .as_str()
             .ok_or(Failure::Protocol)?
             .into();
-        driver.add_tab()?;
-        driver.call(
-            "Target.setDiscoverTargets",
-            json!({"discover":true,"filter":[{"type":"page"}]}),
-        )?;
-        driver.call("Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"}]}))?;
+        if let Some(plan) = restore {
+            driver.restore_tabs(&plan)?;
+            if let Some(guard) = restore_guard {
+                let generation = driver.display.0.borrow().generation;
+                guard.finish(generation);
+            }
+        } else {
+            driver.add_tab()?;
+            driver.call(
+                "Target.setDiscoverTargets",
+                json!({"discover":true,"filter":[{"type":"page"}]}),
+            )?;
+            driver.call("Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"}]}))?;
+        }
         Ok(driver)
     }
 
@@ -131,7 +141,7 @@ impl Driver {
         self.send_to(method, params, &session)
     }
 
-    fn send_to(&mut self, method: &str, params: Value, session: &Value) -> Result<u64> {
+    pub(super) fn send_to(&mut self, method: &str, params: Value, session: &Value) -> Result<u64> {
         self.serial += 1;
         let mut packet = json!({"id":self.serial,"method":method,"params":params});
         if session.is_string() {
@@ -179,6 +189,7 @@ impl Driver {
                 });
                 Ok(None)
             }
+            Ok(Event::Suspend) => Err(Failure::Cancelled),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             _ => Err(Failure::Closed),
         }
@@ -213,7 +224,10 @@ impl Driver {
                     && p["sessionId"] == self.session
                     && args["frame"].get("parentId").is_none() =>
             {
-                self.display.0.send_modify(|s| s.generation += 1);
+                let frame_url = args["frame"]["url"].as_str().unwrap_or_default();
+                if !self.consume_restoring_nav(frame_url) {
+                    self.display.0.send_modify(|s| s.generation += 1);
+                }
             }
             "Page.screencastFrame" => {
                 self.send_to(

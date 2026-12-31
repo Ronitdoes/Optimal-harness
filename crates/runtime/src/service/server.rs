@@ -164,6 +164,20 @@ impl Service {
         }
         self.runs.close();
         self.runs.wait().await;
+        #[cfg(feature = "workspace")]
+        {
+            let browsers: Vec<_> = self
+                .live
+                .lock()
+                .expect("service live state")
+                .branches
+                .values_mut()
+                .filter_map(|branch| branch.browser_owner.take())
+                .collect();
+            for browser in browsers {
+                browser.finish().await;
+            }
+        }
         result
     }
 

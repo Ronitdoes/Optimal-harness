@@ -7,8 +7,7 @@ use crate::{
     profile::{CookieKey, Profile},
     protocol::{
         AgentAction, AgentRequest, ENGINE_VERSION, EngineMsg, FrameFormat, HostMsg,
-        MAX_FRAME_SLOTS, MAX_SCREENSHOT_BASE64_BYTES, PROTOCOL_VERSION, Tab,
-        write_top_down_bmp_slot,
+        MAX_FRAME_SLOTS, PROTOCOL_VERSION, Tab, write_top_down_bmp_slot,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -117,6 +116,14 @@ pub struct ViewSize {
 
 type LastFrame = Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>;
 
+#[derive(Default)]
+struct TabUpdate {
+    title: Option<String>,
+    url: Option<String>,
+}
+
+type TabUpdates = Arc<Mutex<BTreeMap<u64, TabUpdate>>>;
+
 struct ManagedTab {
     id: u64,
     browser: Browser,
@@ -153,6 +160,7 @@ pub struct Runtime {
     frame_slot_dir: Option<PathBuf>,
     frame_seq: Arc<AtomicU64>,
     tabs: BTreeMap<u64, ManagedTab>,
+    tab_updates: TabUpdates,
     active_tab: u64,
     next_tab_id: u64,
     visible: bool,
@@ -322,6 +330,7 @@ impl Runtime {
             frame_slot_dir,
             frame_seq: Arc::new(AtomicU64::new(0)),
             tabs: BTreeMap::new(),
+            tab_updates: Default::default(),
             active_tab: 0,
             next_tab_id: 1,
             visible: true,
@@ -337,6 +346,27 @@ impl Runtime {
 
     pub fn pump(&mut self) {
         cef::do_message_loop_work();
+        let updates = std::mem::take(&mut *self.tab_updates.lock().unwrap());
+        let mut changed = false;
+        for (id, update) in updates {
+            let Some(tab) = self.tabs.get_mut(&id) else {
+                continue;
+            };
+            if let Some(url) = update.url.filter(|url| *url != tab.url) {
+                tab.url = url;
+                if id == self.active_tab {
+                    self.agent.invalidate();
+                }
+                changed = true;
+            }
+            if let Some(title) = update.title.filter(|title| *title != tab.title) {
+                tab.title = title;
+                changed = true;
+            }
+        }
+        if changed {
+            self.emit_tabs();
+        }
         while let Ok(reply) = self.agent_reply_rx.try_recv() {
             self.finish_agent_reply(reply);
         }
@@ -349,6 +379,12 @@ impl Runtime {
                 automatic,
                 allowed_origins,
             } => {
+                if !automatic
+                    && allowed_origins.is_empty()
+                    && self.policy.manual.load(Ordering::Acquire)
+                {
+                    self.agent.end_run();
+                }
                 self.policy
                     .origin
                     .lock()
@@ -421,6 +457,9 @@ impl Runtime {
                 if let Some(tab) = self.tabs.get(&tab_id)
                     && let Some(host) = tab.browser.host()
                 {
+                    if pressed == Some(true) {
+                        host.set_focus(1);
+                    }
                     let event = MouseEvent {
                         x: x as i32,
                         y: y as i32,
@@ -486,7 +525,7 @@ impl Runtime {
                 if let Some(tab) = self.tabs.get(&tab_id)
                     && let Some(host) = tab.browser.host()
                 {
-                    host.ime_commit_text(Some(&CefString::from(text.as_str())), None, 0);
+                    commit_text(&host, &text);
                 }
             }
             HostMsg::Resize {
@@ -890,6 +929,7 @@ impl Runtime {
                     );
                     return;
                 };
+                host.set_focus(1);
                 match action {
                     AgentAction::Click { .. } => {
                         self.emit_cursor(pending.tab_id, x as f32, y as f32, "click");
@@ -913,7 +953,7 @@ impl Runtime {
                     }
                     AgentAction::Type { text, .. } => {
                         self.emit_cursor(pending.tab_id, x as f32, y as f32, "type");
-                        host.ime_commit_text(Some(&CefString::from(text.as_str())), None, 0);
+                        commit_text(&host, &text);
                     }
                     AgentAction::PressKey { key, .. } => {
                         let Some(spec) = key_spec(&key) else {
@@ -980,6 +1020,7 @@ impl Runtime {
         let last_bgra = Arc::new(Mutex::new(None));
         let mut client = TabClient::new(
             tab_id,
+            self.tab_updates.clone(),
             view.clone(),
             last_bgra.clone(),
             self.frame_slot_dir.clone(),
@@ -1036,6 +1077,14 @@ impl Runtime {
             tabs,
         });
     }
+}
+
+fn commit_text(host: &impl ImplBrowserHost, text: &str) {
+    let selection = cef::Range {
+        from: u32::MAX,
+        to: u32::MAX,
+    };
+    host.ime_commit_text(Some(&CefString::from(text)), Some(&selection), 0);
 }
 
 impl Drop for Runtime {
@@ -1454,8 +1503,24 @@ wrap_render_handler! {
 }
 
 wrap_display_handler! {
-    struct TabDisplayHandler {}
-    impl DisplayHandler {}
+    struct TabDisplayHandler {
+        tab_id: u64,
+        updates: TabUpdates,
+    }
+    impl DisplayHandler {
+        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+            if frame.is_some_and(|frame| frame.is_main() == 1)
+                && let Some(url) = url
+            {
+                self.updates.lock().unwrap().entry(self.tab_id).or_default().url = Some(url.to_string());
+            }
+        }
+
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let title = title.map(|s| s.to_string().chars().take(400).collect()).unwrap_or_default();
+            self.updates.lock().unwrap().entry(self.tab_id).or_default().title = Some(title);
+        }
+    }
 }
 
 wrap_load_handler! {
@@ -1479,6 +1544,7 @@ impl TabClient {
     #[allow(clippy::too_many_arguments)]
     fn new(
         tab_id: u64,
+        updates: TabUpdates,
         view: Arc<Mutex<ViewSize>>,
         last_bgra: LastFrame,
         frame_slot_dir: Option<PathBuf>,
@@ -1494,7 +1560,7 @@ impl TabClient {
             jsdialog: TabDialogHandler::new(tab_id, out.clone()),
             request: TabRequestHandler::new(tab_id, policy, out.clone()),
             render: TabRenderHandler::new(tab_id, view, last_bgra, frame_slot_dir, frame_seq, out),
-            display: TabDisplayHandler::new(),
+            display: TabDisplayHandler::new(tab_id, updates),
             load: TabLoadHandler::new(),
         };
         TabCefClient::new(state)

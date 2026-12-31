@@ -646,6 +646,195 @@ impl Wheel {
     }
 }
 
+struct ScrollElement {
+    child: AnyElement,
+    wheel: Wheel,
+    target: Target,
+    history: Option<(WeakEntity<crate::app::Desktop>, u64)>,
+}
+
+struct ScrollPrepaint {
+    hitbox: Hitbox,
+    nested_hitboxes: Vec<NestedScroll>,
+}
+
+impl Element for ScrollElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ScrollPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> ScrollPrepaint {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        NESTED_SCROLL_STACK.with(|stack| stack.borrow_mut().push(Vec::new()));
+        let jump_visible =
+            matches!(&self.target, Target::Transcript(list) if show_jump_button(list));
+        self.child.prepaint(window, cx);
+        let nested_hitboxes = NESTED_SCROLL_STACK
+            .with(|stack| stack.borrow_mut().pop())
+            .unwrap_or_default();
+        if let Some((desktop, generation)) = self.history.clone() {
+            let (direction, moving) = {
+                let mut wheel = self.wheel.0.borrow_mut();
+                (
+                    std::mem::take(&mut wheel.direction),
+                    wheel.animation.is_some() || wheel.middle.is_some(),
+                )
+            };
+            window.defer(cx, move |window, app| {
+                let _ = desktop.update(app, |this, cx| {
+                    if this.generation == generation {
+                        if this.probe_history(direction, moving)
+                            || show_jump_button(&this.list) != jump_visible
+                        {
+                            cx.notify();
+                        }
+                        this.advance_history_smoke(window, cx);
+                    }
+                });
+            });
+        }
+        ScrollPrepaint {
+            hitbox,
+            nested_hitboxes,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        prepaint: &mut ScrollPrepaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let id = prepaint.hitbox.id;
+        let nested_hitboxes = prepaint.nested_hitboxes.clone();
+        self.wheel
+            .middle_events(&prepaint.hitbox, &self.target, window);
+        window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && id.should_handle_scroll(window) {
+                cx.stop_propagation();
+            }
+        });
+        self.child.paint(window, cx);
+        if self.wheel.0.borrow().middle.is_some() && window.is_window_active() {
+            window.set_window_cursor_style(CursorStyle::ResizeUpDown);
+        }
+        let target = self.target.clone();
+        let wheel = self.wheel.clone();
+        let history = self.history.clone();
+        let view = window.current_view();
+        let line_height = window.line_height();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            let nested_delta = event.delta.pixel_delta(line_height);
+            if phase != DispatchPhase::Bubble
+                || !id.should_handle_scroll(window)
+                || nested_hitboxes
+                    .iter()
+                    .any(|nested| nested.should_handle(nested_delta, event.modifiers.shift, window))
+            {
+                return;
+            }
+            if wheel.0.borrow_mut().middle.take().is_some() {
+                cx.notify(view);
+            }
+            let leaving_tail =
+                matches!(&target, Target::Transcript(list) if list.is_following_tail());
+            if let Target::Transcript(list) = &target {
+                let direction = wheel.transcript_intent(list, event.delta.pixel_delta(px(20.)).y);
+                if direction != 0 {
+                    cx.notify(view);
+                    if target.vertical_edge(direction) {
+                        wheel.cancel();
+                        if let Some((desktop, generation)) = &history {
+                            let _ = desktop.update(cx, |this, cx| {
+                                if this.generation == *generation
+                                    && this.probe_history(direction, true)
+                                {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+            let Some(mut delta) = target.wheel_delta(event.delta, line_height) else {
+                wheel.cancel();
+                return;
+            };
+            if matches!(target, Target::Pane { .. }) && (cx.reduce_motion() || reduced_motion()) {
+                wheel.cancel();
+                return;
+            }
+            cx.stop_propagation();
+            if delta == Point::default() {
+                return;
+            }
+            if leaving_tail && delta.y < px(0.) {
+                let step = point(px(0.), delta.y.max(px(-12.)));
+                target.advance(step);
+                delta -= step;
+            }
+            if delta == Point::default() {
+                wheel.cancel();
+                return;
+            }
+            wheel.queue(delta, Instant::now());
+            if event.delta.precise()
+                && let Some(animation) = &mut wheel.0.borrow_mut().animation
+            {
+                animation.duration = Duration::ZERO;
+            }
+            wheel.schedule(target.clone(), view, window);
+            cx.notify(view);
+        });
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PaneScroll {
+    pub(crate) handle: ScrollHandle,
+    pub(crate) wheel: Wheel,
+}
+
+impl PaneScroll {
+    pub(crate) fn vertical(&self, pane: Stateful<Div>) -> impl IntoElement {
+        self.wheel.pane(
+            pane.overflow_y_scroll().track_scroll(&self.handle),
+            self.handle.clone(),
+            false,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,194 +1041,5 @@ mod tests {
         );
         assert_eq!(clamp_horizontal_offset(px(-10.), px(40.), px(200.)), px(0.));
         assert_eq!(clamp_horizontal_offset(px(0.), px(-40.), px(0.)), px(0.));
-    }
-}
-
-struct ScrollElement {
-    child: AnyElement,
-    wheel: Wheel,
-    target: Target,
-    history: Option<(WeakEntity<crate::app::Desktop>, u64)>,
-}
-
-struct ScrollPrepaint {
-    hitbox: Hitbox,
-    nested_hitboxes: Vec<NestedScroll>,
-}
-
-impl Element for ScrollElement {
-    type RequestLayoutState = ();
-    type PrepaintState = ScrollPrepaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) -> ScrollPrepaint {
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        NESTED_SCROLL_STACK.with(|stack| stack.borrow_mut().push(Vec::new()));
-        let jump_visible =
-            matches!(&self.target, Target::Transcript(list) if show_jump_button(list));
-        self.child.prepaint(window, cx);
-        let nested_hitboxes = NESTED_SCROLL_STACK
-            .with(|stack| stack.borrow_mut().pop())
-            .unwrap_or_default();
-        if let Some((desktop, generation)) = self.history.clone() {
-            let (direction, moving) = {
-                let mut wheel = self.wheel.0.borrow_mut();
-                (
-                    std::mem::take(&mut wheel.direction),
-                    wheel.animation.is_some() || wheel.middle.is_some(),
-                )
-            };
-            window.defer(cx, move |window, app| {
-                let _ = desktop.update(app, |this, cx| {
-                    if this.generation == generation {
-                        if this.probe_history(direction, moving)
-                            || show_jump_button(&this.list) != jump_visible
-                        {
-                            cx.notify();
-                        }
-                        this.advance_history_smoke(window, cx);
-                    }
-                });
-            });
-        }
-        ScrollPrepaint {
-            hitbox,
-            nested_hitboxes,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        prepaint: &mut ScrollPrepaint,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let id = prepaint.hitbox.id;
-        let nested_hitboxes = prepaint.nested_hitboxes.clone();
-        self.wheel
-            .middle_events(&prepaint.hitbox, &self.target, window);
-        window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && id.should_handle_scroll(window) {
-                cx.stop_propagation();
-            }
-        });
-        self.child.paint(window, cx);
-        if self.wheel.0.borrow().middle.is_some() && window.is_window_active() {
-            window.set_window_cursor_style(CursorStyle::ResizeUpDown);
-        }
-        let target = self.target.clone();
-        let wheel = self.wheel.clone();
-        let history = self.history.clone();
-        let view = window.current_view();
-        let line_height = window.line_height();
-        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            let nested_delta = event.delta.pixel_delta(line_height);
-            if phase != DispatchPhase::Bubble
-                || !id.should_handle_scroll(window)
-                || nested_hitboxes
-                    .iter()
-                    .any(|nested| nested.should_handle(nested_delta, event.modifiers.shift, window))
-            {
-                return;
-            }
-            if wheel.0.borrow_mut().middle.take().is_some() {
-                cx.notify(view);
-            }
-            let leaving_tail =
-                matches!(&target, Target::Transcript(list) if list.is_following_tail());
-            if let Target::Transcript(list) = &target {
-                let direction = wheel.transcript_intent(list, event.delta.pixel_delta(px(20.)).y);
-                if direction != 0 {
-                    cx.notify(view);
-                    if target.vertical_edge(direction) {
-                        wheel.cancel();
-                        if let Some((desktop, generation)) = &history {
-                            let _ = desktop.update(cx, |this, cx| {
-                                if this.generation == *generation
-                                    && this.probe_history(direction, true)
-                                {
-                                    cx.notify();
-                                }
-                            });
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-            }
-            let Some(mut delta) = target.wheel_delta(event.delta, line_height) else {
-                wheel.cancel();
-                return;
-            };
-            if matches!(target, Target::Pane { .. }) && (cx.reduce_motion() || reduced_motion()) {
-                wheel.cancel();
-                return;
-            }
-            cx.stop_propagation();
-            if delta == Point::default() {
-                return;
-            }
-            if leaving_tail && delta.y < px(0.) {
-                let step = point(px(0.), delta.y.max(px(-12.)));
-                target.advance(step);
-                delta -= step;
-            }
-            if delta == Point::default() {
-                wheel.cancel();
-                return;
-            }
-            wheel.queue(delta, Instant::now());
-            if event.delta.precise()
-                && let Some(animation) = &mut wheel.0.borrow_mut().animation
-            {
-                animation.duration = Duration::ZERO;
-            }
-            wheel.schedule(target.clone(), view, window);
-            cx.notify(view);
-        });
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct PaneScroll {
-    pub(crate) handle: ScrollHandle,
-    pub(crate) wheel: Wheel,
-}
-
-impl PaneScroll {
-    pub(crate) fn vertical(&self, pane: Stateful<Div>) -> impl IntoElement {
-        self.wheel.pane(
-            pane.overflow_y_scroll().track_scroll(&self.handle),
-            self.handle.clone(),
-            false,
-        )
     }
 }

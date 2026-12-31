@@ -18,15 +18,25 @@ impl BrowserPane {
                     .min_w_0()
                     .truncate()
                     .text_size(px(13.))
-                    .text_color(rgb(if self.state.verification_required.is_some() {
-                        GOLD
-                    } else if manual {
-                        SUCCESS
-                    } else {
-                        MUTED
-                    }))
+                    .text_color(rgb(
+                        if self.state.verification_required.is_some()
+                            || (self.state.suspended && !self.state.restoring)
+                        {
+                            GOLD
+                        } else if self.state.restoring {
+                            MUTED
+                        } else if manual {
+                            SUCCESS
+                        } else {
+                            MUTED
+                        },
+                    ))
                     .child(if self.state.verification_required.is_some() {
                         "Verification required · You have control"
+                    } else if self.state.restoring {
+                        "Restoring tabs…"
+                    } else if self.state.suspended {
+                        "Browser suspended"
                     } else if manual {
                         "You have control"
                     } else if ready {
@@ -62,7 +72,21 @@ impl BrowserPane {
                 },
             )
             .when(
-                self.state.independent() && ready && !self.current_url().is_empty(),
+                self.state.independent() && self.state.suspended && !self.state.restoring,
+                |bar| {
+                    bar.child(
+                        button("restore-browser", "Restore")
+                            .small()
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Restore))),
+                    )
+                },
+            )
+            .when(
+                self.state.independent()
+                    && !self.state.suspended
+                    && !self.state.restoring
+                    && ready
+                    && !self.current_url().is_empty(),
                 |bar| {
                     bar.child(
                         button("share-current-tab", "Give tab to agent")
@@ -132,7 +156,10 @@ impl BrowserPane {
     }
 
     fn tabs(&self, cx: &mut Context<Self>) -> Div {
-        let manual = self.state.manual && !self.state.shared();
+        let manual = self.state.manual
+            && !self.state.shared()
+            && !self.state.suspended
+            && !self.state.restoring;
         let count = self.state.tabs.len();
         div()
             .flex()
@@ -214,6 +241,7 @@ impl BrowserPane {
     }
 
     fn address_bar(&self, cx: &mut Context<Self>) -> Div {
+        let interactive = self.state.manual && !self.state.suspended && !self.state.restoring;
         div()
             .flex()
             .items_center()
@@ -221,7 +249,7 @@ impl BrowserPane {
             .px_2()
             .py_1()
             .gap_1()
-            .when(self.state.manual, |bar| {
+            .when(interactive, |bar| {
                 bar.child(
                     button("browser-back", "←")
                         .ghost()
@@ -268,7 +296,7 @@ impl BrowserPane {
                                 } else {
                                     self.current_url().to_owned()
                                 })
-                                .when(self.state.manual, |el| {
+                                .when(interactive, |el| {
                                     el.cursor_text()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.edit_address(false, window, cx)
@@ -355,6 +383,8 @@ impl Render for BrowserPane {
         let ready = !self.state.tabs.is_empty();
         let notice = if self.input_error {
             Some("Browser busy. Check the page before retrying.")
+        } else if self.state.suspended || self.state.restoring {
+            None
         } else {
             self.state.notice.as_deref()
         };

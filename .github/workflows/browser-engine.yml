@@ -14,26 +14,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure Windows MSVC toolchain
         if: runner.os == 'Windows'
         run: |
-          rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal
-          "RUSTUP_TOOLCHAIN=1.100.0-x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
+          rustup toolchain install 1.101.0-x86_64-pc-windows-msvc --profile minimal
+          "RUSTUP_TOOLCHAIN=1.101.0-x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
           "CEF_PATH=$env:GITHUB_WORKSPACE\engine\browser-engine\target\cef" >> $env:GITHUB_ENV
       - name: Configure Linux toolchain
         if: runner.os == 'Linux'
         run: |
-          rustup toolchain install 1.100.0-x86_64-unknown-linux-gnu --profile minimal
-          echo "RUSTUP_TOOLCHAIN=1.100.0-x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+          rustup toolchain install 1.101.0-x86_64-unknown-linux-gnu --profile minimal
+          echo "RUSTUP_TOOLCHAIN=1.101.0-x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
           echo "CEF_PATH=$GITHUB_WORKSPACE/engine/browser-engine/target/cef" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y build-essential cmake zstd binutils libnss3-dev libatk1.0-dev libatk-bridge2.0-dev libcups2-dev libdrm-dev libxkbcommon-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrandr-dev libgbm-dev libasound2-dev
       - name: Configure macOS toolchain
         if: runner.os == 'macOS'
         run: |
-          rustup toolchain install 1.100.0-aarch64-apple-darwin --profile minimal
-          echo "RUSTUP_TOOLCHAIN=1.100.0-aarch64-apple-darwin" >> "$GITHUB_ENV"
+          rustup toolchain install 1.101.0-aarch64-apple-darwin --profile minimal
+          echo "RUSTUP_TOOLCHAIN=1.101.0-aarch64-apple-darwin" >> "$GITHUB_ENV"
           echo "CEF_PATH=$GITHUB_WORKSPACE/engine/browser-engine/target/cef" >> "$GITHUB_ENV"
           command -v zstd || brew install zstd
       - name: Test pure-Rust engine modules
@@ -68,7 +68,7 @@ jobs:
         run: |
           shasum -a 256 -c ./*.sha256
           (cd wrapper && shasum -a 256 -c ./*.sha256)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: optimal-browser-engine-${{ matrix.os }}
           path: |
@@ -76,7 +76,7 @@ jobs:
             engine/browser-engine/target/dist/*.sha256
             engine/browser-engine/target/dist/index.json
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: optimal-browser-wrapper-${{ matrix.os }}
           path: |

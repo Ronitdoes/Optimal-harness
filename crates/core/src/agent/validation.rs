@@ -124,22 +124,62 @@ fn identical_call_key(call: &ValidatedCall) -> String {
     )
 }
 
-pub(super) fn duplicate_calls_in_batch(calls: &[BoundCall]) -> Option<String> {
-    if calls.len() > 1 && calls.iter().any(|entry| entry.call.is_computer_use()) {
-        return Some("Send a single computer use operation and inspect its result before the next step. No calls ran.".into());
-    }
-    if calls.len() > 1
-        && calls
+const MAX_DESKTOP_BATCH: usize = 8;
+
+fn desktop_sequence_error(calls: &[BoundCall]) -> Option<String> {
+    if calls.len() <= 1
+        || !calls
             .iter()
-            .any(|entry| crate::browser::is_browser(entry.call.name()))
+            .any(|entry| entry.call.requires_desktop_approval())
     {
-        return Some("Send a single browser operation and inspect the result before the next step. No calls ran.".into());
+        return None;
+    }
+    if calls.len() > MAX_DESKTOP_BATCH {
+        return Some(format!(
+            "Send at most {MAX_DESKTOP_BATCH} browser or computer operations together. No calls ran."
+        ));
+    }
+    let browser = crate::browser::is_browser(calls[0].call.name());
+    for (index, entry) in calls.iter().enumerate() {
+        let call = &entry.call;
+        let args = call.arguments();
+        let last = index + 1 == calls.len();
+        if browser {
+            if !crate::browser::is_browser(call.name())
+                || (index > 0 && call.name() == crate::browser::ACT && args["action"] != "new_tab")
+                || (!last && args.get("screenshot").is_some_and(|v| v == true))
+            {
+                return Some("Start with a single browser operation. Only new_tab or browser_observe can follow it. Request an image last. No calls ran.".into());
+            }
+        } else if !call.is_computer_use()
+            || call.name() != "mcp_call"
+            || (index > 0
+                && !matches!(
+                    args.get("tool").and_then(serde_json::Value::as_str),
+                    Some("list_apps" | "list_windows" | "get_app_state" | "query")
+                ))
+            || (!last
+                && args
+                    .get("arguments")
+                    .is_some_and(|v| v["include_screenshot"] == true))
+        {
+            return Some("Group only Computer Use calls. Put any launch or input first, followed by inspections only. Request an image last. No calls ran.".into());
+        }
+    }
+    None
+}
+
+pub(super) fn duplicate_calls_in_batch(calls: &[BoundCall]) -> Option<String> {
+    if let Some(error) = desktop_sequence_error(calls) {
+        return Some(error);
     }
     let mut seen = std::collections::BTreeMap::new();
     for entry in calls {
         let call = &entry.call;
         let guard = match call.name() {
-            crate::subagent::TOOL | "mcp_call" => true,
+            crate::subagent::TOOL | "mcp_call" | crate::browser::ACT | crate::browser::OBSERVE => {
+                true
+            }
             "http_request" => evidence::mutation(call.name(), call.arguments()),
             name => is_harness_tool(name),
         };
@@ -476,6 +516,56 @@ mod batch_guard_tests {
         );
         assert!(duplicate_calls_in_batch(&[send.clone(), retry]).is_some());
         assert!(duplicate_calls_in_batch(&[send, other]).is_none());
+    }
+
+    #[test]
+    fn desktop_sequences_require_fresh_targets_and_bounded_distinct_calls() {
+        let [observe, act] = crate::browser::for_model(true);
+        let tab = |i| {
+            bound(
+                &act,
+                &format!("tab{i}"),
+                json!({"action":"new_tab","url":format!("https://example.org/{i}")}),
+            )
+        };
+        let read = bound(&observe, "read", json!({"screenshot":true}));
+        let click = bound(
+            &act,
+            "click",
+            json!({"action":"click","observation_id":"old","ref":1}),
+        );
+        let check = |calls: &[BoundCall]| duplicate_calls_in_batch(calls).is_none();
+        assert!(check(&[tab(1), tab(2), read.clone()]));
+        assert!(check(&[click.clone(), read.clone()]));
+        assert!(!check(&[tab(1), click.clone()]));
+        assert!(!check(&[read.clone(), click]));
+        assert!(!check(&[tab(1), tab(1)]));
+        assert!(check(&(0..8).map(tab).collect::<Vec<_>>()));
+        assert!(!check(&(0..9).map(tab).collect::<Vec<_>>()));
+        let mcp = definition(
+            "mcp_call",
+            &[
+                ("server", FieldType::String, true),
+                ("tool", FieldType::String, true),
+            ],
+        );
+        let desktop = |tool: &str| {
+            bound(
+                &mcp,
+                tool,
+                json!({"server":crate::tools::COMPUTER_USE_SERVER,"tool":tool}),
+            )
+        };
+        assert!(check(&[desktop("open_app"), desktop("get_app_state")]));
+        assert!(check(&[
+            desktop("list_apps"),
+            desktop("list_windows"),
+            desktop("get_app_state")
+        ]));
+        assert!(check(&[desktop("click"), desktop("get_app_state")]));
+        assert!(!check(&[desktop("get_app_state"), desktop("click")]));
+        assert!(!check(&[desktop("click"), desktop("type_text")]));
+        assert!(!check(&[desktop("list_apps"), read]));
     }
 
     #[test]

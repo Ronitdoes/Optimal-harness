@@ -11,9 +11,9 @@ $compiler = (Get-Command $IsccPath -CommandType Application -ErrorAction Stop).S
 Push-Location -LiteralPath $repo
 try {
     $toolchain = & rustc -vV
-    if ($LASTEXITCODE -ne 0 -or $toolchain -notcontains 'release: 1.100.0' -or
+    if ($LASTEXITCODE -ne 0 -or $toolchain -notcontains 'release: 1.101.0' -or
         $toolchain -notcontains 'host: x86_64-pc-windows-gnu') {
-        throw 'Use Rust 1.100.0 for x86_64-pc-windows-gnu. See docs/phase-0.md.'
+        throw 'Use Rust 1.101.0 for x86_64-pc-windows-gnu. See docs/phase-0.md.'
     }
 
     $cargoOptions = @('--locked')

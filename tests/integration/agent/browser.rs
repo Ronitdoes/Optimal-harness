@@ -20,6 +20,18 @@ impl ToolRegistry for BrowserFixture {
     ) -> BoxFuture<'a, ToolOutcome> {
         Box::pin(async move {
             if call.name() == ACT {
+                if matches!(
+                    call.arguments()["action"].as_str(),
+                    Some("navigate" | "new_tab")
+                ) {
+                    return if call.id() == "failed" {
+                        ToolOutcome::OutcomeUnknown
+                    } else {
+                        ToolOutcome::Success {
+                            result: json!({"active_tab":call.id()}),
+                        }
+                    };
+                }
                 return ToolOutcome::Applied {
                     result: json!({"verified":false}),
                 };
@@ -33,6 +45,102 @@ impl ToolRegistry for BrowserFixture {
             ToolOutcome::Success { result }
         })
     }
+}
+
+async fn browser_sequence(
+    calls: &[(&str, &str)],
+    batch_size: usize,
+    requests: usize,
+) -> Vec<(String, String)> {
+    let provider = Provider::new(
+        calls
+            .chunks(batch_size)
+            .map(|batch| Turn::calls_named(ACT, batch))
+            .chain([Turn::stop("Done.")]),
+    );
+    let policy = Tools::new(Decision::Allow);
+    let tools = BrowserFixture(for_model(false));
+    let mut session = MemorySessionStore::default();
+    let report = Agent {
+        tools: &tools,
+        ..agent(&provider, &policy)
+    }
+    .run(
+        &mut session,
+        &mut RunQueue::new().1,
+        Some("Open pages".into()),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .await;
+    report.result.unwrap();
+    assert_eq!(provider.requests.lock().unwrap().len(), requests);
+    session
+        .history()
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            Content::ToolResult { call_id, result } => Some((
+                call_id.clone(),
+                result["status"].as_str().unwrap().to_owned(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn browser_sequences_keep_receipts_and_reduce_model_round_trips() {
+    let calls = [
+        (
+            "one",
+            r#"{"action":"navigate","url":"http://localhost:3000"}"#,
+        ),
+        (
+            "two",
+            r#"{"action":"new_tab","url":"http://localhost:3001"}"#,
+        ),
+        (
+            "three",
+            r#"{"action":"new_tab","url":"http://localhost:3002"}"#,
+        ),
+    ];
+    let serial = browser_sequence(&calls, 1, 4).await;
+    assert_eq!(serial.len(), 3);
+    assert!(serial.iter().all(|(_, status)| status == "success"));
+    assert_eq!(browser_sequence(&calls, 3, 2).await, serial);
+}
+
+#[tokio::test]
+async fn browser_sequences_run_in_order_and_stop_on_an_unknown_result() {
+    let calls = [
+        (
+            "one",
+            r#"{"action":"navigate","url":"http://localhost:3000"}"#,
+        ),
+        (
+            "two",
+            r#"{"action":"new_tab","url":"http://localhost:3001"}"#,
+        ),
+        (
+            "failed",
+            r#"{"action":"new_tab","url":"http://localhost:3002"}"#,
+        ),
+        (
+            "skipped",
+            r#"{"action":"new_tab","url":"http://localhost:3003"}"#,
+        ),
+    ];
+    assert_eq!(
+        browser_sequence(&calls, 4, 2).await,
+        [
+            ("one", "success"),
+            ("two", "success"),
+            ("failed", "outcome_unknown"),
+            ("skipped", "skipped")
+        ]
+        .map(|(id, status)| (id.to_owned(), status.to_owned()))
+    );
 }
 
 #[tokio::test]

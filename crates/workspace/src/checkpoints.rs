@@ -67,7 +67,7 @@ pub struct CascadeRestoreEntry {
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    optimal_core::hex_lower(Sha256::digest(bytes).as_slice())
 }
 
 pub(super) fn is_internal_component(component: &str) -> bool {
@@ -122,7 +122,7 @@ fn read_snapshot_from_file(mut file: &File) -> Result<SnapshotData> {
             hasher.update(&buf[..n]);
         }
         return Ok(SnapshotData::Omitted {
-            sha256: format!("{:x}", hasher.finalize()),
+            sha256: optimal_core::hex_lower(hasher.finalize().as_slice()),
             binary,
         });
     }

@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-$env:RUSTUP_TOOLCHAIN = '1.100.0-x86_64-pc-windows-gnu'
+$env:RUSTUP_TOOLCHAIN = '1.101.0-x86_64-pc-windows-gnu'
 $env:RUSTFLAGS = '-C link-self-contained=yes'
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 

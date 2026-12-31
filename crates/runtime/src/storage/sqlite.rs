@@ -1914,7 +1914,7 @@ mod schema_tests {
         assert_eq!(readers(), 0);
         for _ in 0..3 {
             db.read_work(|db| {
-                assert!(db.is_readonly(rusqlite::DatabaseName::Main)?);
+                assert!(db.is_readonly(rusqlite::MAIN_DB)?);
                 Ok(())
             })
             .await

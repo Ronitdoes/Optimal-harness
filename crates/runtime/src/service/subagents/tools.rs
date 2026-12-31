@@ -137,7 +137,7 @@ impl ToolRegistry for Team {
 
     fn supports_parallel(&self, call: &ValidatedCall) -> bool {
         call.name() != TOOL
-            && !optimal_core::browser::is_browser(call.name())
+            && !call.requires_desktop_approval()
             && self.shared.tools.supports_parallel(call)
     }
 

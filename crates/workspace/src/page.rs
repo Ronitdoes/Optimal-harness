@@ -603,7 +603,7 @@ pub(super) fn read_stream(
             return Err(Error::InvalidByteOffset);
         }
     }
-    let revision = format!("{:x}", hasher.clone().finalize());
+    let revision = optimal_core::hex_lower(hasher.clone().finalize().as_slice());
     Ok(build_page_result(
         path,
         req,

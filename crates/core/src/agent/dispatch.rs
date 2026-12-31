@@ -68,12 +68,14 @@ impl Run<'_> {
         let mut only_rereads = !proposal.calls.is_empty();
         let mut only_sleeps = !proposal.calls.is_empty();
         let mut batch_closed = false;
+        let mut skip_desktop_tail = false;
         let mut calls = proposal.calls.iter().zip(decisions).enumerate().peekable();
         while let Some((position, (entry, existing))) = calls.next() {
             let mut group = vec![(position, entry, existing)];
             let first = &entry.bound.call;
             let parallel = failure.is_none()
                 && group[0].2.is_none()
+                && !first.requires_desktop_approval()
                 && tools.supports_parallel(first)
                 && !is_harness_tool(first.name());
             if parallel {
@@ -113,7 +115,7 @@ impl Run<'_> {
             if failure.is_none() {
                 failure = self.fence.check().err();
             }
-            if failure.is_some() {
+            if failure.is_some() || skip_desktop_tail {
                 for (_, entry, existing) in &mut group {
                     if existing.is_none() {
                         if pre_claimed {
@@ -452,6 +454,10 @@ impl Run<'_> {
                     existing.expect("prepared call outcome")
                 };
                 let call = &entry.bound.call;
+                if call.requires_desktop_approval() {
+                    skip_desktop_tail |= !matches!(&outcome, ToolOutcome::Success {result}
+                        if !crate::tools::unverified_effect(result) && result["verification_required"].is_null());
+                }
                 only_rereads &= self.reads.is_reread(call, &outcome);
                 only_sleeps &= call.name() == "wait_for"
                     && call

@@ -1,11 +1,12 @@
 mod handoff;
 mod native;
 pub use handoff::TabSelection;
-use handoff::{Handoff, Loan};
+use handoff::{ConversationRun, Handoff, Loan};
 mod page;
 mod panel;
 mod profile;
 mod protocol;
+mod registry;
 mod sidecar;
 pub mod sidecar_install;
 pub mod sidecar_protocol;
@@ -13,6 +14,7 @@ mod tabs;
 pub use panel::{AgentCursor, Control, CursorAction, Panel, PanelState, TabInfo};
 use panel::{Command, Display};
 pub use profile::clear_profile_data;
+use registry::{BrowserMeta, RestoreGuard, RestorePlan};
 use tabs::Tabs;
 #[cfg(test)]
 mod tests;
@@ -26,6 +28,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
@@ -45,12 +48,15 @@ type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug)]
 enum Failure {
     Stale,
+    NoPage,
+    PrivateTab,
     Blocked,
     Timeout,
     Closed,
     Cancelled,
     Unavailable,
     Busy,
+    BrowserLimit,
     Denied,
     Protocol,
     Navigation,
@@ -66,6 +72,14 @@ impl Failure {
             Self::Stale => (
                 Code::PreviewStale,
                 "stale_observation. Observe again and choose a current visible, enabled element.",
+            ),
+            Self::NoPage => (
+                Code::InvalidArgument,
+                "Use browser_act with navigate and an HTTP(S) URL first.",
+            ),
+            Self::PrivateTab => (
+                Code::PermissionDenied,
+                "The current tab is private or changed. Ask the user to select Give tab to agent for the next prompt.",
             ),
             Self::Blocked => (
                 Code::PermissionDenied,
@@ -84,6 +98,10 @@ impl Failure {
                 "Could not launch the managed browser. Install Chrome, Edge, Brave or Chromium in its default location.",
             ),
             Self::Busy => (Code::Busy, "Another run owns the managed browser."),
+            Self::BrowserLimit => (
+                Code::Busy,
+                "All four browser slots are in use by active runs. Retry when a run finishes.",
+            ),
             Self::TabLimit => (Code::LimitExceeded, "Keep at least one tab open."),
             Self::Protocol => (
                 Code::ScopeUnavailable,
@@ -123,23 +141,29 @@ enum Event {
     Step(Step),
     Control(Command),
     Packet(Value),
+    Suspend,
     Closed,
 }
 
 struct Worker {
     input: SyncSender<Event>,
     thread: thread::JoinHandle<()>,
+    stop: CancellationToken,
+    suspending: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 pub struct Browser {
     standalone: bool,
+    conversation: Option<ConversationRun>,
     automatic: bool,
     profile_dir: Option<std::path::PathBuf>,
     grant: Option<u64>,
+    run_active: AtomicBool,
     image: ObservationImage,
     origins: Arc<Mutex<BTreeSet<String>>>,
     worker: Arc<Mutex<Option<Worker>>>,
+    meta: Arc<Mutex<BrowserMeta>>,
     display: Display,
     stop: CancellationToken,
 }
@@ -163,30 +187,31 @@ impl Browser {
         self.automatic
     }
 
-    fn spawn_worker(&self) -> Option<Worker> {
-        let (input, events) = mpsc::sync_channel(CHANNEL_CAPACITY);
-        let sender = input.clone();
-        let stop = self.stop.clone();
-        let display = self.display.clone();
-        let origins = self.origins.clone();
-        let automatic = self.automatic;
-        let profile_dir = self.profile_dir.clone();
-        let thread = thread::Builder::new()
-            .name("optimal-browser".into())
-            .spawn(move || {
-                serve(
-                    events,
-                    sender,
-                    origins,
-                    stop,
-                    display.clone(),
-                    automatic,
-                    profile_dir,
-                );
-                display.close();
-            })
-            .ok()?;
-        Some(Worker { input, thread })
+    #[cfg(test)]
+    fn spawn_worker(&self) -> Result<Worker> {
+        self.spawn_worker_with_restore(None, None, None, None)
+    }
+
+    fn spawn_worker_with_restore(
+        &self,
+        requester: Option<&Arc<Browser>>,
+        restore: Option<RestorePlan>,
+        restore_guard: Option<RestoreGuard>,
+        restore_completed: Option<Arc<AtomicBool>>,
+    ) -> Result<Worker> {
+        let suspendable = self.meta.lock().unwrap().suspendable;
+        spawn_worker_spec(SpawnSpec {
+            requester: requester.cloned(),
+            suspendable,
+            stop: self.stop.clone(),
+            display: self.display.clone(),
+            origins: self.origins.clone(),
+            automatic: self.automatic,
+            profile_dir: self.profile_dir.clone(),
+            restore,
+            restore_guard,
+            restore_completed,
+        })
     }
     pub fn image(&self, call_id: &str) -> Option<String> {
         if self.is_manual() {
@@ -204,6 +229,12 @@ impl Browser {
         if self.automatic {
             return false;
         }
+        if call.name() == browser::OBSERVE
+            && self.resuming_tabs()
+            && self.display.0.borrow().grant != self.grant
+        {
+            return true;
+        }
         call.arguments()
             .get("url")
             .and_then(Value::as_str)
@@ -215,6 +246,85 @@ impl Browser {
         let Ok(request) = browser::parse(call) else {
             return ToolOutcome::Denied;
         };
+        if let Some(run) = &self.conversation
+            && let Err(failure) = run.attach(self, &request, cancel).await
+        {
+            if matches!(failure, Failure::NoPage) {
+                return ToolOutcome::Success {
+                    result: json!({"tabs":[],"active_tab":null,"message":"No open page in this chat. Use browser_act navigate with the requested URL."}),
+                };
+            }
+            return failure.outcome();
+        }
+        let action = matches!(request, Request::Act(_));
+        let outcome = self.step(call.id(), request, cancel).await;
+        if action
+            && self.display.0.borrow().engine == Some("CEF")
+            && let ToolOutcome::Success { result } = &outcome
+            && !result["observation_id"].is_string()
+        {
+            return self.read_after_action(call.id(), result, cancel).await;
+        }
+        outcome
+    }
+
+    async fn read_after_action(
+        &self,
+        id: &str,
+        receipt: &Value,
+        cancel: &CancellationToken,
+    ) -> ToolOutcome {
+        const READBACK_INTERVAL: Duration = Duration::from_millis(80);
+        const READBACK_LIMIT: Duration = Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + READBACK_LIMIT;
+        let generation = self.display.0.borrow().generation;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = self.stop.cancelled() => break,
+                _ = tokio::time::sleep(READBACK_INTERVAL) => {}
+            }
+            if self.display.manual() || self.display.0.borrow().generation != generation {
+                break;
+            }
+            let view = self
+                .step(
+                    id,
+                    Request::Observe {
+                        offset: 0,
+                        text_offset: 0,
+                        screenshot: false,
+                    },
+                    cancel,
+                )
+                .await;
+            match view {
+                ToolOutcome::Success { mut result }
+                    if result["verification_required"].is_string()
+                        || (result["ready"] != "loading"
+                            && result["url"].as_str().and_then(browser::origin).is_some()) =>
+                {
+                    result["action_result"] = receipt.clone();
+                    return ToolOutcome::Success { result };
+                }
+                ToolOutcome::Success { .. }
+                | ToolOutcome::Failed {
+                    code: Some(Code::PreviewStale),
+                    ..
+                } if tokio::time::Instant::now() < deadline => continue,
+                _ => break,
+            }
+        }
+        ToolOutcome::Applied {
+            result: json!({
+                "verified":false, "action_result":receipt,
+                "message":"Action sent. Observe the page before proceeding. Do not repeat the action."
+            }),
+        }
+    }
+
+    async fn step(&self, id: &str, request: Request, cancel: &CancellationToken) -> ToolOutcome {
         if self.standalone || self.grant != self.display.0.borrow().grant {
             return ToolOutcome::Denied;
         }
@@ -230,31 +340,66 @@ impl Browser {
             };
         }
         let (reply, rx) = oneshot::channel();
-        {
-            let mut slot = self.worker.lock().unwrap();
-            if slot.is_none() {
-                if !matches!(
-                    request,
-                    Request::Act(Action::Navigate { .. } | Action::NewTab { .. })
-                ) {
-                    return ToolOutcome::Failed {
-                        message: "Use browser_act with navigate and an HTTP(S) URL first.".into(),
-                        code: Some(Code::InvalidArgument),
-                    };
-                }
-                let Some(worker) = self.spawn_worker() else {
-                    return Failure::Unavailable.outcome();
-                };
-                *slot = Some(worker);
+        let needs_spawn = self.worker.lock().unwrap().is_none();
+        if needs_spawn {
+            if !matches!(
+                request,
+                Request::Act(Action::Navigate { .. } | Action::NewTab { .. })
+            ) {
+                return Failure::NoPage.outcome();
             }
-            if slot
-                .as_ref()
-                .unwrap()
+            let spawned = {
+                let stop = self.stop.clone();
+                let display = self.display.clone();
+                let origins = self.origins.clone();
+                let automatic = self.automatic;
+                let profile_dir = self.profile_dir.clone();
+                let worker_slot = self.worker.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut slot = worker_slot.lock().unwrap();
+                    if slot.is_some() {
+                        return Ok(());
+                    }
+                    if stop.is_cancelled() {
+                        return Err(Failure::Cancelled);
+                    }
+                    match spawn_worker_spec(SpawnSpec {
+                        requester: None,
+                        suspendable: false,
+                        stop,
+                        display,
+                        origins,
+                        automatic,
+                        profile_dir,
+                        restore: None,
+                        restore_guard: None,
+                        restore_completed: None,
+                    }) {
+                        Ok(worker) => {
+                            *slot = Some(worker);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
+                .await
+                .unwrap_or(Err(Failure::Unavailable))
+            };
+            if let Err(error) = spawned {
+                return error.outcome();
+            }
+        }
+        {
+            let slot = self.worker.lock().unwrap();
+            let Some(worker) = slot.as_ref() else {
+                return Failure::Closed.outcome();
+            };
+            if worker
                 .input
                 .try_send(Event::Step(Step {
                     grant: self.grant,
                     image: self.image.clone(),
-                    id: call.id().into(),
+                    id: id.into(),
                     request,
                     cancel: cancel.clone(),
                     reply,
@@ -282,14 +427,22 @@ impl Browser {
             let _ =
                 tokio::time::timeout(STEP_TIMEOUT, state.wait_for(|s| s.grant != Some(id))).await;
             self.image.lock().unwrap().take();
+            self.release_run();
             return;
         }
         self.stop.cancel();
-        let worker = self.worker.lock().unwrap().take();
+        let worker = {
+            let mut meta = self.meta.lock().unwrap();
+            meta.saved = None;
+            meta.restoring = false;
+            self.worker.lock().unwrap().take()
+        };
         if let Some(worker) = worker {
+            worker.stop.cancel();
             let _ = worker.input.try_send(Event::Closed);
             let _ = tokio::task::spawn_blocking(move || worker.thread.join()).await;
         }
+        registry::remove(self);
         self.image.lock().unwrap().take();
         self.display.close();
     }
@@ -299,12 +452,21 @@ impl Drop for Browser {
     fn drop(&mut self) {
         if let Some(id) = self.grant {
             self.release(id);
+            self.release_run();
             return;
         }
         self.stop.cancel();
-        if let Some(worker) = self.worker.lock().unwrap().take() {
+        let worker = {
+            let mut meta = self.meta.lock().unwrap();
+            meta.saved = None;
+            meta.restoring = false;
+            self.worker.lock().unwrap().take()
+        };
+        if let Some(worker) = worker {
+            worker.stop.cancel();
             let _ = worker.input.try_send(Event::Closed);
         }
+        registry::remove(self);
     }
 }
 
@@ -338,17 +500,9 @@ trait Backend {
     fn run(&mut self, first: Option<Step>);
 }
 
-fn serve(
-    events: Receiver<Event>,
-    sender: SyncSender<Event>,
-    origins: Arc<Mutex<BTreeSet<String>>>,
-    stop: CancellationToken,
-    display: Display,
-    automatic: bool,
-    profile_dir: Option<std::path::PathBuf>,
-) {
-    static CONTROLLER: Mutex<()> = Mutex::new(());
-    let first = match events.recv() {
+fn serve(mut options: LaunchOptions) {
+    static SAVED_PROFILE: Mutex<()> = Mutex::new(());
+    let first = match options.events.recv() {
         Ok(Event::Open) => None,
         Ok(Event::Step(step)) => Some(step),
         _ => return,
@@ -357,40 +511,29 @@ fn serve(
         .as_ref()
         .map(|step| step.cancel.clone())
         .unwrap_or_default();
-    let Ok(_lease) = CONTROLLER.try_lock() else {
-        display.0.send_modify(|state| {
-            state.notice = Some(
-                "Browser is busy in another chat or still closing. Try again in a moment.".into(),
-            );
-        });
-        if let Some(step) = first {
-            let _ = step.reply.send(Failure::Busy.outcome());
-        }
-        return;
-    };
-    if stop.is_cancelled() || cancel.is_cancelled() {
+    if options.stop.is_cancelled() || cancel.is_cancelled() {
         if let Some(step) = first {
             let _ = step.reply.send(Failure::Cancelled.outcome());
         }
         return;
     }
-    let options = LaunchOptions {
-        events,
-        sender,
-        origins,
-        stop,
-        cancel,
-        display,
-        automatic,
-        profile_dir,
-    };
-    let mut backend: Box<dyn Backend> = if sidecar_protocol::sidecar_enabled()
-        && let Some(binary) = options
-            .profile_dir
-            .as_deref()
-            .and_then(|dir| dir.parent())
-            .and_then(sidecar_protocol::locate_sidecar)
-    {
+    let binary = options
+        .profile_dir
+        .as_deref()
+        .and_then(|dir| dir.parent())
+        .filter(|_| sidecar_protocol::sidecar_enabled())
+        .and_then(sidecar_protocol::locate_sidecar);
+    let lease = options
+        .profile_dir
+        .as_ref()
+        .and_then(|_| SAVED_PROFILE.try_lock().ok());
+    options.profile_dir = options.profile_dir.filter(|_| lease.is_some());
+    options
+        .display
+        .0
+        .send_modify(|state| state.temporary_profile = options.profile_dir.is_none());
+    options.cancel = cancel;
+    let mut backend: Box<dyn Backend> = if let Some(binary) = binary {
         options.display.0.send_modify(|s| s.engine = Some("CEF"));
         match sidecar::SidecarBackend::launch(binary, options) {
             Ok(backend) => Box::new(backend),
@@ -425,6 +568,85 @@ struct LaunchOptions {
     display: Display,
     automatic: bool,
     profile_dir: Option<std::path::PathBuf>,
+    restore: Option<RestorePlan>,
+    restore_guard: Option<RestoreGuard>,
+}
+
+struct SpawnSpec {
+    requester: Option<Arc<Browser>>,
+    suspendable: bool,
+    stop: CancellationToken,
+    display: Display,
+    origins: Arc<Mutex<BTreeSet<String>>>,
+    automatic: bool,
+    profile_dir: Option<std::path::PathBuf>,
+    restore: Option<RestorePlan>,
+    restore_guard: Option<RestoreGuard>,
+    restore_completed: Option<Arc<AtomicBool>>,
+}
+
+fn spawn_worker_spec(spec: SpawnSpec) -> Result<Worker> {
+    let permit = registry::acquire_slot(spec.requester.as_ref(), spec.suspendable)?;
+    let (input, events) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    let sender = input.clone();
+    let worker_stop = spec.stop.child_token();
+    let stop_for_thread = worker_stop.clone();
+    let owner_stop = spec.stop;
+    let suspending = Arc::new(AtomicBool::new(false));
+    let suspending_for_thread = suspending.clone();
+    let display = spec.display;
+    let origins = spec.origins;
+    let automatic = spec.automatic;
+    let profile_dir = spec.profile_dir;
+    let restore = spec.restore;
+    let restore_guard = spec.restore_guard;
+    let restore_completed = spec.restore_completed;
+    let thread = thread::Builder::new()
+        .name("optimal-browser".into())
+        .spawn(move || {
+            let _permit = permit;
+            let is_restore = restore_guard.is_some();
+            serve(LaunchOptions {
+                events,
+                sender,
+                origins,
+                stop: stop_for_thread,
+                cancel: CancellationToken::new(),
+                display: display.clone(),
+                automatic,
+                profile_dir,
+                restore,
+                restore_guard,
+            });
+            if !suspending_for_thread.load(Ordering::Acquire) {
+                if is_restore
+                    && restore_completed
+                        .as_ref()
+                        .is_some_and(|done| !done.load(Ordering::Acquire))
+                    && !owner_stop.is_cancelled()
+                {
+                    display.0.send_modify(|state| {
+                        state.suspended = true;
+                        state.restoring = false;
+                        if state.notice.is_none() {
+                            state.notice = Some(
+                                "Could not restore browser tabs. Select Restore to try again."
+                                    .into(),
+                            );
+                        }
+                    });
+                } else {
+                    display.close();
+                }
+            }
+        })
+        .map_err(|_| Failure::Unavailable)?;
+    Ok(Worker {
+        input,
+        thread,
+        stop: worker_stop,
+        suspending,
+    })
 }
 
 struct Driver {
@@ -515,6 +737,7 @@ impl Backend for Driver {
                     self.detach(id);
                     continue;
                 }
+                Some(Event::Suspend) => return,
                 Some(Event::Step(step)) => step,
                 None if self.loan.is_some() => continue,
                 _ => return,

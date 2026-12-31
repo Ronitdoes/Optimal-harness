@@ -370,12 +370,7 @@ impl Extensions {
             return transport::cleanup_error();
         }
         if listing && matches!(server.endpoint, Endpoint::Bundled { .. }) {
-            return catalog(
-                id,
-                self.catalog_hash(id),
-                computer_use::cua::catalog(),
-                false,
-            );
+            return bundled_catalog();
         }
         let result = match transport::request(
             server,
@@ -423,7 +418,8 @@ fn listed_schema<'a>(
             .find(|m| m.role == optimal_core::model::Role::Assistant)
             .is_some_and(|m| {
                 m.content.iter().any(
-                    |c| matches!(c, Content::ToolCall(c) if c.id == *call_id && c.name == LIST),
+                    |c| matches!(c, Content::ToolCall(c) if c.id == *call_id && (c.name == LIST
+                        || (c.name == SKILL && server == COMPUTER_USE_SERVER && hash == *bundled::IDENTITY && page["id"] == "computer-use"))),
                 )
             })
         {
@@ -436,6 +432,18 @@ fn listed_schema<'a>(
         }
     }
     None
+}
+
+pub(super) fn bundled_catalog() -> ToolOutcome {
+    static PAGE: std::sync::LazyLock<ToolOutcome> = std::sync::LazyLock::new(|| {
+        catalog(
+            COMPUTER_USE_SERVER,
+            &bundled::IDENTITY,
+            computer_use::cua::catalog(),
+            false,
+        )
+    });
+    PAGE.clone()
 }
 
 fn catalog(id: &str, hash: &str, result: Value, continuation: bool) -> ToolOutcome {

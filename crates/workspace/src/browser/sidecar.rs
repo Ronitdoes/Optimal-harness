@@ -1,12 +1,13 @@
 use super::{
-    Backend, CHANNEL_CAPACITY, Event, Failure, Handoff, LaunchOptions, Loan, Result, STEP_TIMEOUT,
-    Step, TabInfo,
+    Backend, CHANNEL_CAPACITY, Event, Failure, Handoff, LaunchOptions, Loan, RestoreGuard,
+    RestorePlan, Result, STEP_TIMEOUT, Step, TabInfo,
     panel::{AgentCursor, Control, CursorAction, Display, RawFrame},
+    registry::SavedTab,
     sidecar_protocol::{
         BMP_HEADER_BYTES, MAX_FRAME_LINE_BYTES, MAX_FRAME_SLOTS, MAX_SCREENSHOT_BASE64_BYTES,
         MAX_SCREENSHOTS_PER_RUN, MAX_SLOT_HEIGHT, MAX_SLOT_WIDTH, SIDECAR_PROTOCOL_VERSION,
         SidecarAgentAction, SidecarAgentRequest, SidecarEngineMsg, SidecarFrameFormat,
-        SidecarHostMsg,
+        SidecarHostMsg, SidecarTab,
     },
 };
 use optimal_core::{
@@ -14,6 +15,7 @@ use optimal_core::{
     tools::{ToolFailureCode, ToolOutcome},
 };
 use std::{
+    collections::{BTreeMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
@@ -31,6 +33,26 @@ struct PendingStep {
     step: Step,
     capture: bool,
     deadline: Instant,
+}
+
+impl PendingStep {
+    fn interrupt(self, reason: Failure) {
+        let outcome = match self.step.request {
+            Request::Act(Action::WaitFor { .. }) | Request::Observe { .. } => reason.outcome(),
+            Request::Act(_) => ToolOutcome::OutcomeUnknown,
+        };
+        let _ = self.step.reply.send(outcome);
+    }
+}
+
+struct RestoreTracker {
+    remaining: VecDeque<SavedTab>,
+    opened_any: bool,
+    active_target: u64,
+    sent_switch: bool,
+    deadline: Instant,
+    guard: Option<RestoreGuard>,
+    deferred_attach: Option<Handoff>,
 }
 
 pub(super) struct SidecarBackend {
@@ -52,6 +74,11 @@ pub(super) struct SidecarBackend {
     scroll_seq: u64,
     frame_slots: Option<tempfile::TempDir>,
     exited: bool,
+    restoring: Option<RestoreTracker>,
+    engine_to_logical: BTreeMap<u64, u64>,
+    logical_to_engine: BTreeMap<u64, u64>,
+    next_logical_id: u64,
+    restored_titles: BTreeMap<u64, String>,
 }
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -109,6 +136,12 @@ fn read_frame_slot(
 }
 
 impl SidecarBackend {
+    fn automatic(&self) -> bool {
+        self.loan
+            .as_ref()
+            .map_or(self.manual_origin_allowed, |loan| loan.automatic)
+    }
+
     pub(super) fn launch(binary: PathBuf, options: LaunchOptions) -> Result<Self> {
         let mut command = Command::new(&binary);
         command
@@ -136,7 +169,7 @@ impl SidecarBackend {
         let frame_slot_dir = frame_slots
             .as_ref()
             .map(|dir| dir.path().to_string_lossy().into_owned());
-        let backend = Self {
+        let mut backend = Self {
             standalone,
             loan: None,
             child,
@@ -155,6 +188,11 @@ impl SidecarBackend {
             scroll_seq: 0,
             frame_slots,
             exited: false,
+            restoring: None,
+            engine_to_logical: BTreeMap::new(),
+            logical_to_engine: BTreeMap::new(),
+            next_logical_id: 1,
+            restored_titles: BTreeMap::new(),
         };
         backend.display.0.send_modify(|state| {
             state.manual = standalone;
@@ -176,7 +214,149 @@ impl SidecarBackend {
         if let Some(msg) = initial_control_message(standalone) {
             backend.send(msg)?;
         }
+        if let Some(plan) = options.restore {
+            backend.begin_restore(plan, options.restore_guard)?;
+        }
         Ok(backend)
+    }
+
+    fn begin_restore(&mut self, plan: RestorePlan, guard: Option<RestoreGuard>) -> Result<()> {
+        if plan.tabs.is_empty() {
+            if let Some(guard) = guard {
+                let generation = self.display.0.borrow().generation;
+                guard.finish(generation);
+            }
+            return Ok(());
+        }
+        self.next_logical_id = plan
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let active_target = if plan.tabs.iter().any(|tab| tab.id == plan.active_tab) {
+            plan.active_tab
+        } else {
+            plan.tabs[0].id
+        };
+        for tab in &plan.tabs {
+            let url = if tab.url.is_empty() {
+                "about:blank".into()
+            } else {
+                tab.url.clone()
+            };
+            self.send(SidecarHostMsg::OpenTab { url })?;
+        }
+        self.restoring = Some(RestoreTracker {
+            remaining: VecDeque::from(plan.tabs),
+            opened_any: false,
+            active_target,
+            sent_switch: false,
+            deadline: Instant::now() + STEP_TIMEOUT,
+            guard,
+            deferred_attach: None,
+        });
+        Ok(())
+    }
+
+    fn map_logical_tab(&mut self, engine_id: u64) -> u64 {
+        if let Some(&logical) = self.engine_to_logical.get(&engine_id) {
+            return logical;
+        }
+        let logical = if let Some(saved) = self
+            .restoring
+            .as_mut()
+            .and_then(|restore| restore.remaining.pop_front())
+        {
+            if !saved.title.is_empty() {
+                self.restored_titles.insert(saved.id, saved.title);
+            }
+            saved.id
+        } else if !self.engine_to_logical.is_empty() {
+            let id = self.next_logical_id;
+            self.next_logical_id = self.next_logical_id.saturating_add(1);
+            id
+        } else {
+            self.next_logical_id = self.next_logical_id.max(engine_id.saturating_add(1));
+            engine_id
+        };
+        self.engine_to_logical.insert(engine_id, logical);
+        self.logical_to_engine.insert(logical, engine_id);
+        logical
+    }
+
+    fn to_engine_tab(&self, logical_id: u64) -> u64 {
+        self.logical_to_engine
+            .get(&logical_id)
+            .copied()
+            .unwrap_or(logical_id)
+    }
+
+    fn map_tabs(&mut self, tabs: Vec<SidecarTab>) -> Vec<TabInfo> {
+        let mut mapped = Vec::with_capacity(tabs.len());
+        for tab in tabs {
+            let id = self.map_logical_tab(tab.id);
+            let title = if tab.title.is_empty() {
+                self.restored_titles.get(&id).cloned().unwrap_or_default()
+            } else {
+                self.restored_titles.remove(&id);
+                tab.title
+            };
+            let url = if tab.url.eq_ignore_ascii_case("about:blank") {
+                String::new()
+            } else {
+                tab.url
+            };
+            mapped.push(TabInfo { id, title, url });
+        }
+        mapped
+    }
+
+    fn remap_agent_result(&self, result: &mut serde_json::Value) {
+        if self.engine_to_logical.is_empty() {
+            return;
+        }
+        if let Some(active) = result.get("active_tab").and_then(serde_json::Value::as_u64)
+            && let Some(&logical) = self.engine_to_logical.get(&active)
+        {
+            result["active_tab"] = serde_json::json!(logical);
+        }
+        if let Some(tabs) = result
+            .get_mut("tabs")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for tab in tabs {
+                if let Some(id) = tab.get("tab_id").and_then(serde_json::Value::as_u64)
+                    && let Some(&logical) = self.engine_to_logical.get(&id)
+                {
+                    tab["tab_id"] = serde_json::json!(logical);
+                }
+            }
+        }
+    }
+
+    fn finish_restore(&mut self, mapped: Option<Vec<TabInfo>>, active_tab: u64) {
+        let Some(mut tracker) = self.restoring.take() else {
+            return;
+        };
+        let mut generation = 0;
+        self.display.0.send_modify(|state| {
+            if let Some(tabs) = mapped {
+                state.tabs = tabs;
+            }
+            if active_tab != 0 {
+                state.active = active_tab;
+            }
+            state.generation += 1;
+            generation = state.generation;
+        });
+        if let Some(guard) = tracker.guard.take() {
+            guard.finish(generation);
+        }
+        if let Some(handoff) = tracker.deferred_attach.take() {
+            self.attach(handoff);
+        }
     }
 
     fn send(&self, msg: SidecarHostMsg) -> Result<()> {
@@ -184,6 +364,9 @@ impl SidecarBackend {
     }
 
     fn handle_engine_msg(&mut self, msg: SidecarEngineMsg) -> bool {
+        if self.stop.is_cancelled() && !matches!(msg, SidecarEngineMsg::Closed) {
+            return true;
+        }
         match msg {
             SidecarEngineMsg::Ready {
                 protocol_version, ..
@@ -201,7 +384,12 @@ impl SidecarBackend {
                 data_b64,
                 ..
             } => {
-                if self.active_tab == 0 || self.active_tab == tab_id {
+                let logical = self
+                    .engine_to_logical
+                    .get(&tab_id)
+                    .copied()
+                    .unwrap_or(tab_id);
+                if self.active_tab == 0 || self.active_tab == logical {
                     let frame: Arc<str> = Arc::from(data_b64);
                     self.display.0.send_modify(|state| {
                         state.raw_frame = None;
@@ -218,7 +406,12 @@ impl SidecarBackend {
                 format: SidecarFrameFormat::Bgra8Premul,
                 byte_len,
             } => {
-                if (self.active_tab == 0 || self.active_tab == tab_id)
+                let logical = self
+                    .engine_to_logical
+                    .get(&tab_id)
+                    .copied()
+                    .unwrap_or(tab_id);
+                if (self.active_tab == 0 || self.active_tab == logical)
                     && let Some(dir) = self.frame_slots.as_ref().map(|d| d.path())
                     && let Some(bytes) = read_frame_slot(dir, slot, width, height, byte_len)
                 {
@@ -236,16 +429,61 @@ impl SidecarBackend {
             }
             SidecarEngineMsg::Frame { .. } | SidecarEngineMsg::FrameSlot { .. } => {}
             SidecarEngineMsg::TabsChanged { active_tab, tabs } => {
+                let mapped = self.map_tabs(tabs);
+                let active_tab = self
+                    .engine_to_logical
+                    .get(&active_tab)
+                    .copied()
+                    .unwrap_or(active_tab);
                 self.active_tab = active_tab;
-                let mapped = tabs
-                    .into_iter()
-                    .map(|tab| TabInfo {
-                        id: tab.id,
-                        title: tab.title,
-                        url: tab.url,
-                    })
-                    .collect();
+                if let Some(tracker) = &mut self.restoring {
+                    if !mapped.is_empty() {
+                        tracker.opened_any = true;
+                    }
+                    if !tracker.remaining.is_empty() {
+                        return true;
+                    }
+                    let target = tracker.active_target;
+                    let has_target = mapped.iter().any(|tab| tab.id == target);
+                    if has_target && active_tab != target && !tracker.sent_switch {
+                        tracker.sent_switch = true;
+                        let engine_id = self.to_engine_tab(target);
+                        let _ = self.send(SidecarHostMsg::SwitchTab { tab_id: engine_id });
+                        return true;
+                    }
+                    self.finish_restore(Some(mapped), active_tab);
+                    return true;
+                }
+                if let Some(loan) = &mut self.loan {
+                    loan.agent_tabs
+                        .retain(|id| mapped.iter().any(|tab| tab.id == *id));
+                    if self.pending_step.as_ref().is_some_and(|pending| {
+                        matches!(
+                            pending.step.request,
+                            Request::Act(Action::NewTab { .. } | Action::Navigate { .. })
+                        )
+                    }) && !self
+                        .display
+                        .0
+                        .borrow()
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.id == active_tab)
+                    {
+                        loan.agent_tabs.insert(active_tab);
+                    }
+                }
+                if let Some(loan) = &self.loan
+                    && !loan.agent_tabs.contains(&active_tab)
+                    && let Some(&tab_id) = loan.agent_tabs.first()
+                {
+                    let engine_id = self.to_engine_tab(tab_id);
+                    let _ = self.send(SidecarHostMsg::SwitchTab { tab_id: engine_id });
+                }
                 self.display.0.send_modify(|state| {
+                    if let Some(loan) = &self.loan {
+                        state.shared_tabs = loan.agent_tabs.iter().copied().collect();
+                    }
                     state.active = active_tab;
                     state.tabs = mapped;
                 });
@@ -319,6 +557,31 @@ impl SidecarBackend {
                 {
                     let outcome = if ok {
                         let mut result = result;
+                        self.remap_agent_result(&mut result);
+                        if let Some(loan) = &self.loan
+                            && let Some(tabs) = result
+                                .get_mut("tabs")
+                                .and_then(serde_json::Value::as_array_mut)
+                        {
+                            tabs.retain(|tab| {
+                                tab["tab_id"]
+                                    .as_u64()
+                                    .is_some_and(|id| loan.agent_tabs.contains(&id))
+                            });
+                        }
+                        if matches!(pending.step.request, Request::Observe { .. }) {
+                            if let Some(origin) = result["url"].as_str().and_then(browser::origin) {
+                                if !self.automatic()
+                                    && !self.origins.lock().unwrap().contains(&origin)
+                                {
+                                    let _ = pending.step.reply.send(Failure::Blocked.outcome());
+                                    return true;
+                                }
+                            } else {
+                                let _ = pending.step.reply.send(Failure::Stale.outcome());
+                                return true;
+                            }
+                        }
                         if pending.capture {
                             if self.screenshots >= MAX_SCREENSHOTS_PER_RUN {
                                 result["screenshot"] =
@@ -355,6 +618,12 @@ impl SidecarBackend {
     }
 
     fn handle_control(&mut self, control: Control) {
+        if self.standalone
+            && self.loan.is_none()
+            && matches!(control, Control::Resume | Control::TakeOver)
+        {
+            return;
+        }
         if self.loan.is_some()
             && matches!(
                 control,
@@ -363,7 +632,7 @@ impl SidecarBackend {
         {
             return;
         }
-        let tab_id = self.active_tab;
+        let tab_id = self.to_engine_tab(self.active_tab);
         let msg = match control {
             Control::DismissPopup => {
                 self.display
@@ -391,8 +660,12 @@ impl SidecarBackend {
                     SidecarHostMsg::Navigate { tab_id, url }
                 }
             }
-            Control::Switch(tab_id) => SidecarHostMsg::SwitchTab { tab_id },
-            Control::Close(tab_id) => SidecarHostMsg::CloseTab { tab_id },
+            Control::Switch(tab_id) => SidecarHostMsg::SwitchTab {
+                tab_id: self.to_engine_tab(tab_id),
+            },
+            Control::Close(tab_id) => SidecarHostMsg::CloseTab {
+                tab_id: self.to_engine_tab(tab_id),
+            },
             Control::Back => SidecarHostMsg::Back { tab_id },
             Control::Forward => SidecarHostMsg::Forward { tab_id },
             Control::Reload => SidecarHostMsg::Reload { tab_id },
@@ -429,6 +702,9 @@ impl SidecarBackend {
             },
             Control::Paste(text) => SidecarHostMsg::Paste { tab_id, text },
             Control::TakeOver => {
+                if let Some(pending) = self.pending_step.take() {
+                    pending.interrupt(Failure::Stale);
+                }
                 self.display.0.send_modify(|state| {
                     state.manual = true;
                     state.cursor = None;
@@ -448,29 +724,48 @@ impl SidecarBackend {
         let _ = self.send(msg);
     }
     fn attach(&mut self, request: Handoff) -> bool {
+        if let Some(tracker) = &mut self.restoring {
+            if let Some(old) = tracker.deferred_attach.replace(request) {
+                let _ = old.reply.send(false);
+            }
+            return false;
+        }
         let Handoff {
             selection,
-            loan,
+            approved_origin,
+            mut loan,
             reply,
         } = request;
         if !self.standalone
             || self.loan.is_some()
-            || !selection.matches(&self.display.0.borrow())
-            || loan.stop.is_cancelled()
+            || !loan.prepare(
+                selection.as_ref(),
+                approved_origin.as_deref(),
+                &self.display.0.borrow(),
+            )
         {
             let _ = reply.send(false);
             return false;
         }
         let id = loan.id;
-        let shared_tab = selection.tab;
         let automatic = loan.automatic;
-        self.origins.lock().unwrap().insert(selection.origin);
-        self.loan = Some(Loan {
-            shared_tab,
-            agent_tabs: std::collections::BTreeSet::from([shared_tab]),
-            ..loan
-        });
-        let shared_tabs = vec![shared_tab];
+        if let Some(origin) = approved_origin {
+            self.origins.lock().unwrap().insert(origin);
+        }
+        let shared_tabs = loan.agent_tabs.iter().copied().collect();
+        self.loan = Some(loan);
+        let allowed_origins = self.origins.lock().unwrap().iter().cloned().collect();
+        if self
+            .send(SidecarHostMsg::SetOriginPolicy {
+                automatic,
+                allowed_origins,
+            })
+            .is_err()
+            || self.send(SidecarHostMsg::Resume).is_err()
+        {
+            self.detach(id);
+            return false;
+        }
         self.display.0.send_modify(|state| {
             state.grant = Some(id);
             state.shared_tabs = shared_tabs;
@@ -480,12 +775,6 @@ impl SidecarBackend {
             state.generation += 1;
             state.notice = None;
         });
-        let allowed_origins = self.origins.lock().unwrap().iter().cloned().collect();
-        let _ = self.send(SidecarHostMsg::SetOriginPolicy {
-            automatic,
-            allowed_origins,
-        });
-        let _ = self.send(SidecarHostMsg::Resume);
         if reply.send(true).is_err() {
             self.detach(id);
             return false;
@@ -494,13 +783,13 @@ impl SidecarBackend {
     }
 
     fn detach(&mut self, id: u64) {
-        if self.loan.as_ref().is_some_and(|loan| loan.id == id) {
-            self.loan = None;
+        if let Some(loan) = self.loan.take_if(|loan| loan.id == id) {
             self.origins.lock().unwrap().clear();
             if let Some(pending) = self.pending_step.take() {
-                let _ = pending.step.reply.send(Failure::Cancelled.outcome());
+                pending.interrupt(Failure::Cancelled);
             }
             self.display.0.send_modify(|state| {
+                loan.retain_tabs(state);
                 state.grant = None;
                 state.shared_tabs.clear();
                 state.manual = true;
@@ -536,6 +825,47 @@ impl SidecarBackend {
             let _ = step.reply.send(Failure::Busy.outcome());
             return;
         }
+        if let Some(loan) = &self.loan {
+            let target = match &step.request {
+                Request::Act(Action::CloseTab { tab_id, .. })
+                    if Some(*tab_id) == loan.shared_tab || loan.agent_tabs.len() <= 1 =>
+                {
+                    let _ = step.reply.send(Failure::TabLimit.outcome());
+                    return;
+                }
+                Request::Act(
+                    Action::CloseTab { tab_id, .. } | Action::SwitchTab { tab_id, .. },
+                ) => *tab_id,
+                _ => self.active_tab,
+            };
+            if target != 0 && !loan.agent_tabs.contains(&target) {
+                let _ = step.reply.send(ToolOutcome::Denied);
+                return;
+            }
+        }
+        if let Request::Act(Action::Navigate { url } | Action::NewTab { url }) = &step.request {
+            let Some(origin) = browser::origin(url) else {
+                let _ = step.reply.send(Failure::Blocked.outcome());
+                return;
+            };
+            let automatic = self.automatic();
+            let mut origins = self.origins.lock().unwrap();
+            if !automatic && !origins.contains(&origin) {
+                let allowed_origins = origins.iter().cloned().chain([origin.clone()]).collect();
+                if self
+                    .send(SidecarHostMsg::SetOriginPolicy {
+                        automatic,
+                        allowed_origins,
+                    })
+                    .is_err()
+                {
+                    let _ = step.reply.send(Failure::Closed.outcome());
+                    return;
+                }
+                origins.insert(origin);
+            }
+        }
+        step.image.lock().unwrap().take();
         let capture = matches!(
             step.request,
             Request::Observe {
@@ -543,7 +873,7 @@ impl SidecarBackend {
                 ..
             }
         );
-        let request = to_sidecar_request(&step.request);
+        let request = self.map_sidecar_request(&step.request);
         self.next_request_id += 1;
         let request_id = self.next_request_id;
         if self
@@ -564,18 +894,52 @@ impl SidecarBackend {
         });
     }
 
+    fn map_sidecar_request(&self, request: &Request) -> SidecarAgentRequest {
+        match to_sidecar_request(request) {
+            SidecarAgentRequest::Act {
+                action:
+                    SidecarAgentAction::SwitchTab {
+                        observation_id,
+                        tab_id,
+                    },
+            } => SidecarAgentRequest::Act {
+                action: SidecarAgentAction::SwitchTab {
+                    observation_id,
+                    tab_id: self.to_engine_tab(tab_id),
+                },
+            },
+            SidecarAgentRequest::Act {
+                action:
+                    SidecarAgentAction::CloseTab {
+                        observation_id,
+                        tab_id,
+                    },
+            } => SidecarAgentRequest::Act {
+                action: SidecarAgentAction::CloseTab {
+                    observation_id,
+                    tab_id: self.to_engine_tab(tab_id),
+                },
+            },
+            other => other,
+        }
+    }
+
     fn poll_pending_step(&mut self) {
-        let outcome = match self.pending_step.as_ref() {
+        let reason = match self.pending_step.as_ref() {
             Some(pending) if pending.step.cancel.is_cancelled() || self.stop.is_cancelled() => {
-                Some(Failure::Cancelled.outcome())
+                Some(Failure::Cancelled)
             }
-            Some(pending) if Instant::now() >= pending.deadline => Some(Failure::Timeout.outcome()),
+            Some(pending) if Instant::now() >= pending.deadline => Some(Failure::Timeout),
             _ => None,
         };
-        if let Some(outcome) = outcome
+        if let Some(reason) = reason
             && let Some(pending) = self.pending_step.take()
         {
-            let _ = pending.step.reply.send(outcome);
+            pending.interrupt(reason);
+            let _ = self.send(SidecarHostMsg::TakeOver);
+            if !self.display.manual() {
+                let _ = self.send(SidecarHostMsg::Resume);
+            }
         }
     }
 }
@@ -701,6 +1065,20 @@ impl Backend for SidecarBackend {
                 self.detach(id);
             }
             self.poll_pending_step();
+            if let Some(tracker) = &self.restoring
+                && Instant::now() >= tracker.deadline
+            {
+                if tracker.opened_any && tracker.remaining.is_empty() {
+                    self.finish_restore(None, self.active_tab);
+                } else {
+                    self.display.0.send_modify(|state| {
+                        state.notice = Some(
+                            "Could not restore browser tabs. Select Restore to try again.".into(),
+                        );
+                    });
+                    break;
+                }
+            }
             let Ok(event) = self.events.recv_timeout(Duration::from_millis(50)) else {
                 if let Ok(Some(status)) = self.child.try_wait() {
                     self.exited = true;
@@ -718,7 +1096,23 @@ impl Backend for SidecarBackend {
                 continue;
             };
             match event {
-                Event::Control(command) => self.handle_control(command.input),
+                Event::Control(command) => {
+                    let current = {
+                        let state = self.display.0.borrow();
+                        command.generation == state.generation && state.manual
+                    };
+                    if current
+                        || matches!(
+                            command.input,
+                            Control::Visible(_)
+                                | Control::Resize(..)
+                                | Control::TakeOver
+                                | Control::DismissPopup
+                        )
+                    {
+                        self.handle_control(command.input);
+                    }
+                }
                 Event::Packet(packet) => {
                     let Ok(msg) = serde_json::from_value::<SidecarEngineMsg>(packet) else {
                         self.display.0.send_modify(|state| {
@@ -742,6 +1136,7 @@ impl Backend for SidecarBackend {
                 }
                 Event::Release(id) => self.detach(id),
                 Event::Open => {}
+                Event::Suspend => break,
                 Event::Closed => {
                     if !self.stop.is_cancelled() && !got_closed {
                         self.display.0.send_modify(|state| {
@@ -755,8 +1150,13 @@ impl Backend for SidecarBackend {
                 }
             }
         }
+        if let Some(tracker) = self.restoring.take()
+            && let Some(handoff) = tracker.deferred_attach
+        {
+            let _ = handoff.reply.send(false);
+        }
         if let Some(pending) = self.pending_step.take() {
-            let _ = pending.step.reply.send(Failure::Closed.outcome());
+            pending.interrupt(Failure::Closed);
         }
         if !self.exited {
             shutdown_child(&mut self.child, &self.input);
@@ -846,6 +1246,11 @@ mod tests {
             scroll_seq: 0,
             frame_slots: None,
             exited: true,
+            restoring: None,
+            engine_to_logical: BTreeMap::new(),
+            logical_to_engine: BTreeMap::new(),
+            next_logical_id: 1,
+            restored_titles: BTreeMap::new(),
         };
         drop(event_tx);
 
@@ -925,6 +1330,11 @@ mod tests {
             scroll_seq: 0,
             frame_slots: None,
             exited: true,
+            restoring: None,
+            engine_to_logical: BTreeMap::new(),
+            logical_to_engine: BTreeMap::new(),
+            next_logical_id: 1,
+            restored_titles: BTreeMap::new(),
         };
 
         assert!(backend.handle_engine_msg(SidecarEngineMsg::Cursor {
@@ -940,6 +1350,11 @@ mod tests {
         assert_eq!(cursor.click_seq, 1);
 
         let image = Arc::new(std::sync::Mutex::new(None));
+        backend
+            .origins
+            .lock()
+            .unwrap()
+            .insert("https://example.com".into());
         let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
         backend.start_step(Step {
             grant: None,
@@ -961,7 +1376,7 @@ mod tests {
             backend.handle_engine_msg(SidecarEngineMsg::AgentStepResult {
                 request_id: 1,
                 ok: true,
-                result: serde_json::json!({"observation_id": "cef-1"}),
+                result: serde_json::json!({"observation_id": "cef-1", "url":"https://example.com/"}),
                 error_code: None,
                 error_message: None,
                 screenshot_b64: Some("AQID".into()),
@@ -977,6 +1392,24 @@ mod tests {
                 .map(|(id, url)| (id.as_str(), url.as_str())),
             Some(("call-1", "data:image/png;base64,AQID"))
         );
+        let (reply, _result) = tokio::sync::oneshot::channel();
+        backend.start_step(Step {
+            grant: None,
+            image: Default::default(),
+            id: "approved".into(),
+            request: Request::Act(Action::Navigate {
+                url: "https://example.org/path".into(),
+            }),
+            cancel: CancellationToken::new(),
+            reply,
+        });
+        assert!(
+            matches!(msg_rx.try_recv().unwrap(), SidecarHostMsg::SetOriginPolicy {automatic:false, allowed_origins} if allowed_origins == ["https://example.com", "https://example.org"])
+        );
+        assert!(matches!(
+            msg_rx.try_recv().unwrap(),
+            SidecarHostMsg::AgentStep { request_id: 2, .. }
+        ));
     }
 
     #[test]
@@ -1024,14 +1457,20 @@ mod tests {
             scroll_seq: 0,
             frame_slots: None,
             exited: true,
+            restoring: None,
+            engine_to_logical: BTreeMap::new(),
+            logical_to_engine: BTreeMap::new(),
+            next_logical_id: 1,
+            restored_titles: BTreeMap::new(),
         };
 
         let (reply, mut attached) = tokio::sync::oneshot::channel();
         assert!(backend.attach(Handoff {
-            selection,
+            approved_origin: Some(selection.origin.clone()),
+            selection: Some(selection),
             loan: Loan {
                 id: 77,
-                shared_tab: 2,
+                shared_tab: Some(2),
                 agent_tabs: std::collections::BTreeSet::new(),
                 automatic: true,
                 stop: CancellationToken::new(),
@@ -1104,5 +1543,179 @@ mod tests {
     fn initial_control_resumes_only_agent_owned_sessions() {
         assert_eq!(initial_control_message(false), Some(SidecarHostMsg::Resume));
         assert_eq!(initial_control_message(true), None);
+    }
+
+    #[test]
+    fn sidecar_restore_maps_saved_tab_ids_and_defers_attach() {
+        let mut owner = crate::browser::Browser::default();
+        owner.standalone = true;
+        let owner = Arc::new(owner);
+        let saved_tabs = vec![
+            SavedTab {
+                id: 2,
+                title: "Blank".into(),
+                url: String::new(),
+            },
+            SavedTab {
+                id: 5,
+                title: "Saved".into(),
+                url: "https://example.com/page".into(),
+            },
+        ];
+        owner.display.0.send_replace(crate::browser::PanelState {
+            standalone: true,
+            manual: true,
+            suspended: true,
+            restoring: true,
+            active: 2,
+            tabs: saved_tabs
+                .iter()
+                .map(|tab| TabInfo {
+                    id: tab.id,
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let (msg_tx, msg_rx) = std::sync::mpsc::sync_channel(8);
+        let (_event_tx, event_rx) = std::sync::mpsc::sync_channel(4);
+        let mut child = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap()
+        } else {
+            Command::new("true").spawn().unwrap()
+        };
+        let _ = child.wait();
+        let mut backend = SidecarBackend {
+            standalone: true,
+            loan: None,
+            child,
+            input: msg_tx,
+            events: event_rx,
+            display: owner.display.clone(),
+            stop: CancellationToken::new(),
+            active_tab: 0,
+            manual_origin_allowed: false,
+            origins: owner.origins.clone(),
+            next_request_id: 0,
+            pending_step: None,
+            screenshots: 0,
+            cursor_seq: 0,
+            click_seq: 0,
+            scroll_seq: 0,
+            frame_slots: None,
+            exited: true,
+            restoring: None,
+            engine_to_logical: BTreeMap::new(),
+            logical_to_engine: BTreeMap::new(),
+            next_logical_id: 1,
+            restored_titles: BTreeMap::new(),
+        };
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = RestoreGuard::new(owner.meta.clone(), owner.display.clone(), completed.clone());
+        backend
+            .begin_restore(
+                RestorePlan {
+                    tabs: saved_tabs,
+                    active_tab: 2,
+                },
+                Some(guard),
+            )
+            .unwrap();
+        assert_eq!(
+            msg_rx.try_recv().unwrap(),
+            SidecarHostMsg::OpenTab {
+                url: "about:blank".into()
+            }
+        );
+        assert_eq!(
+            msg_rx.try_recv().unwrap(),
+            SidecarHostMsg::OpenTab {
+                url: "https://example.com/page".into()
+            }
+        );
+        assert!(backend.handle_engine_msg(SidecarEngineMsg::TabsChanged {
+            active_tab: 1,
+            tabs: vec![SidecarTab {
+                id: 1,
+                title: String::new(),
+                url: "about:blank".into(),
+            }],
+        }));
+        assert!(backend.restoring.is_some());
+        assert!(owner.display.0.borrow().suspended);
+        assert!(backend.handle_engine_msg(SidecarEngineMsg::TabsChanged {
+            active_tab: 2,
+            tabs: vec![
+                SidecarTab {
+                    id: 1,
+                    title: String::new(),
+                    url: "about:blank".into(),
+                },
+                SidecarTab {
+                    id: 2,
+                    title: String::new(),
+                    url: "https://example.com/page".into(),
+                },
+            ],
+        }));
+        assert_eq!(
+            msg_rx.try_recv().unwrap(),
+            SidecarHostMsg::SwitchTab { tab_id: 1 }
+        );
+        let (reply, mut attached) = tokio::sync::oneshot::channel();
+        assert!(!backend.attach(Handoff {
+            selection: None,
+            approved_origin: None,
+            loan: Loan {
+                id: 1,
+                shared_tab: None,
+                agent_tabs: std::collections::BTreeSet::new(),
+                automatic: false,
+                stop: CancellationToken::new(),
+            },
+            reply,
+        }));
+        assert!(attached.try_recv().is_err());
+        assert!(backend.handle_engine_msg(SidecarEngineMsg::TabsChanged {
+            active_tab: 1,
+            tabs: vec![
+                SidecarTab {
+                    id: 1,
+                    title: String::new(),
+                    url: "about:blank".into(),
+                },
+                SidecarTab {
+                    id: 2,
+                    title: "Loaded".into(),
+                    url: "https://example.com/page".into(),
+                },
+            ],
+        }));
+        assert!(backend.restoring.is_none());
+        assert!(completed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!attached.try_recv().unwrap());
+        let state = owner.display.0.borrow();
+        assert!(!state.suspended);
+        assert!(!state.restoring);
+        assert_eq!(state.active, 2);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.tabs[0].id, 2);
+        assert_eq!(state.tabs[0].url, "");
+        assert_eq!(state.tabs[0].title, "Blank");
+        assert_eq!(state.tabs[1].id, 5);
+        assert_eq!(state.tabs[1].title, "Loaded");
+        drop(state);
+
+        let mut step_result = serde_json::json!({
+            "active_tab": 2,
+            "tabs": [{"tab_id": 1}, {"tab_id": 2}]
+        });
+        backend.remap_agent_result(&mut step_result);
+        assert_eq!(step_result["active_tab"], 5);
+        assert_eq!(step_result["tabs"][0]["tab_id"], 2);
+        assert_eq!(step_result["tabs"][1]["tab_id"], 5);
+        assert_eq!(backend.to_engine_tab(5), 2);
+        assert_eq!(backend.map_logical_tab(3), 6);
     }
 }

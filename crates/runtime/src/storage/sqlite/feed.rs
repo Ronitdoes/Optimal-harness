@@ -1,127 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-mod deletion_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn deleting_a_session_removes_its_branches_and_preserves_shared_artifacts() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path().join("delete.sqlite"))
-            .await
-            .unwrap();
-        db.work(|db| {
-            db.execute_batch("
-                INSERT INTO sessions(id,name) VALUES (1,'remove'),(2,'keep');
-                INSERT INTO branches(id,session_id,name) VALUES (1,1,'main'),(2,1,'fork'),(3,2,'main');
-                INSERT INTO runs(id,branch_id,spec,status) VALUES (1,1,'{}','completed'),(2,3,'{}','completed');
-                INSERT INTO events(id,session_id,run_id,sequence,kind,payload) VALUES
-                    (1,1,1,1,'run_started','{}'),(2,1,1,2,'run_finished','{}'),(3,2,2,1,'run_started','{}');
-                UPDATE branches SET head=2 WHERE session_id=1;
-                UPDATE branches SET head=3 WHERE session_id=2;
-                INSERT INTO desktop_sessions VALUES (1,'{}');
-                INSERT INTO batches(id,run_id,assistant,closed) VALUES (1,1,'{}',1);
-                INSERT INTO tool_calls(id,batch_id,position,binding,manual,state) VALUES (1,1,0,'{}',1,'approved');
-                INSERT INTO permissions VALUES (1,'allow',1);
-                INSERT INTO usage(event_id,prompt_tokens,completion_tokens,total_tokens) VALUES (1,'1','1','2');
-                INSERT INTO compactions VALUES (2,1);
-                INSERT INTO artifacts VALUES ('shared',x'01'),('private',x'02');
-                INSERT INTO artifact_refs VALUES (1,'patch','shared'),(2,'patch','private'),(3,'patch','shared');
-            ")?;
-            Ok(())
-        }).await.unwrap();
-
-        let lease = db.take_owner().await.unwrap();
-        assert!(db.delete_session("remove").await.is_err());
-        drop(lease);
-        db.delete_session("remove").await.unwrap();
-        db.delete_session("remove").await.unwrap();
-        let entries = db.navigation().await.unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].key.session, "keep");
-        assert_eq!(db.artifact("shared").await.unwrap(), Some(vec![1]));
-        assert_eq!(db.artifact("private").await.unwrap(), None);
-        db.work(|db| {
-            assert_eq!(
-                db.query_row("SELECT COUNT(*) FROM events", [], |row| row
-                    .get::<_, i64>(0))?,
-                1
-            );
-            assert!(db.execute("DELETE FROM events WHERE id=3", []).is_err());
-            assert_eq!(
-                db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
-                    row.get::<_, i64>(0)
-                })?,
-                0
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn deleting_a_session_uses_indexed_plans_preserves_checkpoint_artifacts_and_unblocks_reads()
-     {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path().join("indexed-delete.sqlite"))
-            .await
-            .unwrap();
-        db.work(|db| {
-            db.execute_batch("
-                INSERT INTO sessions(id,name) VALUES (1,'remove'),(2,'keep');
-                INSERT INTO branches(id,session_id,name) VALUES (1,1,'main'),(2,2,'main');
-                INSERT INTO runs(id,branch_id,spec,status) VALUES (1,1,'{}','completed'),(2,2,'{}','completed'),(3,1,'{}','completed');
-                INSERT INTO events(id,session_id,run_id,sequence,kind,payload) VALUES
-                    (1,1,1,1,'message','{\"role\":\"user\",\"content\":[]}'),
-                    (2,1,1,2,'run_summary','{}'),
-                    (3,2,2,1,'message','{\"role\":\"user\",\"content\":[]}');
-                UPDATE branches SET head=2 WHERE id=1;
-                UPDATE branches SET head=3 WHERE id=2;
-                INSERT INTO artifacts VALUES ('ckpt_shared',x'01'),('ckpt_private',x'02');
-                INSERT INTO run_checkpoints VALUES
-                    (1,1,1,'w','completed','{}','ckpt_shared',0,2),
-                    (3,1,1,'w','completed','{}','ckpt_private',0,2),
-                    (2,2,2,'w','completed','{}','ckpt_shared',0,1);
-            ")?;
-            let plan = |sql: &str| -> rusqlite::Result<Vec<String>> {
-                let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                stmt.query_map([], |row| row.get::<_, String>(3))?
-                    .collect()
-            };
-            let event_plan = plan("DELETE FROM events WHERE session_id=1")?;
-            assert!(
-                !event_plan.iter().any(|node| node.contains("SCAN ")),
-                "unexpected full scan deleting events: {event_plan:?}"
-            );
-            let artifact_plan = plan(
-                "DELETE FROM artifacts WHERE digest='x'
-                 AND NOT EXISTS (SELECT 1 FROM artifact_refs WHERE digest='x')
-                 AND NOT EXISTS (SELECT 1 FROM run_baselines WHERE digest='x')
-                 AND NOT EXISTS (SELECT 1 FROM implementation_plans WHERE content_artifact='x')
-                 AND NOT EXISTS (SELECT 1 FROM run_checkpoints WHERE diff_artifact='x')",
-            )?;
-            assert!(
-                !artifact_plan.iter().any(|node| node.contains("SCAN ")),
-                "unexpected full scan deleting artifacts: {artifact_plan:?}"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-        let entries_before = db.navigation().await.unwrap();
-        assert_eq!(entries_before.len(), 2);
-
-        db.delete_session("remove").await.unwrap();
-        let entries_after = db.navigation().await.unwrap();
-        assert_eq!(entries_after.len(), 1);
-        assert_eq!(entries_after[0].key.session, "keep");
-        assert_eq!(db.artifact("ckpt_shared").await.unwrap(), Some(vec![1]));
-        assert_eq!(db.artifact("ckpt_private").await.unwrap(), None);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionKey {
     pub session: String,
@@ -466,5 +344,127 @@ impl Database {
             Ok(page)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deleting_a_session_removes_its_branches_and_preserves_shared_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("delete.sqlite"))
+            .await
+            .unwrap();
+        db.work(|db| {
+            db.execute_batch("
+                INSERT INTO sessions(id,name) VALUES (1,'remove'),(2,'keep');
+                INSERT INTO branches(id,session_id,name) VALUES (1,1,'main'),(2,1,'fork'),(3,2,'main');
+                INSERT INTO runs(id,branch_id,spec,status) VALUES (1,1,'{}','completed'),(2,3,'{}','completed');
+                INSERT INTO events(id,session_id,run_id,sequence,kind,payload) VALUES
+                    (1,1,1,1,'run_started','{}'),(2,1,1,2,'run_finished','{}'),(3,2,2,1,'run_started','{}');
+                UPDATE branches SET head=2 WHERE session_id=1;
+                UPDATE branches SET head=3 WHERE session_id=2;
+                INSERT INTO desktop_sessions VALUES (1,'{}');
+                INSERT INTO batches(id,run_id,assistant,closed) VALUES (1,1,'{}',1);
+                INSERT INTO tool_calls(id,batch_id,position,binding,manual,state) VALUES (1,1,0,'{}',1,'approved');
+                INSERT INTO permissions VALUES (1,'allow',1);
+                INSERT INTO usage(event_id,prompt_tokens,completion_tokens,total_tokens) VALUES (1,'1','1','2');
+                INSERT INTO compactions VALUES (2,1);
+                INSERT INTO artifacts VALUES ('shared',x'01'),('private',x'02');
+                INSERT INTO artifact_refs VALUES (1,'patch','shared'),(2,'patch','private'),(3,'patch','shared');
+            ")?;
+            Ok(())
+        }).await.unwrap();
+
+        let lease = db.take_owner().await.unwrap();
+        assert!(db.delete_session("remove").await.is_err());
+        drop(lease);
+        db.delete_session("remove").await.unwrap();
+        db.delete_session("remove").await.unwrap();
+        let entries = db.navigation().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key.session, "keep");
+        assert_eq!(db.artifact("shared").await.unwrap(), Some(vec![1]));
+        assert_eq!(db.artifact("private").await.unwrap(), None);
+        db.work(|db| {
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                    .get::<_, i64>(0))?,
+                1
+            );
+            assert!(db.execute("DELETE FROM events WHERE id=3", []).is_err());
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_session_uses_indexed_plans_preserves_checkpoint_artifacts_and_unblocks_reads()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("indexed-delete.sqlite"))
+            .await
+            .unwrap();
+        db.work(|db| {
+            db.execute_batch("
+                INSERT INTO sessions(id,name) VALUES (1,'remove'),(2,'keep');
+                INSERT INTO branches(id,session_id,name) VALUES (1,1,'main'),(2,2,'main');
+                INSERT INTO runs(id,branch_id,spec,status) VALUES (1,1,'{}','completed'),(2,2,'{}','completed'),(3,1,'{}','completed');
+                INSERT INTO events(id,session_id,run_id,sequence,kind,payload) VALUES
+                    (1,1,1,1,'message','{\"role\":\"user\",\"content\":[]}'),
+                    (2,1,1,2,'run_summary','{}'),
+                    (3,2,2,1,'message','{\"role\":\"user\",\"content\":[]}');
+                UPDATE branches SET head=2 WHERE id=1;
+                UPDATE branches SET head=3 WHERE id=2;
+                INSERT INTO artifacts VALUES ('ckpt_shared',x'01'),('ckpt_private',x'02');
+                INSERT INTO run_checkpoints VALUES
+                    (1,1,1,'w','completed','{}','ckpt_shared',0,2),
+                    (3,1,1,'w','completed','{}','ckpt_private',0,2),
+                    (2,2,2,'w','completed','{}','ckpt_shared',0,1);
+            ")?;
+            let plan = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                stmt.query_map([], |row| row.get::<_, String>(3))?
+                    .collect()
+            };
+            let event_plan = plan("DELETE FROM events WHERE session_id=1")?;
+            assert!(
+                !event_plan.iter().any(|node| node.contains("SCAN ")),
+                "unexpected full scan deleting events: {event_plan:?}"
+            );
+            let artifact_plan = plan(
+                "DELETE FROM artifacts WHERE digest='x'
+                 AND NOT EXISTS (SELECT 1 FROM artifact_refs WHERE digest='x')
+                 AND NOT EXISTS (SELECT 1 FROM run_baselines WHERE digest='x')
+                 AND NOT EXISTS (SELECT 1 FROM implementation_plans WHERE content_artifact='x')
+                 AND NOT EXISTS (SELECT 1 FROM run_checkpoints WHERE diff_artifact='x')",
+            )?;
+            assert!(
+                !artifact_plan.iter().any(|node| node.contains("SCAN ")),
+                "unexpected full scan deleting artifacts: {artifact_plan:?}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let entries_before = db.navigation().await.unwrap();
+        assert_eq!(entries_before.len(), 2);
+
+        db.delete_session("remove").await.unwrap();
+        let entries_after = db.navigation().await.unwrap();
+        assert_eq!(entries_after.len(), 1);
+        assert_eq!(entries_after[0].key.session, "keep");
+        assert_eq!(db.artifact("ckpt_shared").await.unwrap(), Some(vec![1]));
+        assert_eq!(db.artifact("ckpt_private").await.unwrap(), None);
     }
 }

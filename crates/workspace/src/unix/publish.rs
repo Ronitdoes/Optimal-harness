@@ -10,7 +10,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    optimal_core::hex_lower(Sha256::digest(bytes).as_slice())
 }
 
 fn lock(file: &File, operation: FlockOperation) -> Result<()> {

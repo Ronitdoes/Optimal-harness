@@ -733,7 +733,8 @@ impl Agent<'_> {
                         let single_parallel_group = calls.len() == 1
                             || (calls.len() <= 16
                                 && calls.iter().all(|entry| {
-                                    self.tools.supports_parallel(&entry.call)
+                                    !entry.call.requires_desktop_approval()
+                                        && self.tools.supports_parallel(&entry.call)
                                         && self.tools.exclusive_path_key(&entry.call).is_none()
                                 }));
                         (Some(decisions), single_parallel_group)

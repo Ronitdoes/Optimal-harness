@@ -124,9 +124,11 @@ impl BrowserPane {
             .items_center()
             .justify_center()
             .when_some(
-                self.image
-                    .clone()
-                    .filter(|_| !self.state.independent() || !self.current_url().is_empty()),
+                self.image.clone().filter(|_| {
+                    !self.state.suspended
+                        && !self.state.restoring
+                        && (!self.state.independent() || !self.current_url().is_empty())
+                }),
                 |el, image| {
                     el.child(
                         img(image)
@@ -138,10 +140,19 @@ impl BrowserPane {
             )
             .when_some(cursor_overlay, |el, overlay| el.child(overlay))
             .when(
-                self.image.is_none() || self.state.independent() && self.current_url().is_empty(),
+                self.image.is_none()
+                    || self.state.suspended
+                    || self.state.restoring
+                    || self.state.independent() && self.current_url().is_empty(),
                 |el| {
                     el.child(muted(if self.state.closed {
                         closed_message(&self.state)
+                    } else if self.state.restoring {
+                        "Restoring tabs…"
+                    } else if self.state.suspended {
+                        self.state.notice.as_deref().unwrap_or(
+                            "Browser suspended to free a slot. Select Restore to reopen its tabs.",
+                        )
                     } else if self.state.independent() && self.current_url().is_empty() {
                         "Enter an address above to start browsing"
                     } else if self.state.tabs.is_empty() {
@@ -151,39 +162,43 @@ impl BrowserPane {
                     }))
                 },
             )
-            .when(!self.state.tabs.is_empty(), |el| {
-                el.child(
-                    canvas(
-                        move |bounds, window, app| {
-                            let scale = window.scale_factor();
-                            let _ = pane.update(app, |this, _| {
-                                if this.bounds.map(|b| b.size) != Some(bounds.size)
-                                    || (this.scale - scale).abs() > 0.01
-                                {
-                                    this.scale = scale;
-                                    this.panel.send(
-                                        &this.state,
-                                        Control::Resize(
-                                            f32::from(bounds.size.width).round() as u32,
-                                            f32::from(bounds.size.height).round() as u32,
-                                            scale,
-                                        ),
-                                    );
-                                }
-                                let was_none = this.bounds.is_none();
-                                this.bounds = Some(bounds);
-                                if was_none && !this.state.manual && this.state.cursor.is_some() {
-                                    window.request_animation_frame();
-                                }
-                            });
-                        },
-                        |_, (), _, _| {},
+            .when(
+                !self.state.tabs.is_empty() && !self.state.suspended && !self.state.restoring,
+                |el| {
+                    el.child(
+                        canvas(
+                            move |bounds, window, app| {
+                                let scale = window.scale_factor();
+                                let _ = pane.update(app, |this, _| {
+                                    if this.bounds.map(|b| b.size) != Some(bounds.size)
+                                        || (this.scale - scale).abs() > 0.01
+                                    {
+                                        this.scale = scale;
+                                        this.panel.send(
+                                            &this.state,
+                                            Control::Resize(
+                                                f32::from(bounds.size.width).round() as u32,
+                                                f32::from(bounds.size.height).round() as u32,
+                                                scale,
+                                            ),
+                                        );
+                                    }
+                                    let was_none = this.bounds.is_none();
+                                    this.bounds = Some(bounds);
+                                    if was_none && !this.state.manual && this.state.cursor.is_some()
+                                    {
+                                        window.request_animation_frame();
+                                    }
+                                });
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .size_full()
+                        .absolute()
+                        .inset_0(),
                     )
-                    .size_full()
-                    .absolute()
-                    .inset_0(),
-                )
-            })
+                },
+            )
             .when(self.state.manual, |el| {
                 el.track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::key))

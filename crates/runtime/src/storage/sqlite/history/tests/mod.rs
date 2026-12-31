@@ -17,7 +17,7 @@ async fn seed(database: &Database, key: &SessionKey, count: usize, mixed: bool) 
     let key = key.clone();
     database.work(move |db| {
         let tx = db.transaction()?;
-        tx.execute("INSERT INTO sessions(name,next_sequence) VALUES (?1,?2)", params![key.session, count + 1])?;
+        tx.execute("INSERT INTO sessions(name,next_sequence) VALUES (?1,?2)", params![key.session, (count + 1) as i64])?;
         let session = tx.last_insert_rowid();
         tx.execute("INSERT INTO branches(session_id,name) VALUES (?1,?2)", params![session, key.branch])?;
         let branch = tx.last_insert_rowid();
@@ -40,7 +40,7 @@ async fn seed(database: &Database, key: &SessionKey, count: usize, mixed: bool) 
             } else {
                 Message::text(Role::User, format!("History message {sequence}"))
             };
-            insert.execute(params![session, run, head, sequence, serde_json::to_string(&message)?])?;
+            insert.execute(params![session, run, head, sequence as i64, serde_json::to_string(&message)?])?;
             head = Some(tx.last_insert_rowid());
         }
         drop(insert);

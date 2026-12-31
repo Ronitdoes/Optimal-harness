@@ -10,10 +10,10 @@ Run the native harness qualification suites on the Windows host, where the tests
 
 Install Rustup and put the 64-bit compiler before any older MinGW installations on `PATH`. The Windows reference build uses [w64devkit 2.11.0](https://github.com/skeeto/w64devkit/releases/tag/v2.11.0) for C dependencies and native build tools. The Rust toolchain is selected by `rust-toolchain.toml`. Both debug and release desktop builds compile Direct3D shaders. Install the Windows SDK and set `GPUI_FXC_PATH` to the full path of its x64 `fxc.exe` if automatic detection fails.
 
-The desktop uses [Zed GPUI 0.3.0](https://github.com/zed-industries/gpui/tree/fec8316f3b2a38c5b6b5c75c4b19c287a7114b04) and [GPUI Kit 1.0.0](https://github.com/longbridge/gpui-kit/tree/244df25c7d591918fe74535de7020fdd9e19c98f). Cargo fetches both Git revisions on the first build. Kit’s `gpui-pre` feature selects the official GPUI runtime. The upstream Windows backend defers power notifications to the foreground executor.
+The desktop uses [Zed GPUI 0.3.0](https://github.com/zed-industries/gpui/tree/a341e85c5db3cfdf48d09cc6f4970230d0af3589) and [GPUI Kit 1.2.0](https://github.com/longbridge/gpui-kit/tree/196c095038d326615b0f33fd5ecd3fcfa818b4b4). Cargo fetches both Git revisions on the first build. Kit’s `gpui-pre` feature selects the official GPUI runtime. The upstream Windows backend defers power notifications to the foreground executor.
 
 ```powershell
-rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
+rustup toolchain install 1.101.0-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
 . .\scripts\windows-dev-env.ps1
 cargo build --locked -p optimal-desktop
 cargo run -p optimal-desktop --locked -- --smoke

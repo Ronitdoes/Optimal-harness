@@ -14,7 +14,7 @@ jobs:
     runs-on: [self-hosted, Windows, X64, optimal-perf]
     timeout-minutes: 1440
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned CLI releases
         shell: pwsh
         run: ./scripts/perf/setup.ps1
@@ -23,7 +23,7 @@ jobs:
       - name: Benchmark and confirm regressions
         shell: pwsh
         run: ./scripts/perf/weekly.ps1 -Baseline (Join-Path $env:RUNNER_TEMP "../optimal-perf-baseline.json")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: windows-harness-results

@@ -31,7 +31,7 @@ fn identifier(id: &str) -> bool {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    optimal_core::hex_lower(Sha256::digest(bytes).as_slice())
 }
 
 pub fn display_path(path: &Path) -> String {
@@ -116,7 +116,7 @@ pub(crate) fn definitions() -> [ToolDefinition; 3] {
         },
         ToolDefinition {
             name: CALL.into(),
-            description: "Invoke one tool previously discovered with mcp_list_tools. Give the server id, exact tool name and an arguments object matching its inputSchema. External actions may change files or send data. Never repeat an uncertain action.".into(),
+            description: "Invoke a tool listed by mcp_list_tools or the built-in computer-use skill. Give the server id, exact tool name and an arguments object matching its inputSchema. External actions may change files or send data. Never repeat an uncertain action.".into(),
             fields: BTreeMap::from([("server".into(),string.clone()),("tool".into(),string),("arguments".into(),Field {kind: FieldType::Object, required:true})]),
         },
     ]
@@ -177,7 +177,7 @@ impl Extensions {
         }
         if !self.servers.is_empty() {
             if self.computer_available() {
-                list.description.push_str(" For open-computer-use load the computer-use skill first. Send one operation at a time.");
+                list.description.push_str(" For open-computer-use reuse the computer-use skill's tools when present. List only if missing or outdated.");
                 if !self.computer.vision {
                     list.description
                         .push_str(" This model requires include_screenshot=false.");

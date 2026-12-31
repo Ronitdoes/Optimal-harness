@@ -38,7 +38,11 @@ fn persist_and_reopen(path: &Path, mut events: mpsc::Receiver<Event>) -> Result<
         let tx = db.transaction()?;
         tx.execute(
             "INSERT INTO probe_events (run_id, sequence, payload) VALUES (?1, ?2, ?3)",
-            params![event.run_id, event.sequence, serde_json::to_string(&event)?],
+            params![
+                i64::try_from(event.run_id)?,
+                i64::try_from(event.sequence)?,
+                serde_json::to_string(&event)?
+            ],
         )?;
         tx.commit()?;
         observed.push(event);

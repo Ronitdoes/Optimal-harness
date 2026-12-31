@@ -307,7 +307,7 @@ pub(super) fn revision(meta: &Metadata, bytes: &[u8]) -> String {
     hash.update(meta.ctime().to_be_bytes());
     hash.update(meta.ctime_nsec().to_be_bytes());
     hash.update(bytes);
-    format!("{:x}", hash.finalize())
+    optimal_core::hex_lower(hash.finalize().as_slice())
 }
 
 pub(super) fn names(directory: &File, remaining: &mut usize) -> Result<Vec<String>> {

@@ -191,11 +191,19 @@ impl Extensions {
             && digest(&bytes) == skill.digest
             && let Some((_, body)) = parse(&bytes)
         {
-            return ToolOutcome::Success {
-                result: json!({
-                    "id": id, "directory": skill.directory, "content": body, "sha256": skill.digest
-                }),
-            };
+            let mut result = json!({
+                "id": id, "directory": skill.directory, "content": body, "sha256": skill.digest
+            });
+            if matches!(skill.source, Source::Bundled(_))
+                && id == "computer-use"
+                && self.bundled_computer()
+                && let ToolOutcome::Success {
+                    result: Value::Object(page),
+                } = mcp::bundled_catalog()
+            {
+                result.as_object_mut().unwrap().extend(page);
+            }
+            return ToolOutcome::Success { result };
         }
         failed(
             ToolFailureCode::RevisionMismatch,

@@ -42,6 +42,20 @@ impl Desktop {
                 self.notice = Some(message);
                 cx.notify();
             }
+            Update::ManualBrowserOpened(result) => {
+                match result {
+                    Ok(browser) => {
+                        self.manual_browser = Some(browser);
+                        self.browser_hidden = false;
+                        self.right_pane = crate::app::RightPane::None;
+                        self.model_picker_open = false;
+                    }
+                    Err(message) => {
+                        self.notice = Some(message);
+                    }
+                }
+                cx.notify();
+            }
             Update::CopilotCode(url, code) => {
                 self.copilot_code = Some((url, code));
                 cx.notify();

@@ -47,8 +47,8 @@ def version_parts(version):
 def build(mac, debug, offline):
     rust = run("rustc", "-vV").splitlines()
     host = "aarch64-apple-darwin" if mac else "x86_64-unknown-linux-gnu"
-    require("release: 1.100.0" in rust and f"host: {host}" in rust,
-            f"Use Rust 1.100.0 on {host}")
+    require("release: 1.101.0" in rust and f"host: {host}" in rust,
+            f"Use Rust 1.101.0 on {host}")
     flags = ["--locked"] + (["--offline"] if offline else [])
     metadata = json.loads(run("cargo", "metadata", *flags, "--no-deps", "--format-version", "1"))
     package, = [item for item in metadata["packages"] if item["name"] == BIN]

@@ -8,20 +8,24 @@ Choose a project and a tool-capable model in the desktop. Review [session permis
 
 ### Managed browser
 
-Install Chrome, Edge, Brave or Chromium in its standard system location. On Windows, Optimal also detects per-user installations under Local App Data. One browser can be open per Optimal process. Its tabs share a temporary profile, including site cookies and sign-ins, separate from your everyday browser.
+Optimal uses the installed CEF engine when enabled and available. Otherwise, install Chrome, Edge, Brave or Chromium in its standard system location. On Windows, Optimal also detects per-user installations under Local App Data. Each browser's tabs share a profile separate from your everyday browser.
 
 #### Browse on your own and share one tab
 
 1. Select the **globe** beside the terminal button. You can do this before starting a chat or choosing a model. Type an HTTP or HTTPS address and press Enter. Use **+** and another address to open a tab. Select a tab to switch.
 2. To ask for help, choose a tool-capable model in a new or idle chat outside Plan mode. On the page you want to share, select **Give tab to agent**. The prompt box shows which site you are about to share. Select **×** on that notice to cancel sharing.
 3. Type a task such as `Check the form I filled in and tell me which fields are missing.` Sending the prompt gives the agent access to that site in the selected tab for one run, including signed-in pages and existing form contents. The agent starts by observing the current page. If you switch tabs or reload before sending, select the page again. Optimal keeps your draft.
-4. Use **Take over** during the task if you need to interact with the page. **Stop** or normal completion returns control and leaves the browser open. The globe hides and reopens the pane. When you have control outside a run, the browser’s **×** closes all tabs and removes the temporary profile.
+4. Use **Take over** during the task if you need to interact with the page. **Stop** or normal completion returns control and leaves the browser open. The globe hides and reopens the pane. While idle, **×** closes all tabs. Use **Clear data** to remove the saved browser profile.
 
 The agent starts from the shared tab and can open new tabs (and switch between or close tabs it opened) while keeping the shared tab open. Other pre-existing tabs remain private and cannot be listed, switched to or closed by the agent. It can use accessible tab history within approved sites. Other tabs in the profile can affect the same site’s login state. Browsing by yourself or sending a regular prompt without a selection gives the agent no browser access.
 
 #### Start a fresh browser with a task
 
-Normal desktop runs with a tool-capable model outside Plan mode (including executing an approved plan) expose `browser_observe` and `browser_act` lazily — Chromium only launches and the browser pane only opens after the first approved navigation. You can also start a prompt explicitly with `/browser` or share an open tab with **Give tab to agent**. For example, with a local app running, enter `/browser Open http://localhost:3000, search for blue and compare the results with the home page in another tab.` The agent can manage tabs in this browser. **Stop** or normal completion closes them and removes the temporary profile.
+Use a tool-capable model outside Plan mode. The browser starts on the first authorized navigation. For example, with a local app running, enter `/browser Open http://localhost:3000, search for blue and compare the results with the home page in another tab.` The prefix is optional.
+
+**Stop** and normal completion leave the tabs open under your control. In the same conversation branch, ask a follow-up such as `Compare the prices on those two tabs.` The agent can inspect the selected task tab again if its URL still matches. In Ask mode, approve access to that site again for the new run. Other task tabs at that origin can then be used too. In **Full control**, all unchanged task tabs are available. Manually opened tabs require **Give tab to agent**. A prompt that uses no browser tools leaves the browser alone.
+
+Up to four browsers stay live at once in one Optimal process. When the saved browser profile is in use, another chat starts with a temporary profile and separate sign-ins. **Clear data** in that browser closes only the temporary session. When all four slots are occupied and another conversation needs a browser, Optimal automatically suspends the least recently used idle conversation browser without interrupting any active run, keeping its tab list, active tab and task-tab ownership in memory. Switching back to that chat (or running a follow-up web task there) automatically restores all of its tabs; if all four slots are held by active runs, the chat stays suspended until a slot frees up and shows **Restore**. Closing the browser, deleting the conversation or quitting Optimal ends the live session. Reopening saved conversation history does not restore live tabs.
 
 #### Site access
 
@@ -34,14 +38,14 @@ During agent browsing, a lime pointer with a white outline follows the same shor
 #### Take over the browser
 
 1. Select **Take over**. Wait for **You have control**. The current step can finish before control changes. A model response already streaming can finish, but the next browser action waits. The run and browser time limits still apply.
-2. Click, type, paste, scroll or follow links on approved sites. A shared tab stays selected. During a fresh `/browser` run you can also switch tabs and open new ones on approved sites. Ask the agent to navigate to a new origin to request approval.
+2. Click, type, paste, scroll or follow links on approved sites. During the task the current tab stays selected. Ask the agent to navigate to a new origin to request approval.
 3. Select **Return to agent** when ready. The agent resumes on your active tab and must observe again before acting. The live display stays local. The model can request a separate screenshot after handoff.
 
 **Hide browser** collapses the pane without changing control. **Show browser** reopens it.
 
 #### Model tools
 
-The [core contract](../crates/core/src/browser.rs) validates a single browser operation per batch. The [driver](../crates/workspace/src/browser/) communicates over a private Chromium debugging pipe. It offers no raw JavaScript or DevTools command tool.
+The [batch validator](../crates/core/src/agent/validation.rs) accepts up to eight distinct browser calls in order. Only `new_tab` and `browser_observe` may follow the first call. Request a screenshot last. For example, open three known URLs in one response and use the most recent observation to choose the next action. Each operation keeps its own permission check and receipt. A denial, failure or uncertain result stops the sequence. The [driver](../crates/workspace/src/browser/) offers no raw JavaScript or DevTools command tool.
 
 | Call | Behavior |
 | --- | --- |
@@ -52,7 +56,7 @@ The [core contract](../crates/core/src/browser.rs) validates a single browser op
 | `browser_observe` with `screenshot=true` | Available for vision models. A viewport JPEG is attached to the following request in memory. Image bytes stay out of SQLite. The driver limits the encoded image to 512 KiB and attempts at most 12 captures per run. |
 | `browser_act` with the latest `observation_id` | Use `click` or `hover` with a numeric `ref`, `type` with `ref` and up to 4,096 bytes of `text`, or `press_key` with `ref` and a supported `key`. Other actions include `scroll` with `direction` (`up` or `down`), `back`, `forward` and `wait_for` with visible `text` (five seconds). Actions normally return a new observation. |
 
-The driver validates the document and referenced element, checks visibility and hit testing, and uses Chromium input events. The agent cannot target password and file inputs. Unsolicited popups are closed, downloads are denied and JavaScript dialogs are dismissed. The origin check governs document navigation. It does not filter every page resource, script request or browser feature.
+Before the first navigation, `browser_observe` in a fresh interactive chat returns an empty tab list without launching the browser. The driver validates the document and referenced element, checks visibility and hit testing, and uses Chromium input events. The agent cannot target password and file inputs. Unsolicited popups are closed, downloads are denied and JavaScript dialogs are dismissed. The origin check governs document navigation. It does not filter every page resource, script request or browser feature.
 
 Each agent run allows up to 120 browser steps over 30 minutes. Each step has a 15-second timeout. If the page changes, request a fresh observation. If a dispatched action cannot be verified, inspect the page before attempting it again. Pending browser approvals expire on restart. An interrupted execution claim without a receipt remains `outcome_unknown`.
 
@@ -60,6 +64,12 @@ Run the native fixture with a supported browser installed. It uses a temporary p
 
 ```sh
 cargo test --locked -p optimal-workspace browser::tests::managed_browser_loopback -- --ignored
+```
+
+For the CEF handoff check, stage the engine in `browser-engine/1` under a disposable directory. Set `OPTIMAL_TEST_CEF_DIR` to that directory. The test creates an isolated browser profile there.
+
+```sh
+cargo test --locked -p optimal-workspace browser::tests::cef_conversation_loopback -- --ignored
 ```
 
 ### Project instructions
@@ -140,7 +150,9 @@ Optimal includes the native [Cua driver 0.79.3](https://github.com/trycua/cua/tr
 
 **Privacy and control.** The server runs as you and can affect apps outside the project. A click can submit a form. File undo cannot reverse desktop actions. App names, window text, tool arguments and returned text can reach the provider and stay in conversation history. Handle sign-in and private fields yourself. The local API cannot approve these operations, and subagents cannot use this server.
 
-**How it works.** The agent calls `mcp_list_tools` and sends one `mcp_call` at a time. The built-in catalog offers `open_app`, `list_apps`, `list_windows`, `get_app_state`, `click`, `type_text`, `set_value`, `press_key`, `scroll` and `drag`. No separate Cua account, service or Python installation is required. The internal server ID stays `open-computer-use` for compatibility.
+**How it works.** The bundled skill includes the tool catalog. A follow-up can reuse a matching catalog in recent history. If it is missing or outdated, or you configured a different driver, the agent discovers tools with `mcp_list_tools`. Each run needs a fresh window observation before input.
+
+The agent can send up to eight distinct Computer Use `mcp_call` operations together. A launch or input must come first, followed only by inspections. For example, the agent can request `open_app` and `get_app_state` together. A screenshot goes last. Operations run in order and stop on denial, failure or an uncertain result. The built-in catalog also offers `list_apps`, `list_windows`, `click`, `type_text`, `set_value`, `press_key`, `scroll` and `drag`. No separate Cua account, service or Python installation is required. The internal server ID stays `open-computer-use` for compatibility.
 
 - **Targeting.** When a launch already has a unique visible match, its receipt includes the PID, window ID and running app name. On Windows, a direct lookup checks top-level window owners before scanning the app catalog. Notepad and Windows Notepad resolve to the same name. For ApplicationFrameHost, an exact title can identify a hosted app such as Calculator. A title alone cannot select an unrelated process. Use `list_windows` and an explicit window ID if several windows match. Windows also recognizes Brave Browser, Google Chrome, Microsoft Edge, Paint and VLC media player by their process names. Equivalent names share one launch request within a run.
 - **Reading.** Set `include_screenshot` explicitly. A query like `"Edit|Save"` searches roles, labels, values and automation IDs and keeps matching rows and their ancestors. `returned` counts rows in the current filtered view including read-only notes. `total` counts rows before filtering. `redacted` counts omitted private rows. `truncated` indicates incomplete data. Repeated views use changed controls and removed keys. Request `full:true` to rebuild the view. A query cannot hide a private field from safety checks.

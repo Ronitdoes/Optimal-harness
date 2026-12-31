@@ -35,12 +35,16 @@ pub struct RawFrame {
 
 #[derive(Clone, Default)]
 pub struct PanelState {
+    pub temporary_profile: bool,
     pub standalone: bool,
     pub(super) grant: Option<u64>,
     pub shared_tabs: Vec<u64>,
+    pub(super) retained: Arc<std::collections::BTreeMap<u64, String>>,
     pub tabs: Vec<TabInfo>,
     pub active: u64,
     pub manual: bool,
+    pub suspended: bool,
+    pub restoring: bool,
     pub closed: bool,
     pub engine: Option<&'static str>,
     pub frame: Option<Arc<str>>,
@@ -108,7 +112,7 @@ pub enum Control {
 }
 
 pub(super) struct Command {
-    generation: u64,
+    pub(super) generation: u64,
     pub(super) input: Control,
 }
 
@@ -171,6 +175,9 @@ impl Browser {
 
 impl Driver {
     pub(super) fn refresh_panel(&self, reset: bool) {
+        if self.stop.is_cancelled() {
+            return;
+        }
         let tabs = self.tab_info();
         let active = self.active_id();
         let shared_tabs = self
@@ -343,6 +350,8 @@ impl Driver {
                 }
                 if new_tab {
                     self.new_tab()?;
+                } else {
+                    self.clear_restoring_nav();
                 }
                 let reply = self.call("Page.navigate", json!({"url":url}))?;
                 if reply.get("errorText").is_some() {
@@ -352,9 +361,13 @@ impl Driver {
             Control::Switch(id) => self.switch_tab(id)?,
             Control::Close(id) => self.close_tab(id)?,
             Control::Reload => {
+                self.clear_restoring_nav();
                 self.call("Page.reload", json!({}))?;
             }
-            Control::Back | Control::Forward => self.history(matches!(input, Control::Back))?,
+            Control::Back | Control::Forward => {
+                self.clear_restoring_nav();
+                self.history(matches!(input, Control::Back))?
+            }
             Control::Pointer {
                 x,
                 y,

@@ -59,7 +59,7 @@ fn revision_for_bytes(
     hash.update(stamp.dwHighDateTime.to_le_bytes());
     hash.update(stamp.dwLowDateTime.to_le_bytes());
     hash.update(bytes);
-    format!("{:x}", hash.finalize())
+    optimal_core::hex_lower(hash.finalize().as_slice())
 }
 
 fn identity_and_stamp(
@@ -211,7 +211,7 @@ pub(super) fn file_revision(root: &Root, path: &Relative) -> Option<String> {
             hasher.update(&buffer[..read]);
             remaining -= read as u64;
         }
-        return Some(format!("{:x}", hasher.finalize()));
+        return Some(optimal_core::hex_lower(hasher.finalize().as_slice()));
     }
     RawBase::from_file(&file).ok().map(|base| base.revision)
 }
@@ -335,7 +335,7 @@ pub(super) fn delete(
         "path": path.text(),
         "revision": base.revision,
         "bytes": base.bytes.len(),
-        "sha256": format!("{:x}", Sha256::digest(&base.bytes)),
+        "sha256": optimal_core::hex_lower(Sha256::digest(&base.bytes).as_slice()),
         "deleted": false,
     });
     if text.is_none() {
@@ -553,8 +553,8 @@ impl StagedEdit {
             "path": path.text(),
             "identity": edit.base.identity.bytes(),
             "revision": edit.base.revision,
-            "original_sha256": format!("{:x}", Sha256::digest(edit.base.text.as_bytes())),
-            "proposed_sha256": format!("{:x}", Sha256::digest(edit.content.as_bytes())),
+            "original_sha256": optimal_core::hex_lower(Sha256::digest(edit.base.text.as_bytes()).as_slice()),
+            "proposed_sha256": optimal_core::hex_lower(Sha256::digest(edit.content.as_bytes()).as_slice()),
             "original": &edit.base.text,
         });
         let mut backup = root.create_recovery(&name)?;

@@ -129,7 +129,7 @@ pub(in crate::storage::sqlite) fn propose_and_prepare(
                 "INSERT INTO tool_calls(batch_id,position,binding,manual,state)
                 VALUES (?1,?2,?3,?4,'pending')",
             )?
-            .insert(params![batch, position, binding.get(), bound.manual])?;
+            .insert(params![batch, position as i64, binding.get(), bound.manual])?;
         if bound.call.name() == ASK_USER {
             let sequence = events.next_sequence();
             let card = QuestionCard {

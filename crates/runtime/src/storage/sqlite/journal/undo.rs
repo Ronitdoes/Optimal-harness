@@ -207,7 +207,7 @@ pub(in crate::storage::sqlite) fn record_run_summary(
 
 #[cfg(feature = "service")]
 pub(super) fn bytes_sha256_opt(bytes: Option<&[u8]>) -> Option<String> {
-    bytes.map(|b| format!("{:x}", Sha256::digest(b)))
+    bytes.map(|b| optimal_core::hex_lower(Sha256::digest(b).as_slice()))
 }
 
 #[cfg(feature = "service")]

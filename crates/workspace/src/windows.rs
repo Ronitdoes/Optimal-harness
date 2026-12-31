@@ -694,8 +694,8 @@ impl Mutation {
                 continue;
             }
             let (handle, held) = Self::event(&format!(
-                "Local\\Optimal.Target.{:x}",
-                Sha256::digest(key.as_bytes())
+                "Local\\Optimal.Target.{}",
+                optimal_core::hex_lower(Sha256::digest(key.as_bytes()).as_slice())
             ))?;
             if held {
                 return Err(Error::Busy);

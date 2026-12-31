@@ -33,6 +33,7 @@ impl Desktop {
     pub(crate) fn transcript_list(
         &self,
         motion: &MotionFrame,
+        bottom: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let entity = cx.entity();
@@ -44,7 +45,6 @@ impl Desktop {
             .is_some_and(|smoke| matches!(smoke.mode, SmokeMode::Conversation { long: true }));
         let entering_prompt = motion.prompt.filter(|_| !cx.reduce_motion());
         let count = self.list.item_count();
-        let bottom = px(12.);
         let list_element = list(self.list.clone(), move |index, _, app| {
             let desktop = entity.read(app);
             if measure_smoke {

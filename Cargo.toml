@@ -3,39 +3,39 @@ members = ["apps/desktop", "crates/*", "tests/integration"]
 resolver = "3"
 
 [patch.crates-io]
-gpui = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }
-gpui_platform_web = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }
-gpui_sum_tree = { git = "https://github.com/zed-industries/gpui.git", rev = "fec8316f3b2a38c5b6b5c75c4b19c287a7114b04" }
+gpui = { git = "https://github.com/zed-industries/gpui.git", rev = "a341e85c5db3cfdf48d09cc6f4970230d0af3589" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui.git", rev = "a341e85c5db3cfdf48d09cc6f4970230d0af3589" }
+gpui_platform_web = { git = "https://github.com/zed-industries/gpui.git", rev = "a341e85c5db3cfdf48d09cc6f4970230d0af3589" }
+gpui_sum_tree = { git = "https://github.com/zed-industries/gpui.git", rev = "a341e85c5db3cfdf48d09cc6f4970230d0af3589" }
 
 [workspace.package]
-version = "0.1.16"
+version = "0.1.17"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 
 [workspace.dependencies]
 url = "2.5"
 anyhow = "1.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "multipart"] }
-base64 = { version = "0.22" }
+base64 = { version = "0.23" }
 crc32fast = { version = "1" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ring = { version = "0.17" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = { version = "3" }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 libc = "0.2"
-globset = { version = "0.4.21" }
-ignore = "0.4.34"
-memchr = "2.8.3"
+globset = { version = "0.4.22" }
+ignore = "0.4.35"
+memchr = "2.8.4"
 rayon = "1.12.0"
-gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "244df25c7d591918fe74535de7020fdd9e19c98f", version = "=1.0.0", default-features = false, features = ["gpui-pre", "assets", "component"] }
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "196c095038d326615b0f33fd5ecd3fcfa818b4b4", version = "=1.2.0", default-features = false, features = ["gpui-pre", "assets", "component"] }
 gpui-ce-motion = { version = "=0.4.0", default-features = false }
 markdown = { version = "=1.0.0" }
 windows-sys = { version = "0.61", features = [

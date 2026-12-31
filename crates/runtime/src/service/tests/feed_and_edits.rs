@@ -1585,9 +1585,9 @@ async fn service_run_summary_persists_through_window_start_and_undo_restores_wor
         .unwrap();
     drop(store);
 
-    let readme_pre_sha = format!("{:x}", Sha256::digest(b"old\n"));
-    let readme_post_sha = format!("{:x}", Sha256::digest(b"new\n"));
-    let doc_post_sha = format!("{:x}", Sha256::digest(b"created\n"));
+    let readme_pre_sha = optimal_core::hex_lower(Sha256::digest(b"old\n").as_slice());
+    let readme_post_sha = optimal_core::hex_lower(Sha256::digest(b"new\n").as_slice());
+    let doc_post_sha = optimal_core::hex_lower(Sha256::digest(b"created\n").as_slice());
     let summary = RunEditSummary {
         run_id,
         files: vec![
@@ -1677,7 +1677,7 @@ async fn cascade_undo_across_multiple_turns_previews_conflicts_and_reverts_in_or
         session: "cascade".into(),
         branch: "main".into(),
     };
-    let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    let sha = |b: &[u8]| optimal_core::hex_lower(Sha256::digest(b).as_slice());
 
     std::fs::write(workspace.join("main.rs"), "v0\n").unwrap();
     std::fs::write(workspace.join("config.rs"), "c0\n").unwrap();
@@ -1916,7 +1916,7 @@ async fn service_revert_preview_and_message_handles_files_conflicts_and_conversa
         session: "revert-svc".into(),
         branch: "main".into(),
     };
-    let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    let sha = |b: &[u8]| optimal_core::hex_lower(Sha256::digest(b).as_slice());
 
     std::fs::write(workspace.join("notes.txt"), "v0\n").unwrap();
     let db = Database::open(scratch.path().join("revert-svc.sqlite"))

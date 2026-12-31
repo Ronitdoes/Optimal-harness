@@ -36,7 +36,7 @@ pub(crate) fn aws_environment_configured() -> bool {
 }
 
 pub(super) fn body_hash(body: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(body))
+    optimal_core::hex_lower(Sha256::digest(body).as_slice())
 }
 
 pub(super) fn authenticate(
@@ -117,8 +117,8 @@ fn signature(
     }
     let canonical = format!("POST\n{uri}\n\n{headers}\n{names}\n{body_hash}");
     let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{:x}",
-        Sha256::digest(canonical)
+        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+        optimal_core::hex_lower(Sha256::digest(canonical).as_slice())
     );
     let key = sign(format!("AWS4{}", credentials.secret).as_bytes(), day);
     let key = sign(key.as_ref(), region);

@@ -50,7 +50,9 @@ impl Rejection {
                     call_id: diagnostic_name(&call.id),
                     tool: diagnostic_name(&call.name),
                     operation,
-                    arguments_sha256: format!("{:x}", Sha256::digest(call.arguments.as_bytes())),
+                    arguments_sha256: crate::hex_lower(
+                        Sha256::digest(call.arguments.as_bytes()).as_slice(),
+                    ),
                 })
             })
             .collect();

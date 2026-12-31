@@ -567,7 +567,7 @@ pub(super) fn record_in_batch(
 }
 
 pub(in crate::storage::sqlite) fn artifact(db: &Connection, bytes: &[u8]) -> Result<String> {
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = optimal_core::hex_lower(Sha256::digest(bytes).as_slice());
     db.prepare_cached("INSERT OR IGNORE INTO artifacts(digest,bytes) VALUES (?1,?2)")?
         .execute(params![&digest, bytes])?;
     Ok(digest)

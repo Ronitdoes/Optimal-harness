@@ -216,7 +216,16 @@ impl Driver {
         let (id, index, kind) = match &action {
             Navigate { url } | NewTab { url } => {
                 let origin = browser::origin(url).ok_or(Failure::Blocked)?;
-                if matches!(action, NewTab { .. }) && !self.origins.lock().unwrap().is_empty() {
+                if matches!(action, NewTab { .. })
+                    && (!self.origins.lock().unwrap().is_empty()
+                        || self
+                            .display
+                            .0
+                            .borrow()
+                            .tabs
+                            .iter()
+                            .any(|tab| !tab.url.is_empty()))
+                {
                     self.new_tab()?;
                 }
                 self.origins.lock().unwrap().insert(origin);

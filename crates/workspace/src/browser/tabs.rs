@@ -6,6 +6,8 @@ struct Tab {
     session: String,
     title: String,
     url: String,
+    restoring_url: bool,
+    restoring_nav: bool,
 }
 
 pub(super) struct Tabs {
@@ -63,6 +65,10 @@ impl Driver {
             .iter_mut()
             .find(|p| p.target == info["targetId"])
         {
+            if page.restoring_url && url == "about:blank" {
+                return;
+            }
+            page.restoring_url = false;
             if permitted {
                 page.url = url.to_owned();
                 page.title = info["title"]
@@ -118,14 +124,31 @@ impl Driver {
 
     pub(super) fn add_tab(&mut self) -> Result<()> {
         let id = self.tabs.next;
+        self.tabs.next += 1;
+        self.add_tab_with_meta(id, String::new(), String::new(), true)
+    }
+
+    pub(super) fn add_tab_with_meta(
+        &mut self,
+        id: u64,
+        url: String,
+        title: String,
+        show: bool,
+    ) -> Result<()> {
+        let restoring_url = !url.is_empty();
+        let restoring_nav = browser::origin(&url).is_some();
         self.tabs.pages.push(Tab {
             id,
             target: self.target.clone(),
             session: self.session.clone(),
-            url: String::new(),
-            title: String::new(),
+            url,
+            title,
+            restoring_url,
+            restoring_nav,
         });
-        self.tabs.next += 1;
+        if id >= self.tabs.next {
+            self.tabs.next = id + 1;
+        }
         if let Some(loan) = &mut self.loan {
             loan.agent_tabs.insert(id);
         }
@@ -139,10 +162,10 @@ impl Driver {
             json!({"patterns":[{"resourceType":"Document","requestStage":"Request"}]}),
         )?;
         self.call("Runtime.runIfWaitingForDebugger", json!({}))?;
-        self.show_tab()
+        if show { self.show_tab() } else { Ok(()) }
     }
 
-    fn show_tab(&mut self) -> Result<()> {
+    pub(super) fn show_tab(&mut self) -> Result<()> {
         self.document = None;
         self.refresh_panel(true);
         self.call("Page.bringToFront", json!({}))?;
@@ -166,6 +189,18 @@ impl Driver {
     }
 
     pub(super) fn new_tab(&mut self) -> Result<()> {
+        let id = self.tabs.next;
+        self.tabs.next += 1;
+        self.new_tab_with_meta(id, String::new(), String::new(), true)
+    }
+
+    pub(super) fn new_tab_with_meta(
+        &mut self,
+        id: u64,
+        url: String,
+        title: String,
+        show: bool,
+    ) -> Result<()> {
         self.tabs.opening = Some(Vec::new());
         self.sent = true;
         let created = self.call("Target.createTarget", json!({"url":"about:blank"}));
@@ -184,12 +219,105 @@ impl Driver {
         }
         let (target, session) = result?;
         self.applied = true;
-        if self.tabs.visible {
+        if show && self.tabs.visible {
             self.call("Page.stopScreencast", json!({}))?;
         }
         self.target = target;
         self.session = session;
-        self.add_tab()
+        self.add_tab_with_meta(id, url, title, show)
+    }
+
+    pub(super) fn restore_tabs(&mut self, plan: &RestorePlan) -> Result<()> {
+        let Some(first) = plan.tabs.first() else {
+            self.add_tab()?;
+            self.call(
+                "Target.setDiscoverTargets",
+                json!({"discover":true,"filter":[{"type":"page"}]}),
+            )?;
+            self.call("Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"}]}))?;
+            return Ok(());
+        };
+        let next_id = plan
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.tabs.next = next_id;
+        self.add_tab_with_meta(first.id, first.url.clone(), first.title.clone(), false)?;
+        self.call(
+            "Target.setDiscoverTargets",
+            json!({"discover":true,"filter":[{"type":"page"}]}),
+        )?;
+        self.call("Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"}]}))?;
+        for saved in &plan.tabs[1..] {
+            self.new_tab_with_meta(saved.id, saved.url.clone(), saved.title.clone(), false)?;
+        }
+        let active_id = if self.tabs.pages.iter().any(|tab| tab.id == plan.active_tab) {
+            plan.active_tab
+        } else {
+            first.id
+        };
+        let mut active_info = None;
+        let bg_navigations: Vec<(String, String)> = self
+            .tabs
+            .pages
+            .iter()
+            .filter_map(|page| {
+                if page.id == active_id {
+                    active_info =
+                        Some((page.target.clone(), page.session.clone(), page.url.clone()));
+                    None
+                } else if browser::origin(&page.url).is_some() {
+                    Some((page.session.clone(), page.url.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (session, url) in bg_navigations {
+            let _ = self.send_to("Page.navigate", json!({"url":url}), &json!(session));
+        }
+        let Some((target, session, active_url)) = active_info else {
+            return Err(Failure::Protocol);
+        };
+        self.target = target;
+        self.session = session;
+        self.show_tab()?;
+        if browser::origin(&active_url).is_some() {
+            let _ = self.call("Page.navigate", json!({"url":active_url}));
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_restoring_nav(&mut self) {
+        if let Some(page) = self
+            .tabs
+            .pages
+            .iter_mut()
+            .find(|page| page.session == self.session)
+        {
+            page.restoring_nav = false;
+        }
+    }
+
+    pub(super) fn consume_restoring_nav(&mut self, frame_url: &str) -> bool {
+        if frame_url.is_empty() || frame_url == "about:blank" {
+            return false;
+        }
+        self.tabs
+            .pages
+            .iter_mut()
+            .find(|page| page.session == self.session)
+            .is_some_and(|page| {
+                if page.restoring_nav {
+                    page.restoring_nav = false;
+                    true
+                } else {
+                    false
+                }
+            })
     }
 
     pub(super) fn switch_tab(&mut self, id: u64) -> Result<()> {
@@ -222,7 +350,7 @@ impl Driver {
             || self
                 .loan
                 .as_ref()
-                .is_some_and(|loan| id == loan.shared_tab || loan.agent_tabs.len() <= 1)
+                .is_some_and(|loan| Some(id) == loan.shared_tab || loan.agent_tabs.len() <= 1)
         {
             return Err(Failure::TabLimit);
         }

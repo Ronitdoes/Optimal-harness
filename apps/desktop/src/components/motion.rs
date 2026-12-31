@@ -447,6 +447,7 @@ pub(crate) enum MotionKey {
     LiveCommand(String),
     ComposerPrompt,
     ComposerQuestion,
+    ComposerDock,
     ComposerWorkspaceHeader,
     ComposerApprovalHeader,
     ApprovalDetails(i64),
@@ -745,9 +746,13 @@ impl TranscriptMotion {
     }
 }
 
-pub(crate) fn record_measured_height(heights: &HeightCache, key: &MotionKey, height: f32) {
+pub(crate) fn record_measured_height_changed(
+    heights: &HeightCache,
+    key: &MotionKey,
+    height: f32,
+) -> bool {
     if !height.is_finite() || height <= HEIGHT_EPSILON_PX {
-        return;
+        return false;
     }
     let mut map = heights.borrow_mut();
     let changed = map
@@ -756,6 +761,11 @@ pub(crate) fn record_measured_height(heights: &HeightCache, key: &MotionKey, hei
     if changed {
         map.insert(key.clone(), height);
     }
+    changed
+}
+
+pub(crate) fn record_measured_height(heights: &HeightCache, key: &MotionKey, height: f32) {
+    let _ = record_measured_height_changed(heights, key, height);
 }
 
 pub(crate) fn collapsible(

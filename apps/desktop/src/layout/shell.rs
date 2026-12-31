@@ -618,6 +618,30 @@ impl Desktop {
                     });
                     let has_pill_bar =
                         status_pill.is_some() || subagents_pill.is_some() || notice_badge.is_some();
+                    let dock_bottom = px(self
+                        .motion
+                        .composer_height(&crate::app::motion::MotionKey::ComposerDock)
+                        .unwrap_or(if has_pill_bar { 184. } else { 140. })
+                        + 12.);
+                    let dock_heights = self.motion.question_heights();
+                    let dock_view = cx.weak_entity();
+                    let dock_observer = canvas(
+                        move |bounds, window, app| {
+                            if crate::app::motion::record_measured_height_changed(
+                                &dock_heights,
+                                &crate::app::motion::MotionKey::ComposerDock,
+                                f32::from(bounds.size.height),
+                            ) {
+                                let view = dock_view.clone();
+                                window.defer(app, move |_, app| {
+                                    let _ = view.update(app, |_, cx| cx.notify());
+                                });
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0();
                     pane.child(
                         div()
                             .relative()
@@ -627,7 +651,7 @@ impl Desktop {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .child(self.transcript_list(motion, cx))
+                            .child(self.transcript_list(motion, dock_bottom, cx))
                             .when(self.loading_older(), |pane| {
                                 pane.child(
                                     div()
@@ -647,83 +671,111 @@ impl Desktop {
                                         ),
                                 )
                             })
-                            .when(scrolled_up, |pane| {
-                                pane.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(12.))
-                                        .left_0()
-                                        .right_0()
-                                        .flex()
-                                        .justify_center()
-                                        .child(
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .when(scrolled_up, |stack| {
+                                        stack.child(
                                             div()
-                                                .rounded(px(19.))
-                                                .bg(rgb(CARD >> 8))
-                                                .shadow(vec![BoxShadow {
-                                                    color: rgba(0x000000c8).into(),
-                                                    offset: point(px(0.), px(6.)),
-                                                    blur_radius: px(18.),
-                                                    spread_radius: px(2.),
-                                                    inset: false,
-                                                }])
+                                                .w_full()
+                                                .pb(px(12.))
+                                                .flex()
+                                                .justify_center()
                                                 .child(
-                                                    icon_button(
-                                                        "scroll-to-bottom",
-                                                        DOWN,
-                                                        "Scroll to bottom",
-                                                    )
-                                                    .secondary()
-                                                    .with_size(px(26.))
-                                                    .size(px(38.))
-                                                    .rounded(px(19.))
-                                                    .border_1()
-                                                    .border_color(rgba(LINE))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.scroll_to_bottom(cx);
-                                                    })),
+                                                    div()
+                                                        .rounded(px(19.))
+                                                        .bg(rgb(CARD >> 8))
+                                                        .occlude()
+                                                        .shadow(vec![BoxShadow {
+                                                            color: rgba(0x000000c8).into(),
+                                                            offset: point(px(0.), px(6.)),
+                                                            blur_radius: px(18.),
+                                                            spread_radius: px(2.),
+                                                            inset: false,
+                                                        }])
+                                                        .child(
+                                                            icon_button(
+                                                                "scroll-to-bottom",
+                                                                DOWN,
+                                                                "Scroll to bottom",
+                                                            )
+                                                            .secondary()
+                                                            .with_size(px(26.))
+                                                            .size(px(38.))
+                                                            .rounded(px(19.))
+                                                            .border_1()
+                                                            .border_color(rgba(LINE))
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.scroll_to_bottom(cx);
+                                                                },
+                                                            )),
+                                                        ),
                                                 ),
-                                        ),
-                                )
-                            }),
-                    )
-                    .when(has_pill_bar, |pane| {
-                        pane.child(
-                            div()
-                                .w_full()
-                                .max_w(px(CONVERSATION_WIDTH))
-                                .flex_none()
-                                .pt_2()
-                                .pb_2()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .when_some(status_pill, |bar, pill| bar.child(pill))
-                                .when_some(notice_badge, |bar, pill| bar.child(pill))
-                                .when_some(subagents_pill, |bar, pill| bar.child(pill)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(CONVERSATION_WIDTH))
-                            .flex_none()
-                            .pb_2()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .when_some(self.queued_messages_panel(cx), |dock, panel| {
-                                dock.child(panel)
-                            })
-                            .child(self.composer_or_question(
-                                layout.stacked,
-                                motion.question,
-                                motion.approval,
-                                motion.approval_details,
-                                window,
-                                cx,
-                            )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .max_w(px(CONVERSATION_WIDTH))
+                                            .flex()
+                                            .flex_col()
+                                            .child(dock_observer)
+                                            .when(has_pill_bar, |dock| {
+                                                dock.child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex_none()
+                                                        .pt_2()
+                                                        .pb_2()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .when_some(status_pill, |bar, pill| {
+                                                            bar.child(pill.occlude())
+                                                        })
+                                                        .when_some(notice_badge, |bar, pill| {
+                                                            bar.child(pill.occlude())
+                                                        })
+                                                        .when_some(subagents_pill, |bar, pill| {
+                                                            bar.child(pill.occlude())
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex_none()
+                                                    .pb_2()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(6.))
+                                                    .when_some(
+                                                        self.queued_messages_panel(cx),
+                                                        |dock, panel| dock.child(panel.occlude()),
+                                                    )
+                                                    .child(
+                                                        self.composer_or_question(
+                                                            layout.stacked,
+                                                            motion.question,
+                                                            motion.approval,
+                                                            motion.approval_details,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                        .occlude(),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
                     )
                 })
             })

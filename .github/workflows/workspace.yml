@@ -26,20 +26,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure Windows GNU toolchain
         if: runner.os == 'Windows'
         run: |
-          rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal
-          "RUSTUP_TOOLCHAIN=1.100.0-x86_64-pc-windows-gnu" >> $env:GITHUB_ENV
+          rustup toolchain install 1.101.0-x86_64-pc-windows-gnu --profile minimal
+          "RUSTUP_TOOLCHAIN=1.101.0-x86_64-pc-windows-gnu" >> $env:GITHUB_ENV
           "RUSTFLAGS=-C link-self-contained=yes" >> $env:GITHUB_ENV
           "OPTIMAL_TEST_SCRATCH_ROOT=$env:RUNNER_TEMP\optimal-scratch" >> $env:GITHUB_ENV
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\optimal-scratch" | Out-Null
       - name: Configure Linux toolchain and desktop dependencies
         if: runner.os == 'Linux'
         run: |
-          rustup toolchain install 1.100.0-x86_64-unknown-linux-gnu --profile minimal
-          echo "RUSTUP_TOOLCHAIN=1.100.0-x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+          rustup toolchain install 1.101.0-x86_64-unknown-linux-gnu --profile minimal
+          echo "RUSTUP_TOOLCHAIN=1.101.0-x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
           echo "OPTIMAL_TEST_SCRATCH_ROOT=$RUNNER_TEMP/optimal-scratch" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/optimal-scratch"
           sudo apt-get update
@@ -68,17 +68,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure Linux toolchain
         if: runner.os == 'Linux'
         run: |
-          rustup toolchain install 1.100.0-x86_64-unknown-linux-gnu --profile minimal
-          echo "RUSTUP_TOOLCHAIN=1.100.0-x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+          rustup toolchain install 1.101.0-x86_64-unknown-linux-gnu --profile minimal
+          echo "RUSTUP_TOOLCHAIN=1.101.0-x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
       - name: Configure macOS toolchain
         if: runner.os == 'macOS'
         run: |
-          rustup toolchain install 1.100.0-aarch64-apple-darwin --profile minimal
-          echo "RUSTUP_TOOLCHAIN=1.100.0-aarch64-apple-darwin" >> "$GITHUB_ENV"
+          rustup toolchain install 1.101.0-aarch64-apple-darwin --profile minimal
+          echo "RUSTUP_TOOLCHAIN=1.101.0-aarch64-apple-darwin" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: package
@@ -101,7 +101,7 @@ jobs:
           python3 -B packaging/build_unix.py --mac-smoke
       - run: shasum -a 256 -c ./*.sha256
         working-directory: target/dist/preview
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: optimal-${{ matrix.os }}
           path: target/dist/preview/

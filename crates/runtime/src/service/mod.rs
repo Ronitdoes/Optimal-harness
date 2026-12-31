@@ -68,6 +68,8 @@ struct Live {
 
 #[derive(Default)]
 struct LiveBranch {
+    #[cfg(feature = "workspace")]
+    browser_owner: Option<Arc<optimal_workspace::browser::Browser>>,
     interactive_control: bool,
     activity: Activity,
     child_controls: HashMap<u64, subagents::ChildControl>,
@@ -139,7 +141,29 @@ impl Service {
     #[cfg(feature = "workspace")]
     pub fn browser_panel(&self, key: &SessionKey) -> Option<optimal_workspace::browser::Panel> {
         let live = self.live.lock().expect("service live state");
-        Some(live.controls(key).ok()?.browser.as_ref()?.panel())
+        let branch = live.branches.get(key)?;
+        if let Some(browser) = branch
+            .controls
+            .as_ref()
+            .and_then(|controls| controls.browser.as_ref())
+        {
+            return Some(browser.panel());
+        }
+        let panel = branch.browser_owner.as_ref()?.panel();
+        let visible = {
+            let state = panel.state.borrow();
+            state.independent() && !state.closed
+        };
+        visible.then_some(panel)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn conversation_browser(
+        &self,
+        key: &SessionKey,
+    ) -> Option<Arc<optimal_workspace::browser::Browser>> {
+        let live = self.live.lock().expect("service live state");
+        live.branches.get(key)?.browser_owner.clone()
     }
 
     #[cfg(feature = "workspace")]

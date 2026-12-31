@@ -420,12 +420,12 @@ impl Desktop {
                                             }),
                                         ),
                                     )
-                                    .child(muted(if self.browser_manual(cx) {
+                                    .child(muted(if self.browser_independent(cx) {
+                                        "You have control"
+                                    } else if self.browser_manual(cx) {
                                         "Agent paused"
-                                    } else if self.manual_browser.is_some() {
-                                        "Stop returns control"
                                     } else {
-                                        "Stop ends access"
+                                        "Stop returns control"
                                     })),
                             )
                         },

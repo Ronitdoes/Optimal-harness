@@ -118,10 +118,10 @@ impl Database {
                     "SELECT count(*) FROM (SELECT 1 FROM desktop_history_events
                      WHERE branch_id=?1 AND sequence>?2 LIMIT ?3)",
                 )?
-                .query_row(params![branch, after, 2 * limit + 1], |row| {
-                    row.get::<_, usize>(0)
+                .query_row(params![branch, after, (2 * limit + 1) as i64], |row| {
+                    row.get::<_, i64>(0)
                 })?
-                > 2 * limit)
+                > (2 * limit) as i64)
         })
         .await
     }
@@ -318,7 +318,7 @@ fn read_side(
          ORDER BY h.sequence {direction} LIMIT ?3"
     );
     let mut query = db.prepare_cached(&sql)?;
-    let mut rows = query.query(params![branch, bound, limit])?;
+    let mut rows = query.query(params![branch, bound, limit as i64])?;
     let mut items = Vec::new();
     let mut used = 0;
     while let Some(row) = rows.next()? {

@@ -47,7 +47,9 @@ separately from PowerShell, Cargo, Clippy and other tools it launched.
 
 ![Optimal’s browser pane showing Agent browsing and Take over as the cursor enters TRAIL20, clicks Apply and verifies the $64 total](docs/media/browser-use.gif)
 
-Click the **globe**, open a page and choose **Give tab to agent**. Use **Take over** to step in and **Return to agent** to resume. For a fresh session, close the browser with **×** and start with [`/browser`](docs/phase-2.md#managed-browser).
+Start with [`/browser`](docs/phase-2.md#managed-browser) or ask Optimal to open a site. Tabs stay open when the task finishes or you press **Stop**. Ask a follow-up in the same chat to continue on the current page. The **globe** hides or shows the pane. Use **×** while idle to close the browser.
+
+Other chats can browse separately while your tabs stay open. If the saved profile is busy, the new browser uses a temporary profile with separate sign-ins. To share a page you opened yourself, choose **Give tab to agent** for that task. Use **Take over** to step in and **Return to agent** to resume.
 
 ## Computer Use
 
@@ -55,7 +57,7 @@ Click the **globe**, open a page and choose **Give tab to agent**. Use **Take ov
 
 ![Optimal’s cursor moves between desktop issue fields, marks it high priority and creates issue 128](docs/media/computer-use.gif)
 
-Choose **computer-use** from [`/skills`](docs/phase-2.md#computer-use) or ask a tool-capable model to open an app. No project required.
+Choose **computer-use** from [`/skills`](docs/phase-2.md#computer-use) or ask a tool-capable model to open an app. No project required. Follow-up tasks can reuse the list of tools and inspect the app again before acting.
 
 Choose **Stop** or press **Esc three times** within 1.5 seconds to cancel (in Optimal on Linux). Opened apps stay open.
 
@@ -140,7 +142,7 @@ optimal-desktop --data-dir restored-profile
 
 ## Build from source
 
-Use Rust 1.100.0, the checked-in lockfile and Python 3.11 or later for package verification. Run the build on the target OS.
+Use Rust 1.101.0, the checked-in lockfile and Python 3.11 or later for package verification. Run the build on the target OS.
 
 <details>
 <summary>Build and verify on Windows, macOS or Ubuntu</summary>

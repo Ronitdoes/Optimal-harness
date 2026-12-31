@@ -308,6 +308,90 @@ async fn computer_use_cancel_after_dispatch(index: &Extensions, observe: &Valida
 }
 
 #[tokio::test]
+async fn subsequent_desktop_run_reacquires_control_and_reuses_only_the_catalog() {
+    let profile = crate::test_scratch();
+    let root = profile.path();
+    let (raw, list) = call(LIST, json!({"server":COMPUTER}));
+    let page = desktop_fixture(root)
+        .execute(&list, &CancellationToken::new())
+        .await;
+    let mut assistant = Message::text(Role::Assistant, "");
+    assistant.content = vec![Content::ToolCall(raw)];
+    let mut history = vec![assistant, tool_message(list.id(), &page)];
+    let observe = desktop_call(
+        "get_app_state",
+        json!({"app":"Fixture","include_screenshot":false}),
+    );
+    let click = desktop_call("click", json!({"app":"Fixture","element_index":"7"}));
+    let (display, mut incoming) = tokio::sync::mpsc::channel(1);
+    for prompt in ["Inspect Fixture", "Use Fixture again"] {
+        let mut index = Extensions::discover(root, root, Some(tracker(root)), false);
+        let cancel = CancellationToken::new();
+        index
+            .computer
+            .attach(display.clone(), cancel.clone(), false);
+        history.push(Message::text(Role::User, prompt));
+        index.validate(&observe, &history).unwrap();
+        assert!(matches!(
+            index.validate(&click, &history),
+            Err(ToolError::StaleObservation(_))
+        ));
+        let (state, mut monitor) = tokio::join!(index.execute(&observe, &cancel), async {
+            let control = tokio::time::timeout(std::time::Duration::from_secs(5), incoming.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            control.ready.send(()).unwrap();
+            control.cursor
+        });
+        history.push(tool_message(observe.id(), &state));
+        index.validate(&click, &history).unwrap();
+        let receipt = index.execute(&click, &cancel).await;
+        assert!(matches!(&receipt, ToolOutcome::Success { result } if result["text"] == "clicked"));
+        history.push(tool_message(click.id(), &receipt));
+        monitor.borrow_and_update();
+        cancel.cancel();
+        assert!(index.computer.close().await);
+        assert!(monitor.changed().await.is_err());
+        assert!(!index.has_desktop_control());
+    }
+}
+
+#[tokio::test]
+async fn desktop_skill_provides_the_bundled_catalog_across_runs_but_never_live_input() {
+    let profile = crate::test_scratch();
+    let discover = || Extensions::discover(profile.path(), Path::new(""), None, false);
+    let (raw, skill) = call(SKILL, json!({"id":"computer-use"}));
+    let mut assistant = Message::text(Role::Assistant, "");
+    assistant.content = vec![Content::ToolCall(raw)];
+    let result = discover().execute(&skill, &CancellationToken::new()).await;
+    let history = [
+        assistant,
+        tool_message(skill.id(), &result),
+        Message::text(Role::User, "Continue in Fixture"),
+    ];
+    let next = discover();
+    let observe = desktop_call(
+        "get_app_state",
+        json!({"app":"Fixture","include_screenshot":false}),
+    );
+    next.validate(&observe, &history).unwrap();
+    let click = desktop_call(
+        "click",
+        json!({"app":"Fixture","element_index":"1","window_id":42}),
+    );
+    assert!(matches!(
+        next.validate(&click, &history),
+        Err(ToolError::StaleObservation(_))
+    ));
+    assert!(
+        desktop_fixture(profile.path())
+            .validate(&observe, &history)
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn built_in_computer_discovery_works_without_a_project_or_setup() {
     let profile = crate::test_scratch();
     let root = profile.path();

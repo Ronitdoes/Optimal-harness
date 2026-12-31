@@ -172,6 +172,12 @@ pub struct AgentState {
 }
 
 impl AgentState {
+    pub fn end_run(&mut self) {
+        self.invalidate();
+        self.steps = 0;
+        self.screenshots = 0;
+    }
+
     pub fn record_observation(&mut self, url: &str) -> String {
         self.next_obs_seq += 1;
         let id = format!("cef-{}", self.next_obs_seq);
@@ -293,6 +299,26 @@ mod tests {
         let n2 = next_nonce(1);
         assert_eq!(n1.len(), 32);
         assert_ne!(n1, n2);
+    }
+
+    #[test]
+    fn successive_runs_have_fresh_budgets_and_distinct_observations() {
+        let mut agent = AgentState::default();
+        let old = agent.record_observation("https://example.org/");
+        for _ in 0..MAX_STEPS {
+            agent.take_step().unwrap();
+        }
+        assert!(agent.take_step().is_err());
+        for _ in 0..MAX_SCREENSHOTS_PER_RUN {
+            assert!(agent.can_attach_screenshot(1));
+        }
+        assert!(!agent.can_attach_screenshot(1));
+        agent.end_run();
+        assert!(agent.must_observe);
+        assert!(agent.observation_id.is_none());
+        agent.take_step().unwrap();
+        assert!(agent.can_attach_screenshot(1));
+        assert_ne!(agent.record_observation("https://example.org/"), old);
     }
 
     #[test]

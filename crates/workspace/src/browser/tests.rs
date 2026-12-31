@@ -15,6 +15,205 @@ fn call(args: Value) -> ValidatedCall {
 }
 
 #[tokio::test]
+async fn browser_capacity_is_released_when_the_worker_exits() {
+    let owners = [(); 4].map(|_| Browser::default());
+    for owner in &owners {
+        *owner.worker.lock().unwrap() = Some(owner.spawn_worker().unwrap());
+    }
+    let next = Browser::default();
+    assert!(matches!(next.spawn_worker(), Err(Failure::BrowserLimit)));
+    owners[0].finish().await;
+    *next.worker.lock().unwrap() = Some(next.spawn_worker().unwrap());
+    next.finish().await;
+    for owner in &owners[1..] {
+        owner.finish().await;
+    }
+}
+
+fn stub_worker(owner: &Arc<Browser>, tabs: Vec<TabInfo>, active: u64) -> Worker {
+    let permit = registry::acquire_slot(Some(owner), true).unwrap();
+    let (input, events) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    let worker_stop = owner.stop.child_token();
+    let stop_for_thread = worker_stop.clone();
+    let suspending = Arc::new(AtomicBool::new(false));
+    let suspending_for_thread = suspending.clone();
+    let display = owner.display.clone();
+    let retained = tabs.iter().map(|tab| (tab.id, tab.url.clone())).collect();
+    display.0.send_replace(PanelState {
+        standalone: true,
+        manual: true,
+        active,
+        tabs,
+        retained: Arc::new(retained),
+        ..Default::default()
+    });
+    let thread = thread::Builder::new()
+        .name("optimal-browser-stub".into())
+        .spawn(move || {
+            let _permit = permit;
+            while !stop_for_thread.is_cancelled() {
+                match events.recv_timeout(Duration::from_millis(20)) {
+                    Ok(Event::Suspend | Event::Closed)
+                    | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !suspending_for_thread.load(Ordering::Acquire) {
+                display.close();
+            }
+        })
+        .unwrap();
+    Worker {
+        input,
+        thread,
+        stop: worker_stop,
+        suspending,
+    }
+}
+
+#[tokio::test]
+async fn lru_idle_browser_is_suspended_and_active_runs_are_never_interrupted() {
+    let a = Browser::conversation(None);
+    let b = Browser::conversation(None);
+    let c = Browser::conversation(None);
+    let d = Browser::conversation(None);
+    let e = Browser::conversation(None);
+    let f = Browser::conversation(None);
+    let g = Browser::default();
+
+    let tabs_c = vec![
+        TabInfo {
+            id: 2,
+            title: "First".into(),
+            url: "https://example.com/one".into(),
+        },
+        TabInfo {
+            id: 5,
+            title: "Second".into(),
+            url: "https://example.com/two".into(),
+        },
+        TabInfo {
+            id: 7,
+            title: "Blank".into(),
+            url: String::new(),
+        },
+    ];
+    for (owner, tabs, active) in [
+        (
+            &a,
+            vec![TabInfo {
+                id: 1,
+                title: "A".into(),
+                url: "https://a.example/".into(),
+            }],
+            1,
+        ),
+        (
+            &b,
+            vec![TabInfo {
+                id: 1,
+                title: "B".into(),
+                url: "https://b.example/".into(),
+            }],
+            1,
+        ),
+        (&c, tabs_c.clone(), 5),
+        (
+            &d,
+            vec![TabInfo {
+                id: 1,
+                title: "D".into(),
+                url: "https://d.example/".into(),
+            }],
+            1,
+        ),
+    ] {
+        *owner.worker.lock().unwrap() = Some(stub_worker(owner, tabs, active));
+    }
+
+    a.touch();
+    let active_b = b.conversation_run(false);
+
+    let worker_e = stub_worker(
+        &e,
+        vec![TabInfo {
+            id: 1,
+            title: "E".into(),
+            url: "https://e.example/".into(),
+        }],
+        1,
+    );
+    *e.worker.lock().unwrap() = Some(worker_e);
+
+    assert!(c.is_suspended());
+    assert!(!a.is_suspended());
+    assert!(!b.is_suspended());
+    assert!(!d.is_suspended());
+    assert!(!e.is_suspended());
+    let state_c = c.panel().state.borrow().clone();
+    assert!(!state_c.closed);
+    assert!(state_c.independent());
+    assert_eq!(state_c.active, 5);
+    assert_eq!(state_c.tabs.len(), 3);
+    assert_eq!(state_c.tabs[0].id, 2);
+    assert_eq!(state_c.tabs[1].id, 5);
+    assert_eq!(state_c.tabs[2].url, "");
+    assert!(c.select_tab(&state_c).is_none());
+    let saved_c = c.meta.lock().unwrap().saved.clone().unwrap();
+    assert_eq!(saved_c.active_tab, 5);
+    assert_eq!(saved_c.tabs.len(), 3);
+    assert_eq!(saved_c.tabs[0].url, "https://example.com/one");
+    assert_eq!(saved_c.tabs[1].url, "https://example.com/two");
+    assert_eq!(saved_c.tabs[2].url, "");
+
+    let worker_f = stub_worker(
+        &f,
+        vec![TabInfo {
+            id: 1,
+            title: "F".into(),
+            url: "https://f.example/".into(),
+        }],
+        1,
+    );
+    *f.worker.lock().unwrap() = Some(worker_f);
+    assert!(d.is_suspended());
+    assert!(!b.is_suspended());
+    assert!(!a.is_suspended());
+
+    let active_a = a.conversation_run(false);
+    let active_e = e.conversation_run(false);
+    let active_f = f.conversation_run(false);
+
+    assert!(matches!(g.spawn_worker(), Err(Failure::BrowserLimit)));
+    assert!(matches!(c.restore_blocking(), Err(Failure::BrowserLimit)));
+    let after_fail = c.panel().state.borrow().clone();
+    assert!(after_fail.suspended);
+    assert!(!after_fail.restoring);
+    assert_eq!(after_fail.tabs.len(), 3);
+    assert!(
+        after_fail
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("four runs")
+    );
+    assert!(!a.is_suspended());
+    assert!(!b.is_suspended());
+    assert!(!e.is_suspended());
+    assert!(!f.is_suspended());
+
+    active_b.finish().await;
+    active_a.finish().await;
+    active_e.finish().await;
+    active_f.finish().await;
+    for owner in [&a, &b, &c, &d, &e, &f, &g] {
+        owner.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn navigation_grants_are_scoped_and_cancelled_before_launch() {
     let driver = Browser::default();
     let open = call(json!({"action":"navigate","url":"http://localhost:8090/"}));
@@ -378,8 +577,171 @@ async fn managed_browser_loopback() {
         .unwrap();
     assert!(panel.state.borrow().closed);
     assert!(!panel.send(&current, Control::Resume));
+    conversation_handoff(&url, None).await;
     manual_tab_handoff(&url, &blocked).await;
     fixture.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated OPTIMAL_TEST_CEF_DIR with a browser-engine installation"]
+async fn cef_conversation_loopback() {
+    let dir = std::path::PathBuf::from(std::env::var_os("OPTIMAL_TEST_CEF_DIR").unwrap());
+    assert!(sidecar_protocol::locate_sidecar(&dir).is_some());
+    assert!(sidecar_protocol::sidecar_enabled());
+    let profile = tempfile::tempdir_in(&dir).unwrap();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = server.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0; 2048]).await;
+                let body = r#"<!doctype html><title>Fixture</title><input aria-label="Search" oninput="document.title='Saved';history.replaceState(null,'','#edited')">"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    conversation_handoff(&url, Some(profile.path().to_path_buf())).await;
+    fixture.abort();
+}
+
+async fn conversation_handoff(url: &str, profile: Option<std::path::PathBuf>) {
+    let engine = if profile.is_some() { "CEF" } else { "CDP" };
+    let other = Browser::conversation(profile.clone());
+    let extra = [(); 2].map(|_| Browser::conversation(profile.clone()));
+    let overflow = Browser::conversation(profile.clone());
+    let owner = Browser::conversation(profile);
+    let mut panel = owner.panel();
+    let first = owner.conversation_run(false);
+    assert!(owner.worker.lock().unwrap().is_none());
+    success(&first, json!({"action":"navigate","url":url})).await;
+    assert_eq!(panel.state.borrow().engine, Some(engine));
+    let page = success(&first, json!({"action":"new_tab","url":url})).await;
+    assert!(page["observation_id"].is_string(), "{page}");
+    let typed = success(
+        &first,
+        json!({"action":"type","ref":1,"text":"saved","observation_id":page["observation_id"]}),
+    )
+    .await;
+    assert_eq!(typed["elements"][0]["value"], "saved", "{typed}");
+    first.finish().await;
+    let idle = panel_wait(&mut panel, |s| s.independent() && s.manual).await;
+    assert_eq!(idle.tabs.len(), 2);
+    let separate = other.conversation_run(true);
+    assert_eq!(success(&separate, json!({})).await["tabs"], json!([]));
+    let opened = success(&separate, json!({"action":"navigate","url":url})).await;
+    assert_eq!(other.panel().state.borrow().engine, Some(engine));
+    assert!(other.panel().state.borrow().temporary_profile);
+    assert_eq!(opened["tabs"].as_array().unwrap().len(), 1);
+    assert_ne!(opened["elements"][0]["value"], "saved");
+    success(&separate, json!({"action":"new_tab","url":url})).await;
+    for chat in &extra {
+        let run = chat.conversation_run(true);
+        success(&run, json!({"action":"navigate","url":url})).await;
+        run.finish().await;
+    }
+    assert_eq!(
+        success(&separate, json!({})).await["tabs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    if engine == "CEF" {
+        assert_eq!(typed["url"], format!("{url}#edited"));
+        assert_eq!(idle.tabs[1].url, format!("{url}#edited"));
+        assert_eq!(idle.tabs[1].title, "Saved");
+    }
+    let unused = owner.conversation_run(true);
+    assert!(!unused.is_manual());
+    unused.finish().await;
+    assert!(panel.state.borrow().independent());
+    let next = owner.conversation_run(false);
+    assert!(next.requires_approval(&call(json!({}))));
+    let fresh = success(&next, json!({})).await;
+    assert_eq!(fresh["elements"][0]["value"], "saved");
+    assert_ne!(typed["observation_id"], fresh["observation_id"]);
+    assert_eq!(fresh["tabs"].as_array().unwrap().len(), 2);
+    assert!(!next.requires_approval(&call(json!({}))));
+    let switched = success(
+        &next,
+        json!({"action":"switch_tab","observation_id":fresh["observation_id"],"tab_id":1}),
+    )
+    .await;
+    assert_eq!(switched["active_tab"], 1);
+    assert!(matches!(
+        first
+            .execute(&call(json!({})), &CancellationToken::new())
+            .await,
+        ToolOutcome::Denied | ToolOutcome::Interrupted { .. }
+    ));
+    let state = panel.state.borrow().clone();
+    assert!(panel.send(&state, Control::TakeOver));
+    panel_wait(&mut panel, |state| state.shared() && state.manual).await;
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        next.execute(&call(json!({})), &cancelled).await,
+        ToolOutcome::Interrupted { .. }
+    ));
+    next.finish().await;
+    let idle = panel_wait(&mut panel, |state| state.independent() && state.manual).await;
+    assert_eq!(idle.active, 1);
+    extra[0].touch();
+    extra[1].touch();
+    let overflow_run = overflow.conversation_run(true);
+    success(&overflow_run, json!({"action":"navigate","url":url})).await;
+    assert!(owner.is_suspended());
+    assert_eq!(
+        success(&separate, json!({})).await["tabs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    overflow_run.finish().await;
+    assert!(owner.restore().await);
+    let restored = panel_wait(&mut panel, |state| !state.suspended && !state.restoring).await;
+    assert_eq!(restored.tabs.len(), 2);
+    assert_eq!(restored.active, 1);
+    let resumed = owner.conversation_run(false);
+    let resumed_obs = success(&resumed, json!({})).await;
+    assert_eq!(resumed_obs["tabs"].as_array().unwrap().len(), 2);
+    assert_eq!(resumed_obs["active_tab"], 1);
+    resumed.finish().await;
+    let idle = panel_wait(&mut panel, |state| state.independent() && state.manual).await;
+    for chat in extra {
+        chat.finish().await;
+    }
+    overflow.finish().await;
+    separate.finish().await;
+    other.finish().await;
+    let stale = owner.conversation_run(true);
+    assert!(panel.send(
+        &idle,
+        Control::Navigate {
+            url: format!("{url}private"),
+            new_tab: true
+        }
+    ));
+    panel_wait(&mut panel, |state| state.active == 3).await;
+    for grant in [stale, owner.conversation_run(true)] {
+        assert!(matches!(
+            grant
+                .execute(&call(json!({})), &CancellationToken::new())
+                .await,
+            ToolOutcome::Failed {
+                code: Some(Code::PermissionDenied),
+                ..
+            }
+        ));
+    }
+    assert!(panel.state.borrow().independent());
+    owner.finish().await;
+    assert!(panel.state.borrow().closed);
 }
 
 async fn manual_tab_handoff(url: &str, other: &str) {

@@ -237,7 +237,8 @@ impl Projection {
                         .prompt_tokens
                         .saturating_add(usage.completion_tokens)
                         .max(usage.total_tokens);
-                    cache.anchor = (saved == &format!("{:x}", cache.digest.clone().finalize()))
+                    cache.anchor = (saved
+                        == &crate::hex_lower(cache.digest.clone().finalize().as_slice()))
                         .then_some((measured, cache.local));
                 }
             }
@@ -283,7 +284,7 @@ pub(super) fn cached_usage_prefix(
             reasoning: request.reasoning,
         };
         hash_message(&mut digest, assistant, &prompt);
-        return format!("{:x}", digest.finalize());
+        return crate::hex_lower(digest.finalize().as_slice());
     }
     usage_prefix(provider, request, assistant)
 }
@@ -813,8 +814,8 @@ pub(super) fn read_output(history: &[Message], call: &ValidatedCall) -> ToolOutc
 
 fn argument_reference(batch: usize, part: usize, arguments: &str) -> String {
     format!(
-        "{batch}:args:{part}:{:x}",
-        Sha256::digest(arguments.as_bytes())
+        "{batch}:args:{part}:{}",
+        crate::hex_lower(Sha256::digest(arguments.as_bytes()).as_slice())
     )
 }
 
@@ -852,7 +853,10 @@ fn capture_truncated(result: &Value) -> bool {
 }
 
 fn output_reference(index: usize, text: &str) -> String {
-    format!("{index}:{:x}", Sha256::digest(text.as_bytes()))
+    format!(
+        "{index}:{}",
+        crate::hex_lower(Sha256::digest(text.as_bytes()).as_slice())
+    )
 }
 
 fn estimate_tokens(bytes: usize) -> u64 {
@@ -948,7 +952,7 @@ pub(super) fn usage_prefix(
     for message in request.messages.iter().chain([assistant]) {
         hash_message(&mut digest, message, &prompt);
     }
-    format!("{:x}", digest.finalize())
+    crate::hex_lower(digest.finalize().as_slice())
 }
 
 pub(super) fn request_prefix(messages: &[Message], prompt: &Prompt<'_>) -> [u8; 32] {
@@ -1006,7 +1010,17 @@ fn hash_message(digest: &mut Sha256, message: &Message, prompt: &Prompt<'_>) {
 }
 
 fn hash_json(digest: &mut Sha256, value: &impl serde::Serialize) {
-    serde_json::to_writer(&mut *digest, value).expect("serializable prompt");
+    struct HashWriter<'a>(&'a mut Sha256);
+    impl std::io::Write for HashWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(HashWriter(&mut *digest), value).expect("serializable prompt");
     digest.update(b"\x00");
 }
 
@@ -1032,7 +1046,7 @@ pub(super) fn estimate(messages: &[Message], prompt: &Prompt<'_>, allow_anchor: 
             hash_message(&mut digest, message, prompt);
         }
         if message.metadata.usage_prefix.as_deref()
-            == Some(format!("{:x}", digest.finalize()).as_str())
+            == Some(crate::hex_lower(digest.finalize().as_slice()).as_str())
         {
             let measured = usage
                 .prompt_tokens

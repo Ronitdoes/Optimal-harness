@@ -135,7 +135,7 @@ pub(in crate::storage::sqlite) fn checkpoint(
              ORDER BY sequence LIMIT 1 OFFSET ?3",
         )?
         .query_row(
-            params![session_id, head_id, checkpoint.through - 1],
+            params![session_id, head_id, (checkpoint.through - 1) as i64],
             |row| row.get(0),
         )?
     } else {
@@ -145,9 +145,10 @@ pub(in crate::storage::sqlite) fn checkpoint(
              WHERE e.kind = 'message'
              ORDER BY e.id LIMIT 1 OFFSET ?2"
         ))?
-        .query_row(params![run.branch, checkpoint.through - 1], |row| {
-            row.get(0)
-        })?
+        .query_row(
+            params![run.branch, (checkpoint.through - 1) as i64],
+            |row| row.get(0),
+        )?
     };
     let id = event(&tx, run, "compaction", checkpoint)?;
     tx.prepare_cached("INSERT INTO compactions VALUES (?1,?2)")?

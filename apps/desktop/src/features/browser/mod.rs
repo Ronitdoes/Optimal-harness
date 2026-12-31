@@ -22,6 +22,7 @@ use std::{sync::Arc, time::Duration};
 
 enum PaneEvent {
     Share,
+    Restore,
     ClearData,
     InstallCef,
     Close,
@@ -49,6 +50,15 @@ pub(crate) struct BrowserPane {
 }
 
 impl Desktop {
+    fn browser_owner(&self) -> Option<Arc<optimal_workspace::browser::Browser>> {
+        self.manual_browser.clone().or_else(|| {
+            self.connection
+                .0
+                .service
+                .conversation_browser(self.selected.as_ref()?)
+        })
+    }
+
     pub(crate) fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.browser.is_some() {
             self.browser_hidden = !self.browser_hidden;
@@ -56,9 +66,24 @@ impl Desktop {
             && !(self.transcript.activity.active && self.transcript.activity.browser)
         {
             let profile_dir = self.connection.0.service.browser_profile_dir();
-            self.manual_browser =
-                Some(optimal_workspace::browser::Browser::open_manual_with_profile(profile_dir));
-            self.browser_hidden = false;
+            let channel = self.channel.clone();
+            self.runtime.spawn(async move {
+                let browser =
+                    optimal_workspace::browser::Browser::open_manual_async(profile_dir).await;
+                let state = browser.panel().state.borrow().clone();
+                let outcome = if state.closed {
+                    Err(state.notice.unwrap_or_else(|| {
+                        "Could not open the browser. All four browser slots are in use by active runs."
+                            .into()
+                    }))
+                } else {
+                    Ok(browser)
+                };
+                let _ = channel
+                    .send(crate::app::Update::ManualBrowserOpened(outcome))
+                    .await;
+            });
+            return;
         } else {
             self.notice =
                 Some("The browser is in another chat. Return to that chat to manage it.".into());
@@ -89,8 +114,7 @@ impl Desktop {
             return;
         }
         self.tab_selection = self
-            .manual_browser
-            .as_ref()
+            .browser_owner()
             .and_then(|owner| owner.select_tab(&state));
         self.notice = self
             .tab_selection
@@ -100,12 +124,11 @@ impl Desktop {
     }
 
     pub(crate) fn sync_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let activity = &self.transcript.activity;
         let panel = self
             .selected
             .as_ref()
-            .filter(|_| activity.browser && activity.active)
             .and_then(|key| self.connection.0.service.browser_panel(key))
+            .filter(|panel| self.manual_browser.is_none() || panel.state.borrow().shared())
             .or_else(|| {
                 self.manual_browser
                     .as_ref()
@@ -132,13 +155,44 @@ impl Desktop {
             }
             return;
         }
+        let is_manual_panel = self
+            .manual_browser
+            .as_ref()
+            .is_some_and(|owner| owner.panel().state.same_channel(&panel.state));
+        if !is_manual_panel
+            && let Some(owner) = self
+                .selected
+                .as_ref()
+                .and_then(|key| self.connection.0.service.conversation_browser(key))
+        {
+            let (suspended, restoring) = {
+                let state = panel.state.borrow();
+                (state.suspended, state.restoring)
+            };
+            if suspended && !restoring {
+                self.runtime.spawn(async move {
+                    let _ = owner.restore().await;
+                });
+            } else {
+                owner.touch();
+            }
+        }
         let pane = cx.new(|cx| BrowserPane::new(panel, window, cx));
         cx.subscribe_in(&pane, window, |this, pane, event, window, cx| {
             match event {
                 PaneEvent::Share => this.share_current_tab(pane.read(cx).state.clone(), window, cx),
+                PaneEvent::Restore => {
+                    if let Some(owner) = this.browser_owner() {
+                        this.runtime.spawn(async move {
+                            let _ = owner.restore().await;
+                        });
+                    }
+                }
                 PaneEvent::ClearData => {
-                    let profile_dir = this.connection.0.service.browser_profile_dir();
-                    let browser = this.manual_browser.take();
+                    let profile_dir = this.connection.0.service.browser_profile_dir()
+                        .filter(|_| !pane.read(cx).state.temporary_profile);
+                    let browser = this.browser_owner();
+                    this.manual_browser = None;
                     this.tab_selection = None;
                     this.notice = Some("Clearing browser profile data.".into());
                     if let Some(profile_dir) = profile_dir {
@@ -184,7 +238,8 @@ impl Desktop {
                     }
                 }
                 PaneEvent::Close => {
-                    if let Some(browser) = this.manual_browser.take() {
+                    if let Some(browser) = this.browser_owner() {
+                        this.manual_browser = None;
                         this.tab_selection = None;
                         this.runtime.spawn(async move {
                             browser.finish().await;
@@ -200,6 +255,12 @@ impl Desktop {
         .detach();
         self.browser = Some(pane);
         self.browser_hidden = false;
+    }
+
+    pub(crate) fn browser_independent(&self, cx: &gpui_kit::App) -> bool {
+        self.browser
+            .as_ref()
+            .is_some_and(|pane| pane.read(cx).state.independent())
     }
 
     pub(crate) fn browser_manual(&self, cx: &gpui_kit::App) -> bool {
@@ -348,7 +409,8 @@ impl BrowserPane {
                             this.cursor.clear();
                         }
                         let was_ready = this.ready();
-                        if this.state.manual != state.manual
+                        if this.state.closed != state.closed
+                            || this.state.manual != state.manual
                             || this.state.shared() != state.shared()
                             || (!was_ready
                                 && (!state.tabs.is_empty()
