@@ -439,7 +439,7 @@ pub(super) fn bundled_catalog() -> ToolOutcome {
         catalog(
             COMPUTER_USE_SERVER,
             &bundled::IDENTITY,
-            computer_use::cua::catalog(),
+            computer_use::driver::catalog(),
             false,
         )
     });

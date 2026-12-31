@@ -68,7 +68,7 @@ fn parse(bytes: &[u8]) -> Option<(Metadata, &str)> {
 
 impl Extensions {
     pub(super) fn add_computer_use_skill(&mut self) {
-        let bytes = include_bytes!("computer-use/SKILL.md");
+        let bytes = include_bytes!("computer_use/SKILL.md");
         let (meta, _) = parse(bytes).expect("bundled computer-use skill");
         self.skill_bytes += meta.name.len() + meta.description.len() + 4;
         self.skills.insert(

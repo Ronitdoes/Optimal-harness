@@ -114,8 +114,11 @@ fn desktop_call(tool: &str, args: Value) -> ValidatedCall {
     .1
 }
 
+static DESKTOP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn computer_use_observation_and_action_share_one_process() {
+    let _desktop_guard = DESKTOP_TEST_LOCK.lock().await;
     let tmp = crate::test_scratch();
     let mut index = desktop_fixture(tmp.path());
     let cancel = CancellationToken::new();
@@ -309,6 +312,7 @@ async fn computer_use_cancel_after_dispatch(index: &Extensions, observe: &Valida
 
 #[tokio::test]
 async fn subsequent_desktop_run_reacquires_control_and_reuses_only_the_catalog() {
+    let _desktop_guard = DESKTOP_TEST_LOCK.lock().await;
     let profile = crate::test_scratch();
     let root = profile.path();
     let (raw, list) = call(LIST, json!({"server":COMPUTER}));
@@ -459,7 +463,7 @@ async fn built_in_computer_discovery_works_without_a_project_or_setup() {
         json!({"app":"Fixture","window_id":47,"query":"Editor|Save","full":true,"include_screenshot":false}),
     );
     index.validate(&filtered, &history).unwrap();
-    let skill = include_str!("computer-use/SKILL.md");
+    let skill = include_str!("computer_use/SKILL.md");
     let mut examples = 0;
     for sample in skill
         .split('`')

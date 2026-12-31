@@ -13,7 +13,7 @@ use tokio::{
     time::Instant,
 };
 
-pub(super) mod cua;
+pub(super) mod driver;
 
 static DESKTOP: Semaphore = Semaphore::const_new(1);
 const MAX_AGE: Duration = Duration::from_secs(120);
@@ -124,7 +124,7 @@ pub(in crate::service) struct Controller {
     display: Option<(mpsc::Sender<ComputerControl>, CancellationToken)>,
     lease: Mutex<Option<ControlLease>>,
     observation: Mutex<Option<Observation>>,
-    native: Mutex<Option<cua::Session>>,
+    native: Mutex<Option<driver::Session>>,
     launched: std::sync::Mutex<BTreeSet<String>>,
 }
 
