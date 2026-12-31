@@ -51,6 +51,30 @@ pub(super) struct SidecarBackend {
     click_seq: u64,
     scroll_seq: u64,
     frame_slots: Option<tempfile::TempDir>,
+    exited: bool,
+}
+
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn initial_control_message(standalone: bool) -> Option<SidecarHostMsg> {
+    (!standalone).then_some(SidecarHostMsg::Resume)
+}
+
+fn shutdown_child(child: &mut Child, input: &SyncSender<SidecarHostMsg>) {
+    let _ = input.try_send(SidecarHostMsg::Shutdown);
+    let deadline = Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(SHUTDOWN_POLL_INTERVAL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
 }
 
 fn read_frame_slot(
@@ -130,7 +154,11 @@ impl SidecarBackend {
             click_seq: 0,
             scroll_seq: 0,
             frame_slots,
+            exited: false,
         };
+        backend.display.0.send_modify(|state| {
+            state.manual = standalone;
+        });
         let profile_dir = options
             .profile_dir
             .as_ref()
@@ -145,6 +173,9 @@ impl SidecarBackend {
             automatic: backend.manual_origin_allowed,
             allowed_origins: backend.origins.lock().unwrap().iter().cloned().collect(),
         })?;
+        if let Some(msg) = initial_control_message(standalone) {
+            backend.send(msg)?;
+        }
         Ok(backend)
     }
 
@@ -661,6 +692,7 @@ impl Backend for SidecarBackend {
         if let Some(step) = first {
             self.start_step(step);
         }
+        let mut got_closed = false;
         while !self.stop.is_cancelled() {
             if let Some(loan) = &self.loan
                 && loan.stop.is_cancelled()
@@ -670,7 +702,17 @@ impl Backend for SidecarBackend {
             }
             self.poll_pending_step();
             let Ok(event) = self.events.recv_timeout(Duration::from_millis(50)) else {
-                if self.child.try_wait().ok().flatten().is_some() {
+                if let Ok(Some(status)) = self.child.try_wait() {
+                    self.exited = true;
+                    if !self.stop.is_cancelled() && !got_closed {
+                        self.display.0.send_modify(|state| {
+                            if state.notice.is_none() {
+                                state.notice = Some(format!(
+                                    "CEF browser engine exited unexpectedly ({status})."
+                                ));
+                            }
+                        });
+                    }
                     break;
                 }
                 continue;
@@ -679,8 +721,15 @@ impl Backend for SidecarBackend {
                 Event::Control(command) => self.handle_control(command.input),
                 Event::Packet(packet) => {
                     let Ok(msg) = serde_json::from_value::<SidecarEngineMsg>(packet) else {
+                        self.display.0.send_modify(|state| {
+                            state.notice =
+                                Some("CEF browser engine sent an invalid message.".into());
+                        });
                         break;
                     };
+                    if matches!(msg, SidecarEngineMsg::Closed) {
+                        got_closed = true;
+                    }
                     if !self.handle_engine_msg(msg) {
                         break;
                     }
@@ -693,15 +742,26 @@ impl Backend for SidecarBackend {
                 }
                 Event::Release(id) => self.detach(id),
                 Event::Open => {}
-                Event::Closed => break,
+                Event::Closed => {
+                    if !self.stop.is_cancelled() && !got_closed {
+                        self.display.0.send_modify(|state| {
+                            if state.notice.is_none() {
+                                state.notice =
+                                    Some("CEF browser engine closed unexpectedly.".into());
+                            }
+                        });
+                    }
+                    break;
+                }
             }
         }
         if let Some(pending) = self.pending_step.take() {
             let _ = pending.step.reply.send(Failure::Closed.outcome());
         }
-        let _ = self.send(SidecarHostMsg::Shutdown);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.exited {
+            shutdown_child(&mut self.child, &self.input);
+            self.exited = true;
+        }
     }
 }
 
@@ -743,9 +803,10 @@ fn write_loop(mut stdin: ChildStdin, rx: Receiver<SidecarHostMsg>) {
 
 impl Drop for SidecarBackend {
     fn drop(&mut self) {
-        let _ = self.input.try_send(SidecarHostMsg::Shutdown);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.exited {
+            shutdown_child(&mut self.child, &self.input);
+            self.exited = true;
+        }
     }
 }
 
@@ -784,6 +845,7 @@ mod tests {
             click_seq: 0,
             scroll_seq: 0,
             frame_slots: None,
+            exited: true,
         };
         drop(event_tx);
 
@@ -862,6 +924,7 @@ mod tests {
             click_seq: 0,
             scroll_seq: 0,
             frame_slots: None,
+            exited: true,
         };
 
         assert!(backend.handle_engine_msg(SidecarEngineMsg::Cursor {
@@ -960,6 +1023,7 @@ mod tests {
             click_seq: 0,
             scroll_seq: 0,
             frame_slots: None,
+            exited: true,
         };
 
         let (reply, mut attached) = tokio::sync::oneshot::channel();
@@ -1034,5 +1098,11 @@ mod tests {
         assert!(read_frame_slot(dir.path(), MAX_FRAME_SLOTS, 2, 1, bytes.len() as u64).is_none());
         assert!(read_frame_slot(dir.path(), 0, 2, 2, bytes.len() as u64).is_none());
         assert!(read_frame_slot(dir.path(), 0, MAX_SLOT_WIDTH + 1, 1, 0).is_none());
+    }
+
+    #[test]
+    fn initial_control_resumes_only_agent_owned_sessions() {
+        assert_eq!(initial_control_message(false), Some(SidecarHostMsg::Resume));
+        assert_eq!(initial_control_message(true), None);
     }
 }

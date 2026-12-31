@@ -358,6 +358,11 @@ fn serve(
         .map(|step| step.cancel.clone())
         .unwrap_or_default();
     let Ok(_lease) = CONTROLLER.try_lock() else {
+        display.0.send_modify(|state| {
+            state.notice = Some(
+                "Browser is busy in another chat or still closing. Try again in a moment.".into(),
+            );
+        });
         if let Some(step) = first {
             let _ = step.reply.send(Failure::Busy.outcome());
         }

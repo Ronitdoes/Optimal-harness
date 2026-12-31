@@ -1,5 +1,15 @@
 use super::*;
 
+fn closed_message(state: &PanelState) -> &str {
+    if let Some(notice) = state.notice.as_deref().filter(|text| !text.is_empty()) {
+        notice
+    } else if state.engine == Some("CEF") {
+        "CEF browser engine closed."
+    } else {
+        "Browser closed. Check that Chrome, Edge, Brave or Chromium is installed."
+    }
+}
+
 fn position(bounds: Bounds<Pixels>, point: Point<Pixels>, size: (f64, f64)) -> (f64, f64) {
     let axis = |distance: Pixels, extent: Pixels, pixels: f64| {
         let fraction = f64::from(f32::from(distance) / f32::from(extent).max(1.));
@@ -131,7 +141,7 @@ impl BrowserPane {
                 self.image.is_none() || self.state.independent() && self.current_url().is_empty(),
                 |el| {
                     el.child(muted(if self.state.closed {
-                        "Browser closed. Check that Chrome, Edge, Brave or Chromium is installed."
+                        closed_message(&self.state)
                     } else if self.state.independent() && self.current_url().is_empty() {
                         "Enter an address above to start browsing"
                     } else if self.state.tabs.is_empty() {
@@ -222,6 +232,19 @@ impl BrowserPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closed_message_prefers_notice_and_engine() {
+        let mut state = PanelState::default();
+        state.closed = true;
+        assert_eq!(
+            closed_message(&state),
+            "Browser closed. Check that Chrome, Edge, Brave or Chromium is installed."
+        );
+        state.engine = Some("CEF");
+        assert_eq!(closed_message(&state), "CEF browser engine closed.");
+        state.notice = Some("Browser is busy in another chat.".into());
+        assert_eq!(closed_message(&state), "Browser is busy in another chat.");
+    }
     #[test]
     fn pointer_coordinates_follow_the_scaled_frame_and_clip_drag_release() {
         let bounds = Bounds::new(
