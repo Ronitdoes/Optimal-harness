@@ -12,6 +12,11 @@ pub const MAX_CONTROL_LINE_BYTES: usize = 512 * 1024;
 pub const MAX_FRAME_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SCREENSHOT_BASE64_BYTES: usize = 512 * 1024;
 pub const MAX_SCREENSHOTS_PER_RUN: usize = 12;
+pub const MAX_FRAME_SLOTS: u8 = 2;
+pub const MAX_SLOT_WIDTH: u32 = 1920;
+pub const MAX_SLOT_HEIGHT: u32 = 1200;
+pub const BMP_HEADER_BYTES: usize = 54;
+pub const DEFAULT_SIDECAR_MANIFEST_URL: &str = "https://github.com/Ronitdoes/Optimal-harness/releases/latest/download/browser-engine-index.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +96,8 @@ pub enum SidecarHostMsg {
         protocol_version: u32,
         profile_dir: Option<String>,
         allow_persistent_profile: bool,
+        #[serde(default)]
+        frame_slot_dir: Option<String>,
     },
     SetOriginPolicy {
         automatic: bool,
@@ -181,6 +188,15 @@ pub enum SidecarEngineMsg {
         height: u32,
         format: SidecarFrameFormat,
         data_b64: String,
+    },
+    FrameSlot {
+        tab_id: u64,
+        slot: u8,
+        seq: u64,
+        width: u32,
+        height: u32,
+        format: SidecarFrameFormat,
+        byte_len: u64,
     },
     TabsChanged {
         active_tab: u64,
@@ -284,8 +300,16 @@ fn validate_target_map(map: &BTreeMap<String, SidecarTarget>) -> Result<(), &'st
 }
 
 pub fn sidecar_enabled() -> bool {
-    std::env::var_os("OPTIMAL_BROWSER_ENGINE")
-        .is_some_and(|value| value.eq_ignore_ascii_case("cef"))
+    !std::env::var_os("OPTIMAL_BROWSER_ENGINE")
+        .is_some_and(|value| value.eq_ignore_ascii_case("cdp"))
+}
+
+pub fn sidecar_manifest_url() -> String {
+    std::env::var("OPTIMAL_BROWSER_ENGINE_MANIFEST")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| value.starts_with("https://"))
+        .unwrap_or_else(|| DEFAULT_SIDECAR_MANIFEST_URL.to_owned())
 }
 
 pub(super) fn sidecar_binary_in(root: &Path) -> PathBuf {
@@ -335,6 +359,7 @@ mod tests {
             protocol_version: SIDECAR_PROTOCOL_VERSION,
             profile_dir: Some("/tmp/profile".into()),
             allow_persistent_profile: true,
+            frame_slot_dir: Some("/tmp/frames".into()),
         };
         let encoded = serde_json::to_string(&host).unwrap();
         assert_eq!(

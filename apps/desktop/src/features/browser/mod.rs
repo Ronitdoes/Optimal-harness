@@ -23,6 +23,7 @@ use std::{sync::Arc, time::Duration};
 enum PaneEvent {
     Share,
     ClearData,
+    InstallCef,
     Close,
     Hide,
     Stop,
@@ -156,6 +157,32 @@ impl Desktop {
                         });
                     }
                 }
+                PaneEvent::InstallCef => {
+                    if let Some(data_dir) = this
+                        .connection
+                        .0
+                        .service
+                        .browser_profile_dir()
+                        .and_then(|dir| dir.parent().map(std::path::Path::to_path_buf))
+                    {
+                        let manifest_url =
+                            optimal_workspace::browser::sidecar_protocol::sidecar_manifest_url();
+                        this.notice = Some("Downloading CEF browser engine…".into());
+                        let channel = this.channel.clone();
+                        this.runtime.spawn(async move {
+                            let message = match optimal_workspace::browser::sidecar_install::download_and_install(
+                                &manifest_url,
+                                &data_dir,
+                            )
+                            .await
+                            {
+                                Ok(_) => "CEF browser engine installed. Reopen the browser to use it.".into(),
+                                Err(error) => format!("Could not install CEF engine: {error}"),
+                            };
+                            let _ = channel.send(crate::app::Update::BrowserNotice(message)).await;
+                        });
+                    }
+                }
                 PaneEvent::Close => {
                     if let Some(browser) = this.manual_browser.take() {
                         this.tab_selection = None;
@@ -251,31 +278,53 @@ impl BrowserPane {
         let renderer = cx.svg_renderer().clone();
         let task = cx.spawn(async move |this, cx| {
             let mut last: Option<Arc<str>> = None;
+            let mut last_seq: Option<u64> = None;
             while updates.changed().await.is_ok() {
                 let state = updates.borrow_and_update().clone();
-                let same = match (&state.frame, &last) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    (None, None) => true,
-                    _ => false,
-                };
-                last = state.frame.clone();
-                let image = if !same && let Some(frame) = state.frame.clone() {
-                    let renderer = renderer.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let bytes = STANDARD.decode(frame.as_bytes()).ok()?;
-                            let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                                ImageFormat::Png
-                            } else {
-                                ImageFormat::Jpeg
-                            };
-                            Image::from_bytes(format, bytes)
-                                .to_image_data(renderer)
-                                .ok()
-                        })
-                        .await
+                let (same, image) = if let Some(raw) = state.raw_frame.clone() {
+                    let same = last_seq == Some(raw.seq);
+                    last_seq = Some(raw.seq);
+                    last = None;
+                    let image = if !same {
+                        let renderer = renderer.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                Image::from_bytes(ImageFormat::Bmp, raw.bytes.to_vec())
+                                    .to_image_data(renderer)
+                                    .ok()
+                            })
+                            .await
+                    } else {
+                        None
+                    };
+                    (same, image)
                 } else {
-                    None
+                    last_seq = None;
+                    let same = match (&state.frame, &last) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    last = state.frame.clone();
+                    let image = if !same && let Some(frame) = state.frame.clone() {
+                        let renderer = renderer.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let bytes = STANDARD.decode(frame.as_bytes()).ok()?;
+                                let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                    ImageFormat::Png
+                                } else {
+                                    ImageFormat::Jpeg
+                                };
+                                Image::from_bytes(format, bytes)
+                                    .to_image_data(renderer)
+                                    .ok()
+                            })
+                            .await
+                    } else {
+                        None
+                    };
+                    (same, image)
                 };
                 let closed = state.closed;
                 if this

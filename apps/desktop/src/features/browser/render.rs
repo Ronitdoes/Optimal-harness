@@ -35,6 +35,32 @@ impl BrowserPane {
                         "Browser"
                     }),
             )
+            .when_some(self.state.engine, |bar, engine| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .bg(rgba(SUMMARY_BADGE))
+                        .border_1()
+                        .border_color(rgba(SUMMARY_BADGE_BORDER))
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(engine),
+                )
+            })
+            .when(
+                self.state.independent() && self.state.engine == Some("CDP"),
+                |bar| {
+                    bar.child(
+                        button("install-cef-engine", "Install CEF")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::InstallCef))),
+                    )
+                },
+            )
             .when(
                 self.state.independent() && ready && !self.current_url().is_empty(),
                 |bar| {

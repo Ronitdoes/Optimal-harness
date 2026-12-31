@@ -1,13 +1,14 @@
 use crate::{
     agent::{
         AgentState, build_observe_script, build_point_script, build_search_script, key_spec,
-        next_nonce, wrap_reply_script,
+        next_nonce, wrap_eval_script,
     },
     policy::{OriginPolicy, is_about_blank},
     profile::{CookieKey, Profile},
     protocol::{
         AgentAction, AgentRequest, ENGINE_VERSION, EngineMsg, FrameFormat, HostMsg,
-        MAX_SCREENSHOT_BASE64_BYTES, PROTOCOL_VERSION, Tab,
+        MAX_FRAME_SLOTS, MAX_SCREENSHOT_BASE64_BYTES, PROTOCOL_VERSION, Tab,
+        write_top_down_bmp_slot,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -18,29 +19,30 @@ use cef::{
     ImplClient, ImplCommandLine, ImplDisplayHandler, ImplFrame, ImplJsdialogCallback,
     ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue, ImplLoadHandler, ImplProcessMessage,
     ImplRenderHandler, ImplRenderProcessHandler, ImplRequest, ImplRequestHandler,
-    ImplResourceRequestHandler, ImplV8Context, ImplV8Handler, ImplV8Value, JsdialogHandler,
-    JsdialogType, LifeSpanHandler, LoadHandler, MouseButtonType, MouseEvent, PaintElementType,
-    PopupFeatures, ProcessId, ProcessMessage, Rect, RenderHandler, RenderProcessHandler, Request,
-    RequestHandler, ResourceRequestHandler, ReturnValue, ScreenInfo, Settings, V8Context,
-    V8Handler, V8Value, WindowInfo, WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler,
-    WrapClient, WrapDisplayHandler, WrapJsdialogHandler, WrapLifeSpanHandler, WrapLoadHandler,
-    WrapRenderHandler, WrapRenderProcessHandler, WrapRequestHandler, WrapResourceRequestHandler,
-    WrapV8Handler, sys, wrap_app, wrap_browser_process_handler, wrap_client, wrap_display_handler,
-    wrap_jsdialog_handler, wrap_life_span_handler, wrap_load_handler, wrap_render_handler,
-    wrap_render_process_handler, wrap_request_handler, wrap_resource_request_handler,
-    wrap_v8_handler,
+    ImplResourceRequestHandler, ImplV8Context, ImplV8Value, JsdialogHandler, JsdialogType,
+    LifeSpanHandler, LoadHandler, MouseButtonType, MouseEvent, PaintElementType, PopupFeatures,
+    ProcessId, ProcessMessage, Rect, RenderHandler, RenderProcessHandler, Request, RequestHandler,
+    ResourceRequestHandler, ReturnValue, ScreenInfo, Settings, V8Context, WindowInfo,
+    WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient, WrapDisplayHandler,
+    WrapJsdialogHandler, WrapLifeSpanHandler, WrapLoadHandler, WrapRenderHandler,
+    WrapRenderProcessHandler, WrapRequestHandler, WrapResourceRequestHandler, sys, wrap_app,
+    wrap_browser_process_handler, wrap_client, wrap_display_handler, wrap_jsdialog_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_render_handler, wrap_render_process_handler,
+    wrap_request_handler, wrap_resource_request_handler,
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender},
     },
 };
 
 const MAX_PAINT_DIMENSION: i32 = 4096;
+const AGENT_EVAL_MSG: &str = "optimal.agent_eval";
 const AGENT_REPLY_MSG: &str = "optimal.agent_reply";
 
 const STRIPPED_SWITCHES: &[&str] = &[
@@ -113,13 +115,15 @@ pub struct ViewSize {
     pub scale: f32,
 }
 
+type LastFrame = Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>;
+
 struct ManagedTab {
     id: u64,
     browser: Browser,
     title: String,
     url: String,
     view: Arc<Mutex<ViewSize>>,
-    last_png: Arc<Mutex<Option<String>>>,
+    last_bgra: LastFrame,
 }
 
 enum PendingKind {
@@ -146,6 +150,8 @@ pub struct Runtime {
     profile: Profile,
     policy: Arc<SharedPolicy>,
     out: Out,
+    frame_slot_dir: Option<PathBuf>,
+    frame_seq: Arc<AtomicU64>,
     tabs: BTreeMap<u64, ManagedTab>,
     active_tab: u64,
     next_tab_id: u64,
@@ -206,6 +212,7 @@ impl Runtime {
     pub fn initialize(
         profile_dir: Option<&std::path::Path>,
         allow_persistent: bool,
+        frame_slot_dir: Option<PathBuf>,
         out_tx: std::sync::mpsc::SyncSender<EngineMsg>,
         windows_sandbox_info: *mut std::ffi::c_void,
         main_args_override: Option<cef::MainArgs>,
@@ -312,6 +319,8 @@ impl Runtime {
                 manual: AtomicBool::new(true),
             }),
             out,
+            frame_slot_dir,
+            frame_seq: Arc::new(AtomicU64::new(0)),
             tabs: BTreeMap::new(),
             active_tab: 0,
             next_tab_id: 1,
@@ -553,6 +562,44 @@ impl Runtime {
         });
     }
 
+    fn eval_agent_script(
+        &mut self,
+        tab_id: u64,
+        request_id: u64,
+        expression: &str,
+        kind: PendingKind,
+    ) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            self.send_agent_err(request_id, "stale_observation", "No active tab.");
+            return;
+        };
+        let Some(frame) = tab.browser.main_frame() else {
+            self.send_agent_err(request_id, "stale_observation", "No main frame.");
+            return;
+        };
+        let nonce = next_nonce(request_id);
+        let script = wrap_eval_script(expression);
+        let Some(mut msg) = cef::process_message_create(Some(&CefString::from(AGENT_EVAL_MSG)))
+        else {
+            self.send_agent_err(request_id, "stale_observation", "Could not dispatch step.");
+            return;
+        };
+        let Some(list) = msg.argument_list() else {
+            self.send_agent_err(request_id, "stale_observation", "Could not dispatch step.");
+            return;
+        };
+        list.set_string(0, Some(&CefString::from(request_id.to_string().as_str())));
+        list.set_string(1, Some(&CefString::from(nonce.as_str())));
+        list.set_string(2, Some(&CefString::from(script.as_str())));
+        self.pending_agent = Some(PendingAgent {
+            request_id,
+            nonce,
+            tab_id,
+            kind,
+        });
+        frame.send_process_message(sys::cef_process_id_t::PID_RENDERER.into(), Some(&mut msg));
+    }
+
     fn handle_agent_step(&mut self, request_id: u64, request: AgentRequest) {
         if self.policy.manual.load(Ordering::Acquire) {
             self.send_agent_err(request_id, "stale_observation", "Manual control is active.");
@@ -572,32 +619,12 @@ impl Runtime {
                 text_offset,
                 screenshot,
             } => {
-                let tab_id = self.active_tab;
-                let Some(tab) = self.tabs.get(&tab_id) else {
-                    self.send_agent_err(request_id, "stale_observation", "No active tab.");
-                    return;
-                };
-                let Some(frame) = tab.browser.main_frame() else {
-                    self.send_agent_err(request_id, "stale_observation", "No main frame.");
-                    return;
-                };
-                let nonce = next_nonce(request_id);
-                let script = wrap_reply_script(
+                let expr = build_observe_script(offset, text_offset);
+                self.eval_agent_script(
+                    self.active_tab,
                     request_id,
-                    &nonce,
-                    &build_observe_script(offset, text_offset),
-                );
-                let script_url = CefString::from("optimal-agent-observe.js");
-                self.pending_agent = Some(PendingAgent {
-                    request_id,
-                    nonce,
-                    tab_id,
-                    kind: PendingKind::Observe { screenshot },
-                });
-                frame.execute_java_script(
-                    Some(&CefString::from(script.as_str())),
-                    Some(&script_url),
-                    1,
+                    &expr,
+                    PendingKind::Observe { screenshot },
                 );
             }
             AgentRequest::Act { action } => {
@@ -731,29 +758,12 @@ impl Runtime {
                         }
                     }
                     AgentAction::WaitFor { text, .. } => {
-                        let tab_id = self.active_tab;
-                        let Some(tab) = self.tabs.get(&tab_id) else {
-                            self.send_agent_err(request_id, "stale_observation", "No active tab.");
-                            return;
-                        };
-                        let Some(frame) = tab.browser.main_frame() else {
-                            self.send_agent_err(request_id, "stale_observation", "No main frame.");
-                            return;
-                        };
-                        let nonce = next_nonce(request_id);
-                        let script =
-                            wrap_reply_script(request_id, &nonce, &build_search_script(&text));
-                        let script_url = CefString::from("optimal-agent-search.js");
-                        self.pending_agent = Some(PendingAgent {
+                        let expr = build_search_script(&text);
+                        self.eval_agent_script(
+                            self.active_tab,
                             request_id,
-                            nonce,
-                            tab_id,
-                            kind: PendingKind::Search,
-                        });
-                        frame.execute_java_script(
-                            Some(&CefString::from(script.as_str())),
-                            Some(&script_url),
-                            1,
+                            &expr,
+                            PendingKind::Search,
                         );
                     }
                     action @ (AgentAction::Click { .. }
@@ -767,29 +777,12 @@ impl Runtime {
                             AgentAction::PressKey { r#ref, .. } => (*r#ref, "press_key"),
                             _ => unreachable!(),
                         };
-                        let tab_id = self.active_tab;
-                        let Some(tab) = self.tabs.get(&tab_id) else {
-                            self.send_agent_err(request_id, "stale_observation", "No active tab.");
-                            return;
-                        };
-                        let Some(frame) = tab.browser.main_frame() else {
-                            self.send_agent_err(request_id, "stale_observation", "No main frame.");
-                            return;
-                        };
-                        let nonce = next_nonce(request_id);
-                        let script =
-                            wrap_reply_script(request_id, &nonce, &build_point_script(index, kind));
-                        let script_url = CefString::from("optimal-agent-point.js");
-                        self.pending_agent = Some(PendingAgent {
+                        let expr = build_point_script(index, kind);
+                        self.eval_agent_script(
+                            self.active_tab,
                             request_id,
-                            nonce,
-                            tab_id,
-                            kind: PendingKind::Point { action },
-                        });
-                        frame.execute_java_script(
-                            Some(&CefString::from(script.as_str())),
-                            Some(&script_url),
-                            1,
+                            &expr,
+                            PendingKind::Point { action },
                         );
                     }
                 }
@@ -846,7 +839,8 @@ impl Runtime {
                 let screenshot_b64 = if screenshot {
                     self.tabs
                         .get(&pending.tab_id)
-                        .and_then(|tab| tab.last_png.lock().unwrap().clone())
+                        .and_then(|tab| tab.last_bgra.lock().unwrap().clone())
+                        .and_then(|(w, h, bgra)| encode_png_b64(w, h, &bgra))
                         .filter(|b64| self.agent.can_attach_screenshot(b64.len()))
                 } else {
                     None
@@ -983,11 +977,13 @@ impl Runtime {
             height: self.view_size.1,
             scale: self.view_size.2,
         }));
-        let last_png = Arc::new(Mutex::new(None));
+        let last_bgra = Arc::new(Mutex::new(None));
         let mut client = TabClient::new(
             tab_id,
             view.clone(),
-            last_png.clone(),
+            last_bgra.clone(),
+            self.frame_slot_dir.clone(),
+            self.frame_seq.clone(),
             self.policy.clone(),
             self.out.clone(),
             self.agent_reply_tx.clone(),
@@ -1017,7 +1013,7 @@ impl Runtime {
                     title: String::new(),
                     url: url.to_owned(),
                     view,
-                    last_png,
+                    last_bgra,
                 },
             );
             self.active_tab = tab_id;
@@ -1124,89 +1120,103 @@ wrap_app! {
     }
 }
 
-wrap_v8_handler! {
-    struct AgentReplyV8Handler {}
-    impl V8Handler {
-        fn execute(
+wrap_render_process_handler! {
+    struct OptimalRenderProcessHandler {}
+    impl RenderProcessHandler {
+        fn on_process_message_received(
             &self,
-            _name: Option<&cef::CefStringUtf16>,
-            _object: Option<&mut V8Value>,
-            arguments: Option<&[Option<V8Value>]>,
-            _retval: Option<&mut Option<V8Value>>,
-            _exception: Option<&mut cef::CefStringUtf16>,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
-            let Some(args) = arguments else { return 1 };
-            let request_id = args
-                .first()
-                .and_then(|v| v.as_ref())
-                .map(|v| v.int_value().max(0) as u64)
-                .unwrap_or(0);
-            let nonce = args
-                .get(1)
-                .and_then(|v| v.as_ref())
-                .filter(|v| v.is_string() != 0)
-                .map(|v| CefString::from(&v.string_value()).to_string())
-                .unwrap_or_default();
-            let payload = args
-                .get(2)
-                .and_then(|v| v.as_ref())
-                .filter(|v| v.is_string() != 0)
-                .map(|v| CefString::from(&v.string_value()).to_string())
-                .unwrap_or_default();
-            if request_id == 0 || nonce.len() != 32 || payload.len() > 512 * 1024 {
+            if source_process != ProcessId::from(sys::cef_process_id_t::PID_BROWSER) {
+                return 0;
+            }
+            let (Some(frame), Some(msg)) = (frame, message) else {
+                return 0;
+            };
+            if frame.is_main() == 0 {
+                return 0;
+            }
+            let name = CefString::from(&msg.name()).to_string();
+            if name != AGENT_EVAL_MSG {
+                return 0;
+            }
+            let Some(args) = msg.argument_list() else {
+                return 1;
+            };
+            if args.size() < 3 {
                 return 1;
             }
-            if let Some(frame) = cef::v8_context_get_current_context()
-                .and_then(|ctx| ctx.frame())
-                .filter(|frame| frame.is_main() != 0)
-                && let Some(mut msg) =
-                    cef::process_message_create(Some(&CefString::from(AGENT_REPLY_MSG)))
-                && let Some(list) = msg.argument_list()
+            let request_id = CefString::from(&args.string(0)).to_string();
+            let nonce = CefString::from(&args.string(1)).to_string();
+            let script = CefString::from(&args.string(2)).to_string();
+            let payload = eval_in_frame(frame, &script);
+            if let Some(mut reply) =
+                cef::process_message_create(Some(&CefString::from(AGENT_REPLY_MSG)))
+                && let Some(list) = reply.argument_list()
             {
-                list.set_string(0, Some(&CefString::from(request_id.to_string().as_str())));
+                list.set_string(0, Some(&CefString::from(request_id.as_str())));
                 list.set_string(1, Some(&CefString::from(nonce.as_str())));
                 list.set_string(2, Some(&CefString::from(payload.as_str())));
-                frame.send_process_message(sys::cef_process_id_t::PID_BROWSER.into(), Some(&mut msg));
+                frame.send_process_message(
+                    sys::cef_process_id_t::PID_BROWSER.into(),
+                    Some(&mut reply),
+                );
             }
             1
         }
     }
 }
 
-wrap_render_process_handler! {
-    struct OptimalRenderProcessHandler {}
-    impl RenderProcessHandler {
-        fn on_context_created(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            context: Option<&mut V8Context>,
-        ) {
-            let (Some(frame), Some(ctx)) = (frame, context) else {
-                return;
-            };
-            if frame.is_main() == 0 {
-                return;
-            }
-            if ctx.enter() == 0 {
-                return;
-            }
-            if let Some(global) = ctx.global() {
-                let mut handler = AgentReplyV8Handler::new();
-                if let Some(mut func) = cef::v8_value_create_function(
-                    Some(&CefString::from("__optimal_agent_reply")),
-                    Some(&mut handler),
-                ) {
-                    global.set_value_bykey(
-                        Some(&CefString::from("__optimal_agent_reply")),
-                        Some(&mut func),
-                        sys::cef_v8_propertyattribute_t::V8_PROPERTY_ATTRIBUTE_NONE.into(),
-                    );
-                }
-            }
-            let _ = ctx.exit();
-        }
+fn eval_in_frame(frame: &mut Frame, script: &str) -> String {
+    let Some(ctx): Option<V8Context> = frame.v8_context() else {
+        return "{\"error\":\"no_context\"}".to_owned();
+    };
+    if ctx.enter() == 0 {
+        return "{\"error\":\"context_enter_failed\"}".to_owned();
     }
+    let code = CefString::from(script);
+    let url = CefString::from("optimal-agent-eval.js");
+    let mut retval = None;
+    let mut exception = None;
+    let ok = ctx.eval(
+        Some(&code),
+        Some(&url),
+        1,
+        Some(&mut retval),
+        Some(&mut exception),
+    );
+    let payload = if ok != 0
+        && exception.is_none()
+        && let Some(val) = retval
+        && val.is_string() != 0
+    {
+        CefString::from(&val.string_value()).to_string()
+    } else {
+        "{\"error\":\"script_error\"}".to_owned()
+    };
+    let _ = ctx.exit();
+    payload
+}
+
+fn encode_png_b64(width: u32, height: u32, bgra: &[u8]) -> Option<String> {
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for chunk in bgra.chunks_exact(4) {
+        rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
+    }
+    let mut encoded_png = Vec::new();
+    let encoded = {
+        let mut encoder = png::Encoder::new(&mut encoded_png, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&rgba))
+            .is_ok()
+    };
+    encoded.then(|| STANDARD.encode(&encoded_png))
 }
 
 wrap_browser_process_handler! {
@@ -1363,7 +1373,9 @@ wrap_render_handler! {
     struct TabRenderHandler {
         tab_id: u64,
         view: Arc<Mutex<ViewSize>>,
-        last_png: Arc<Mutex<Option<String>>>,
+        last_bgra: LastFrame,
+        frame_slot_dir: Option<PathBuf>,
+        frame_seq: Arc<AtomicU64>,
         out: Out,
     }
     impl RenderHandler {
@@ -1409,25 +1421,26 @@ wrap_render_handler! {
                 return;
             };
             let bgra = unsafe { std::slice::from_raw_parts(buffer, len) };
-            let mut rgba = Vec::with_capacity(len);
-            for chunk in bgra.chunks_exact(4) {
-                rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
-            }
-            let mut encoded_png = Vec::new();
-            let encoded = {
-                let mut encoder = png::Encoder::new(&mut encoded_png, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder
-                    .write_header()
-                    .and_then(|mut writer| writer.write_image_data(&rgba))
-                    .is_ok()
-            };
-            if encoded {
-                let data_b64 = STANDARD.encode(&encoded_png);
-                if data_b64.len() <= MAX_SCREENSHOT_BASE64_BYTES {
-                    *self.last_png.lock().unwrap() = Some(data_b64.clone());
+            *self.last_bgra.lock().unwrap() = Some((width as u32, height as u32, bgra.to_vec()));
+            if let Some(dir) = &self.frame_slot_dir {
+                let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let slot = (seq % u64::from(MAX_FRAME_SLOTS)) as u8;
+                if let Ok(byte_len) =
+                    write_top_down_bmp_slot(dir, slot, width as u32, height as u32, bgra)
+                {
+                    self.out.try_send_frame(EngineMsg::FrameSlot {
+                        tab_id: self.tab_id,
+                        slot,
+                        seq,
+                        width: width as u32,
+                        height: height as u32,
+                        format: FrameFormat::Bgra8Premul,
+                        byte_len,
+                    });
+                    return;
                 }
+            }
+            if let Some(data_b64) = encode_png_b64(width as u32, height as u32, bgra) {
                 self.out.try_send_frame(EngineMsg::Frame {
                     tab_id: self.tab_id,
                     width: width as u32,
@@ -1463,10 +1476,13 @@ struct TabClient {
 }
 
 impl TabClient {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tab_id: u64,
         view: Arc<Mutex<ViewSize>>,
-        last_png: Arc<Mutex<Option<String>>>,
+        last_bgra: LastFrame,
+        frame_slot_dir: Option<PathBuf>,
+        frame_seq: Arc<AtomicU64>,
         policy: Arc<SharedPolicy>,
         out: Out,
         agent_reply_tx: SyncSender<AgentReply>,
@@ -1477,7 +1493,7 @@ impl TabClient {
             life_span: TabLifeSpanHandler::new(tab_id, out.clone()),
             jsdialog: TabDialogHandler::new(tab_id, out.clone()),
             request: TabRequestHandler::new(tab_id, policy, out.clone()),
-            render: TabRenderHandler::new(tab_id, view, last_png, out),
+            render: TabRenderHandler::new(tab_id, view, last_bgra, frame_slot_dir, frame_seq, out),
             display: TabDisplayHandler::new(),
             load: TabLoadHandler::new(),
         };

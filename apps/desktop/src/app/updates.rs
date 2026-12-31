@@ -38,6 +38,10 @@ impl Desktop {
                 cx.notify();
             }
             Update::Automation(result) => self.automation_result = result,
+            Update::BrowserNotice(message) => {
+                self.notice = Some(message);
+                cx.notify();
+            }
             Update::CopilotCode(url, code) => {
                 self.copilot_code = Some((url, code));
                 cx.notify();

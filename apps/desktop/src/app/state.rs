@@ -106,6 +106,7 @@ pub(crate) enum Update {
         result: Result<bool, String>,
     },
     Automation(String),
+    BrowserNotice(String),
     Reply(Reply, Box<std::result::Result<Frame, ReplyError>>),
     Feed(u64, Box<Frame>),
     Disconnected(u64, String),

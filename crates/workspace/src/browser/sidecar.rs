@@ -1,11 +1,12 @@
 use super::{
     Backend, CHANNEL_CAPACITY, Event, Failure, Handoff, LaunchOptions, Loan, Result, STEP_TIMEOUT,
     Step, TabInfo,
-    panel::{AgentCursor, Control, CursorAction, Display},
+    panel::{AgentCursor, Control, CursorAction, Display, RawFrame},
     sidecar_protocol::{
-        MAX_FRAME_LINE_BYTES, MAX_SCREENSHOT_BASE64_BYTES, MAX_SCREENSHOTS_PER_RUN,
-        SIDECAR_PROTOCOL_VERSION, SidecarAgentAction, SidecarAgentRequest, SidecarEngineMsg,
-        SidecarFrameFormat, SidecarHostMsg,
+        BMP_HEADER_BYTES, MAX_FRAME_LINE_BYTES, MAX_FRAME_SLOTS, MAX_SCREENSHOT_BASE64_BYTES,
+        MAX_SCREENSHOTS_PER_RUN, MAX_SLOT_HEIGHT, MAX_SLOT_WIDTH, SIDECAR_PROTOCOL_VERSION,
+        SidecarAgentAction, SidecarAgentRequest, SidecarEngineMsg, SidecarFrameFormat,
+        SidecarHostMsg,
     },
 };
 use optimal_core::{
@@ -49,6 +50,38 @@ pub(super) struct SidecarBackend {
     cursor_seq: u64,
     click_seq: u64,
     scroll_seq: u64,
+    frame_slots: Option<tempfile::TempDir>,
+}
+
+fn read_frame_slot(
+    dir: &std::path::Path,
+    slot: u8,
+    width: u32,
+    height: u32,
+    byte_len: u64,
+) -> Option<Arc<[u8]>> {
+    if slot >= MAX_FRAME_SLOTS
+        || width == 0
+        || height == 0
+        || width > MAX_SLOT_WIDTH
+        || height > MAX_SLOT_HEIGHT
+    {
+        return None;
+    }
+    let expected = (width as u64)
+        .checked_mul(height as u64)?
+        .checked_mul(4)?
+        .checked_add(BMP_HEADER_BYTES as u64)?;
+    if byte_len != expected {
+        return None;
+    }
+    let path = dir.join(format!("slot-{slot}.bmp"));
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    (bytes.len() as u64 == expected && bytes.starts_with(b"BM")).then(|| Arc::from(bytes))
 }
 
 impl SidecarBackend {
@@ -72,6 +105,13 @@ impl SidecarBackend {
             .spawn(move || write_loop(stdin, rx))
             .map_err(|_| Failure::Unavailable)?;
         let standalone = options.display.0.borrow().standalone;
+        let frame_slots = tempfile::Builder::new()
+            .prefix("optimal-cef-frames-")
+            .tempdir()
+            .ok();
+        let frame_slot_dir = frame_slots
+            .as_ref()
+            .map(|dir| dir.path().to_string_lossy().into_owned());
         let backend = Self {
             standalone,
             loan: None,
@@ -89,6 +129,7 @@ impl SidecarBackend {
             cursor_seq: 0,
             click_seq: 0,
             scroll_seq: 0,
+            frame_slots,
         };
         let profile_dir = options
             .profile_dir
@@ -98,6 +139,7 @@ impl SidecarBackend {
             protocol_version: SIDECAR_PROTOCOL_VERSION,
             profile_dir,
             allow_persistent_profile: options.profile_dir.is_some(),
+            frame_slot_dir,
         })?;
         backend.send(SidecarHostMsg::SetOriginPolicy {
             automatic: backend.manual_origin_allowed,
@@ -130,12 +172,38 @@ impl SidecarBackend {
             } => {
                 if self.active_tab == 0 || self.active_tab == tab_id {
                     let frame: Arc<str> = Arc::from(data_b64);
-                    self.display
-                        .0
-                        .send_modify(|state| state.frame = Some(frame));
+                    self.display.0.send_modify(|state| {
+                        state.raw_frame = None;
+                        state.frame = Some(frame);
+                    });
                 }
             }
-            SidecarEngineMsg::Frame { .. } => {}
+            SidecarEngineMsg::FrameSlot {
+                tab_id,
+                slot,
+                seq,
+                width,
+                height,
+                format: SidecarFrameFormat::Bgra8Premul,
+                byte_len,
+            } => {
+                if (self.active_tab == 0 || self.active_tab == tab_id)
+                    && let Some(dir) = self.frame_slots.as_ref().map(|d| d.path())
+                    && let Some(bytes) = read_frame_slot(dir, slot, width, height, byte_len)
+                {
+                    let raw = RawFrame {
+                        width,
+                        height,
+                        seq,
+                        bytes,
+                    };
+                    self.display.0.send_modify(|state| {
+                        state.frame = None;
+                        state.raw_frame = Some(raw);
+                    });
+                }
+            }
+            SidecarEngineMsg::Frame { .. } | SidecarEngineMsg::FrameSlot { .. } => {}
             SidecarEngineMsg::TabsChanged { active_tab, tabs } => {
                 self.active_tab = active_tab;
                 let mapped = tabs
@@ -715,6 +783,7 @@ mod tests {
             cursor_seq: 0,
             click_seq: 0,
             scroll_seq: 0,
+            frame_slots: None,
         };
         drop(event_tx);
 
@@ -792,6 +861,7 @@ mod tests {
             cursor_seq: 0,
             click_seq: 0,
             scroll_seq: 0,
+            frame_slots: None,
         };
 
         assert!(backend.handle_engine_msg(SidecarEngineMsg::Cursor {
@@ -889,6 +959,7 @@ mod tests {
             cursor_seq: 0,
             click_seq: 0,
             scroll_seq: 0,
+            frame_slots: None,
         };
 
         let (reply, mut attached) = tokio::sync::oneshot::channel();
@@ -950,5 +1021,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn frame_slot_reader_validates_bounds_and_bmp_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::with_capacity(BMP_HEADER_BYTES + 8);
+        bytes.extend_from_slice(b"BM");
+        bytes.resize(BMP_HEADER_BYTES + 8, 7);
+        std::fs::write(dir.path().join("slot-0.bmp"), &bytes).unwrap();
+        assert!(read_frame_slot(dir.path(), 0, 2, 1, bytes.len() as u64).is_some());
+        assert!(read_frame_slot(dir.path(), MAX_FRAME_SLOTS, 2, 1, bytes.len() as u64).is_none());
+        assert!(read_frame_slot(dir.path(), 0, 2, 2, bytes.len() as u64).is_none());
+        assert!(read_frame_slot(dir.path(), 0, MAX_SLOT_WIDTH + 1, 1, 0).is_none());
     }
 }

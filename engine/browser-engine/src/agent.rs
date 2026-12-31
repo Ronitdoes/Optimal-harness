@@ -104,10 +104,9 @@ pub fn next_nonce(request_id: u64) -> String {
     format!("{a:016x}{b:016x}")
 }
 
-pub fn wrap_reply_script(request_id: u64, nonce: &str, expression: &str) -> String {
-    let nonce_json = json!(nonce);
+pub fn wrap_eval_script(expression: &str) -> String {
     format!(
-        "(() => {{ try {{ const r = {expression}; if (typeof window.__optimal_agent_reply === 'function') {{ window.__optimal_agent_reply({request_id}, {nonce_json}, JSON.stringify(r ?? null)); }} }} catch (e) {{ if (typeof window.__optimal_agent_reply === 'function') {{ window.__optimal_agent_reply({request_id}, {nonce_json}, JSON.stringify({{error: 'script_error'}})); }} }} }})()"
+        "(() => {{ try {{ return JSON.stringify(({expression}) ?? null); }} catch (e) {{ return JSON.stringify({{error: 'script_error'}}); }} }})()"
     )
 }
 
@@ -286,8 +285,9 @@ mod tests {
         assert!(point.contains("\"index\":4"));
         assert!(point.contains("\"action\":\"click\""));
 
-        let wrapped = wrap_reply_script(7, "abc123", &build_search_script("hello"));
-        assert!(wrapped.contains("__optimal_agent_reply(7, \"abc123\","));
+        let wrapped = wrap_eval_script(&build_search_script("hello"));
+        assert!(!wrapped.contains("__optimal_agent_reply"));
+        assert!(wrapped.contains("JSON.stringify("));
         assert!(wrapped.contains("\"search\":\"hello\""));
         let n1 = next_nonce(1);
         let n2 = next_nonce(1);

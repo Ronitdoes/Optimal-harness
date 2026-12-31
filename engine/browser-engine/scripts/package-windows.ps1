@@ -1,7 +1,9 @@
 param(
     [string]$Out = '',
     [ValidateSet('combined', 'cef', 'wrapper')]
-    [string]$Component = 'combined'
+    [string]$Component = 'combined',
+    [string]$SignThumbprint = $env:OPTIMAL_SIGN_THUMBPRINT,
+    [string]$SignTimestampUrl = 'http://timestamp.digicert.com'
 )
 $ErrorActionPreference = 'Stop'
 $Engine = Split-Path -Parent $PSScriptRoot
@@ -75,6 +77,23 @@ if ($Component -in @('combined', 'wrapper')) {
     if ($editbin) {
         & $editbin /NOLOGO /STACK:8388608 $ExeDst
         if ($LASTEXITCODE -ne 0) { throw 'editbin failed' }
+    }
+}
+
+if ($SignThumbprint) {
+    $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+    if (-not $signtool) {
+        $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like '*\x64\signtool.exe' } |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+    }
+    if (-not $signtool) { throw 'SignThumbprint set but signtool.exe not found' }
+    $ToSign = @('optimal-browser-engine.exe', 'optimal-browser-engine.dll', 'chrome_elf.dll') |
+        ForEach-Object { Join-Path $Bundle $_ } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    foreach ($pe in $ToSign) {
+        & $signtool sign /sha1 $SignThumbprint /fd SHA256 /tr $SignTimestampUrl /td SHA256 $pe
+        if ($LASTEXITCODE -ne 0) { throw "signtool failed on $pe" }
     }
 }
 

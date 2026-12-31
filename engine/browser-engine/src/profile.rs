@@ -34,7 +34,7 @@ pub struct Profile {
     pub root: PathBuf,
     pub cache: PathBuf,
     pub persistent: bool,
-    _lock: Option<File>,
+    lock: Option<File>,
 }
 
 impl Profile {
@@ -48,7 +48,7 @@ impl Profile {
                 cache: dir.join("Default"),
                 root: dir.to_path_buf(),
                 persistent: true,
-                _lock: Some(lock),
+                lock: Some(lock),
             };
         }
         let base = preferred
@@ -62,14 +62,16 @@ impl Profile {
             cache: root.join("Default"),
             root,
             persistent: false,
-            _lock: lock,
+            lock,
         }
     }
 }
 
 impl Drop for Profile {
     fn drop(&mut self) {
-        self._lock.take();
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
+        }
         if !self.persistent {
             let _ = fs::remove_dir_all(&self.root);
         }
@@ -128,8 +130,10 @@ pub fn remove_dir_if_unlocked(dir: &Path) -> io::Result<()> {
             "browser profile is currently in use",
         )
     })?;
+    let result = fs::remove_dir_all(dir);
+    let _ = lock.unlock();
     drop(lock);
-    fs::remove_dir_all(dir)
+    result
 }
 
 #[cfg(test)]

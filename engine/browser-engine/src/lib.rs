@@ -94,6 +94,7 @@ fn run_browser_with_args(
         protocol_version,
         profile_dir,
         allow_persistent_profile,
+        frame_slot_dir,
     }) = in_rx.recv()
     else {
         return 1;
@@ -110,6 +111,7 @@ fn run_browser_with_args(
     let mut runtime = cef_runtime::Runtime::initialize(
         profile_dir.as_deref().map(std::path::Path::new),
         allow_persistent_profile,
+        frame_slot_dir.as_deref().map(std::path::PathBuf::from),
         out_tx,
         windows_sandbox_info,
         main_args_override,

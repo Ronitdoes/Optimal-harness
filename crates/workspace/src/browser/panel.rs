@@ -25,6 +25,14 @@ pub struct AgentCursor {
     pub action: CursorAction,
 }
 
+#[derive(Clone)]
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+    pub bytes: Arc<[u8]>,
+}
+
 #[derive(Clone, Default)]
 pub struct PanelState {
     pub standalone: bool,
@@ -34,7 +42,9 @@ pub struct PanelState {
     pub active: u64,
     pub manual: bool,
     pub closed: bool,
+    pub engine: Option<&'static str>,
     pub frame: Option<Arc<str>>,
+    pub raw_frame: Option<RawFrame>,
     pub cursor: Option<AgentCursor>,
     pub verification_required: Option<String>,
     pub popup_blocked: Option<String>,

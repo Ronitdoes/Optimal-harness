@@ -386,6 +386,7 @@ fn serve(
             .and_then(|dir| dir.parent())
             .and_then(sidecar_protocol::locate_sidecar)
     {
+        options.display.0.send_modify(|s| s.engine = Some("CEF"));
         match sidecar::SidecarBackend::launch(binary, options) {
             Ok(backend) => Box::new(backend),
             Err(error) => {
@@ -396,6 +397,7 @@ fn serve(
             }
         }
     } else {
+        options.display.0.send_modify(|s| s.engine = Some("CDP"));
         match Driver::launch(options) {
             Ok(d) => Box::new(d),
             Err(error) => {
