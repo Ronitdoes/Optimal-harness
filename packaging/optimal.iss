@@ -39,6 +39,9 @@ UninstallAppRunningError=Finish active work, disable schedules and the local API
 [Files]
 Source: "{#OptDesktopPath}"; Flags: dontcopy
 Source: "{tmp}\optimal-desktop.exe"; DestDir: "{#ReleaseDir}"; ExternalSize: {#FileSize(OptDesktopPath)}; Flags: external ignoreversion
+#ifdef OptBrowserEngineDir
+Source: "{#OptBrowserEngineDir}\*"; DestDir: "{#ReleaseDir}\browser-engine"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 Source: "..\apps\desktop\assets\fonts\OFL-IBM-Plex.txt"; DestDir: "{app}\licenses"; DestName: "OFL-IBM-Plex.txt"; Flags: ignoreversion
 
 [Icons]

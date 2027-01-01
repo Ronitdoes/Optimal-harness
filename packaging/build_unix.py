@@ -111,8 +111,17 @@ def dependency_list(output):
     return ", ".join(deps)
 
 
-def stage_deb(root, binary):
+def stage_browser_engine(source, destination):
+    if source is None:
+        return
+    require(source.is_dir(), f"Browser engine directory not found: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, destination, symlinks=True)
+
+
+def stage_deb(root, binary, browser_engine=None):
     install(binary, root / "usr/bin" / BIN, 0o755)
+    stage_browser_engine(browser_engine, root / "usr/lib" / BIN / "browser-engine")
     share = root / "usr/share"
     notices(share / "doc" / BIN)
     icon = share / "icons/hicolor/scalable/apps" / f"{APP_ID}.svg"
@@ -133,9 +142,9 @@ StartupWMClass={APP_ID}
     return desktop
 
 
-def build_deb(work, binary, version, artifact):
+def build_deb(work, binary, version, artifact, browser_engine=None):
     root = work / "debian" / BIN
-    desktop = stage_deb(root, binary)
+    desktop = stage_deb(root, binary, browser_engine)
     run("desktop-file-validate", desktop)
     source = work / "debian/control"
     source.write_text(f"Source: {BIN}\n\nPackage: {BIN}\nArchitecture: amd64\n", encoding="ascii")
@@ -161,7 +170,7 @@ Description: Optimal desktop coding assistant
     extracted = work / "extracted"
     run("dpkg-deb", "-x", artifact, extracted)
     for path in (root / "usr").rglob("*"):
-        if path.is_file():
+        if path.is_file() and not path.is_symlink():
             require(digest(path) == digest(extracted / path.relative_to(root)),
                     f"Package changed {path.name}")
     verify_version(extracted / "usr/bin" / BIN, version)
@@ -197,9 +206,10 @@ def mac_icon(work, resources):
     run("iconutil", "-c", "icns", icons, "-o", resources / "Optimal.icns")
 
 
-def stage_app(app, binary, version):
+def stage_app(app, binary, version, browser_engine=None):
     contents = app / "Contents"
     install(binary, contents / "MacOS" / BIN, 0o755)
+    stage_browser_engine(browser_engine, contents / "Resources/browser-engine")
     notices(contents / "Resources/licenses")
     (contents / "Info.plist").write_bytes(plistlib.dumps(bundle_info(version)))
     return contents
@@ -214,10 +224,11 @@ def dmg_size_mb(volume):
     return max(64, (total_bytes * 2 + mib - 1) // mib + 64)
 
 
-def build_dmg(work, binary, version, artifact, identity, profile, smoke=False, history=None):
+def build_dmg(work, binary, version, artifact, identity, profile, smoke=False, history=None,
+              browser_engine=None):
     volume = work / "volume"
     app = volume / "Optimal.app"
-    contents = stage_app(app, binary, version)
+    contents = stage_app(app, binary, version, browser_engine)
     mac_icon(work, contents / "Resources")
     run("plutil", "-lint", contents / "Info.plist")
     signing = ["--sign", identity, "--timestamp"] if identity else ["--sign", "-"]
@@ -291,6 +302,8 @@ def main():
                         help="Extend --mac-smoke with approval recovery and the native history fixture")
     parser.add_argument("--identity", help="Developer ID Application signing identity")
     parser.add_argument("--notary-profile", help="Submit the signed DMG to Apple using this Keychain profile")
+    parser.add_argument("--browser-engine-dir", type=Path,
+                        help="Bundle an extracted browser-engine directory into the package")
     args = parser.parse_args()
     mac = platform.system() == "Darwin"
     require(mac or platform.system() == "Linux", "Run on an Apple silicon Mac or Ubuntu amd64")
@@ -317,9 +330,9 @@ def main():
         artifact = work / f"optimal-{version}-{target}"
         if mac:
             build_dmg(work, binary, version, artifact, args.identity, args.notary_profile,
-                      args.mac_smoke, args.history)
+                      args.mac_smoke, args.history, args.browser_engine_dir)
         else:
-            build_deb(work, binary, version, artifact)
+            build_deb(work, binary, version, artifact, args.browser_engine_dir)
         finalize(artifact, destination, revision)
         if mac:
             report = destination / "macos-qualification.json"

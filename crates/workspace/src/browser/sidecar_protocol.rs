@@ -326,6 +326,21 @@ pub(super) fn sidecar_binary_in(root: &Path) -> PathBuf {
     candidate
 }
 
+pub fn locate_bundled_sidecar(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    for root in [
+        dir.join("browser-engine"),
+        dir.join("../lib/optimal-desktop/browser-engine"),
+        dir.join("../Resources/browser-engine"),
+    ] {
+        let candidate = sidecar_binary_in(&root);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub fn locate_sidecar(data_dir: &Path) -> Option<PathBuf> {
     let base = data_dir.join("browser-engine");
     let versioned = sidecar_binary_in(&base.join(SIDECAR_ENGINE_VERSION.to_string()));
@@ -333,7 +348,12 @@ pub fn locate_sidecar(data_dir: &Path) -> Option<PathBuf> {
         return Some(versioned);
     }
     let legacy = sidecar_binary_in(&base);
-    legacy.is_file().then_some(legacy)
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| locate_bundled_sidecar(&exe))
 }
 
 fn is_valid_sha256_hex(value: &str) -> bool {
@@ -453,5 +473,16 @@ mod tests {
         std::fs::create_dir_all(versioned.parent().unwrap()).unwrap();
         std::fs::write(&versioned, b"versioned").unwrap();
         assert_eq!(locate_sidecar(root.path()), Some(versioned));
+    }
+
+    #[test]
+    fn locate_bundled_sidecar_checks_adjacent_install_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("bin").join("optimal-desktop");
+        assert_eq!(locate_bundled_sidecar(&exe), None);
+        let bundled = sidecar_binary_in(&root.path().join("bin").join("browser-engine"));
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"engine").unwrap();
+        assert_eq!(locate_bundled_sidecar(&exe), Some(bundled));
     }
 }

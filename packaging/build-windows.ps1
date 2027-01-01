@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string] $IsccPath = 'ISCC.exe',
+    [string] $BrowserEngineDir = '',
     [switch] $Offline
 )
 
@@ -72,9 +73,24 @@ try {
     $payloadId = $desktopHash.Substring(0, 24)
     $dist = (New-Item -ItemType Directory -Force -Path (Join-Path $repo 'target/dist')).FullName
     $script = Join-Path $PSScriptRoot 'optimal.iss'
-    & $compiler "/O$dist" "/DOptVersion=$version" "/DOptNumericVersion=$numericVersion" `
-        "/DOptPayloadId=$payloadId" "/DOptDesktopPath=$desktop" `
-        "/DOptDesktopHash=$desktopHash" $script
+    $isccArgs = @(
+        "/O$dist",
+        "/DOptVersion=$version",
+        "/DOptNumericVersion=$numericVersion",
+        "/DOptPayloadId=$payloadId",
+        "/DOptDesktopPath=$desktop",
+        "/DOptDesktopHash=$desktopHash"
+    )
+    if ($BrowserEngineDir) {
+        $resolvedEngine = (Resolve-Path -LiteralPath $BrowserEngineDir -ErrorAction Stop).Path
+        $engineBinary = Join-Path $resolvedEngine 'optimal-browser-engine.exe'
+        if (!(Test-Path -LiteralPath $engineBinary -PathType Leaf)) {
+            throw "Browser engine directory is missing optimal-browser-engine.exe: $resolvedEngine"
+        }
+        $isccArgs += "/DOptBrowserEngineDir=$resolvedEngine"
+    }
+    $isccArgs += $script
+    & $compiler @isccArgs
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup could not build the installer.' }
 
     $name = "optimal-$version-windows-x64-setup.exe"

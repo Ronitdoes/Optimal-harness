@@ -85,20 +85,31 @@ jobs:
           cache-on-failure: true
       - name: Build Debian package
         if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev dpkg-dev desktop-file-utils
-          python3 -B packaging/build_unix.py
+          sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev dpkg-dev desktop-file-utils zstd
+          mkdir -p target/browser-engine-bundle
+          gh release download v0.1.17 -R "$GITHUB_REPOSITORY" -p 'optimal-browser-engine-1-linux-x64.tar.zst*' -D target/browser-engine-bundle
+          (cd target/browser-engine-bundle && sha256sum -c optimal-browser-engine-1-linux-x64.tar.zst.sha256 && tar --zstd -xf optimal-browser-engine-1-linux-x64.tar.zst)
+          python3 -B packaging/build_unix.py --browser-engine-dir target/browser-engine-bundle/browser-engine
       - name: Build and smoke test disk image
         if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           df -h /
           rm -rf "$HOME/Library/Android" "$HOME/.dotnet" "$HOME/Library/Developer/CoreSimulator/Caches"/* "$HOME/Library/Developer/Xcode/DerivedData"/*
           command -v rsvg-convert || brew install librsvg
+          command -v zstd || brew install zstd
           rm -rf "$(brew --cache)"
           df -h /
+          mkdir -p target/browser-engine-bundle
+          gh release download v0.1.17 -R "$GITHUB_REPOSITORY" -p 'optimal-browser-engine-1-macos-arm64.tar.zst*' -D target/browser-engine-bundle
+          (cd target/browser-engine-bundle && shasum -a 256 -c optimal-browser-engine-1-macos-arm64.tar.zst.sha256 && zstd -dc optimal-browser-engine-1-macos-arm64.tar.zst | tar -xf - && rm -f optimal-browser-engine-1-macos-arm64.tar.zst)
           trap 'df -h /; du -sh target/release target/dist 2>/dev/null || true' EXIT
-          python3 -B packaging/build_unix.py --mac-smoke
+          python3 -B packaging/build_unix.py --mac-smoke --browser-engine-dir target/browser-engine-bundle/browser-engine
       - run: shasum -a 256 -c ./*.sha256
         working-directory: target/dist/preview
       - uses: actions/upload-artifact@v7
