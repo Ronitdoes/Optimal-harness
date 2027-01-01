@@ -4,6 +4,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional existing release tag to attach Unix packages to
+        required: false
+        default: ''
+        type: string
+      artifact_run_id:
+        description: Optional existing package run ID to publish without rebuilding
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -60,7 +71,7 @@ jobs:
           cargo test --locked -p optimal-core -p optimal-providers -p optimal-workspace -p optimal-runtime -p optimal-desktop --all-targets -- --test-threads=1 --exact windows::tests::host_shell::powershell_timeout_keeps_partial_output_written_before_the_deadline
 
   package:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.artifact_run_id == ''
     strategy:
       fail-fast: false
       matrix:
@@ -117,3 +128,24 @@ jobs:
           name: optimal-${{ matrix.os }}
           path: target/dist/preview/
           if-no-files-found: error
+
+  publish-unix:
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && (inputs.artifact_run_id != '' || needs.package.result == 'success')
+    needs: [package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 15
+    steps:
+      - name: Download, verify, and upload Unix release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.artifact_run_id || github.run_id }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p artifacts upload
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -D artifacts
+          find artifacts -type f \( -name '*.deb' -o -name '*.dmg' -o -name '*.sha256' \) -exec cp -f {} upload/ \;
+          (cd upload && sha256sum -c ./*.sha256)
+          gh release upload "$TAG" upload/* -R "$GITHUB_REPOSITORY" --clobber
