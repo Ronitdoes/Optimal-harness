@@ -332,6 +332,18 @@ impl Service {
                     version: summary.version,
                 });
             }
+            Request::LocalServerStatus => {
+                let status = self.local_server_status().await;
+                return Ok(Frame::LocalServerStatus { status });
+            }
+            Request::LocalServerStart { loops } => {
+                let status = self.local_server_start(loops).await?;
+                return Ok(Frame::LocalServerStatus { status });
+            }
+            Request::LocalServerStop => {
+                let status = self.local_server_stop().await?;
+                return Ok(Frame::LocalServerStatus { status });
+            }
             Request::RunProviderOperation {
                 provider,
                 model,

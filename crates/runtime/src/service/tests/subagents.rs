@@ -10,6 +10,11 @@ use optimal_core::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+#[cfg(all(windows, feature = "workspace"))]
+mod brave;
+#[cfg(all(windows, feature = "workspace"))]
+mod live_brave;
+
 struct Script {
     caps: ModelCapabilities,
     started: mpsc::UnboundedSender<String>,

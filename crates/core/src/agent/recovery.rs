@@ -11,11 +11,13 @@ pub(super) const EXHAUSTED: &str = "I stopped after five consecutive tool propos
 pub(super) struct Recovery {
     pub consecutive: usize,
     protected_blocked: bool,
+    desktop_repeats: RepeatGuard,
 }
 
 pub(super) struct Rejection {
     proposal_id: i64,
     calls: Vec<RejectedCall>,
+    desktop_signature: Option<Vec<String>>,
     feedback: String,
     issues: Vec<(CorrectionKind, Option<usize>, Option<String>)>,
 }
@@ -30,7 +32,8 @@ impl Rejection {
         let proposal_id = message
             .and_then(|m| m.metadata.stream_id)
             .unwrap_or_else(|| FALLBACK.fetch_sub(1, Ordering::Relaxed));
-        let calls = message
+        let mut desktop_signature = None;
+        let calls: Vec<_> = message
             .into_iter()
             .flat_map(|m| &m.content)
             .filter_map(|part| {
@@ -43,7 +46,16 @@ impl Rejection {
                     _ => None,
                 }
                 .and_then(|key| {
-                    let args = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
+                    let mut args =
+                        serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
+                    if call.name == "mcp_call"
+                        && args["server"] == crate::tools::COMPUTER_USE_SERVER
+                    {
+                        args.sort_all_objects();
+                        desktop_signature = Some(vec![crate::hex_lower(
+                            Sha256::digest(args.to_string().as_bytes()).as_slice(),
+                        )]);
+                    }
                     args[key].as_str().map(diagnostic_name)
                 });
                 Some(RejectedCall {
@@ -58,6 +70,7 @@ impl Rejection {
             .collect();
         Self {
             proposal_id,
+            desktop_signature: desktop_signature.filter(|_| calls.len() == 1),
             calls,
             feedback,
             issues,
@@ -147,7 +160,12 @@ impl Recovery {
             .any(|i| i.0 == CorrectionKind::ProtectedFile);
         let blocked = protected && self.protected_blocked;
         self.protected_blocked |= protected;
-        let retry = !blocked && attempt < LIMIT;
+        if attempt == 1 {
+            self.desktop_repeats.reset();
+        }
+        let desktop_attempts = self.desktop_repeats.observe(batch.desktop_signature.take());
+        let stalled = desktop_attempts >= MAX_IDENTICAL_TOOL_BATCHES;
+        let retry = !blocked && !stalled && attempt < LIMIT;
         let reason = if protected {
             "Protected file needs a direct chat request"
         } else {
@@ -203,6 +221,17 @@ impl Recovery {
             "New tool proposal #{}{names} was rejected before approval. No calls in that proposal ran. Earlier results remain valid. {}",
             batch.proposal_id, batch.feedback
         );
+        if retry && desktop_attempts > 0 {
+            match batch.calls[0].operation.as_deref() {
+                Some("list_apps" | "list_windows") => {
+                    batch.feedback.push_str("\nSkip discovery. Use mcp_call on open-computer-use with tool get_app_state. Set app to the process ID string or exact name already provided and include_screenshot to false.");
+                }
+                Some("click" | "type_text" | "set_value" | "press_key") => {
+                    batch.feedback.push_str("\nDo not propose that same input again. Inspect the expected result once using get_app_state with a short wait_for label and include_screenshot=false, or finish with the evidence already available.");
+                }
+                _ => {}
+            }
+        }
         let proposal = RejectedProposal {
             proposal_id: batch.proposal_id,
             calls: batch.calls,
@@ -226,6 +255,10 @@ impl Recovery {
         if !retry {
             return Ok(if protected {
                 Next::Stop(PROTECTED)
+            } else if stalled {
+                Next::Stop(
+                    "Three identical Computer Use requests were rejected before dispatch. None ran. Earlier actions may still have taken effect.",
+                )
             } else {
                 Next::Summarize
             });

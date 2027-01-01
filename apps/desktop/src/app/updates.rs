@@ -366,6 +366,9 @@ impl Desktop {
                     }
                     Reply::List => self.sessions_loaded = true,
                     Reply::Settings(_) | Reply::Catalog => self.models_loading = false,
+                    Reply::LocalServerStart | Reply::LocalServerStop => {
+                        self.local_server_busy = false;
+                    }
                     _ => {}
                 }
                 let sends_prompt = matches!(reply, Reply::Prompt(_) | Reply::Configure(_, _, true));
@@ -502,6 +505,29 @@ impl Desktop {
                     (Reply::CatalogReset, Frame::CatalogUpdated { .. }) => {
                         self.apply_catalog_updated(cx);
                         self.notice = Some("Catalog overrides reset.".into());
+                    }
+                    (
+                        reply @ (Reply::LocalServerStatus
+                        | Reply::LocalServerStart
+                        | Reply::LocalServerStop),
+                        Frame::LocalServerStatus { status },
+                    ) => {
+                        if let Some(loops) = status.loops {
+                            self.local_server_loops = loops;
+                        }
+                        let should_refresh =
+                            matches!(reply, Reply::LocalServerStart | Reply::LocalServerStop);
+                        self.local_server_status = Some(status);
+                        if should_refresh && self.catalog_provider == "llamacpp" {
+                            self.models_loading = true;
+                            self.send(
+                                Request::ProviderSettings {
+                                    provider: "llamacpp".into(),
+                                },
+                                Reply::Settings("llamacpp".into()),
+                            );
+                            self.send(Request::ConfiguredProviders, Reply::ConfiguredProviders);
+                        }
                     }
                     (Reply::Configuration(key, configuration), Frame::Accepted) => {
                         let model_changed = self.model != configuration.model

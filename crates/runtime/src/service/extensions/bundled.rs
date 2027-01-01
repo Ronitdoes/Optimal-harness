@@ -53,7 +53,15 @@ mod unsupported {
 use unsupported::*;
 
 pub(super) const AVAILABLE: bool = !PROGRAM.is_empty();
-pub(super) static IDENTITY: LazyLock<String> = LazyLock::new(|| digest(MANIFEST));
+pub(super) static IDENTITY: LazyLock<String> = LazyLock::new(|| {
+    let mut bytes = MANIFEST.to_vec();
+    let catalog = (
+        super::computer_use::open_app_definition(true),
+        super::computer_use::driver::catalog(),
+    );
+    serde_json::to_writer(&mut bytes, &catalog).expect("built-in catalog");
+    digest(&bytes)
+});
 const MAX_DRIVER_BYTES: usize = 64 * 1024 * 1024;
 const LICENSE: &str = include_str!("../../../assets/cua-driver/LICENSE");
 const NOTICES: &str = include_str!("../../../assets/cua-driver/THIRD_PARTY_NOTICES.md");

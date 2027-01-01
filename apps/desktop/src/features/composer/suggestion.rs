@@ -52,12 +52,14 @@ pub(crate) struct LocalEligibility<'a> {
     pub(crate) has_pending_questions: bool,
     pub(crate) has_awaiting_plan: bool,
     pub(crate) has_pending_prompt: bool,
+    pub(crate) single_slot_local: bool,
     pub(crate) dismissed_run: Option<&'a (SessionKey, i64)>,
 }
 
 pub(crate) fn local_eligibility(input: LocalEligibility<'_>) -> bool {
     input.enabled
         && input.window_active
+        && !input.single_slot_local
         && !input.activity_active
         && !input.prompt_locked
         && !input.draft_has_text
@@ -102,6 +104,7 @@ impl Desktop {
             has_pending_questions: self.has_pending_questions(),
             has_awaiting_plan: self.has_awaiting_plan(),
             has_pending_prompt: self.pending_prompt.is_some(),
+            single_slot_local: optimal_providers::is_single_slot_local(&self.provider),
             dismissed_run: self.suggestion_dismissed_run.as_ref(),
         })
     }
@@ -335,6 +338,7 @@ mod tests {
             has_pending_questions: false,
             has_awaiting_plan: false,
             has_pending_prompt: false,
+            single_slot_local: false,
             dismissed_run: None,
         }
     }
@@ -400,6 +404,10 @@ mod tests {
         }));
         assert!(!local_eligibility(LocalEligibility {
             has_pending_prompt: true,
+            ..base_eligibility(&k)
+        }));
+        assert!(!local_eligibility(LocalEligibility {
+            single_slot_local: true,
             ..base_eligibility(&k)
         }));
     }

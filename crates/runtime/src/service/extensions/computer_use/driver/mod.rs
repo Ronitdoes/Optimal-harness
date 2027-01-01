@@ -10,6 +10,9 @@ mod tests;
 
 const WAIT_LIMIT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
+const MAX_WAIT_POLLS: usize = 12;
+const MAX_LINK_READS: usize = 5;
+const LAUNCH_WAIT_LIMIT: Duration = Duration::from_secs(5);
 const MAX_LIST: usize = 256;
 const MAX_CONTROLS: u32 = 1024;
 const GLIDE_MS: u64 = 80;
@@ -72,7 +75,7 @@ struct Source<'a> {
 
 enum NativeResult {
     Complete(Value),
-    Reinspect,
+    Reinspect(Option<Value>),
 }
 
 struct Observation {
@@ -147,6 +150,50 @@ impl Controller {
             .as_ref()
             .map(|lease| lease.cursor.clone());
         if let Some((app, mut receipt)) = launch_receipt {
+            if call.arguments()["arguments"]["observe"] == true {
+                let args = json!({"app":app,"include_screenshot":false});
+                let deadline = Instant::now() + LAUNCH_WAIT_LIMIT;
+                loop {
+                    match session
+                        .inspect(
+                            &source,
+                            "get_app_state",
+                            &args,
+                            call.id(),
+                            displayed.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(NativeResult::Complete(page)) => {
+                            receipt["pid"] = page["pid"].clone();
+                            receipt["window_id"] = page["window_id"].clone();
+                            receipt["observation"] = page;
+                            receipt["text"] = json!(
+                                "Launch requested. Inspect the returned window before input."
+                            );
+                            break;
+                        }
+                        Err(ToolOutcome::Failed {
+                            code: Some(ToolFailureCode::NotFound),
+                            ..
+                        }) if Instant::now() < deadline && !cancel.is_cancelled() => {
+                            tokio::select! {_=cancel.cancelled()=>break,_=tokio::time::sleep(POLL_INTERVAL)=>{}}
+                        }
+                        Err(error) => {
+                            receipt["inspection"] = json!(error);
+                            receipt["verification_required"] = json!(true);
+                            break;
+                        }
+                        Ok(NativeResult::Reinspect(_)) => unreachable!(),
+                    }
+                }
+                if cancel.is_cancelled() {
+                    return ToolOutcome::Interrupted {
+                        result: Some(receipt),
+                    };
+                }
+                return ToolOutcome::Success { result: receipt };
+            }
             if let Ok(response) = session
                 .request(&source, "list_windows", json!({}), false)
                 .await
@@ -169,7 +216,11 @@ impl Controller {
         };
         match result {
             Ok(NativeResult::Complete(result)) => ToolOutcome::Success { result },
-            Ok(NativeResult::Reinspect) => {
+            Ok(NativeResult::Reinspect(Some(observation))) => ToolOutcome::NotSent {
+                code: ToolFailureCode::RevisionMismatch,
+                result: json!({"input_sent":false,"observation":observation,"text":"Nothing was sent. Select the intended target again from this fresh observation. Stop if the site, window or task has changed."}),
+            },
+            Ok(NativeResult::Reinspect(None)) => {
                 session.current = None;
                 session.view = None;
                 failed(
@@ -226,6 +277,35 @@ impl Session {
             && obs.state.accepts(args)
     }
 
+    fn latest_result(history: &[Message], id: &str) -> bool {
+        let mut messages = history.iter().rev();
+        while let Some(message) = messages.next() {
+            let [Content::ToolResult { call_id, result }] = message.content.as_slice() else {
+                return false;
+            };
+            match result["status"].as_str() {
+                Some("skipped") => continue,
+                Some("success")
+                    if result["result"]["catalog"] == *bundled::IDENTITY
+                        && result["result"]["server"] == COMPUTER_USE_SERVER =>
+                {
+                    let Some(request) = messages.next() else {
+                        return false;
+                    };
+                    if !request.content.iter().any(|c| {
+                        matches!(c, Content::ToolCall(call)
+                        if call.id == *call_id && call.name == LIST)
+                    }) {
+                        return false;
+                    }
+                }
+                Some("success" | "not_sent") => return call_id == id,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub(super) fn validate(
         &self,
         call: &ValidatedCall,
@@ -236,7 +316,7 @@ impl Session {
             .as_ref()
             .ok_or(ToolError::StaleObservation(STALE))?;
         if !self.accepts(current, &call.arguments()["arguments"])
-            || !matches!(history.last().and_then(|m|m.content.last()),Some(Content::ToolResult{call_id,result}) if call_id==&current.id && result["status"]=="success")
+            || !Self::latest_result(history, &current.id)
         {
             return Err(ToolError::StaleObservation(STALE));
         }
@@ -304,8 +384,8 @@ impl Session {
                 .ok_or_else(stale)?;
             return self.act(src, call, observed, cursor).await;
         }
-        ready(None, false, src.cancel).await?;
         if name == "list_apps" {
+            ready(None, false, src.cancel).await?;
             self.view = None;
             let response = self.request(src, "list_apps", json!({}), false).await?;
             let apps = response["structuredContent"]["apps"]
@@ -340,6 +420,21 @@ impl Session {
                 json!({"apps":listed,"truncated":truncated}),
             ));
         }
+        self.inspect(src, name, args, call.id(), cursor).await
+    }
+
+    async fn inspect(
+        &mut self,
+        src: &Source<'_>,
+        name: &str,
+        args: &Value,
+        id: &str,
+        cursor: Option<&watch::Sender<Option<CursorTarget>>>,
+    ) -> Result<NativeResult, ToolOutcome> {
+        ready(None, false, src.cancel).await?;
+        if cursor.is_some_and(|c| c.is_closed()) {
+            return Err(unavailable());
+        }
         let app = args["app"].as_str().ok_or_else(stale)?;
         let requested = args["window_id"].as_u64();
         let mut matches = Vec::new();
@@ -347,7 +442,16 @@ impl Session {
             let response = self.request(src, "list_windows", json!({}), false).await?;
             matches = matching_windows(app, &response["structuredContent"])?;
         }
+        let title = args["title"].as_str();
+        let by_title = |w: &Value| title_matches(w["title"].as_str(), title);
         let pid = if !matches.is_empty() {
+            matches.retain(by_title);
+            if matches.is_empty() {
+                return Err(failed(
+                    ToolFailureCode::NotFound,
+                    "No window matched this title. Inspect list_windows.",
+                ));
+            }
             let mut candidates = matches
                 .iter()
                 .filter(|w| requested.is_none_or(|id| w["window_id"] == id))
@@ -377,6 +481,9 @@ impl Session {
                 return Err(unavailable());
             };
             matches = windows;
+            if title.is_some() {
+                matches.retain(by_title);
+            }
             pid
         };
         let windows = &matches;
@@ -405,12 +512,15 @@ impl Session {
         }
         let mut params = window.target();
         params["tree_format"] = json!("elements");
-        params["include_screenshot"] = args["include_screenshot"].clone();
+        let wait = args["wait_for"].as_str().map(|s| [s.trim().to_lowercase()]);
+        let delayed_capture = wait.is_some() && args["include_screenshot"] == true;
+        params["include_screenshot"] =
+            json!(args["include_screenshot"] == true && !delayed_capture);
         params["max_elements"] = json!(MAX_CONTROLS);
         if let Some(query) = args.get("query") {
             params["query"] = query.clone();
         }
-        let state = self.read(src, &window, &params).await?;
+        let state = self.read_snapshot(src, &window, &params, false).await?;
         #[cfg(windows)]
         let state = {
             let mut state = state;
@@ -432,26 +542,60 @@ impl Session {
                     }
                 }
                 ready(Some(&window), false, src.cancel).await?;
-                state = self.read(src, &window, &params).await?;
+                state = self.read_snapshot(src, &window, &params, false).await?;
             }
-            state.bind_capture(windows);
             state
         };
+        let mut state = state;
+        if let Some(terms) = &wait {
+            let deadline = Instant::now() + WAIT_LIMIT;
+            for _ in 0..MAX_WAIT_POLLS {
+                if state.matches_visible(terms) || Instant::now() >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    _ = src.cancel.cancelled() => return Err(ToolOutcome::Interrupted{result:None}),
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                }
+                ready(Some(&window), false, src.cancel).await?;
+                if cursor.is_some_and(|c| c.is_closed()) {
+                    return Err(unavailable());
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                state = self.read_snapshot(src, &window, &params, false).await?;
+            }
+        }
+        if delayed_capture {
+            ready(Some(&window), false, src.cancel).await?;
+            params["include_screenshot"] = json!(true);
+            state = self.read_snapshot(src, &window, &params, false).await?;
+        }
+        if !title_matches(Some(&state.window.title), title) {
+            return Err(stale());
+        }
+        #[cfg(windows)]
+        {
+            state.bind_capture(windows);
+            state.bind_address(src.cancel).await;
+            state.prepare_direct(src.cancel).await;
+        }
+        let matched = wait.as_ref().map(|terms| state.matches_visible(terms));
         if src.cancel.is_cancelled() {
             return Err(ToolOutcome::Interrupted { result: None });
         }
         if let Some(cursor) = cursor {
             cursor.send(None).map_err(|_| unavailable())?;
         }
-        Ok(NativeResult::Complete(self.bind_observation(
-            state,
-            app.to_owned(),
-            call.id(),
-            args["full"] == true,
-        )))
+        let mut page = self.bind_observation(state, app.to_owned(), id, args["full"] == true);
+        if let Some(matched) = matched {
+            page["matched"] = json!(matched);
+        }
+        Ok(NativeResult::Complete(page))
     }
 
-    async fn read_driver(
+    async fn read_snapshot(
         &mut self,
         src: &Source<'_>,
         window: &Window,
@@ -468,7 +612,33 @@ impl Session {
         let response = self
             .request(src, "get_window_state", params_for_driver, false)
             .await?;
-        State::read(window.clone(), params.clone(), response)
+        let window = window.clone();
+        let params = params.clone();
+        let state = if params["include_screenshot"] == true {
+            tokio::task::spawn_blocking(move || State::read(window, params, response))
+                .await
+                .map_err(|_| unavailable())??
+        } else {
+            State::read(window, params, response)?
+        };
+        Ok(state)
+    }
+
+    async fn read_driver(
+        &mut self,
+        src: &Source<'_>,
+        window: &Window,
+        params: &Value,
+        indexed: bool,
+    ) -> Result<State, ToolOutcome> {
+        let state = self.read_snapshot(src, window, params, indexed).await?;
+        #[cfg(windows)]
+        let state = {
+            let mut state = state;
+            state.bind_address(src.cancel).await;
+            state
+        };
+        Ok(state)
     }
 
     async fn read(
@@ -503,11 +673,11 @@ impl Session {
         let direct = previous.check_direct(name, args, src.cancel).await?;
         #[cfg(not(windows))]
         let direct = false;
-        let fresh;
+        let mut fresh = None;
         let before = if direct {
             &previous
         } else {
-            fresh = if previous.scoped {
+            fresh = Some(if previous.scoped {
                 self.read(src, window, &previous.read_args).await?
             } else {
                 self.read_driver(
@@ -517,8 +687,25 @@ impl Session {
                     previous.indexed_bounds.is_some() && args.get("element_index").is_some(),
                 )
                 .await?
-            };
-            &fresh
+            });
+            #[cfg(windows)]
+            if previous.prepared_submit(name, args)
+                && let Some(old) = previous.element(args)
+                && let Some(view) = fresh.as_ref()
+                && previous.pending_address_proof(view, args, &old["value"])
+            {
+                ready(Some(window), true, src.cancel).await?;
+                fresh = Some(
+                    self.read_driver(
+                        src,
+                        window,
+                        &previous.read_args,
+                        previous.indexed_bounds.is_some(),
+                    )
+                    .await?,
+                );
+            }
+            fresh.as_ref().expect("fresh preflight")
         };
         before
             .check_insertion(name, args)
@@ -532,7 +719,23 @@ impl Session {
                 && self.connection.is_some()
                 && cursor.is_none_or(|c| !c.is_closed()) =>
             {
-                return Ok(NativeResult::Reinspect);
+                let page = if !direct
+                    && before.window == previous.window
+                    && before.image.is_none()
+                    && before.read_args["include_screenshot"] == false
+                    && !src.cancel.is_cancelled()
+                {
+                    fresh.map(|s| {
+                        #[cfg(windows)]
+                        let s = s.reselect_address(&previous, name, args);
+                        let mut s = s;
+                        s.link_page = previous.link_page && s.has_web_content();
+                        self.bind_observation(s, observed.app, call.id(), true)
+                    })
+                } else {
+                    None
+                };
+                return Ok(NativeResult::Reinspect(page));
             }
             Err(error) => return Err(error),
         };
@@ -554,17 +757,43 @@ impl Session {
         } else {
             name
         };
-        let outcome = self.request(src, operation, input, true).await?;
+        #[cfg(windows)]
+        let submitted = if previous.prepared_submit(name, args) {
+            previous.submit_address(src.cancel, cursor).await?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let submitted = false;
+        #[cfg(windows)]
+        let invoked = before
+            .invoke_offscreen_link(name, args, previous.captured, src.cancel, cursor)
+            .await?;
+        #[cfg(not(windows))]
+        let invoked = false;
+        let outcome = if submitted || invoked {
+            json!({"structuredContent":{}})
+        } else {
+            self.request(src, operation, input, true).await?
+        };
         let driver = &outcome["structuredContent"];
         let mut params = previous.read_args.clone();
         params["include_screenshot"] = json!(false);
         let mut effect = state::effect(name, args, driver, before, None);
         let mut observed_after = None;
-        for attempt in 0..2 {
+        let link = before.page_link(name, args);
+        let attempts = if link { MAX_LINK_READS } else { 2 };
+        let mut destination: Option<State> = None;
+        let deadline = Instant::now() + WAIT_LIMIT;
+        for attempt in 0..attempts {
             if attempt > 0 {
                 tokio::select! {
                     _=src.cancel.cancelled()=>break,
-                    _=tokio::time::sleep(POLL_INTERVAL)=>{}
+                    _=tokio::time::sleep((POLL_INTERVAL * (1 << (attempt-1))).min(deadline.saturating_duration_since(Instant::now())))=>{}
+                }
+                if Instant::now() >= deadline || cursor.is_some_and(|c| c.is_closed()) {
+                    break;
                 }
             }
             if ready(Some(window), false, src.cancel).await.is_err() {
@@ -593,10 +822,39 @@ impl Session {
                 Err(_) => break,
             };
             effect = state::effect(name, args, driver, before, Some(&after));
-            if attempt == 0
-                && (effect == "suspected_noop" || before.pending_web_update(name, args, &after))
-            {
-                continue;
+            #[cfg(windows)]
+            let after = {
+                let mut after = after;
+                if submitted && after.reached_url(before) {
+                    effect = "confirmed";
+                }
+                if name == "set_value" && effect == "confirmed" {
+                    if attempt == 0 && before.pending_address_proof(&after, args, &args["value"]) {
+                        observed_after = Some(after);
+                        continue;
+                    }
+                    after.prepared_address = after.prepared_url(before, args);
+                }
+                after
+            };
+            let pending = before.pending_web_update(name, args, &after);
+            let mut after = after;
+            after.link_page = link && !pending;
+            if attempt + 1 < attempts {
+                if after.link_page
+                    && destination
+                        .as_ref()
+                        .is_none_or(|last| !last.same_view(&after, false))
+                {
+                    destination = Some(after);
+                    continue;
+                }
+                if pending
+                    || !link && (submitted && effect != "confirmed" || effect == "suspected_noop")
+                {
+                    destination = None;
+                    continue;
+                }
             }
             observed_after = Some(after);
             break;
@@ -614,6 +872,11 @@ impl Session {
             && !src.cancel.is_cancelled()
             && self.connection.is_some()
         {
+            if after.link_page && !verified {
+                receipt["text"] = json!(
+                    "The page content changed. Check the destination and page_text for your result or next link. The click itself is unverified. Do not repeat it."
+                );
+            }
             let page = self.bind_observation(after, observed.app, call.id(), false);
             receipt["changed"] = json!(
                 (verified && name == "scroll")
@@ -669,6 +932,13 @@ fn driver_error(body: &Value, action: bool) -> ToolOutcome {
         _ if action => ToolOutcome::OutcomeUnknown,
         _ => unavailable(),
     }
+}
+
+fn title_matches(actual: Option<&str>, requested: Option<&str>) -> bool {
+    requested.is_none_or(|title| {
+        let title = title.trim().to_lowercase();
+        !title.is_empty() && actual.is_some_and(|s| s.to_lowercase().contains(&title))
+    })
 }
 
 fn normalized_name(name: &str) -> String {

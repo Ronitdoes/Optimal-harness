@@ -56,6 +56,7 @@ pub struct Service {
     runs: TaskTracker,
     run_slots: Arc<Semaphore>,
     stop_requested: CancellationToken,
+    local_server: Arc<Mutex<local_server::LocalServerInner>>,
 }
 
 #[derive(Default)]
@@ -114,6 +115,7 @@ mod execution;
 #[cfg(feature = "workspace")]
 pub mod extensions;
 mod jobs;
+mod local_server;
 mod plan_scratch;
 mod requests;
 mod server;

@@ -214,6 +214,369 @@ pub fn request_renderer_accessibility(pid: u32, window_id: u64) -> Option<Render
     None
 }
 
+pub fn address_bar(pid: u32, window_id: u64) -> Option<Control> {
+    with_address(pid, window_id, |value, _| value)
+}
+
+fn with_window<T>(
+    pid: u32,
+    window_id: u64,
+    apply: impl FnOnce(&IUIAutomation2, &IUIAutomationElement) -> Option<T>,
+) -> Option<T> {
+    let hwnd = HWND(window_id as _);
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let _apartment = Apartment;
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if previous.is_null() {
+            return None;
+        }
+        let _dpi = DpiGuard(previous);
+        let automation: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        automation.SetConnectionTimeout(TIMEOUT_MS).ok()?;
+        automation.SetTransactionTimeout(TIMEOUT_MS).ok()?;
+        let root = automation.ElementFromHandle(hwnd).ok()?;
+        if root.CurrentProcessId().ok()? as u32 != pid
+            || root.CurrentNativeWindowHandle().ok()? != hwnd
+            || root.CurrentControlType().ok()? != UIA_WindowControlTypeId
+            || !root.CurrentIsEnabled().ok()?.as_bool()
+            || GetLastActivePopup(hwnd) != hwnd
+            || GetWindow(hwnd, GW_ENABLEDPOPUP).is_ok_and(|popup| popup != hwnd)
+        {
+            return None;
+        }
+        apply(&automation, &root)
+    }
+}
+
+#[derive(Debug)]
+pub enum LinkError {
+    Unavailable(super::Availability),
+    Cancelled,
+    Unknown,
+}
+
+pub fn invoke_link(
+    pid: u32,
+    window_id: u64,
+    label: &str,
+    url: &str,
+    frame: [i32; 4],
+    authorized: impl Fn() -> bool,
+) -> Result<(), LinkError> {
+    with_window(pid, window_id, |automation, root| unsafe {
+        let condition = automation
+            .CreatePropertyCondition(UIA_NamePropertyId, &BSTR::from(label).into())
+            .ok()?;
+        let matches = root.FindAll(TreeScope_Descendants, &condition).ok()?;
+        let count = matches.Length().ok()?;
+        if !(1..=MAX_CHILDREN).contains(&count) {
+            return None;
+        }
+        let mut found = None;
+        for i in 0..count {
+            let node = matches.GetElement(i).ok()?;
+            if node.CurrentControlType().ok()? != UIA_HyperlinkControlTypeId {
+                continue;
+            }
+            let r = node.CurrentBoundingRectangle().ok()?;
+            if [
+                r.left,
+                r.top,
+                r.right.checked_sub(r.left)?,
+                r.bottom.checked_sub(r.top)?,
+            ] == frame
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(node);
+            }
+        }
+        let link = found?;
+        let walker = automation.ControlViewWalker().ok()?;
+        let mut node = link.clone();
+        let mut document = false;
+        for _ in 0..MAX_CHILDREN {
+            if node.CurrentProcessId().ok()? as u32 != pid {
+                return None;
+            }
+            if automation.CompareElements(&node, root).ok()?.as_bool() {
+                if !document
+                    || !link.CurrentIsEnabled().ok()?.as_bool()
+                    || link.CurrentIsPassword().ok()?.as_bool()
+                    || property_text(link.CurrentName().ok()?)? != label
+                    || property_text(
+                        BSTR::try_from(
+                            &link
+                                .GetCurrentPropertyValue(UIA_ValueValuePropertyId)
+                                .ok()?,
+                        )
+                        .ok()?,
+                    )? != url
+                {
+                    return None;
+                }
+                let pattern = link
+                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .ok()?;
+                let status = super::availability(Some((pid, window_id)), true);
+                if status != super::Availability::Ready {
+                    return Some(Err(LinkError::Unavailable(status)));
+                }
+                if !authorized() {
+                    return Some(Err(LinkError::Cancelled));
+                }
+                return Some(pattern.Invoke().map_err(|_| LinkError::Unknown));
+            }
+            let role = node.CurrentControlType().ok()?;
+            if role == UIA_WindowControlTypeId {
+                return None;
+            }
+            document |= role == UIA_DocumentControlTypeId;
+            node = walker.GetParentElement(&node).ok()?;
+        }
+        None
+    })
+    .ok_or(LinkError::Unavailable(super::Availability::Changed))?
+}
+
+fn with_address<T>(
+    pid: u32,
+    window_id: u64,
+    apply: impl FnOnce(Control, &IUIAutomationElement) -> T,
+) -> Option<T> {
+    with_window(pid, window_id, |automation, root| unsafe {
+        let condition = automation
+            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &BSTR::from("view_1012").into())
+            .ok()?;
+        let cache = automation.CreateCacheRequest().ok()?;
+        cache.SetTreeScope(TreeScope_Element).ok()?;
+        for id in [
+            UIA_ProcessIdPropertyId,
+            UIA_RuntimeIdPropertyId,
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_ValueIsReadOnlyPropertyId,
+        ] {
+            cache.AddProperty(id).ok()?;
+        }
+        let edit = root
+            .FindFirstBuildCache(TreeScope_Descendants, &condition, &cache)
+            .ok()?;
+        let value = control(edit.clone(), pid)?;
+        let walker = automation.ControlViewWalker().ok()?;
+        let mut node = edit.clone();
+        let mut toolbar = false;
+        for _ in 0..16 {
+            node = walker.GetParentElement(&node).ok()?;
+            if node.CurrentProcessId().ok()? as u32 != pid {
+                return None;
+            }
+            let role = node.CurrentControlType().ok()?;
+            if role == UIA_DocumentControlTypeId {
+                return None;
+            }
+            toolbar |= role == UIA_ToolBarControlTypeId;
+            if automation.CompareElements(&node, root).ok()?.as_bool() {
+                if !toolbar || value.role != "Edit" || !value.enabled {
+                    return None;
+                }
+                return Some(apply(value, &edit));
+            }
+        }
+        None
+    })
+}
+
+#[derive(Debug)]
+pub enum AddressError {
+    Unavailable(super::Availability),
+    Inactive,
+    FocusPending,
+    Cancelled,
+    Unknown,
+}
+
+pub fn focus_address(
+    pid: u32,
+    window_id: u64,
+    expected: &Control,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<[i32; 4], AddressError> {
+    let changed = AddressError::Unavailable(super::Availability::Changed);
+    let bounds = window_bounds(HWND(window_id as _)).ok_or(changed)?;
+    with_address(pid, window_id, |value, edit| {
+        if &value != expected {
+            return Err(AddressError::Unavailable(super::Availability::Changed));
+        }
+        for target in [None, Some((pid, window_id))] {
+            let status = super::availability(target, true);
+            if status != super::Availability::Ready {
+                return Err(AddressError::Unavailable(status));
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(AddressError::Cancelled);
+        }
+        if !value.focused {
+            unsafe { edit.SetFocus() }.map_err(|_| AddressError::Inactive)?;
+        }
+        Ok(bounds)
+    })
+    .ok_or(AddressError::FocusPending)?
+}
+
+fn same_focused_edit(expected: &Control, current: &Control) -> bool {
+    let mut focused = expected.clone();
+    focused.focused = true;
+    if !expected.focused {
+        let [x, y, w, h] = expected.frame.map(i64::from);
+        let [left, top, width, height] = current.frame.map(i64::from);
+        if !(left..left + width).contains(&(x + w / 2))
+            || !(top..top + height).contains(&(y + h / 2))
+        {
+            return false;
+        }
+        focused.frame = current.frame;
+    }
+    &focused == current
+}
+
+fn confirm_address_focus(
+    expected: &Control,
+    mut read: impl FnMut() -> Option<Control>,
+) -> Result<(), AddressError> {
+    let current = read().ok_or(AddressError::FocusPending)?;
+    if !expected.focused && &current == expected {
+        return Err(AddressError::FocusPending);
+    }
+    if !same_focused_edit(expected, &current) {
+        return Err(AddressError::Unavailable(super::Availability::Changed));
+    }
+    if current.frame != expected.frame {
+        let again = read().ok_or(AddressError::FocusPending)?;
+        if !same_focused_edit(expected, &again) {
+            return Err(AddressError::Unavailable(super::Availability::Changed));
+        }
+        if again != current {
+            return Err(AddressError::FocusPending);
+        }
+    }
+    Ok(())
+}
+
+pub fn submit_address(
+    pid: u32,
+    window_id: u64,
+    expected: &Control,
+    focus_bounds: Option<[i32; 4]>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), AddressError> {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_KEYDOWN},
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    };
+    let hwnd = HWND(window_id as _);
+    if expected.focused == focus_bounds.is_some() {
+        return Err(AddressError::Unavailable(super::Availability::Changed));
+    }
+    confirm_address_focus(expected, || address_bar(pid, window_id))?;
+    if focus_bounds.is_some_and(|bounds| window_bounds(hwnd) != Some(bounds)) {
+        return Err(AddressError::Unavailable(super::Availability::Changed));
+    }
+    if cancel.is_cancelled() {
+        return Err(AddressError::Cancelled);
+    }
+    let status = super::availability(Some((pid, window_id)), true);
+    if status != super::Availability::Ready {
+        return Err(AddressError::Unavailable(status));
+    }
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Err(AddressError::Inactive);
+    }
+    if [VK_MENU, VK_SHIFT, VK_CONTROL, VK_RETURN, VK_LWIN, VK_RWIN]
+        .iter()
+        .any(|k| unsafe { GetAsyncKeyState(i32::from(*k)) } < 0)
+    {
+        return Err(AddressError::Unavailable(super::Availability::Busy));
+    }
+    if cancel.is_cancelled() {
+        return Err(AddressError::Cancelled);
+    }
+    let result = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_KEYDOWN,
+            WPARAM(usize::from(VK_RETURN)),
+            LPARAM(0x001c0001),
+            SMTO_BLOCK | SMTO_ABORTIFHUNG,
+            TIMEOUT_MS,
+            None,
+        )
+    };
+    if result.0 == 0 {
+        return Err(AddressError::Unknown);
+    }
+    Ok(())
+}
+
+#[test]
+fn toolbar_focus_can_resize_the_same_edit_but_never_retarget_input() {
+    let old = Control {
+        runtime_id: vec![1],
+        role: "Edit",
+        label: "Address".into(),
+        automation_id: "view_1012".into(),
+        frame: [40, 20, 400, 25],
+        enabled: true,
+        focused: false,
+        value: Some("https://example.org/".into()),
+        selected: None,
+    };
+    let mut focused = old.clone();
+    focused.focused = true;
+    focused.frame = [32, 20, 416, 25];
+    assert!(same_focused_edit(&old, &focused));
+    assert!(confirm_address_focus(&old, || Some(focused.clone())).is_ok());
+    let mut resize = focused.clone();
+    resize.frame[2] += 1;
+    for second in [None, Some(resize)] {
+        let mut frames = [Some(focused.clone()), second].into_iter();
+        assert!(matches!(
+            confirm_address_focus(&old, || frames.next().unwrap()),
+            Err(AddressError::FocusPending)
+        ));
+    }
+    let mut changed = focused.clone();
+    changed.value = Some("https://example.org/other".into());
+    assert!(!same_focused_edit(&old, &changed));
+    let mut frames = [focused.clone(), changed.clone()].into_iter();
+    assert!(matches!(
+        confirm_address_focus(&old, || frames.next()),
+        Err(AddressError::Unavailable(super::Availability::Changed))
+    ));
+    changed = focused.clone();
+    changed.runtime_id = vec![2];
+    assert!(!same_focused_edit(&old, &changed));
+    changed = focused.clone();
+    changed.frame[1] += 50;
+    assert!(!same_focused_edit(&old, &changed));
+    changed = focused.clone();
+    changed.frame[0] += 1;
+    assert!(!same_focused_edit(&focused, &changed));
+}
+
 pub fn direct_controls(pid: u32, window_id: u64) -> Option<DirectControls> {
     let hwnd = HWND(window_id as _);
     unsafe {

@@ -1,6 +1,142 @@
 use super::*;
 
 #[tokio::test]
+async fn llamacpp_discovery_reads_meta_n_ctx_and_merges_overlay_capabilities() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = r#"{
+                "object":"list",
+                "models":[{"name":"dory","capabilities":["completion"]}],
+                "data":[{
+                    "id":"dory",
+                    "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+                    "meta":{"n_ctx":32768,"n_ctx_train":262144}
+                }]
+            }"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let base = format!("http://{address}/v1");
+    let live = discovery::fetch_live_models("llamacpp", Some(&base))
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, "dory");
+    assert_eq!(live[0].context_tokens, Some(32768));
+
+    let discovered = discovery::discover("llamacpp", &base).await.unwrap();
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].id, "dory");
+    assert_eq!(discovered[0].context_tokens, Some(32768));
+    assert_eq!(discovered[0].input_modalities, vec!["text"]);
+    server.await.unwrap();
+}
+
+#[test]
+fn live_context_window_takes_precedence_over_stale_overlay() {
+    let mut caps = discovery::local_model("dory".into(), Some(131_072), false);
+    let overlay = discovery::local_model("dory".into(), Some(32_768), true);
+    discovery::merge_overlay_capabilities(&mut caps, overlay.clone());
+    assert_eq!(caps.context_tokens, Some(131_072));
+    assert!(caps.supports_tools);
+
+    let mut without_live = discovery::local_model("dory".into(), None, false);
+    discovery::merge_overlay_capabilities(&mut without_live, overlay);
+    assert_eq!(without_live.context_tokens, Some(32_768));
+}
+
+#[test]
+fn llamacpp_stream_options_and_context_overflow_detection() {
+    let message = optimal_core::model::Message::text(Role::User, "hi");
+    let request = ModelRequest {
+        model: "dory",
+        messages: &[message],
+        tools: &[],
+        tool_choice: None,
+        max_output_tokens: Some(64),
+        reasoning: ReasoningSetting::Auto,
+    };
+    let bytes = codec::encode_chat_bytes(
+        &request,
+        "llamacpp",
+        "dory",
+        ChatPolicy::Standard,
+        Some("reasoning_content"),
+        None,
+        false,
+    )
+    .unwrap();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(payload["stream_options"]["include_usage"], json!(true));
+
+    let other_bytes = codec::encode_chat_bytes(
+        &request,
+        "vllm",
+        "dory",
+        ChatPolicy::Standard,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let other_payload: Value = serde_json::from_slice(&other_bytes).unwrap();
+    assert!(other_payload.get("stream_options").is_none());
+
+    let overflow = codec::parse_error(&json!({
+        "error": {
+            "code": 400,
+            "message": "request (35017 tokens) exceeds the available context size (32768 tokens), try increasing it",
+            "type": "exceed_context_size_error"
+        }
+    }))
+    .unwrap();
+    assert!(overflow.context_overflow());
+
+    let by_type = codec::parse_error(&json!({
+        "error": {
+            "code": "exceed_context_size_error",
+            "message": "too big"
+        }
+    }))
+    .unwrap();
+    assert!(by_type.context_overflow());
+
+    let unrelated = codec::parse_error(&json!({
+        "error": {
+            "code": 400,
+            "message": "invalid json"
+        }
+    }))
+    .unwrap();
+    assert!(!unrelated.context_overflow());
+}
+
+#[tokio::test]
 async fn bundled_native_gateways_stream_tool_calls_with_exact_model_ids() {
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},

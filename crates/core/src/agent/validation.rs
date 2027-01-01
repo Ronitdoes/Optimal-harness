@@ -139,6 +139,12 @@ fn desktop_sequence_error(calls: &[BoundCall]) -> Option<String> {
             "Send at most {MAX_DESKTOP_BATCH} browser or computer operations together. No calls ran."
         ));
     }
+    if calls
+        .iter()
+        .any(|e| e.call.is_computer_use() && e.call.name() == "mcp_list_tools")
+    {
+        return Some("No calls ran. Load the computer-use skill alone for the built-in catalog. Only discover missing tools with mcp_list_tools in a separate response.".into());
+    }
     let browser = crate::browser::is_browser(calls[0].call.name());
     for (index, entry) in calls.iter().enumerate() {
         let call = &entry.call;

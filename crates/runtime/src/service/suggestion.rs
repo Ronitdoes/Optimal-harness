@@ -149,6 +149,9 @@ impl Service {
         else {
             return Ok(empty(key));
         };
+        if optimal_providers::is_single_slot_local(&config.provider) {
+            return Ok(empty(key));
+        }
         let provider = match backend::provider(self.demo, &config.provider, &config.model).await {
             Ok(provider) => provider,
             Err(_) => return Ok(empty(key)),

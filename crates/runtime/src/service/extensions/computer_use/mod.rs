@@ -104,17 +104,28 @@ pub(super) const OPEN_APP: &str = "open_app";
 const ALREADY_REQUESTED: &str =
     "Launch already requested. Inspect the app with get_app_state or list_apps before proceeding.";
 
-pub(super) fn open_app_definition() -> Value {
-    json!({
+pub(super) fn open_app_definition(bundled: bool) -> Value {
+    let mut definition = json!({
         "name": OPEN_APP,
-        "description": "Open an installed desktop app by exact display name, such as Notepad. No paths, URLs or arguments. Request once, then inspect the actual window with get_app_state before any input.",
+            "description": "Open one installed desktop app by exact display name. No paths, URLs or arguments. Use observe=true to wait for a unique window and read its controls in the same call. Never repeat a launch.",
         "inputSchema": {
             "type":"object",
-            "properties":{"app":{"type":"string","minLength":1,"maxLength":desktop_app::MAX_NAME_CHARS}},
+            "properties":{"app":{"type":"string","minLength":1,"maxLength":desktop_app::MAX_NAME_CHARS},
+                "observe":{"type":"boolean","description":"Also inspect the new window using accessibility."}},
             "required":["app"],
             "additionalProperties":false
         }
-    })
+    });
+    if !bundled {
+        definition["inputSchema"]["properties"]
+            .as_object_mut()
+            .expect("app schema")
+            .remove("observe");
+        definition["description"] = json!(
+            "Open one installed desktop app by exact display name. Inspect the window before input. Never repeat a launch."
+        );
+    }
+    definition
 }
 
 #[derive(Default)]
@@ -157,7 +168,9 @@ fn operation(call: &ValidatedCall, vision: bool) -> Result<Operation<'_>, ToolEr
         return args["app"]
             .as_str()
             .filter(|app| {
-                args.as_object().is_some_and(|args| args.len() == 1) && desktop_app::valid_name(app)
+                args.as_object().is_some_and(|args| {
+                    args.len() == 1 || args.len() == 2 && args["observe"].is_boolean()
+                }) && desktop_app::valid_name(app)
             })
             .map(Operation::Open)
             .ok_or_else(|| {
@@ -170,6 +183,12 @@ fn operation(call: &ValidatedCall, vision: bool) -> Result<Operation<'_>, ToolEr
     match tool {
         "list_windows" => Ok(Operation::List),
         "get_app_state" => {
+            if ["title", "wait_for"]
+                .iter()
+                .any(|key| args[key].as_str().is_some_and(|v| v.trim().is_empty()))
+            {
+                return Err(invalid("Use a nonempty window title or wait term."));
+            }
             let Some(image) = args["include_screenshot"].as_bool() else {
                 return Err(invalid(
                     "Specify include_screenshot explicitly. Use false for accessibility only.",
@@ -542,6 +561,41 @@ fn action_receipt(mut result: Value) -> Value {
     result
 }
 
+const MAX_CAPTURE_BYTES: usize = 6 * 1024 * 1024;
+const MAX_CAPTURE_PIXELS: u64 = 12_000_000;
+
+fn compact_image(bytes: &[u8], width: u32, height: u32) -> Option<String> {
+    if u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS || width == 0 || height == 0 {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    if (decoded.width(), decoded.height()) != (width, height) {
+        return None;
+    }
+    let rgb = decoded.into_rgb8();
+    for quality in [80, 45, 20] {
+        let mut compressed = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut compressed, quality)
+            .encode_image(&rgb)
+            .ok()?;
+        if compressed.len() <= MAX_ATTACHED_IMAGE_BYTES {
+            return Some(format!(
+                "data:image/jpeg;base64,{}",
+                STANDARD.encode(compressed)
+            ));
+        }
+    }
+    None
+}
+
 fn screenshot(result: &Value) -> Option<String> {
     let block = result["content"]
         .as_array()?
@@ -550,13 +604,23 @@ fn screenshot(result: &Value) -> Option<String> {
     let mime = block["mimeType"].as_str()?;
     let encoded = block["data"].as_str()?;
     if !matches!(mime, "image/png" | "image/jpeg")
-        || encoded.len() > 4 * MAX_ATTACHED_IMAGE_BYTES.div_ceil(3)
+        || encoded.len() > 4 * MAX_CAPTURE_BYTES.div_ceil(3)
     {
         return None;
     }
     let bytes = STANDARD.decode(encoded).ok()?;
-    (bytes.len() <= MAX_ATTACHED_IMAGE_BYTES && image_type(&bytes) == Some(mime))
-        .then(|| format!("data:{mime};base64,{encoded}"))
+    if image_type(&bytes) != Some(mime) {
+        return None;
+    }
+    if bytes.len() <= MAX_ATTACHED_IMAGE_BYTES {
+        return Some(format!("data:{mime};base64,{encoded}"));
+    }
+    let body = &result["structuredContent"];
+    compact_image(
+        &bytes,
+        u32::try_from(body["screenshot_width"].as_u64()?).ok()?,
+        u32::try_from(body["screenshot_height"].as_u64()?).ok()?,
+    )
 }
 
 #[cfg(test)]
@@ -602,6 +666,26 @@ mod tests {
                 .is_none()
         );
         assert!(Geometry::read(&Value::Null, &Value::Null).target.is_none());
+    }
+
+    #[test]
+    fn oversized_capture_is_reencoded_without_changing_pixel_coordinates() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(64, 32)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let mut bytes = bytes.into_inner();
+        bytes.resize(MAX_ATTACHED_IMAGE_BYTES + 1, 0);
+        let mut capture = json!({"structuredContent":{"screenshot_width":64,"screenshot_height":32},"content":[{"type":"image","mimeType":"image/png","data":STANDARD.encode(bytes)}]});
+        let data = screenshot(&capture).unwrap();
+        let jpeg = STANDARD
+            .decode(data.strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (64, 32));
+        capture["structuredContent"]["screenshot_height"] = json!(33);
+        assert!(screenshot(&capture).is_none());
+        assert!(compact_image(&jpeg, 4001, 3000).is_none());
     }
 
     #[test]

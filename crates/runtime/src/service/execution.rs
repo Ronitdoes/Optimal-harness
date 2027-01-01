@@ -437,8 +437,14 @@ impl Service {
             .await?;
             if index.computer_available() {
                 self.attach_computer(&mut index, config, cancellation);
+                if let Some(selected) = index
+                    .selected_computer_skill(prompt.as_ref(), cancellation)
+                    .await
+                {
+                    instructions.push(Message::text(Role::System, selected));
+                }
                 instructions.push(Message::text(Role::System,
-                    "For desktop app tasks use the computer-use skill directly, even without a slash command. Reuse its catalog if present. Each new run needs a fresh get_app_state before input. For a running app inspect it directly. Otherwise batch open_app and get_app_state for the requested app. Reuse fresh action observations. Never ask the user to run commands or configure MCP. Prefer workspace tools for project files and the managed browser for web tasks. Only act on the requested app and task. Stop on denial."
+                    "Use the computer-use skill for requested desktop apps, even without a slash command. Reuse a current catalog. Otherwise load the skill alone, never together with discovery. Inspect a running app directly. Use open_app with observe=true if supported for a closed app. Obtain a fresh observation each run. Reuse returned observations without redundant reads. Reselect on not_sent, never replay uncertain input. Change strategy on stalled progress. Prefer workspace tools for project files and the managed browser for general web tasks. Stay in the requested app. Never ask for commands or MCP setup. Stop on denial."
                 ));
                 if index.automatic_computer() {
                     instructions.push(Message::text(Role::System, "Full control is active for built-in Computer Use. Perform the requested desktop task directly without asking permission. Stay within the user's request."));

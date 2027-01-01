@@ -45,6 +45,109 @@ pub(super) struct Ledger {
     edit: Option<&'static str>,
     partial_search: bool,
     stale_read: bool,
+    desktop: BTreeMap<String, DesktopProgress>,
+}
+
+const MAX_UNCHANGED_READS: usize = 2;
+const MAX_FAILED_INPUTS: usize = 3;
+const MAX_RECOVERY_STEPS: usize = 8;
+
+#[derive(Default)]
+struct DesktopProgress {
+    read: Option<[u8; 32]>,
+    last_request: Option<[u8; 32]>,
+    unchanged: usize,
+    failures: usize,
+    recovery_steps: usize,
+    failed_tool: Option<String>,
+}
+
+fn desktop_scope(args: &Map<String, Value>) -> String {
+    let input = args.get("arguments").unwrap_or(&Value::Null);
+    if let Some(id) = input["window_id"].as_u64() {
+        return format!("window-{id}");
+    }
+    let app = input["app"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    format!("app-{}", app.trim_end_matches(".exe"))
+}
+
+fn desktop_read(tool: &str) -> bool {
+    matches!(
+        tool,
+        "list_windows" | "list_apps" | "get_app_state" | "query"
+    )
+}
+
+impl DesktopProgress {
+    fn observe(&mut self, args: &Map<String, Value>, outcome: &Value) {
+        let Some(tool) = args.get("tool").and_then(Value::as_str) else {
+            return;
+        };
+        let data = &outcome["result"];
+        if outcome["status"] == "skipped" {
+            return;
+        }
+        let reading = desktop_read(tool);
+        if !reading && (data["verified"] == true || data["launch_requested"] == true) {
+            *self = Self::default();
+            return;
+        }
+        if self.failures > 0 {
+            self.recovery_steps += 1;
+        }
+        if reading {
+            let key = if outcome["status"] == "success" {
+                let mut h = Sha256::new();
+                h.update(tool);
+                h.update(serde_json::to_vec(data).expect("desktop read"));
+                h.finalize().into()
+            } else {
+                fingerprint("mcp_call", args, None)
+            };
+            let request = fingerprint("mcp_call", args, None);
+            self.unchanged = if self.read == Some(key) && self.last_request == Some(request) {
+                self.unchanged + 1
+            } else {
+                0
+            };
+            self.read = Some(key);
+            self.last_request = Some(request);
+        } else {
+            self.read = None;
+            self.unchanged = 0;
+            if outcome["status"] == "not_sent"
+                || outcome["status"] == "failed"
+                || crate::tools::unverified_effect(data) && data["changed"] != true
+            {
+                self.failures += 1;
+                self.failed_tool = Some(tool.to_owned());
+            }
+        }
+    }
+
+    fn blocked(&self, tool: &str, args: &Map<String, Value>) -> Option<&'static str> {
+        if self.unchanged >= MAX_UNCHANGED_READS
+            && self.last_request == Some(fingerprint("mcp_call", args, None))
+        {
+            Some(
+                "Identical desktop inspections returned no new information. No calls ran. Use the latest view or change the target or query.",
+            )
+        } else if self.recovery_steps >= MAX_RECOVERY_STEPS && !desktop_read(tool) {
+            Some(
+                "Desktop recovery reached its limit for this target without a verified result. Inspect any uncertain effects or report the remaining blocker. No calls ran.",
+            )
+        } else if self.failures >= MAX_FAILED_INPUTS && self.failed_tool.as_deref() == Some(tool) {
+            Some(
+                "Repeated desktop input made no progress. No calls ran. Choose a genuinely different supported control or report the blocker. Never replay uncertain input.",
+            )
+        } else {
+            None
+        }
+    }
 }
 
 fn partial(data: &Value) -> bool {
@@ -111,6 +214,9 @@ pub(super) fn fingerprint(
         normalized["observation_id"] = Value::from(browser_tab);
     } else if let Some(app) = launch_app(name, args) {
         normalized["arguments"]["app"] = Value::String(app.to_lowercase());
+        if let Some(input) = normalized["arguments"].as_object_mut() {
+            input.remove("observe");
+        }
     } else if name == "mcp_call"
         && normalized["server"] == crate::tools::COMPUTER_USE_SERVER
         && normalized["tool"] == "type_text"
@@ -205,6 +311,14 @@ impl Ledger {
     ) {
         let data = &result["result"];
         let status = result["status"].as_str().unwrap_or_default();
+        if name == "mcp_call"
+            && args.get("server").and_then(Value::as_str) == Some(crate::tools::COMPUTER_USE_SERVER)
+        {
+            self.desktop
+                .entry(desktop_scope(args))
+                .or_default()
+                .observe(args, result);
+        }
         let unverified = crate::tools::unverified_effect(data);
         let state = if matches!(name, crate::browser::ACT | "mcp_call")
             && ((matches!(status, "success" | "applied") && unverified)
@@ -354,6 +468,15 @@ impl Ledger {
                 "A previous operation may have executed. Check its effects with read-only tools. Do not replay an uncertain change.",
             );
         }
+        if self
+            .desktop
+            .values()
+            .any(|d| d.unchanged >= MAX_UNCHANGED_READS || d.failures >= 2)
+        {
+            return Some(
+                "Desktop steps made no progress. Use the latest observation, change strategy or report the specific blocker. Do not repeat unchanged reads or uncertain actions.",
+            );
+        }
         if self.stale_read {
             return Some(
                 "A file revision changed. Discard evidence from its previous revision and reread any missing ranges.",
@@ -365,6 +488,20 @@ impl Ledger {
             );
         }
         self.edit.or(self.command)
+    }
+
+    pub(super) fn desktop_warning(&self, calls: &[BoundCall]) -> Option<String> {
+        for entry in calls {
+            let call = &entry.call;
+            if call.is_computer_use()
+                && let Some(tool) = call.arguments().get("tool").and_then(Value::as_str)
+                && let Some(progress) = self.desktop.get(&desktop_scope(call.arguments()))
+                && let Some(reason) = progress.blocked(tool, call.arguments())
+            {
+                return Some(reason.to_owned());
+            }
+        }
+        None
     }
 
     pub(super) fn replay_warning(&self, calls: &[BoundCall]) -> Option<(usize, &'static str)> {
@@ -508,6 +645,41 @@ mod tests {
     }
 
     #[test]
+    fn desktop_recovery_limits_follow_the_window_and_leave_verification_available() {
+        let mut ledger = Ledger::default();
+        let make = |id, tool: &str, index| json!({"server":"open-computer-use","tool":tool,"arguments":{"app":"Editor","window_id":id,"element_index":index}});
+        for i in 0..=MAX_RECOVERY_STEPS {
+            observe(
+                &mut ledger,
+                "mcp_call",
+                make(7, "set_value", i),
+                json!({"status":"not_sent"}),
+            );
+        }
+        let input = make(7, "press_key", 9);
+        let input = input.as_object().unwrap();
+        let scope = desktop_scope(input);
+        let progress = &ledger.desktop[&scope];
+        assert!(progress.blocked("press_key", input).is_some());
+        assert!(progress.blocked("get_app_state", input).is_none());
+        assert!(
+            !ledger
+                .desktop
+                .contains_key(&desktop_scope(make(8, "set_value", 9).as_object().unwrap()))
+        );
+    }
+
+    #[test]
+    fn adding_launch_inspection_never_allows_duplicate_launch() {
+        let mut input =
+            json!({"server":"open-computer-use","tool":"open_app","arguments":{"app":"Editor"}});
+        let key = |v: &Value| fingerprint("mcp_call", v.as_object().unwrap(), None);
+        let launch = key(&input);
+        input["arguments"]["observe"] = json!(true);
+        assert_eq!(launch, key(&input));
+    }
+
+    #[test]
     fn checks_are_scoped_and_zero_tests_is_not_a_pass() {
         let mut l = Ledger::default();
         let tests = json!({"command":"cargo test"});
@@ -594,6 +766,33 @@ mod tests {
         l.advance();
         assert_eq!(l.replay.len(), 1);
         assert_eq!(l.records.len(), 5);
+    }
+
+    #[test]
+    fn desktop_progress_bounds_recovery_but_allows_verified_repeat_clicks() {
+        let mut p = DesktopProgress::default();
+        let click = json!({"tool":"click","arguments":{"app":"Editor","element_index":"7"}});
+        let click = click.as_object().unwrap();
+        let read = json!({"tool":"get_app_state","arguments":{"app":"Editor"}});
+        let read = read.as_object().unwrap();
+        for _ in 0..3 {
+            p.observe(read, &json!({"status":"success","result":{"controls":{}}}));
+        }
+        assert!(p.blocked("get_app_state", read).is_some());
+        for i in 0..3 {
+            assert!(p.blocked("click", click).is_none());
+            p.observe(click, &json!({"status":"not_sent"}));
+            p.observe(read, &json!({"status":"success","result":{"total":i}}));
+        }
+        assert!(p.blocked("click", click).is_some());
+        assert!(p.blocked("press_key", click).is_none());
+        for _ in 0..5 {
+            p.observe(
+                click,
+                &json!({"status":"success","result":{"verified":true}}),
+            );
+            assert!(p.blocked("click", click).is_none());
+        }
     }
 
     #[test]

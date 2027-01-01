@@ -678,7 +678,11 @@ impl Agent<'_> {
                         }
                         continue;
                     }
-                    if let Some(message) = validation::duplicate_calls_in_batch(&calls) {
+                    if let Some(message) = run
+                        .evidence
+                        .desktop_warning(&calls)
+                        .or_else(|| validation::duplicate_calls_in_batch(&calls))
+                    {
                         if let Some(attempt) = defer_attempt.take() {
                             store.record_model_attempt(attempt).await?;
                         }
@@ -1128,6 +1132,7 @@ mod transient_retry_tests {
     enum Scripted {
         StreamErrorAfterDelta(ModelError, &'static str),
         Reply(&'static str),
+        Desktop(&'static str, serde_json::Value),
     }
 
     struct ScriptedProvider {
@@ -1171,7 +1176,7 @@ mod transient_retry_tests {
 
         fn stream<'a>(
             &'a self,
-            _request: ModelRequest<'a>,
+            request: ModelRequest<'a>,
             emit: &'a mut ModelSink<'_>,
         ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
             Box::pin(async move {
@@ -1182,6 +1187,23 @@ mod transient_retry_tests {
                         emit(ModelEvent::Started { request_id: None })?;
                         emit(ModelEvent::TextDelta(partial.into()))?;
                         Err(err)
+                    }
+                    Scripted::Desktop(tool, arguments) => {
+                        if tool == "get_app_state" {
+                            assert!(request.messages.iter().flat_map(|m| &m.content).any(|c|
+                                matches!(c,Content::Text{text} if text.contains("Repeated desktop input"))));
+                        }
+                        emit(ModelEvent::Started { request_id: None })?;
+                        emit(ModelEvent::ToolCallStarted {
+                            index: 0,
+                            id: format!("step-{}", self.call_count()),
+                            name: "mcp_call".into(),
+                        })?;
+                        emit(ModelEvent::ToolArgumentsDelta {
+                            index: 0,
+                            delta: serde_json::json!({"server":crate::tools::COMPUTER_USE_SERVER,"tool":tool,"arguments":arguments}).to_string(),
+                        })?;
+                        Ok(FinishReason::ToolCalls)
                     }
                     Scripted::Reply(text) => {
                         emit(ModelEvent::Started { request_id: None })?;
@@ -1410,10 +1432,16 @@ mod transient_retry_tests {
 
         fn execute<'a>(
             &'a self,
-            _call: &'a ValidatedCall,
+            call: &'a ValidatedCall,
             _cancel: &'a CancellationToken,
         ) -> BoxFuture<'a, ToolOutcome> {
-            Box::pin(async {
+            Box::pin(async move {
+                if call.name() == "mcp_call" && call.arguments()["tool"] == "set_value" {
+                    return ToolOutcome::NotSent {
+                        code: crate::tools::ToolFailureCode::RevisionMismatch,
+                        result: serde_json::json!({"input_sent":false}),
+                    };
+                }
                 ToolOutcome::Success {
                     result: serde_json::json!({"ok": true}),
                 }
@@ -1427,6 +1455,108 @@ mod transient_retry_tests {
         fn authorize<'a>(&'a self, _call: &'a ValidatedCall) -> BoxFuture<'a, Decision> {
             Box::pin(async { Decision::Allow })
         }
+    }
+
+    fn desktop_probe() -> ProbeTools {
+        use crate::tools::{Field, FieldType};
+        ProbeTools {
+            definitions: vec![ToolDefinition {
+                name: "mcp_call".into(),
+                description: String::new(),
+                fields: [
+                    ("server", FieldType::String),
+                    ("tool", FieldType::String),
+                    ("arguments", FieldType::Object),
+                ]
+                .into_iter()
+                .map(|(name, kind)| {
+                    (
+                        name.into(),
+                        Field {
+                            kind,
+                            required: true,
+                        },
+                    )
+                })
+                .collect(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_invalid_desktop_calls_stop_after_two_corrections() {
+        let mut steps = (0..5)
+            .map(|_| Scripted::Desktop("list_apps", serde_json::json!([])))
+            .collect::<Vec<_>>();
+        steps.push(Scripted::Reply("No windows inspected."));
+        let mut provider = ScriptedProvider::new(steps);
+        provider.caps.supports_tools = true;
+        let mut retried = Vec::new();
+        let report = make_agent(&provider, &desktop_probe(), &AllowAll)
+            .run(
+                &mut MemorySessionStore::default(),
+                &mut RunQueue::new().1,
+                Some("Inspect the provided process".into()),
+                &CancellationToken::new(),
+                |event| {
+                    if let RunEvent::ToolBatchRejected { proposal, .. } = event {
+                        retried.push(proposal.corrections[0].retry);
+                    }
+                },
+            )
+            .await;
+        report.result.unwrap();
+        assert!(report.evidence.is_empty());
+        assert_eq!(retried, [true, true, false]);
+        assert_eq!(provider.call_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn stalled_desktop_reselection_stops_before_dispatch_and_allows_an_alternative() {
+        use serde_json::json;
+        let mut steps = Vec::new();
+        for index in ["1", "2", "3", "4"] {
+            steps.push(Scripted::Desktop(
+                "set_value",
+                json!({"app":"Fixture","window_id":42,"element_index":index,"value":"example"}),
+            ));
+        }
+        steps.push(Scripted::Desktop(
+            "get_app_state",
+            json!({"app":"Fixture","window_id":42,"query":"Search"}),
+        ));
+        steps.push(Scripted::Reply(
+            "The address field changed. I inspected the search control.",
+        ));
+        let mut provider = ScriptedProvider::new(steps);
+        provider.caps.supports_tools = true;
+        let tools = desktop_probe();
+        let mut notices = Vec::new();
+        let report = make_agent(&provider, &tools, &AllowAll)
+            .run(
+                &mut MemorySessionStore::default(),
+                &mut RunQueue::new().1,
+                Some("Exercise desktop recovery".into()),
+                &CancellationToken::new(),
+                |event| {
+                    if let RunEvent::ToolBatchRejected { notice, .. } = event {
+                        notices.push(notice.to_owned());
+                    }
+                },
+            )
+            .await;
+        report.result.unwrap();
+        assert_eq!(provider.call_count(), 6);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("Repeated tool call blocked"));
+        assert_eq!(
+            report
+                .evidence
+                .iter()
+                .map(|e| e.call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["step-1", "step-2", "step-3", "step-5"]
+        );
     }
 
     struct LoopProvider {

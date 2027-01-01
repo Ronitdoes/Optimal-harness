@@ -527,7 +527,7 @@ pub fn inspect_catalog_limited(
             name: provider.name.clone(),
             origin,
             env: provider.env.clone(),
-            local: super::local_base(id).is_some(),
+            local: super::local_base(id).is_some() || super::is_loopback_no_auth_provider(provider),
             chat,
             model_count: provider.models.len(),
             models_truncated,
@@ -582,6 +582,7 @@ pub(super) fn fast_provider(id: &str) -> Option<Provider> {
         "ollama" => Some("Ollama"),
         "lmstudio" => Some("LM Studio"),
         "vllm" => Some("vLLM"),
+        "llamacpp" => Some("llama.cpp"),
         "claude-agent" => Some("Claude Agent"),
         _ => None,
     }
@@ -618,6 +619,7 @@ fn base_providers() -> Providers {
         ("ollama", "Ollama"),
         ("lmstudio", "LM Studio"),
         ("vllm", "vLLM"),
+        ("llamacpp", "llama.cpp"),
         ("claude-agent", "Claude Agent"),
     ] {
         providers.entry(id.into()).or_insert_with(|| Provider {

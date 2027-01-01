@@ -8,9 +8,39 @@ struct LocalModels {
 }
 
 #[derive(Deserialize)]
+struct LocalModelMeta {
+    n_ctx: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LocalModelArchitecture {
+    #[serde(default)]
+    input_modalities: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct LocalModel {
     id: String,
     max_model_len: Option<u64>,
+    meta: Option<LocalModelMeta>,
+    architecture: Option<LocalModelArchitecture>,
+}
+
+pub async fn probe_local_endpoint(base: &str) -> bool {
+    let Ok(url) = base_url("llamacpp", base) else {
+        return false;
+    };
+    let Ok(target) = endpoint(&url, &["models"]) else {
+        return false;
+    };
+    let Ok(http) = client(&url) else {
+        return false;
+    };
+    http.get(target)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,6 +146,7 @@ pub async fn fetch_live_models(
             let context_tokens = entry["context_length"]
                 .as_u64()
                 .or_else(|| entry["max_model_len"].as_u64())
+                .or_else(|| entry["meta"]["n_ctx"].as_u64())
                 .or_else(|| entry["inputTokenLimit"].as_u64())
                 .or_else(|| entry["top_provider"]["context_length"].as_u64())
                 .filter(|&n| n > 0);
@@ -193,12 +224,46 @@ pub(crate) async fn discover(id: &str, base: &str) -> Result<Vec<ModelCapabiliti
         .await
         .map_err(|_| anyhow::anyhow!("could not reach {id}"))?;
     let models: LocalModels = crate::read_json(checked(response).await?).await?;
+    let configured = provider(id).ok();
     Ok(models
         .data
         .into_iter()
         .filter(|model| !model.id.is_empty())
-        .map(|model| local_model(model.id, model.max_model_len, false))
+        .map(|model| {
+            let discovered_ctx = model
+                .max_model_len
+                .or_else(|| model.meta.and_then(|meta| meta.n_ctx))
+                .filter(|&n| n > 0);
+            let mut caps = local_model(model.id.clone(), discovered_ctx, false);
+            if let Some(arch) = model.architecture
+                && !arch.input_modalities.is_empty()
+            {
+                caps.input_modalities = arch.input_modalities;
+            }
+            if let Some(entry) = configured
+                .as_ref()
+                .and_then(|definition| definition.models.find(&model.id))
+            {
+                merge_overlay_capabilities(&mut caps, entry.capabilities(&model.id));
+            }
+            caps
+        })
         .collect())
+}
+
+pub(super) fn merge_overlay_capabilities(caps: &mut ModelCapabilities, overlay: ModelCapabilities) {
+    caps.supports_tools = overlay.supports_tools;
+    caps.supports_reasoning = overlay.supports_reasoning;
+    caps.reasoning = overlay.reasoning;
+    caps.context_tokens = caps.context_tokens.or(overlay.context_tokens);
+    caps.max_input_tokens = overlay.max_input_tokens.or(caps.max_input_tokens);
+    caps.max_output_tokens = overlay.max_output_tokens.or(caps.max_output_tokens);
+    if !overlay.input_modalities.is_empty() {
+        caps.input_modalities = overlay.input_modalities;
+    }
+    if !overlay.output_modalities.is_empty() {
+        caps.output_modalities = overlay.output_modalities;
+    }
 }
 
 async fn discover_ollama(base: &Url, key: Option<&str>) -> Result<Vec<ModelCapabilities>> {

@@ -16,7 +16,9 @@ pub use catalog::{
     has_user_overrides, inspect_catalog, inspect_catalog_limited, is_provider_overridden,
     mutate_user_catalog, set_user_catalog_path,
 };
-pub use chat::discovery::{DiscoveredModel, FetchModelsError, fetch_live_models};
+pub use chat::discovery::{
+    DiscoveredModel, FetchModelsError, fetch_live_models, probe_local_endpoint,
+};
 pub use operation::{Operation, OperationResult, ProviderJob, run_operation};
 #[cfg(feature = "service")]
 pub use operation::{generate_image, write_output};
@@ -336,6 +338,8 @@ pub async fn configured_providers() -> Result<Vec<String>> {
             }
             if environment_key(id, provider).is_some()
                 || (id == "amazon-bedrock" && chat::aws_environment_configured())
+                || (catalog.user_provider_ids.contains(id)
+                    && is_loopback_no_auth_provider(provider))
             {
                 ids.insert(id.clone());
             }
@@ -417,8 +421,72 @@ fn local_base(id: &str) -> Option<&'static str> {
         "ollama" => Some("http://127.0.0.1:11434/v1"),
         "lmstudio" => Some("http://127.0.0.1:1234/v1"),
         "vllm" => Some("http://127.0.0.1:8000/v1"),
+        "llamacpp" => Some("http://127.0.0.1:8080/v1"),
         _ => None,
     }
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    Url::parse(raw.trim_end_matches('/'))
+        .ok()
+        .is_some_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url
+                    .host_str()
+                    .is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "[::1]"))
+        })
+}
+
+fn configured_local_base(provider: &Provider) -> Option<String> {
+    provider
+        .models
+        .values()
+        .flat_map(|model| model.routes.iter())
+        .filter(|route| route.configured_endpoint)
+        .find_map(|route| route.base_url.as_deref().filter(|url| is_loopback_url(url)))
+        .map(str::to_owned)
+}
+
+fn is_loopback_no_auth_provider(provider: &Provider) -> bool {
+    provider.env.is_empty() && configured_local_base(provider).is_some()
+}
+
+pub fn local_provider_endpoint(id: &str) -> Option<String> {
+    let default = local_base(id).map(str::to_owned);
+    if !catalog::has_overrides() {
+        return default;
+    }
+    provider(id)
+        .ok()
+        .and_then(|definition| configured_local_base(&definition))
+        .or(default)
+}
+
+pub fn is_local_provider(id: &str) -> bool {
+    if local_base(id).is_some() {
+        return true;
+    }
+    if !catalog::has_overrides() {
+        return false;
+    }
+    provider(id)
+        .ok()
+        .is_some_and(|definition| is_loopback_no_auth_provider(&definition))
+}
+
+pub fn is_single_slot_local(id: &str) -> bool {
+    if id == "llamacpp" {
+        return true;
+    }
+    if !catalog::has_overrides() {
+        return false;
+    }
+    provider(id).ok().is_some_and(|definition| {
+        is_loopback_no_auth_provider(&definition)
+            && configured_local_base(&definition)
+                .and_then(|raw| Url::parse(&raw).ok())
+                .is_some_and(|url| url.port_or_known_default() == Some(8080))
+    })
 }
 
 fn environment_key(id: &str, provider: &Provider) -> Option<String> {
@@ -617,8 +685,8 @@ pub async fn connect(id: &str, model: &str) -> Result<Box<dyn ModelProvider>> {
 }
 
 pub async fn models(id: &str) -> Result<Vec<ModelCapabilities>> {
-    if let Some(base) = local_base(id) {
-        return chat::discover(id, base).await;
+    if let Some(base) = local_provider_endpoint(id).filter(|_| local_base(id).is_some()) {
+        return chat::discover(id, &base).await;
     }
     chat_models(id)
 }
@@ -784,6 +852,14 @@ mod tests {
                 .iter()
                 .any(|item| item.id == "ollama" && item.local)
         );
+        assert!(
+            providers
+                .iter()
+                .any(|item| item.id == "llamacpp" && item.local && item.chat)
+        );
+        assert!(is_local_provider("llamacpp"));
+        assert!(is_single_slot_local("llamacpp"));
+        assert!(!is_single_slot_local("ollama"));
         assert!(!providers.iter().any(|item| item.id == "openai-codex"));
 
         let openai = chat_models("openai").unwrap();

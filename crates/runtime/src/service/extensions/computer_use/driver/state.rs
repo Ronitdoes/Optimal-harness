@@ -3,6 +3,8 @@ use super::*;
 mod direct;
 
 const MAX_VIEW_BYTES: usize = 48 * 1024;
+pub(super) const MAX_PAGE_TEXT_BYTES: usize = 8192;
+pub(super) const MAX_PAGE_LINK_BYTES: usize = 8192;
 const MAX_FIELD_CHARS: usize = 4096;
 const MAX_INPUT_CHARS: usize = 16_384;
 
@@ -197,12 +199,18 @@ pub(super) struct State {
     pub read_args: Value,
     pub body: Value,
     pub image: Option<String>,
+    image_identity: Option<[u8; 32]>,
     pub captured: Instant,
     pub(super) indexed_bounds: Option<Value>,
     private: BTreeSet<u64>,
     #[cfg(windows)]
     direct: Option<desktop_app::DirectControls>,
+    #[cfg(windows)]
+    pub(super) address: Option<desktop_app::Control>,
+    #[cfg(windows)]
+    pub(super) prepared_address: bool,
     pub(super) scoped: bool,
+    pub(super) link_page: bool,
 }
 
 impl State {
@@ -255,24 +263,46 @@ impl State {
         if let Some(title) = body["window_title"].as_str() {
             window.title = title.to_owned();
         }
-        let image =
-            if read_args["include_screenshot"] == true && body["screenshot_frame_valid"] != false {
-                screenshot(&response)
-            } else {
-                None
-            };
+        let image = if read_args["include_screenshot"] == true
+            && body["screenshot_frame_valid"] != false
+        {
+            response["structuredContent"] = json!({"screenshot_width":body["screenshot_width"],"screenshot_height":body["screenshot_height"]});
+            screenshot(&response)
+        } else {
+            None
+        };
+        let image_identity = image.as_ref().and_then(|_| {
+            response["content"]
+                .as_array()?
+                .iter()
+                .find(|v| v["type"] == "image")?["data"]
+                .as_str()
+                .map(|s| Sha256::digest(s.as_bytes()).into())
+        });
         Ok(Self {
             window,
             read_args,
             body,
             image,
+            image_identity,
             private,
             captured: Instant::now(),
             indexed_bounds: None,
             #[cfg(windows)]
             direct: None,
+            #[cfg(windows)]
+            address: None,
+            #[cfg(windows)]
+            prepared_address: false,
             scoped: false,
+            link_page: false,
         })
+    }
+
+    pub(super) fn matches_visible(&self, terms: &[String]) -> bool {
+        rows(&self.body)
+            .chain(labels(&self.body))
+            .any(|r| !hidden(r, &self.private) && matches_query(r, terms))
     }
 
     pub(super) fn has_web_content(&self) -> bool {
@@ -312,7 +342,35 @@ impl State {
         }
     }
 
+    pub(super) fn page_link(&self, name: &str, args: &Value) -> bool {
+        name == "click"
+            && self
+                .element(args)
+                .is_some_and(|row| row["in_web_content"] == true && is_link(row))
+    }
+
+    fn web_rows(&self) -> impl Iterator<Item = &Value> {
+        rows(&self.body).chain(labels(&self.body)).filter(|row| {
+            row["in_web_content"] == true
+                && !hidden(row, &self.private)
+                && row["label"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && (is_link(row)
+                    || matches!(
+                        row["role"].as_str(),
+                        Some("Text" | "DataItem" | "Heading" | "StaticText" | "AXStaticText")
+                    ))
+        })
+    }
+
     pub(super) fn pending_web_update(&self, name: &str, args: &Value, after: &Self) -> bool {
+        if self.page_link(name, args) {
+            let mut next = after.web_rows().peekable();
+            return next.peek().is_none()
+                || self
+                    .web_rows()
+                    .map(|r| &r["label"])
+                    .eq(next.map(|r| &r["label"]));
+        }
         let Some((old, new)) = self.element(args).zip(after.element(args)) else {
             return false;
         };
@@ -344,6 +402,10 @@ impl State {
     }
 
     pub fn same_view(&self, other: &Self, pixels: bool) -> bool {
+        self.same_revision(other) && self.same_window(other, pixels)
+    }
+
+    fn same_window(&self, other: &Self, pixels: bool) -> bool {
         let bounds = if pixels {
             &self.body["window_bounds"]
         } else {
@@ -352,7 +414,6 @@ impl State {
                 .unwrap_or(&self.body["window_bounds"])
         };
         self.window == other.window
-            && self.same_revision(other)
             && bounds == &other.body["window_bounds"]
             && [
                 "pid",
@@ -365,6 +426,7 @@ impl State {
             .all(|key| self.body[key] == other.body[key])
             && (!pixels
                 || self.image.is_some()
+                    && self.image_identity == other.image_identity
                     && self.image == other.image
                     && ["screenshot_width", "screenshot_height"]
                         .iter()
@@ -449,7 +511,17 @@ impl State {
 
     pub fn action(&self, name: &str, args: &Value, before: &Self) -> Result<Value, ToolOutcome> {
         let pixel = args.get("element_index").is_none();
-        if !before.same_view(self, pixel) || !self.accepts(args) {
+        #[cfg(windows)]
+        let stable_address = before.same_address(self, name, args);
+        #[cfg(windows)]
+        if before.prepared_submit(name, args) && !stable_address {
+            return Err(stale());
+        }
+        #[cfg(not(windows))]
+        let stable_address = false;
+        if !(before.same_view(self, pixel) || stable_address && before.same_window(self, false))
+            || !self.accepts(args)
+        {
             return Err(stale());
         }
         let mut out = self.window.target();
@@ -507,21 +579,77 @@ impl State {
         Ok(out)
     }
 
-    pub fn render(&self, previous: Option<&View>, full: bool) -> (Value, View) {
-        let mut view = View {
-            window: self.window.clone(),
-            query: self.read_args["query"].clone(),
-            scoped: self.scoped,
-            rows: BTreeMap::new(),
-        };
-        let terms = self.read_args["query"]
+    fn query_terms(&self) -> Vec<String> {
+        self.read_args["query"]
             .as_str()
             .unwrap_or_default()
             .split('|')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase)
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn render_link_page(&self) -> (Value, View) {
+        let mut view = View {
+            window: self.window.clone(),
+            query: None,
+            scoped: false,
+            rows: BTreeMap::new(),
+        };
+        let mut text = String::new();
+        let mut link_bytes = 0;
+        let mut total = 0;
+        let mut full = false;
+        let mut truncated =
+            self.body["truncated"] == true || self.body["elements_complete"] == false;
+        for row in self.web_rows() {
+            let label = row["label"].as_str().unwrap_or("").trim();
+            let link = row["element_index"]
+                .as_u64()
+                .filter(|_| is_link(row) && row["enabled"] != false);
+            total += usize::from(link.is_some());
+            if full {
+                continue;
+            }
+            let prefix = link.map(|id| format!("[{id}] ")).unwrap_or_default();
+            if text.len() + prefix.len() + label.len() + 1 > MAX_PAGE_TEXT_BYTES {
+                full = true;
+                truncated = true;
+                continue;
+            }
+            if let Some(id) = link {
+                let item = json!({"role":row["role"],"label":label,"in_web_content":true});
+                link_bytes += item.to_string().len() + id.to_string().len() + 5;
+                if link_bytes > MAX_PAGE_LINK_BYTES {
+                    full = true;
+                    truncated = true;
+                    continue;
+                }
+                view.rows.insert(id.to_string(), item);
+            }
+            text.push_str(&prefix);
+            text.push_str(label);
+            text.push('\n');
+        }
+        let result = json!({"window_id":self.window.id,"pid":self.window.pid,"title":self.window.title,
+            "scope":"web_content","view":"full","controls":view.rows,"page_text":text,
+            "returned":view.rows.len(),"total":total,"truncated":truncated,"web_content_observed":true,
+            "redacted":self.private.len(),"removed":[]});
+        (result, view)
+    }
+
+    pub fn render(&self, previous: Option<&View>, full: bool) -> (Value, View) {
+        if self.link_page {
+            return self.render_link_page();
+        }
+        let mut view = View {
+            window: self.window.clone(),
+            query: Some(self.read_args["query"].clone()),
+            scoped: self.scoped,
+            rows: BTreeMap::new(),
+        };
+        let terms = self.query_terms();
         let mut selected = BTreeSet::new();
         let parents = parent_indices(&self.body);
         if !terms.is_empty() {
@@ -537,6 +665,25 @@ impl State {
                         break;
                     }
                     current = parents.get(&id).copied().flatten();
+                }
+            }
+            for pair in self.body["elements"]
+                .as_array()
+                .into_iter()
+                .flat_map(|rows| rows.windows(2))
+            {
+                let (key, cell) = (&pair[0], &pair[1]);
+                if key["role"] == "DataItem"
+                    && cell["role"] == "DataItem"
+                    && key["in_web_content"] == true
+                    && cell["in_web_content"] == true
+                    && key["parent_index"].is_u64()
+                    && key["parent_index"] == cell["parent_index"]
+                    && !hidden(key, &self.private)
+                    && matches_query(key, &terms)
+                    && let Some(id) = cell["element_index"].as_u64()
+                {
+                    selected.insert(id);
                 }
             }
         }
@@ -615,6 +762,11 @@ impl State {
             "view":if baseline.is_some(){"changes"}else{"full"},"controls":changed,"removed":removed,
             "truncated":truncated,"total":self.body["total_element_count"].as_u64().unwrap_or(parents.len() as u64).saturating_add(labels(&self.body).count() as u64),
             "returned":view.rows.len(),"redacted":redacted});
+        if !terms.is_empty() && view.rows.is_empty() {
+            result["hint"] = json!(
+                "No matching controls. Use short literal substrings separated by | or omit query. A sentence is one literal search."
+            );
+        }
         if self.scoped {
             result["scope"] = json!("direct_controls");
         }
@@ -638,7 +790,7 @@ impl State {
 
 pub(super) struct View {
     window: Window,
-    query: Value,
+    query: Option<Value>,
     scoped: bool,
     rows: BTreeMap<String, Value>,
 }
@@ -649,6 +801,10 @@ impl View {
             .as_str()
             .is_none_or(|k| self.rows.contains_key(k))
     }
+}
+
+fn is_link(row: &Value) -> bool {
+    matches!(row["role"].as_str(), Some("Hyperlink" | "Link" | "AXLink"))
 }
 
 fn same_control(old: &Value, new: &Value) -> bool {

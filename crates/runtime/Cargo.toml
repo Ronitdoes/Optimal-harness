@@ -10,9 +10,10 @@ desktop = ["service", "workspace", "optimal-workspace/desktop"]
 default = ["persistence"]
 persistence = ["dep:rusqlite", "dep:tempfile"]
 service = ["persistence", "dep:anyhow", "dep:base64", "dep:libc", "dep:rustix", "tokio/fs", "optimal-providers/service", "optimal-providers/keychain", "optimal-workspace?/service"]
-workspace = ["service", "optimal-workspace/persistence", "dep:serde_yaml_ng", "dep:jsonschema", "dep:reqwest", "dep:flate2"]
+workspace = ["service", "optimal-workspace/persistence", "dep:serde_yaml_ng", "dep:jsonschema", "dep:reqwest", "dep:flate2", "dep:image"]
 
 [dependencies]
+image = { version = "0.25.10", optional = true, default-features = false, features = ["png", "jpeg"] }
 flate2 = { version = "1", optional = true }
 serde_yaml_ng = { version = "0.10", optional = true }
 jsonschema = { version = "0.68.0", default-features = false, optional = true }
@@ -33,6 +34,9 @@ tokio-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }

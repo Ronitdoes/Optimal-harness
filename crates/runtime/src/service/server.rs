@@ -69,6 +69,7 @@ impl Service {
             runs: TaskTracker::new(),
             run_slots: Arc::new(Semaphore::new(MAX_ACTIVE_RUNS)),
             stop_requested: CancellationToken::new(),
+            local_server: Arc::default(),
         })
     }
 
@@ -113,6 +114,7 @@ impl Service {
         for registry in registries {
             registry.shutdown_all();
         }
+        self.stop_managed_local_server();
     }
 
     pub async fn serve(&self, endpoint: Endpoint, shutdown: CancellationToken) -> Result<()> {

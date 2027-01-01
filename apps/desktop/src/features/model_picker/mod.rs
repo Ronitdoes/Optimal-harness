@@ -1,4 +1,5 @@
 use crate::layout::*;
+use optimal_runtime::protocol::desktop as wire;
 mod automation;
 pub(crate) mod recent;
 pub(crate) fn token_field(
@@ -93,6 +94,115 @@ impl Desktop {
                                 section.child(muted(self.credential.clone()))
                             }),
                     )
+                    .when(self.catalog_provider == "llamacpp", |section| {
+                        let status = self.local_server_status.as_ref();
+                        let state = status.map(|s| &s.state);
+                        let is_running =
+                            matches!(state, Some(wire::LocalServerState::Running));
+                        let is_starting =
+                            matches!(state, Some(wire::LocalServerState::Starting))
+                                || self.local_server_busy;
+                        let managed = status.is_some_and(|s| s.managed);
+                        let summary = match status {
+                            Some(s) => match s.state {
+                                wire::LocalServerState::Running if s.managed => {
+                                    format!("Running (managed) · {}", s.endpoint)
+                                }
+                                wire::LocalServerState::Running => {
+                                    format!("Running (external) · {}", s.endpoint)
+                                }
+                                wire::LocalServerState::Starting => {
+                                    format!("Starting… · {}", s.endpoint)
+                                }
+                                wire::LocalServerState::Stopped if !s.configured => {
+                                    "Stopped · configure llamacpp.json".into()
+                                }
+                                wire::LocalServerState::Stopped => s
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| format!("Stopped · {}", s.endpoint)),
+                            },
+                            None => "Checking local server…".into(),
+                        };
+                        let selected_loops = self.local_server_loops;
+                        section.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_2()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgba(LINE))
+                                .child(muted(summary))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(muted("Loops:"))
+                                        .children((1u8..=4).map(|count| {
+                                            button(
+                                                gpui_kit::SharedString::from(format!(
+                                                    "llamacpp-loops-{count}"
+                                                )),
+                                                count.to_string(),
+                                            )
+                                            .small()
+                                            .selected(selected_loops == count)
+                                            .disabled(is_starting)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.local_server_loops = count;
+                                                cx.notify();
+                                            }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            button("llamacpp-start", "Start")
+                                                .small()
+                                                .disabled(is_running || is_starting)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.local_server_busy = true;
+                                                    this.send(
+                                                        Request::LocalServerStart {
+                                                            loops: Some(this.local_server_loops),
+                                                        },
+                                                        Reply::LocalServerStart,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            button("llamacpp-stop", "Stop")
+                                                .small()
+                                                .disabled(!managed || is_starting)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.local_server_busy = true;
+                                                    this.send(
+                                                        Request::LocalServerStop,
+                                                        Reply::LocalServerStop,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            button("llamacpp-refresh", "Refresh")
+                                                .ghost()
+                                                .small()
+                                                .disabled(is_starting)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.refresh_provider_catalog();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
                     .when(self.provider_picker_open, |section| {
                         section.child(Input::new(&self.fields.provider_search).aria_label("Search providers").small())
                             .child(div().id("provider-results").max_h(px(200.)).overflow_y_scroll()

@@ -312,6 +312,9 @@ impl Desktop {
             if !self.models_loading {
                 self.refresh_provider_catalog();
             }
+            if self.catalog_provider == "llamacpp" {
+                self.send(Request::LocalServerStatus, Reply::LocalServerStatus);
+            }
         }
         cx.notify();
     }
@@ -436,8 +439,11 @@ impl Desktop {
             Request::ProviderSettings {
                 provider: provider.clone(),
             },
-            Reply::Settings(provider),
+            Reply::Settings(provider.clone()),
         );
+        if provider == "llamacpp" {
+            self.send(Request::LocalServerStatus, Reply::LocalServerStatus);
+        }
     }
 
     pub(crate) fn connect_copilot(&mut self, cx: &mut Context<Self>) {

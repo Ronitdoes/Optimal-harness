@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn only_undispatched_tail_entries_preserve_the_current_observation() {
+    use optimal_core::session::tool_message;
+    let mut history = vec![tool_message(
+        "read",
+        &ToolOutcome::NotSent {
+            code: ToolFailureCode::RevisionMismatch,
+            result: json!({"input_sent":false}),
+        },
+    )];
+    assert!(Session::latest_result(&history, "read"));
+    history.push(tool_message("tail", &ToolOutcome::Skipped));
+    assert!(Session::latest_result(&history, "read"));
+    assert!(!Session::latest_result(&history, "other"));
+    history.push(tool_message("denied", &ToolOutcome::Denied));
+    assert!(!Session::latest_result(&history, "read"));
+}
+
+#[test]
+fn window_titles_require_a_real_match_including_after_a_wait() {
+    assert!(title_matches(Some("My Notes – Editor"), Some("NOTES")));
+    assert!(!title_matches(Some("New file"), Some("NOTES")));
+    assert!(!title_matches(Some("My Notes"), Some("  ")));
+    assert!(!title_matches(None, Some("Editor")));
+    assert!(title_matches(None, None));
+}
+
+#[test]
+fn wait_terms_cannot_detect_redacted_values() {
+    let mut response = fixture();
+    response["structuredContent"]["elements"][0]["is_password"] = json!(true);
+    let target = State::read(window(), json!({"include_screenshot":false}), response).unwrap();
+    assert!(!target.matches_visible(&["aβ".into()]));
+    assert!(target.matches_visible(&["remember".into()]));
+}
+
+#[test]
 fn queries_match_content_and_ancestors_without_capability_metadata() {
     let mut state = state();
     state.body["elements"][0]["actions"] = json!(["invoke"]);
@@ -191,6 +227,91 @@ fn indexed_capture_uses_the_exact_uncropped_bounds_for_the_selected_window() {
     assert!(screenshot.same_view(&screenshot, true));
     tree.body["window_bounds"]["x"] = json!(11);
     assert!(!screenshot.same_view(&tree, false));
+}
+
+#[test]
+fn web_receipts_bound_text_and_link_controls_independently() {
+    let mut page = state();
+    page.link_page = true;
+    let link = json!({"role":"Hyperlink","label":"","in_web_content":true});
+    let overhead = link.to_string().len() + 6;
+    for extra in [0, 1] {
+        let label = "a".repeat(state::MAX_PAGE_TEXT_BYTES - 1 + extra);
+        page.body["elements"] = json!([{"role":"Text","label":label,"in_web_content":true}]);
+        let rendered = page.render(None, false).0;
+        assert_eq!(rendered["truncated"], extra != 0);
+        assert!(rendered["page_text"].as_str().unwrap().len() <= state::MAX_PAGE_TEXT_BYTES);
+        let label = "b".repeat(state::MAX_PAGE_LINK_BYTES - overhead + extra);
+        page.body["elements"] =
+            json!([{"role":"Hyperlink","element_index":7,"label":label,"in_web_content":true}]);
+        let (rendered, view) = page.render(None, false);
+        assert_eq!(rendered["total"], 1);
+        assert_eq!(rendered["truncated"], extra != 0);
+        assert_eq!(view.includes(&json!({"element_index":"7"})), extra == 0);
+    }
+}
+
+#[test]
+fn web_receipts_keep_reading_order_and_only_offer_visible_links() {
+    let mut page = state();
+    page.read_args["query"] = json!("old page");
+    page.body["elements"] = json!([
+        {"role":"Hyperlink","element_index":7,"label":"Browser menu"},
+        {"role":"Text","in_web_content":true,"label":"Example author","element_index":8},
+        {"role":"Hyperlink","in_web_content":true,"label":"About","element_index":9,"element_token":"s00000001:9"},
+        {"role":"Text","in_web_content":true,"label":"Secret","element_index":10,"is_password":true},
+        {"role":"Hyperlink","in_web_content":true,"label":"Disabled","element_index":11,"enabled":false}
+    ]);
+    page.link_page = true;
+    let (result, view) = page.render(None, false);
+    assert_eq!(result["scope"], "web_content");
+    assert_eq!(result["page_text"], "Example author\n[9] About\nDisabled\n");
+    assert_eq!(result["returned"], 1);
+    assert!(view.includes(&json!({"element_index":"9"})));
+    for id in ["7", "8", "10", "11"] {
+        assert!(!view.includes(&json!({"element_index":id})));
+    }
+    assert!(!result.to_string().contains("Secret"));
+    page.link_page = false;
+    assert_eq!(page.render(Some(&view), false).0["view"], "full");
+}
+
+#[test]
+fn a_slow_web_link_does_not_return_the_previous_page_as_the_destination() {
+    let mut before = state();
+    let args = json!({"element_index":"5"});
+    let link = &mut before.body["elements"][0];
+    link["in_web_content"] = json!(true);
+    link["role"] = json!("Hyperlink");
+    assert!(before.pending_web_update("click", &args, &before));
+    let mut next = state();
+    next.body = before.body.clone();
+    next.body["elements"][0]["label"] = json!("destination");
+    assert!(!before.pending_web_update("click", &args, &next));
+    before.body["elements"][0]["in_web_content"] = json!(false);
+    assert!(!before.pending_web_update("click", &args, &before));
+}
+
+#[test]
+fn web_table_query_includes_the_adjacent_cell_but_never_a_private_value() {
+    let mut table = state();
+    table.read_args["query"] = json!("Stock code");
+    for row in table.body["elements"].as_array_mut().unwrap() {
+        row["in_web_content"] = json!(true);
+        row["role"] = json!("DataItem");
+        row["parent_index"] = json!(2);
+    }
+    table.body["elements"][0]["label"] = json!("Stock code");
+    table.body["elements"][1]["label"] = json!("123ABC");
+    assert_eq!(
+        table.render(None, false).0["controls"]["7"]["label"],
+        "123ABC"
+    );
+    table.body["elements"][1]["is_password"] = json!(true);
+    assert!(!table.render(None, false).0.to_string().contains("123ABC"));
+    table.body["elements"][1]["is_password"] = json!(false);
+    table.body["elements"][1]["parent_index"] = json!(99);
+    assert!(table.render(None, false).0["controls"]["7"].is_null());
 }
 
 #[test]

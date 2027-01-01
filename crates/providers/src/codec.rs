@@ -327,7 +327,7 @@ pub(crate) fn encode_chat_bytes(
         max_tokens_field,
         max_output_tokens: request.max_output_tokens,
         tools: cached_tools.as_deref().map(AsRef::as_ref),
-        provider_openai: provider == "openai",
+        provider_openai: provider == "openai" || provider == "llamacpp",
         policy,
         has_tools: !request.tools.is_empty(),
         reasoning: request.reasoning,
@@ -588,6 +588,9 @@ pub(crate) fn encode_chat(
         }
     } else if let ReasoningSetting::Effort(effort) = request.reasoning {
         body["reasoning_effort"] = json!(effort);
+    }
+    if matches!(provider, "openai" | "llamacpp") {
+        body["stream_options"] = json!({"include_usage": true});
     }
     if let Some(choice) = request.tool_choice {
         body["tool_choice"] = json!(choice);
@@ -858,13 +861,18 @@ impl ErrorBody {
         fn overflow(code: Option<&str>, message: Option<&str>) -> bool {
             if matches!(
                 code,
-                Some("context_length_exceeded" | "context_window_exceeded")
+                Some(
+                    "context_length_exceeded"
+                        | "context_window_exceeded"
+                        | "exceed_context_size_error"
+                )
             ) {
                 return true;
             }
             let message = message.unwrap_or_default().to_ascii_lowercase();
             message.contains("maximum context length is") && message.contains("tokens")
                 || message.contains("maximum context length") && message.contains("exceeds")
+                || message.contains("exceeds the available context size")
                 || message.contains("prompt is too long") && message.contains("tokens")
                 || message.contains("exceeds the context window")
                 || message.contains("input length and max_tokens exceed context limit")

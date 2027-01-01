@@ -77,6 +77,8 @@ pub(crate) struct ModelOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning: Option<Reasoning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) status: Option<String>,
 }
 
@@ -583,6 +585,11 @@ pub(super) fn apply_inner(
                     model.package.as_deref().or(package),
                     model.settings.base.as_deref().or(configured_base),
                 )?;
+                if let Some(field) = model.reasoning_field.filter(|value| !value.is_empty()) {
+                    for route in &mut entry.routes {
+                        route.compatibility.reasoning_field = Some(field.clone());
+                    }
+                }
             }
         }
         for removed_id in overlay.removed_models {
@@ -849,5 +856,26 @@ mod tests {
         .unwrap();
         let mut target = BTreeMap::new();
         assert!(apply_inner(&mut target, bad_doc, true).is_err());
+
+        let reasoning_doc: Document = serde_json::from_str(
+            r#"{"providers":{"llamacpp":{
+                "package":"@opencode/ai/providers/openai-compatible",
+                "settings":{"baseURL":"http://127.0.0.1:8080/v1"},
+                "models":{"dory":{"toolCall":true,"reasoning_field":"reasoning_content","reasoning":{"supported":true}}}
+            }}}"#,
+        )
+        .unwrap();
+        let mut target = BTreeMap::new();
+        apply_inner(&mut target, reasoning_doc, true).unwrap();
+        let route = super::super::chat::route(
+            "llamacpp",
+            target["llamacpp"].chat_policy,
+            &target["llamacpp"].models["dory"],
+        )
+        .unwrap();
+        assert_eq!(
+            route.compatibility.reasoning_field.as_deref(),
+            Some("reasoning_content")
+        );
     }
 }

@@ -111,6 +111,11 @@ pub enum Request {
     ResetCatalog {
         provider: Option<String>,
     },
+    LocalServerStatus,
+    LocalServerStart {
+        loops: Option<u8>,
+    },
+    LocalServerStop,
     RunProviderOperation {
         provider: String,
         model: String,
@@ -465,6 +470,26 @@ pub struct SubagentSummary {
     pub started_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalServerState {
+    Stopped,
+    Starting,
+    Running,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalServerStatus {
+    pub state: LocalServerState,
+    pub endpoint: String,
+    pub managed: bool,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loops: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub state: Option<RunState>,
@@ -665,6 +690,9 @@ pub enum Frame {
     },
     CatalogUpdated {
         version: u64,
+    },
+    LocalServerStatus {
+        status: LocalServerStatus,
     },
     Decision {
         id: i64,

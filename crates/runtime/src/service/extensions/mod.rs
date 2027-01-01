@@ -65,6 +65,7 @@ pub struct Entry {
 #[derive(Default)]
 pub(super) struct Extensions {
     pub(super) computer: computer_use::Controller,
+    selected_computer_tools: Option<Value>,
     skills: BTreeMap<String, skills::Skill>,
     skill_bytes: usize,
     invalid_skills: usize,
@@ -127,6 +128,35 @@ impl Extensions {
         self.servers.contains_key(COMPUTER_USE_SERVER)
     }
 
+    pub(super) async fn selected_computer_skill(
+        &mut self,
+        prompt: Option<&Message>,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let selected = prompt.is_some_and(|m| {
+            m.is_user_prompt()
+                && m.content.iter().any(|block| {
+                    matches!(block, Content::Text { text }
+                    if text.trim_start().starts_with("Use the `computer-use` skill to "))
+                })
+        });
+        if !self.bundled_computer() || !selected {
+            return None;
+        }
+        let ToolOutcome::Success { mut result } = self.load_skill("computer-use", cancel).await
+        else {
+            return None;
+        };
+        let tools = result["tools"].take();
+        let instruction = format!(
+            "The selected built-in computer-use skill is already loaded. Use these tools directly.\n{}\n{}",
+            result["content"].as_str()?,
+            tools
+        );
+        self.selected_computer_tools = Some(tools);
+        Some(instruction)
+    }
+
     pub(super) fn automatic_computer(&self) -> bool {
         self.bundled_computer() && self.computer.automatic
     }
@@ -170,14 +200,21 @@ impl Extensions {
         if self.skills.is_empty() && self.servers.is_empty() {
             return;
         }
-        let [mut skill, mut list, call] = definitions();
+        let [mut skill, mut list, mut call] = definitions();
         if !self.skills.is_empty() {
             skill.description.push_str(&self.skill_catalog());
             tools.push(skill);
         }
         if !self.servers.is_empty() {
             if self.computer_available() {
-                list.description.push_str(" For open-computer-use reuse the computer-use skill's tools when present. List only if missing or outdated.");
+                if self.bundled_computer() {
+                    list.description.push_str(" Computer Use includes its tools. Load it alone once when missing. Reuse a current catalog across requests.");
+                    call.description.push_str(" For a running app start with get_app_state directly. Set app to the given process ID string or exact name. Use a short literal query. Combine alternatives with |.");
+                    if !self.computer.vision {
+                        call.description.push_str(" This is a text-only model. Always set include_screenshot=false on get_app_state.");
+                    }
+                }
+                list.description.push_str(" For open-computer-use only list if the skill did not supply current tools. Never batch discovery with skill or mcp_call.");
                 if !self.computer.vision {
                     list.description
                         .push_str(" This model requires include_screenshot=false.");

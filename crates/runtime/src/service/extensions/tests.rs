@@ -396,6 +396,66 @@ async fn desktop_skill_provides_the_bundled_catalog_across_runs_but_never_live_i
 }
 
 #[tokio::test]
+async fn picker_inlines_only_the_bundled_catalog_and_never_grants_input() {
+    let profile = crate::test_scratch();
+    let mut index = Extensions::discover(profile.path(), Path::new(""), None, false);
+    let prompt = Message::text(
+        Role::User,
+        "Use the `computer-use` skill to inspect the editor",
+    );
+    let token = CancellationToken::new();
+    let read = desktop_call(
+        "get_app_state",
+        json!({"app":"Editor","include_screenshot":false,"wait_for":"Saved","title":"Document"}),
+    );
+    assert!(index.validate(&read, &[]).is_err());
+    let selected = index
+        .selected_computer_skill(Some(&prompt), &token)
+        .await
+        .unwrap();
+    assert!(selected.contains("get_app_state"));
+    let mut offered = Vec::new();
+    index.extend(&mut offered);
+    assert!(
+        offered
+            .iter()
+            .any(|tool| tool.name == CALL && tool.description.contains("include_screenshot=false"))
+    );
+    let bad = desktop_call(
+        "get_app_state",
+        json!({"app":"Editor","query":["private fixture"],"include_screenshot":false}),
+    );
+    let error = index.validate(&bad, &[]).unwrap_err().to_string();
+    assert!(error.contains("one query string"));
+    assert!(!error.contains("private fixture"));
+    index.validate(&read, &[]).unwrap();
+    index
+        .validate(
+            &desktop_call("open_app", json!({"app":"Editor","observe":true})),
+            &[],
+        )
+        .unwrap();
+    assert!(
+        index
+            .validate(
+                &desktop_call(
+                    "click",
+                    json!({"app":"Editor","window_id":42,"element_index":"7"})
+                ),
+                &[]
+            )
+            .is_err()
+    );
+    assert!(!index.automatic_computer());
+    assert!(
+        desktop_fixture(profile.path())
+            .selected_computer_skill(Some(&prompt), &token)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn built_in_computer_discovery_works_without_a_project_or_setup() {
     let profile = crate::test_scratch();
     let root = profile.path();

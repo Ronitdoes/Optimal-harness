@@ -31,6 +31,7 @@ impl Service {
         for registry in registries {
             registry.shutdown_all();
         }
+        self.stop_managed_local_server();
         Ok(Frame::Accepted)
     }
 }

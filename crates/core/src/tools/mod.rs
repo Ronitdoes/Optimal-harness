@@ -559,6 +559,10 @@ impl ValidatedCall {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolOutcome {
+    NotSent {
+        code: ToolFailureCode,
+        result: Value,
+    },
     Success {
         result: Value,
     },
@@ -636,6 +640,7 @@ pub fn unverified_effect(receipt: &Value) -> bool {
 impl ToolOutcome {
     pub(crate) fn category(&self) -> &'static str {
         match self {
+            Self::NotSent { .. } => "not_sent",
             Self::Success { .. } => "success",
             Self::Applied { .. } => "applied",
             Self::Failed { .. } => "failed",

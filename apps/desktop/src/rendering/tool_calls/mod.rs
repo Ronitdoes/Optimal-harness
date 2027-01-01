@@ -303,6 +303,8 @@ impl Desktop {
         {
             let primary = if status == Some("outcome_unknown") {
                 format!("{primary} · Outcome unknown")
+            } else if status == Some("not_sent") {
+                format!("{primary} · Target changed, no input sent")
             } else if verb == "Computer use"
                 && let Some(counts) = paired.and_then(window_counts)
             {

@@ -14,7 +14,8 @@ mod platform;
 mod controls;
 #[cfg(windows)]
 pub use controls::{
-    Control, DirectControls, RendererState, direct_controls, request_renderer_accessibility,
+    AddressError, Control, DirectControls, LinkError, RendererState, address_bar, direct_controls,
+    focus_address, invoke_link, request_renderer_accessibility, submit_address,
 };
 
 mod availability;

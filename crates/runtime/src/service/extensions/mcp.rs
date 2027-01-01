@@ -273,11 +273,25 @@ impl Extensions {
             .as_str()
             .filter(|name| tool_name(name))
             .ok_or_else(|| invalid("Invalid MCP tool name."))?;
-        let schema = listed_schema(history, server, name, self.catalog_hash(server)).ok_or(
-            ToolError::PreconditionFailed(
-                "Call mcp_list_tools first, then use a tool from the returned page.",
-            ),
-        )?;
+        let schema = self
+            .selected_computer_tools
+            .as_ref()
+            .filter(|_| server == COMPUTER_USE_SERVER && self.bundled_computer())
+            .and_then(|tools| {
+                tools
+                    .as_array()?
+                    .iter()
+                    .find(|t| t["name"] == name)?
+                    .get("inputSchema")
+            })
+            .or_else(|| listed_schema(history, server, name, self.catalog_hash(server)))
+            .ok_or(ToolError::PreconditionFailed(
+                if server == COMPUTER_USE_SERVER && self.bundled_computer() {
+                    "Load the computer-use skill alone once, then use its included tools."
+                } else {
+                    "Call mcp_list_tools first, then use a tool from the returned page."
+                },
+            ))?;
         let key = digest(schema.to_string().as_bytes());
         let validator = {
             let mut cache = self.schemas.lock().expect("MCP schema cache");
@@ -295,6 +309,11 @@ impl Extensions {
             }
         };
         if !validator.is_valid(&args["arguments"]) {
+            if call.is_computer_use() && self.bundled_computer() && name == "get_app_state" {
+                return Err(invalid(
+                    "get_app_state requires app as a string and include_screenshot as a boolean. Optional fields are window_id (positive integer), title, query and wait_for (strings), and full (boolean). Combine literal search terms in one query string with |.",
+                ));
+            }
             return Err(invalid(
                 "MCP arguments do not match the listed inputSchema. Check the required properties and types.",
             ));
@@ -366,11 +385,11 @@ impl Extensions {
                 .execute(server, tracker, call, params, cancel)
                 .await;
         }
-        if !self.computer.close().await {
-            return transport::cleanup_error();
-        }
         if listing && matches!(server.endpoint, Endpoint::Bundled { .. }) {
             return bundled_catalog();
+        }
+        if !self.computer.close().await {
+            return transport::cleanup_error();
         }
         let result = match transport::request(
             server,
@@ -457,7 +476,7 @@ fn catalog(id: &str, hash: &str, result: Value, continuation: bool) -> ToolOutco
     let mut skipped = 0;
     let mut size = 0;
     if id == COMPUTER_USE_SERVER && !continuation {
-        let entry = computer_use::open_app_definition();
+        let entry = computer_use::open_app_definition(hash == *bundled::IDENTITY);
         size = entry.to_string().len();
         page.insert(computer_use::OPEN_APP, entry);
     }
@@ -596,7 +615,7 @@ mod tests {
             let tools = result["tools"].as_array().unwrap();
             assert_eq!(tools.len(), 1);
             if id == COMPUTER_USE_SERVER {
-                assert_eq!(tools[0], computer_use::open_app_definition());
+                assert_eq!(tools[0], computer_use::open_app_definition(false));
                 assert_eq!(result["skipped"], 1);
             } else {
                 assert_eq!(tools[0]["inputSchema"], response["tools"][0]["inputSchema"]);

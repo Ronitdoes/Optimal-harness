@@ -308,8 +308,19 @@ impl Chat {
             body.extend(model.body.clone());
         }
         let (model, wire_model, format, base, reasoning_field, max_tokens_field, free) =
-            if let Some(base) = local_base(id) {
-                let model = discover(id, base)
+            if let Some(default_base) = local_base(id) {
+                let base = configured_model
+                    .as_deref()
+                    .and_then(|entry| route(id, definition.chat_policy, entry))
+                    .filter(|selected| selected.configured_endpoint)
+                    .and_then(|selected| selected.base_url.clone())
+                    .unwrap_or_else(|| default_base.to_owned());
+                let compat = configured_model
+                    .as_deref()
+                    .and_then(|entry| route(id, definition.chat_policy, entry))
+                    .map(|selected| selected.compatibility.clone())
+                    .unwrap_or_default();
+                let model = discover(id, &base)
                     .await?
                     .into_iter()
                     .find(|model| model.id == key)
@@ -318,10 +329,10 @@ impl Chat {
                     model,
                     key.to_owned(),
                     Format::Chat,
-                    base.to_owned(),
-                    None,
-                    None,
-                    false,
+                    base,
+                    compat.reasoning_field,
+                    compat.max_tokens_field,
+                    configured_model.as_deref().is_some_and(|entry| entry.free),
                 )
             } else {
                 let model = configured_model.as_deref().with_context(|| {

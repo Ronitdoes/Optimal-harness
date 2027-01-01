@@ -57,7 +57,7 @@ Other chats can browse separately while your tabs stay open. If the saved profil
 
 ![Optimal’s cursor moves between desktop issue fields, marks it high priority and creates issue 128](docs/media/computer-use.gif)
 
-Choose **computer-use** from [`/skills`](docs/phase-2.md#computer-use) or ask a tool-capable model to open an app. No project required. Follow-up tasks can reuse the list of tools and inspect the app again before acting.
+Choose **computer-use** from [`/skills`](docs/phase-2.md#computer-use) or ask a tool-capable model to open an app. No project required. Choosing the skill loads its tools immediately. Optimal can open and inspect an app in one operation, reuse the view returned after input and wait for a visible result. Each new task starts with a fresh view.
 
 Choose **Stop** or press **Esc three times** within 1.5 seconds to cancel (in Optimal on Linux). Opened apps stay open.
 
