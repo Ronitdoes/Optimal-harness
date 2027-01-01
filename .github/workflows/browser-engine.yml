@@ -1,12 +1,24 @@
 name: Browser engine sidecar
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional existing release tag to attach browser-engine-index.json and archives to
+        required: false
+        default: ''
+        type: string
+      artifact_run_id:
+        description: Optional existing workflow run ID to publish from without rebuilding
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: inputs.artifact_run_id == ''
     strategy:
       fail-fast: false
       matrix:
@@ -84,3 +96,77 @@ jobs:
             engine/browser-engine/target/dist/wrapper/*.sha256
             engine/browser-engine/target/dist/wrapper/index.json
           if-no-files-found: error
+
+  publish:
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && (inputs.artifact_run_id != '' || needs.build.result == 'success')
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 15
+    steps:
+      - name: Download sidecar artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.artifact_run_id || github.run_id }}
+        run: |
+          mkdir -p artifacts publish
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -D artifacts
+      - name: Merge manifest and verify checksums
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib, shutil
+
+          root = pathlib.Path("artifacts")
+          out = pathlib.Path("publish")
+          merged = {
+              "schema": None,
+              "artifact": None,
+              "engine_version": None,
+              "cef_version": None,
+              "targets": {},
+              "cef_targets": {},
+              "wrapper_targets": {},
+          }
+          for idx in sorted(root.rglob("index.json")):
+              data = json.loads(idx.read_text(encoding="utf-8"))
+              for key in ("schema", "artifact", "engine_version", "cef_version"):
+                  val = data[key]
+                  if merged[key] is None:
+                      merged[key] = val
+                  elif merged[key] != val:
+                      raise SystemExit(f"mismatch for {key}: {merged[key]} != {val}")
+              for bucket in ("targets", "cef_targets", "wrapper_targets"):
+                  for target, entry in data.get(bucket, {}).items():
+                      merged[bucket][target] = entry
+              for f in idx.parent.iterdir():
+                  if f.suffix in (".zst", ".sha256"):
+                      shutil.copy2(f, out / f.name)
+
+          for bucket in ("targets", "cef_targets", "wrapper_targets"):
+              for target, entry in merged[bucket].items():
+                  archive = out / entry["url"]
+                  if not archive.is_file():
+                      raise SystemExit(f"missing archive: {archive}")
+                  size = archive.stat().st_size
+                  if size != entry["size"]:
+                      raise SystemExit(f"size mismatch for {archive.name}: {size} != {entry['size']}")
+                  h = hashlib.sha256()
+                  with archive.open("rb") as fh:
+                      for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                          h.update(chunk)
+                  digest = h.hexdigest()
+                  if digest != entry["sha256"]:
+                      raise SystemExit(f"sha256 mismatch for {archive.name}: {digest} != {entry['sha256']}")
+
+          manifest = out / "browser-engine-index.json"
+          manifest.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+          print(manifest.read_text(encoding="utf-8"))
+          PY
+      - name: Upload sidecar assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release upload "$TAG" publish/* -R "$GITHUB_REPOSITORY" --clobber
