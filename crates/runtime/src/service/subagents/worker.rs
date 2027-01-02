@@ -175,6 +175,7 @@ impl Worker {
         let child = live.branches.entry(self.record.key.clone()).or_default();
         child.preview = None;
         child.activity = Activity {
+            compacting: false,
             active: true,
             planning: false,
             browser: false,

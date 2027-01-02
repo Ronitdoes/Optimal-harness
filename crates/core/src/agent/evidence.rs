@@ -150,6 +150,16 @@ impl DesktopProgress {
     }
 }
 
+pub(super) fn complete_success(result: &Value) -> bool {
+    let data = &result["result"];
+    result["status"] == "success"
+        && data.is_object()
+        && failed_items(data) == 0
+        && !partial(data)
+        && !crate::tools::unverified_effect(data)
+        && data["exit_code"].as_i64().is_none_or(|code| code == 0)
+}
+
 fn partial(data: &Value) -> bool {
     data["truncated"] == true || data["fully_read"] == false || data["coverage_complete"] == false
 }

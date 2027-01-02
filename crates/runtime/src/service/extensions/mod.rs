@@ -17,6 +17,11 @@ pub use computer_use::{ComputerControl, CursorTarget};
 mod mcp;
 mod skills;
 mod transport;
+mod workflows;
+pub use workflows::{
+    SavedWorkflow, WorkflowArgument, WorkflowProjectGroup, WorkflowScan, delete_workflow,
+    global_workflows_dir, inspect_workflows, project_workflows_dir, render_workflow_prompt,
+};
 
 pub(crate) const SKILL: &str = "skill";
 pub(crate) const LIST: &str = "mcp_list_tools";

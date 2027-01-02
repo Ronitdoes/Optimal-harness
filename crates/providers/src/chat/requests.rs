@@ -88,9 +88,22 @@ pub(super) fn encode_messages(
     model: &str,
     provider: &str,
 ) -> Result<Value, ModelError> {
+    messages_body(request, model, provider, false)
+}
+
+pub(super) fn messages_body(
+    request: &ModelRequest<'_>,
+    model: &str,
+    provider: &str,
+    signed: bool,
+) -> Result<Value, ModelError> {
     let mut system = Vec::new();
     let mut messages = Vec::<Value>::new();
     for message in request.messages {
+        if signed && let Some(block) = compaction::block(message, request.model, provider) {
+            messages.push(json!({"role":"assistant","content":[block]}));
+            continue;
+        }
         let mut content = Vec::new();
         if message.role == Role::Assistant
             && message.metadata.provider.as_deref() == Some(provider)

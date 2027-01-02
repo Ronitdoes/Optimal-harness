@@ -425,6 +425,7 @@ impl Desktop {
             return;
         }
         self.auto_select_session = false;
+        self.close_automations();
         self.model_picker_open = false;
         self.composer_model_popover_open = false;
         if self.right_pane == RightPane::Files {

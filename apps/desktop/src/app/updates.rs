@@ -37,7 +37,14 @@ impl Desktop {
                 });
                 cx.notify();
             }
-            Update::Automation(result) => self.automation_result = result,
+            Update::Automation(result) => {
+                self.automations.result = result;
+                cx.notify();
+            }
+            Update::WorkflowsScanned { generation, scan } => {
+                self.apply_workflows_scan(generation, scan);
+                cx.notify();
+            }
             Update::BrowserNotice(message) => {
                 self.notice = Some(message);
                 cx.notify();
@@ -45,6 +52,7 @@ impl Desktop {
             Update::ManualBrowserOpened(result) => {
                 match result {
                     Ok(browser) => {
+                        self.close_automations();
                         self.manual_browser = Some(browser);
                         self.browser_hidden = false;
                         self.right_pane = crate::app::RightPane::None;

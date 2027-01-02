@@ -1,6 +1,5 @@
 use crate::layout::*;
 use optimal_runtime::protocol::desktop as wire;
-mod automation;
 pub(crate) mod recent;
 pub(crate) fn token_field(
     name: &'static str,
@@ -24,9 +23,6 @@ pub(crate) fn token_field(
 
 impl Desktop {
     pub(crate) fn model_picker(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        if self.automation_open {
-            return self.automation_panel(width, cx);
-        }
         let provider_query = self
             .fields
             .provider_search
@@ -57,12 +53,7 @@ impl Desktop {
         let no_matches = models.peek().is_none() && !filter.is_empty();
         let locked = self.submitting || self.transcript.activity.active;
         panel(width)
-            .child(panel_header("Models and providers")
-            .child(button("open-automation", "Automation").on_click(cx.listener(|this,_,_,cx|{
-                this.automation_open=true;
-                cx.notify();
-            })))
-            .child(
+            .child(panel_header("Models and providers").child(
                 icon_button("close-models", CLOSE, "Close model picker").on_click(
                     cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)),
                 ),

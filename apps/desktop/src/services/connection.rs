@@ -1,4 +1,5 @@
 use super::automation::Automation;
+use super::keep_awake::KeepAwake;
 use anyhow::{Context, Result};
 use optimal_runtime::{
     service::{
@@ -115,6 +116,7 @@ pub(crate) struct Host {
     pub database: Database,
     pub directory: PathBuf,
     pub automation: Automation,
+    pub keep_awake: KeepAwake,
     pub instance: String,
     _lock: StartupLog,
 }
@@ -161,12 +163,14 @@ impl Connection {
             let _ = catalog.await?;
         }
         let automation = automation.await??;
+        let prefs = crate::features::composer::preferences::load_preferences(&directory);
         let _ = log.record(Event::Ready);
         let host = Arc::new(Host {
             service,
             database,
             directory,
             automation,
+            keep_awake: KeepAwake::new(prefs.keep_awake),
             instance,
             _lock: log,
         });

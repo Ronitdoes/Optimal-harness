@@ -171,8 +171,9 @@ impl Render for Desktop {
                 }
             });
         let show_sessions = motion.sessions_width > 0.01;
-        let show_conversation = layout.show_conversation();
-        let show_editor = editor.is_some();
+        let show_automations = self.automations.open;
+        let show_conversation = !show_automations && layout.show_conversation();
+        let show_editor = !show_automations && editor.is_some();
         let show_right = motion.right_width > 0.01;
         if layout.right != Some(Dock::Models) {
             self.model_picker_focus = None;
@@ -207,7 +208,8 @@ impl Render for Desktop {
                         &self.focus.sessions,
                     ))
                     .when(
-                        show_sessions && (show_conversation || show_editor || show_right),
+                        show_sessions
+                            && (show_automations || show_conversation || show_editor || show_right),
                         |body| {
                             body.child(if layout.sessions {
                                 resize_divider(
@@ -239,6 +241,14 @@ impl Render for Desktop {
                                     .w_full()
                                     .flex()
                                     .overflow_hidden()
+                                    .when(show_automations, |shell| {
+                                        let center_width =
+                                            (f32::from(window.viewport_size().width)
+                                                - layout.sessions_width
+                                                - layout.right_width)
+                                                .max(0.);
+                                        shell.child(self.automations_page(center_width, window, cx))
+                                    })
                                     .when(show_conversation, |shell| {
                                         shell.child(
                                             self.conversation(layout, empty, &motion, window, cx),
@@ -259,7 +269,7 @@ impl Render for Desktop {
                                             pane_gap()
                                         })
                                     })
-                                    .children(editor),
+                                    .when(!show_automations, |shell| shell.children(editor)),
                             )
                             .when_some(
                                 self.terminal.as_ref().filter(|_| self.terminal_open),
@@ -274,21 +284,24 @@ impl Render for Desktop {
                                 },
                             ),
                     )
-                    .when(show_right && (show_conversation || show_editor), |body| {
-                        body.child(if let Some(dock) = layout.right {
-                            resize_divider(
-                                "resize-right",
-                                ResizeTarget::Right,
-                                move |this, _, cx| {
-                                    this.pane_widths.reset_right(dock);
-                                    cx.notify();
-                                },
-                                cx,
-                            )
-                        } else {
-                            pane_gap()
-                        })
-                    })
+                    .when(
+                        show_right && (show_automations || show_conversation || show_editor),
+                        |body| {
+                            body.child(if let Some(dock) = layout.right {
+                                resize_divider(
+                                    "resize-right",
+                                    ResizeTarget::Right,
+                                    move |this, _, cx| {
+                                        this.pane_widths.reset_right(dock);
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )
+                            } else {
+                                pane_gap()
+                            })
+                        },
+                    )
                     .children(dock_shell(
                         motion.right_width,
                         false,
@@ -338,7 +351,7 @@ impl Desktop {
             || (!layout.preview && self.focus.preview.contains_focused(window, cx))
             || (!layout.show_conversation()
                 && self.focus.conversation.contains_focused(window, cx));
-        if lost_focus {
+        if lost_focus && !self.automations.open {
             if layout.show_conversation() {
                 self.focus_prompt(window, cx);
             } else {

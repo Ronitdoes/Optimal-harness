@@ -90,6 +90,49 @@ impl Agent<'_> {
         );
 
         let planning = self.limits.expect_plan_submission;
+        if self.limits.compact_only {
+            if resumed.is_some() {
+                return Err(
+                    ModelError::Request("Finish the suspended run before compacting").into(),
+                );
+            }
+            run.transition(RunState::PreparingContext)?;
+            let count = store.checkpoints().len();
+            let prompt = Prompt {
+                provider: self.provider.name(),
+                model: self.model,
+                instructions: self.instructions,
+                tools,
+                choice: None,
+                retrieval: capabilities.supports_tools,
+                task_start: run.task_start,
+                reasoning: run.reasoning,
+            };
+            context::prepare_cached(
+                store,
+                &prompt,
+                budget,
+                None,
+                &mut run.projection,
+                None,
+                Some(context::Writer {
+                    manual: true,
+                    provider: self.provider,
+                    fence: &run.fence,
+                    deadline: run.fence.deadline,
+                    emit: Some(&mut *run.emit),
+                }),
+            )
+            .await?;
+            return Ok(Message::text(
+                Role::Assistant,
+                if store.checkpoints().len() > count {
+                    "Context compacted."
+                } else {
+                    "No earlier context needs compaction."
+                },
+            ));
+        }
         if planning && !tools.iter().any(|tool| tool.name == SUBMIT_PLAN_TOOL) {
             return Err(ModelError::Request(
                 "Plan mode requires a tool-capable model with submit_plan",
@@ -859,6 +902,7 @@ impl Run<'_> {
                 &mut self.projection,
                 feedback,
                 Some(context::Writer {
+                    manual: false,
                     provider,
                     fence: &self.fence,
                     deadline,

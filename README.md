@@ -10,28 +10,32 @@ Optimal is a local-first coding agent for Windows, macOS and Linux. Reproduce a 
 
 ![Median time on six scripted tasks comparing Optimal, Pi, OMP and OpenCode](docs/media/tasks.png)
 
-Optimal 0.1.7 had the lowest median time on all six tasks. The benchmark measures agent overhead with a scripted model.
+Optimal 0.1.17 had the lowest median time on all six tasks. The benchmark measures agent overhead with a scripted model.
 
 <details>
-<summary>Historical results for Optimal 0.1.7 with a scripted model</summary>
+<summary>Benchmark results for Optimal 0.1.17 with a scripted model</summary>
 
 | Harness | Mean task time¹ | Cold start | Peak working set | Cancel |
 | --- | ---: | ---: | ---: | ---: |
-| **Optimal 0.1.7** | **114.86 ms** | **46.6–75.4 ms** | **20.5–26.0 MiB** | **18.30 ms** |
-| Pi 1.6.0 | 584.67 ms | 282.0–562.7 ms | 91.6–118.0 MiB | 77.70 ms |
-| OMP 19.1.1 | 1,391.76 ms | 562.3–1,500.6 ms | 252.4–287.8 MiB | 113.33 ms |
-| OpenCode 2.4.1 | 4,095.43 ms | 873.0–2,369.1 ms | 88.4–90.7 MiB | 2,504.38 ms |
+| **Optimal 0.1.17** | **133.47 ms** | **47.3–77.5 ms** | **24.4–29.3 MiB** | **13.94 ms** |
+| Pi 1.12.0 | 447.20 ms | 275.4–554.4 ms | 95.3–119.5 MiB | 56.66 ms |
+| OMP 19.9.1 | 801.17 ms | 408.4–1,083.0 ms | 205.7–219.4 MiB | 84.71 ms |
+| OpenCode 2.7.0 | 2,412.86 ms | 727.7–1,572.9 ms | 90.9–93.8 MiB | 862.08 ms |
 
 ¹ The score is the geometric mean of median times for exploration, a bug fix, Git inspection,
 history, parallel reads and a ten-file refactor. Cancellation was measured separately.
-The 50,000-file search was excluded because OMP timed out.
+The 50,000-file search was excluded.
 
-**How to read these numbers.** The [historical report](https://github.com/Ronitdoes/Optimal-harness/blob/e88bae95e02e942b4808987342c4281644d38db8/docs/benchmarks-desktop-2026-12-19.md)
-used a scripted local model on Windows 11 x64. The reference results came from December 19,
-2026. Optimal 0.1.7 came from a later verification run with 30 measured pairs per shared task.
-Treat the comparison as directional. It measures harness overhead under controlled responses.
-Live model speed, answer quality and time to first visible window are separate questions.
-See the [benchmark scripts](scripts/perf/) for the current tooling.
+**How to read these numbers.** The January 1, 2027 run used a scripted local model on Windows 11
+x64 with 3 warm-ups and 10 measured round-robin runs per task (`optimal 0.1.17` from a local
+working tree at `5891cfa496`, `pi 1.12.0` at `3ae0194a72`, `omp 19.9.1` at `8475b59171`,
+`opencode 2.7.0` at `08f1ce4332`). Host clock speed shifted during
+`git`, so within-task comparisons stay balanced while absolute times are lower in later tasks.
+The chart above and the [earlier report](https://github.com/Ronitdoes/Optimal-harness/blob/e88bae95e02e942b4808987342c4281644d38db8/docs/benchmarks-desktop-2026-12-19.md)
+are from the December 19, 2026 Optimal 0.1.7 run. Treat these comparisons as directional; they
+measure harness overhead under controlled responses. Live model speed, answer quality and time to
+first visible window are separate questions. See the [benchmark scripts](scripts/perf/) for the
+current tooling.
 
 **What will Task Manager show?** The table measures individual benchmark processes.
 In a separate [Windows desktop test](docs/phase-4.md#historical-windows-benchmark-results)
@@ -41,6 +45,10 @@ separately from PowerShell, Cargo, Clippy and other tools it launched.
 
 </details>
 
+## Workspace
+
+![Optimal desktop workspace showing the projects sidebar, chat fixing free item pricing, price.test.js in the file viewer, Workspace files tree and PowerShell terminal with passing tests](docs/media/workspace.png)
+
 ## Browser Use
 
 **Does the discount stick?** Watch Optimal apply `TRAIL20` to an $80 cart and verify the $64 total at checkout.
@@ -48,6 +56,8 @@ separately from PowerShell, Cargo, Clippy and other tools it launched.
 ![Optimal’s browser pane showing Agent browsing and Take over as the cursor enters TRAIL20, clicks Apply and verifies the $64 total](docs/media/browser-use.gif)
 
 Start with [`/browser`](docs/phase-2.md#managed-browser) or ask Optimal to open a site. Tabs stay open when the task finishes or you press **Stop**. Ask a follow-up in the same chat to continue on the current page. The **globe** hides or shows the pane. Use **×** while idle to close the browser.
+
+In a long conversation, use [`/compact`](docs/phase-4.md#terminal-and-context) while idle to summarize earlier work. Automatic compaction remains enabled.
 
 Other chats can browse separately while your tabs stay open. If the saved profile is busy, the new browser uses a temporary profile with separate sign-ins. To share a page you opened yourself, choose **Give tab to agent** for that task. Use **Take over** to step in and **Return to agent** to resume.
 
@@ -123,12 +133,9 @@ sha256sum -c 'optimal-<version>-linux-amd64.deb.sha256'
 
 **File tools can read, write and delete files outside the project without another folder prompt.** Contents may reach the model and remain in history. Shell commands run as you, and file undo cannot reverse their effects. The interactive terminal runs independently of agent permissions.
 
-<details>
-<summary>Inspect context usage</summary>
+### Inspect context usage
 
 ![Context showing the Cache chart and token use for files, shell, thinking, HTTP and media, planning, notices and messages](docs/media/context.png)
-
-</details>
 
 ### Back up and restore conversations
 

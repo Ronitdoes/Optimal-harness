@@ -26,6 +26,301 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Schedule {
+    Manual,
+    Interval { minutes: u32 },
+    Daily { hour: u8, minute: u8 },
+    Weekdays { hour: u8, minute: u8 },
+    Weekly { weekday: u8, hour: u8, minute: u8 },
+    Idle,
+}
+
+impl Schedule {
+    pub(crate) fn is_scheduled(self) -> bool {
+        !matches!(self, Self::Manual)
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Manual => "Manual".into(),
+            Self::Interval { minutes } => format!("Every {minutes} min"),
+            Self::Daily { hour, minute } => format!("Daily at {hour:02}:{minute:02}"),
+            Self::Weekdays { hour, minute } => {
+                format!("Every weekday at {hour:02}:{minute:02}")
+            }
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => format!(
+                "Weekly on {} at {hour:02}:{minute:02}",
+                weekday_short(weekday)
+            ),
+            Self::Idle => "Runs when idle".into(),
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<()> {
+        match self {
+            Self::Manual | Self::Idle => Ok(()),
+            Self::Interval { minutes } => {
+                ensure!(
+                    (1..=525_600).contains(&minutes),
+                    "Enter an interval between 1 and 525,600 minutes."
+                );
+                Ok(())
+            }
+            Self::Daily { hour, minute } | Self::Weekdays { hour, minute } => {
+                ensure!(
+                    hour < 24 && minute < 60,
+                    "Enter a valid time between 00:00 and 23:59."
+                );
+                Ok(())
+            }
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => {
+                ensure!(weekday < 7, "Choose a valid day of the week.");
+                ensure!(
+                    hour < 24 && minute < 60,
+                    "Enter a valid time between 00:00 and 23:59."
+                );
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn next_after(self, after_unix: u64) -> u64 {
+        match self {
+            Self::Manual | Self::Idle => 0,
+            Self::Interval { minutes } => after_unix + u64::from(minutes.max(1)) * 60,
+            Self::Daily { .. } | Self::Weekdays { .. } | Self::Weekly { .. } => {
+                next_calendar_occurrence(self, after_unix, local_to_utc_secs, utc_to_local_parts)
+                    .unwrap_or(after_unix + 86_400)
+            }
+        }
+    }
+
+    fn legacy_minutes(self) -> u32 {
+        match self {
+            Self::Interval { minutes } => minutes,
+            _ => 0,
+        }
+    }
+}
+
+pub(crate) fn weekday_short(weekday: u8) -> &'static str {
+    match weekday {
+        0 => "Mon",
+        1 => "Tue",
+        2 => "Wed",
+        3 => "Thu",
+        4 => "Fri",
+        5 => "Sat",
+        _ => "Sun",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalParts {
+    year: i32,
+    month: u8,
+    day: u8,
+    weekday: u8,
+    hour: u8,
+    minute: u8,
+}
+
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i32, u8, u8) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    ((y + i64::from(m <= 2)) as i32, m as u8, d as u8)
+}
+
+fn weekday_from_days(days_since_epoch: i64) -> u8 {
+    ((days_since_epoch + 3).rem_euclid(7)) as u8
+}
+
+#[cfg(windows)]
+fn utc_to_local_parts(unix_secs: u64) -> LocalParts {
+    use windows_sys::Win32::{
+        Foundation::SYSTEMTIME, System::Time::SystemTimeToTzSpecificLocalTime,
+    };
+    let days = (unix_secs / 86_400) as i64;
+    let sod = unix_secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let utc = SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: u16::from(month),
+        wDayOfWeek: ((weekday_from_days(days) + 1) % 7) as u16,
+        wDay: u16::from(day),
+        wHour: (sod / 3600) as u16,
+        wMinute: ((sod % 3600) / 60) as u16,
+        wSecond: (sod % 60) as u16,
+        wMilliseconds: 0,
+    };
+    let mut local = SYSTEMTIME::default();
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) };
+    let target = if ok != 0 { local } else { utc };
+    let local_days = days_from_civil(
+        i32::from(target.wYear),
+        target.wMonth as u8,
+        target.wDay as u8,
+    );
+    LocalParts {
+        year: i32::from(target.wYear),
+        month: target.wMonth as u8,
+        day: target.wDay as u8,
+        weekday: weekday_from_days(local_days),
+        hour: target.wHour as u8,
+        minute: target.wMinute as u8,
+    }
+}
+
+#[cfg(windows)]
+fn local_to_utc_secs(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::SYSTEMTIME, System::Time::TzSpecificLocalTimeToSystemTime,
+    };
+    let days = days_from_civil(year, month, day);
+    let local = SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: u16::from(month),
+        wDayOfWeek: ((weekday_from_days(days) + 1) % 7) as u16,
+        wDay: u16::from(day),
+        wHour: u16::from(hour),
+        wMinute: u16::from(minute),
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let ok = unsafe { TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut utc) };
+    if ok == 0 {
+        return None;
+    }
+    let utc_days = days_from_civil(i32::from(utc.wYear), utc.wMonth as u8, utc.wDay as u8);
+    let secs = utc_days * 86_400
+        + i64::from(utc.wHour) * 3600
+        + i64::from(utc.wMinute) * 60
+        + i64::from(utc.wSecond);
+    u64::try_from(secs).ok()
+}
+
+#[cfg(unix)]
+fn utc_to_local_parts(unix_secs: u64) -> LocalParts {
+    let raw = unix_secs.min(i64::MAX as u64) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&raw, &mut tm);
+    }
+    let weekday = ((tm.tm_wday + 6) % 7) as u8;
+    LocalParts {
+        year: tm.tm_year + 1900,
+        month: (tm.tm_mon + 1) as u8,
+        day: tm.tm_mday as u8,
+        weekday,
+        hour: tm.tm_hour as u8,
+        minute: tm.tm_min as u8,
+    }
+}
+
+#[cfg(unix)]
+fn local_to_utc_secs(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> Option<u64> {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = year - 1900;
+    tm.tm_mon = i32::from(month) - 1;
+    tm.tm_mday = i32::from(day);
+    tm.tm_hour = i32::from(hour);
+    tm.tm_min = i32::from(minute);
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    let value = unsafe { libc::mktime(&mut tm) };
+    if value < 0 {
+        return None;
+    }
+    u64::try_from(value).ok()
+}
+
+fn next_calendar_occurrence(
+    schedule: Schedule,
+    after_unix: u64,
+    to_utc: impl Fn(i32, u8, u8, u8, u8) -> Option<u64>,
+    to_local: impl Fn(u64) -> LocalParts,
+) -> Option<u64> {
+    let local_now = to_local(after_unix);
+    let base_day = days_from_civil(local_now.year, local_now.month, local_now.day);
+    for offset in 0..=8 {
+        let day_index = base_day + offset;
+        let weekday = weekday_from_days(day_index);
+        let (target_hour, target_minute) = match schedule {
+            Schedule::Daily { hour, minute } => (hour, minute),
+            Schedule::Weekdays { hour, minute } => {
+                if weekday >= 5 {
+                    continue;
+                }
+                (hour, minute)
+            }
+            Schedule::Weekly {
+                weekday: wanted,
+                hour,
+                minute,
+            } => {
+                if weekday != wanted {
+                    continue;
+                }
+                (hour, minute)
+            }
+            _ => return None,
+        };
+        let (year, month, day) = civil_from_days(day_index);
+        if let Some(candidate) = to_utc(year, month, day, target_hour, target_minute)
+            && candidate > after_unix
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn format_timestamp(unix_secs: u64) -> String {
+    let current = utc_to_local_parts(now());
+    let target = utc_to_local_parts(unix_secs);
+    if current.year == target.year && current.month == target.month && current.day == target.day {
+        format!("Today {:02}:{:02}", target.hour, target.minute)
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            target.year, target.month, target.day, target.hour, target.minute
+        )
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Workflow {
     pub name: String,
@@ -34,6 +329,14 @@ pub(crate) struct Workflow {
     pub minutes: u32,
     pub next: u64,
     pub status: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub schedule: Option<Schedule>,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub last_run: Option<u64>,
 }
 
 fn now() -> u64 {
@@ -58,10 +361,72 @@ impl Workflow {
             key,
             prompt,
             minutes,
-            next: now() + u64::from(minutes) * 60,
+            next: if minutes == 0 {
+                0
+            } else {
+                now() + u64::from(minutes) * 60
+            },
             status: "Ready".into(),
+            enabled: true,
+            schedule: None,
+            template_id: None,
+            last_run: None,
         })
     }
+
+    pub(crate) fn with_schedule(
+        name: String,
+        key: SessionKey,
+        prompt: String,
+        schedule: Schedule,
+        template_id: Option<String>,
+    ) -> Result<Self> {
+        ensure!(
+            !name.trim().is_empty() && !prompt.trim().is_empty(),
+            "Enter a task name and prompt."
+        );
+        ensure!(
+            name.len() <= 120 && prompt.len() <= 96000,
+            "Task name or prompt is too long."
+        );
+        schedule.validate()?;
+        let next = schedule.next_after(now());
+        Ok(Self {
+            name: name.trim().to_owned(),
+            key,
+            prompt,
+            minutes: schedule.legacy_minutes(),
+            next,
+            status: match schedule {
+                Schedule::Idle => "Waiting for idle time".into(),
+                Schedule::Manual => "Ready".into(),
+                _ => "Scheduled".into(),
+            },
+            enabled: true,
+            schedule: Some(schedule),
+            template_id,
+            last_run: None,
+        })
+    }
+
+    pub(crate) fn effective_schedule(&self) -> Schedule {
+        self.schedule.unwrap_or(if self.minutes == 0 {
+            Schedule::Manual
+        } else {
+            Schedule::Interval {
+                minutes: self.minutes,
+            }
+        })
+    }
+
+    pub(crate) fn is_scheduled(&self) -> bool {
+        self.effective_schedule().is_scheduled()
+    }
+
+    pub(crate) fn schedule_label(&self) -> String {
+        self.effective_schedule().label()
+    }
+
     fn request(&self) -> Request {
         Request::Start {
             key: self.key.clone(),
@@ -114,7 +479,12 @@ impl Automation {
     pub fn busy(&self) -> bool {
         self.enabled()
             || self.working.load(Ordering::Acquire) > 0
-            || self.jobs.lock().unwrap().iter().any(|j| j.minutes > 0)
+            || self
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|j| j.enabled && j.is_scheduled())
     }
     fn change<T>(&self, f: impl FnOnce(&mut Vec<Workflow>) -> T) -> Result<T> {
         let mut jobs = self.jobs.lock().unwrap();
@@ -133,6 +503,25 @@ impl Automation {
             jobs.push(job);
         })
     }
+    pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<()> {
+        let time = now();
+        self.change(|jobs| {
+            if let Some(job) = jobs.iter_mut().find(|j| j.name == name) {
+                job.enabled = enabled;
+                if enabled {
+                    let schedule = job.effective_schedule();
+                    job.next = schedule.next_after(time);
+                    job.status = match schedule {
+                        Schedule::Idle => "Waiting for idle time".into(),
+                        Schedule::Manual => "Ready".into(),
+                        _ => "Scheduled".into(),
+                    };
+                } else {
+                    job.status = "Paused".into();
+                }
+            }
+        })
+    }
     pub fn remove(&self, name: &str) -> Result<()> {
         self.change(|jobs| jobs.retain(|j| j.name != name))
     }
@@ -142,16 +531,47 @@ impl Automation {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let Some(host) = weak.upgrade() else { break };
+                let (busy, _) = host.service.desktop_activity();
+                host.keep_awake.set_active(busy);
                 let time = now();
-                let due = |j: &Workflow| j.minutes != 0 && j.next <= time;
-                if !host.automation.jobs.lock().unwrap().iter().any(due) {
+                let has_due = host.automation.jobs.lock().unwrap().iter().any(|j| {
+                    j.enabled
+                        && match j.effective_schedule() {
+                            Schedule::Manual => false,
+                            Schedule::Idle => !busy,
+                            _ => j.next <= time,
+                        }
+                });
+                if !has_due {
                     continue;
                 }
                 let Ok(batch) = host.automation.change(|jobs| {
                     let mut batch = Vec::new();
-                    for j in jobs.iter_mut().filter(|j| due(j)) {
-                        j.next = time + u64::from(j.minutes) * 60;
-                        batch.push(j.clone());
+                    let mut took_idle = false;
+                    for j in jobs.iter_mut() {
+                        if !j.enabled {
+                            continue;
+                        }
+                        match j.effective_schedule() {
+                            Schedule::Manual => {}
+                            Schedule::Idle => {
+                                if !busy && !took_idle {
+                                    took_idle = true;
+                                    j.enabled = false;
+                                    j.next = 0;
+                                    j.last_run = Some(time);
+                                    j.status = format!("Started {}", format_timestamp(time));
+                                    batch.push(j.clone());
+                                }
+                            }
+                            schedule => {
+                                if j.next <= time {
+                                    j.next = schedule.next_after(time);
+                                    j.last_run = Some(time);
+                                    batch.push(j.clone());
+                                }
+                            }
+                        }
                     }
                     batch
                 }) else {
@@ -159,7 +579,7 @@ impl Automation {
                 };
                 for j in batch {
                     let status = match host.exchange(j.request()).await {
-                        Ok(_) => format!("Started at {time}"),
+                        Ok(_) => format!("Started {}", format_timestamp(time)),
                         Err(e) => e.to_string(),
                     };
                     let _ = host.automation.change(|jobs| {
@@ -851,5 +1271,138 @@ mod tests {
         assert_eq!(jobs.workflows().len(), 1);
         jobs.remove("daily").unwrap();
         assert!(!jobs.busy());
+    }
+
+    #[test]
+    fn legacy_workflows_json_loads_with_defaults_and_calendar_schedules_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = json!([{
+            "name": "hourly",
+            "key": {"session": "s1", "branch": "main"},
+            "prompt": "Check status",
+            "minutes": 60,
+            "next": 100,
+            "status": "Ready"
+        }]);
+        fs::write(dir.path().join("workflows.json"), legacy.to_string()).unwrap();
+        let loaded = Automation::load(dir.path()).unwrap();
+        let jobs = loaded.workflows();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].enabled);
+        assert_eq!(
+            jobs[0].effective_schedule(),
+            Schedule::Interval { minutes: 60 }
+        );
+        assert_eq!(jobs[0].schedule_label(), "Every 60 min");
+        assert!(loaded.busy());
+        loaded.set_enabled("hourly", false).unwrap();
+        assert!(!loaded.busy());
+
+        let to_local = |ts: u64| {
+            let days = (ts / 86_400) as i64;
+            let sod = ts % 86_400;
+            let (year, month, day) = civil_from_days(days);
+            LocalParts {
+                year,
+                month,
+                day,
+                weekday: weekday_from_days(days),
+                hour: (sod / 3600) as u8,
+                minute: ((sod % 3600) / 60) as u8,
+            }
+        };
+        let to_utc = |y, m, d, h, min| {
+            let days = days_from_civil(y, m, d);
+            u64::try_from(days * 86_400 + i64::from(h) * 3600 + i64::from(min) * 60).ok()
+        };
+        let friday_morning = to_utc(2027, 1, 1, 10, 0).unwrap();
+        let next_weekday = next_calendar_occurrence(
+            Schedule::Weekdays { hour: 9, minute: 0 },
+            friday_morning,
+            to_utc,
+            to_local,
+        )
+        .unwrap();
+        let monday = to_local(next_weekday);
+        assert_eq!(
+            (monday.year, monday.month, monday.day, monday.weekday),
+            (2027, 1, 4, 0)
+        );
+
+        let next_daily = next_calendar_occurrence(
+            Schedule::Daily {
+                hour: 10,
+                minute: 0,
+            },
+            friday_morning,
+            to_utc,
+            to_local,
+        )
+        .unwrap();
+        let saturday = to_local(next_daily);
+        assert_eq!((saturday.year, saturday.month, saturday.day), (2027, 1, 2));
+
+        let next_wed = next_calendar_occurrence(
+            Schedule::Weekly {
+                weekday: 2,
+                hour: 15,
+                minute: 0,
+            },
+            friday_morning,
+            to_utc,
+            to_local,
+        )
+        .unwrap();
+        let wed = to_local(next_wed);
+        assert_eq!((wed.year, wed.month, wed.day, wed.weekday), (2027, 1, 6, 2));
+        assert!(
+            Schedule::Daily {
+                hour: 24,
+                minute: 0
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(Schedule::Interval { minutes: 0 }.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn idle_task_waits_for_idle_runs_once_and_disables_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Connection::new("idle-test".into(), Some(dir.path().join("profile")), true)
+            .await
+            .unwrap()
+            .0;
+        let config = json!({"type":"configure","session":"idle","configuration":{
+            "workspace":"","model":"optimal/demo","allow_write":false,"allow_shell":false,"protected":[]
+        }});
+        host.execute(config, None).await.unwrap();
+        let key = SessionKey {
+            session: "idle".into(),
+            branch: "main".into(),
+        };
+        let job = Workflow::with_schedule(
+            "idle-once".into(),
+            key,
+            "Run while idle".into(),
+            Schedule::Idle,
+            None,
+        )
+        .unwrap();
+        host.automation.save(job).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let jobs = host.automation.workflows();
+                let events = host.database.replay("idle", 0).await.unwrap();
+                if !jobs[0].enabled && events.iter().any(|e| e.kind == "run_started") {
+                    assert_eq!(events.iter().filter(|e| e.kind == "run_started").count(), 1);
+                    assert!(jobs[0].last_run.is_some());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

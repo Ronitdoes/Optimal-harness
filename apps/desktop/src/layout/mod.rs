@@ -191,7 +191,7 @@ mod prompt_preview_tests {
             notice_tone("Repeated tool call blocked"),
             NoticeTone::Warning
         );
-        assert_eq!(notice_tone("Compacting context (1/2)"), NoticeTone::Info);
+        assert_eq!(notice_tone("Compacting context"), NoticeTone::Info);
         assert_eq!(
             notice_tone("Request failed: service unavailable"),
             NoticeTone::Error

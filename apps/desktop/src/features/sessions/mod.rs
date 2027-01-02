@@ -95,6 +95,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_automations();
         self.show_session_tab(key.clone());
         self.activate_session(key, window, cx);
         cx.notify();

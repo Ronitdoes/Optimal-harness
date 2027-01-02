@@ -226,7 +226,7 @@ impl Desktop {
                 hidden.push((key, name));
                 continue;
             }
-            let selected = self.selected == key;
+            let selected = !self.automations.open && self.selected == key;
             let hovered = self.hovered_tab.as_ref() == Some(&key);
             let show_close = selected || hovered;
             let id = key.as_ref().map_or_else(

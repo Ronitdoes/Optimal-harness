@@ -157,6 +157,11 @@ async fn compacted_history_survives_reopen_and_fork_with_original_messages() {
     let mut folded = alternative.checkpoint().unwrap().clone();
     folded.through = 4;
     folded.summary = "L1 Earlier: Branch-only summary".into();
+    folded.binding = Some(optimal_core::session::SummaryBinding {
+        provider: "fixture".into(),
+        model: "test".into(),
+        signature: "synthetic".into(),
+    });
     alternative.save_checkpoint(folded).await.unwrap();
     alternative
         .finish(
@@ -168,6 +173,17 @@ async fn compacted_history_survives_reopen_and_fork_with_original_messages() {
     drop(alternative);
     let branch = reopened.attach(SESSION, "alternative").await.unwrap();
     assert_eq!(branch.checkpoints().len(), 2);
+    assert_eq!(
+        branch
+            .checkpoint()
+            .unwrap()
+            .binding
+            .as_ref()
+            .unwrap()
+            .signature,
+        "synthetic"
+    );
+    assert!(branch.checkpoints()[0].binding.is_none());
     assert!(
         branch.checkpoints()[0]
             .summary

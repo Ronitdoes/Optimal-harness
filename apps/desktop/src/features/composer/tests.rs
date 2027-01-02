@@ -2,8 +2,8 @@ use super::{menus::*, render::*, *};
 
 #[test]
 fn slash_commands_match_standalone_and_inline_plan_tokens() {
-    assert_eq!(SlashCommand::matching("/", 1).count(), 6);
-    for command in ["/skills", "/mcp"] {
+    assert_eq!(SlashCommand::matching("/", 1).count(), 7);
+    for command in ["/skills", "/mcp", "/compact"] {
         assert_eq!(SlashCommand::matching(command, command.len()).count(), 1);
         let inline = format!("explain {command}");
         assert_eq!(SlashCommand::matching(&inline, inline.len()).count(), 0);

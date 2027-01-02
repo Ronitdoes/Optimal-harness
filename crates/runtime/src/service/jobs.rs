@@ -30,6 +30,7 @@ impl Drop for RunCleanup {
             }
             branch.preview = None;
             branch.activity.active = false;
+            branch.activity.compacting = false;
             branch.activity.active_tools.clear();
             branch.activity.subagents.clear();
             branch.child_controls.clear();
@@ -137,7 +138,7 @@ impl Service {
             Start::ExecutePlan { plan_id } => {
                 ensure!(!plan_id.trim().is_empty(), "a plan ID is required");
             }
-            Start::Continue | Start::Retry => {}
+            Start::Continue | Start::Retry | Start::Compact => {}
         }
         let mut change = self.session_changes.lock().await;
         {
@@ -247,6 +248,7 @@ impl Service {
                 interactive_control: self.interactive && configuration.full_control && !planning,
                 child_controls: HashMap::new(),
                 activity: Activity {
+                    compacting: false,
                     active: true,
                     planning,
                     browser: browser_enabled,
@@ -300,6 +302,7 @@ impl Service {
             live.controls = None;
             live.preview = None;
             live.activity.active = false;
+            live.activity.compacting = false;
             live.activity.active_tools.clear();
             live.activity.subagents.clear();
             live.child_controls.clear();

@@ -109,6 +109,11 @@ pub const ARROW_LEFT_RIGHT: &str = "icons/arrow-left-right.svg";
 pub const CLIPBOARD_LIST: &str = "icons/clipboard-list.svg";
 pub const LAYERS: &str = "icons/layers.svg";
 pub const LAYOUT_LIST: &str = "icons/layout-list.svg";
+pub const CALENDAR_CLOCK: &str = "icons/calendar-clock.svg";
+pub const ACTIVITY: &str = "icons/activity.svg";
+pub const TARGET: &str = "icons/target.svg";
+pub const PLAY: &str = "icons/play.svg";
+pub const WORKFLOW: &str = "icons/workflow.svg";
 pub const BRAND_SVG: &[u8] = include_bytes!("../../assets/theta.svg");
 
 pub fn init(app: &mut App) {

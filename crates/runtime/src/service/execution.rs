@@ -71,10 +71,11 @@ pub(super) fn apply_live_event(live: &mut LiveBranch, event: &RunEvent<'_>) -> b
             live.preview = None;
             live.activity.status = Some((*notice).to_owned());
         }
-        RunEvent::Compacting { chunk, total } => {
-            live.activity.status = Some(format!("Compacting context ({chunk}/{total})"));
+        RunEvent::Compacting { .. } => {
+            live.activity.compacting = true;
         }
         RunEvent::State(state) => {
+            live.activity.compacting = false;
             let state = *state;
             if matches!(
                 state,
@@ -330,7 +331,9 @@ impl Service {
             .with_previews()
             .with_run_observer(run_id_slot)
             .with_plan(execute_plan.as_ref().map(|plan| plan.id.clone()));
+        let compact_only = matches!(input, Start::Compact);
         let prompt = match input {
+            Start::Compact => Some(Message::text(Role::User, "/compact")),
             Start::Browser { prompt } => Some(prompt.message()),
             Start::Prompt { text } => Some(Message::text(Role::User, std::mem::take(text))),
             Start::Plan { text } => {
@@ -481,6 +484,7 @@ impl Service {
             policy: &tools,
             instructions: &instructions,
             limits: RunLimits {
+                compact_only,
                 tokens: config.tokens.clone(),
                 reasoning: config.reasoning,
                 expect_plan_submission: planning,
@@ -503,10 +507,11 @@ impl Service {
             .await;
         *terminal_state = Some(result.state);
         *finished_run_id = store.last_run_id();
-        *suggestion_eligible = optimal_core::agent::suggestion::is_run_qualifying(
-            result.state,
-            result.result.as_ref().err(),
-        );
+        *suggestion_eligible = !compact_only
+            && optimal_core::agent::suggestion::is_run_qualifying(
+                result.state,
+                result.result.as_ref().err(),
+            );
         #[cfg(feature = "workspace")]
         if !planning && let (Some(tracker), Some(run_id)) = (tracker, store.last_run_id()) {
             let execution_status = match &result.result {

@@ -29,6 +29,37 @@ mod planning;
 mod steering_and_cancel;
 mod validation;
 
+#[tokio::test]
+async fn manual_compaction_uses_the_writer_without_dispatching_a_turn() {
+    let notes = json!({"notes":{"M1":"Inspected the parser"},"rules":[],"facts":[],"decisions":[],"status":[],"open":[],"earlier":""});
+    let provider = Provider::new([Turn::stop(&notes.to_string())]);
+    let tools = Tools::new(Decision::Allow);
+    let mut agent = agent(&provider, &tools);
+    agent.limits.compact_only = true;
+    let mut store = MemorySessionStore::default();
+    store
+        .append(vec![
+            Message::text(Role::User, "Review parser"),
+            Message::text(Role::Assistant, "source ".repeat(2500)),
+        ])
+        .await
+        .unwrap();
+    let report = agent
+        .run(
+            &mut store,
+            &mut RunQueue::new().1,
+            Some("/compact".into()),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+    report.result.unwrap();
+    assert_eq!(store.checkpoint().unwrap().through, 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(*provider.offered_tools.lock().unwrap(), [0]);
+    assert!(tools.dispatches.lock().unwrap().is_empty());
+}
+
 struct Turn {
     events: Vec<ModelEvent>,
     finish: FinishReason,

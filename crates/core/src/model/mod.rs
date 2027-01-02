@@ -433,7 +433,24 @@ pub fn transient_provider_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502..=504 | 520..=524 | 529)
 }
 
+pub struct NativeSummary {
+    pub text: String,
+    pub signature: String,
+    pub usage: Option<TokenUsage>,
+}
+
 pub trait ModelProvider: Send + Sync {
+    fn supports_native_compaction(&self, _model: &str) -> bool {
+        false
+    }
+
+    fn compact<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<NativeSummary, ModelError>> {
+        Box::pin(async { Err(ModelError::Request("Native compaction is unavailable")) })
+    }
+
     fn stream_with_limit<'a>(
         &'a self,
         request: ModelRequest<'a>,
@@ -448,6 +465,10 @@ pub trait ModelProvider: Send + Sync {
     fn capabilities(&self, model: &str) -> Option<&ModelCapabilities>;
 
     fn allows_provider_selected_output(&self, _model: &str) -> bool {
+        false
+    }
+
+    fn prefers_compaction_prefix(&self) -> bool {
         false
     }
 

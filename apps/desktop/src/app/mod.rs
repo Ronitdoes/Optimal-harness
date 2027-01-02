@@ -10,6 +10,7 @@ pub(crate) use crate::components::input;
 pub(crate) use crate::components::motion;
 pub(crate) use crate::components::scroll;
 pub(crate) use crate::features::attachments;
+pub(crate) use crate::features::automations;
 pub(crate) use crate::features::composer;
 pub(crate) use crate::features::context_view;
 pub(crate) use crate::features::files;
@@ -198,6 +199,11 @@ mod permission_tests {
             "icons/circle-minus.svg",
             "icons/circle-x.svg",
             "icons/list-todo.svg",
+            "icons/calendar-clock.svg",
+            "icons/activity.svg",
+            "icons/target.svg",
+            "icons/play.svg",
+            "icons/workflow.svg",
         ] {
             let loaded = DesktopAssets
                 .load(path)

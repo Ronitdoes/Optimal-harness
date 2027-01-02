@@ -40,6 +40,8 @@ User prompt bubbles show icon-only **Revert to this message** and **Copy prompt*
 
 ## Terminal and context
 
+In an idle conversation, type `/compact` to summarize earlier turns before the automatic threshold. Clear attachments and shared tabs first. The command reports whether enough history could be shortened. While the summary model runs, a single **Compacting context** indicator appears above the composer. Stop cancels the run. Earlier messages stay available in history.
+
 Open the terminal from the toolbar or with Ctrl + backtick. The interactive shell uses ConPTY on Windows and a PTY on Unix. It runs independently of the agent tool policy. Switching shells starts a new terminal session.
 
 Open **Context** to inspect token usage and cache activity. Expand any category under **Session** or **Setup & rules**, then select an entry to read it. Use the arrows to move within that category. Each session category lists up to eight leading contributors. Text previews show up to 16 KiB per entry. Images and opaque provider continuation data have descriptive labels. Older sessions may show a matching current built-in instruction or only the saved name and token count. Raw JSON and exported summaries omit instruction and session preview bodies. Reopen Context to load a new snapshot.

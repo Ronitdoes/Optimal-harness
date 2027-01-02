@@ -3,16 +3,37 @@ use std::path::Path;
 
 const PREFERENCES_FILE: &str = "preferences.json";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkflowRunMode {
+    #[default]
+    OnCommand,
+    ReviewBeforeRun,
+}
+
+impl WorkflowRunMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::OnCommand => "On command",
+            Self::ReviewBeforeRun => "Review before run",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ComposerPreferences {
     pub(crate) next_prompt_suggestions: bool,
+    pub(crate) keep_awake: bool,
+    pub(crate) workflow_run_mode: WorkflowRunMode,
 }
 
 impl Default for ComposerPreferences {
     fn default() -> Self {
         Self {
             next_prompt_suggestions: true,
+            keep_awake: false,
+            workflow_run_mode: WorkflowRunMode::OnCommand,
         }
     }
 }
@@ -66,12 +87,17 @@ mod tests {
 
         let updated = ComposerPreferences {
             next_prompt_suggestions: false,
+            keep_awake: true,
+            workflow_run_mode: WorkflowRunMode::ReviewBeforeRun,
         };
         save_preferences(dir.path(), &updated).unwrap();
         assert_eq!(load_preferences(dir.path()), updated);
         assert!(!dir.path().join("preferences.json.tmp").exists());
 
         std::fs::write(dir.path().join(PREFERENCES_FILE), "{}").unwrap();
-        assert!(load_preferences(dir.path()).next_prompt_suggestions);
+        let defaults = load_preferences(dir.path());
+        assert!(defaults.next_prompt_suggestions);
+        assert!(!defaults.keep_awake);
+        assert_eq!(defaults.workflow_run_mode, WorkflowRunMode::OnCommand);
     }
 }

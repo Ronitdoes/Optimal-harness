@@ -90,9 +90,18 @@ pub struct Checkpoint {
     pub through: usize,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SummaryBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<Ledger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryBinding {
+    pub provider: String,
+    pub model: String,
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -18,7 +18,8 @@ impl Desktop {
             ("tab", false) if mods.shift => window.focus_prev(cx),
             ("tab", false) => window.focus_next(cx),
             ("escape", _) => {
-                if self.subagent_popover_open {
+                if self.dismiss_automations_modal(cx) {
+                } else if self.subagent_popover_open {
                     self.subagent_popover_open = false;
                     cx.notify();
                 } else if self.subagent_view.is_some() {
@@ -101,6 +102,10 @@ impl Desktop {
     }
 
     pub(crate) fn reveal_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.automations.open {
+            self.close_automations();
+            cx.notify();
+        }
         if !self.layout_for(window, cx).show_conversation() {
             self.browser_hidden = true;
             self.files.close_preview();

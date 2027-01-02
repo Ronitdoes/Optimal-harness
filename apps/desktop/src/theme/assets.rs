@@ -4,9 +4,11 @@ use std::borrow::Cow;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        Activity,
         ArrowLeftRight,
         ArrowRight,
         Brain,
+        CalendarClock,
         Circle,
         CircleCheck,
         CircleMinus,
@@ -24,11 +26,14 @@ gpui_kit::assets::icon_assets!(
         MessageSquare,
         MousePointer2,
         Pencil,
+        Play,
         ShieldAlert,
         SlidersHorizontal,
         Sparkles,
+        Target,
         TextWrap,
         Trash,
+        Workflow,
         Wrench
     ]
 );

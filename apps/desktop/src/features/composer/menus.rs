@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::Start;
 
 #[derive(Clone, Copy)]
 pub(super) enum Picker {
@@ -21,6 +22,7 @@ impl Picker {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SlashCommand {
+    Compact,
     Connect,
     Models,
     Plan,
@@ -30,8 +32,9 @@ pub(super) enum SlashCommand {
 }
 
 impl SlashCommand {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Connect,
+        Self::Compact,
         Self::Models,
         Self::Plan,
         Self::Browser,
@@ -42,6 +45,7 @@ impl SlashCommand {
     fn name(self) -> &'static str {
         match self {
             Self::Connect => "/connect",
+            Self::Compact => "/compact",
             Self::Models => "/models",
             Self::Plan => "/plan",
             Self::Browser => "/browser",
@@ -53,6 +57,7 @@ impl SlashCommand {
     fn description(self, plan_mode: bool) -> &'static str {
         match self {
             Self::Connect => "Connect a provider",
+            Self::Compact => "Summarize earlier conversation history",
             Self::Models => "Browse and select models",
             Self::Plan if plan_mode => "Exit Plan mode",
             Self::Plan => "Enter read-only Plan mode",
@@ -380,6 +385,32 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if command == SlashCommand::Compact {
+            if self.prompt_locked()
+                || self.transcript.activity.active
+                || self.pending_tab.is_some()
+                || !self.attachments.is_empty()
+            {
+                self.notice = Some(
+                    "Compact an idle conversation without attachments or a shared tab.".into(),
+                );
+            } else if let Some(key) = self.selected.clone() {
+                self.set_draft(String::new(), window, cx);
+                self.notice = None;
+                self.submitting = true;
+                self.send(
+                    Request::Start {
+                        key: key.clone(),
+                        input: Start::Compact,
+                    },
+                    Reply::Prompt(key),
+                );
+            } else {
+                self.notice = Some("Open a conversation to compact its history.".into());
+            }
+            cx.notify();
+            return;
+        }
         if matches!(command, SlashCommand::Skills | SlashCommand::Mcp) {
             self.open_extensions(command == SlashCommand::Skills, window, cx);
             return;

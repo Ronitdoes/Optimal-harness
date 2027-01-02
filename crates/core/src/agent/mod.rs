@@ -230,6 +230,7 @@ pub struct RunReport {
 
 #[derive(Debug, Clone)]
 pub struct RunLimits {
+    pub compact_only: bool,
     pub tokens: TokenLimits,
     pub reasoning: ReasoningSetting,
     pub wall_time: Duration,
@@ -242,6 +243,7 @@ impl Default for RunLimits {
     fn default() -> Self {
         Self {
             tokens: TokenLimits::default(),
+            compact_only: false,
             reasoning: ReasoningSetting::Auto,
             wall_time: Duration::MAX,
             expect_plan_submission: false,

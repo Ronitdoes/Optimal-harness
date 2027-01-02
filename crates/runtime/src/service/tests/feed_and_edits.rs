@@ -1,4 +1,70 @@
 use super::*;
+
+#[tokio::test]
+async fn manual_compaction_round_trips_through_the_desktop_feed() {
+    let scratch = crate::test_scratch();
+    let server = Harness::start(&scratch.path().join("compact.sqlite"), &instance(&scratch)).await;
+    server.configure(config()).await;
+    let mut transcript = Transcript::default();
+    let mut pipe = subscribe(&server.endpoint, key(), 0).await.unwrap();
+    until(&mut pipe, &mut transcript, Transcript::synced).await;
+    server.prompt(&"review the parser ".repeat(300)).await;
+    until(&mut pipe, &mut transcript, |view| {
+        committed(view) && !view.activity.active
+    })
+    .await;
+    let before = assistant_count(&transcript);
+    assert!(matches!(
+        command(
+            &server.endpoint,
+            Request::Start {
+                key: key(),
+                input: Start::Compact
+            }
+        )
+        .await
+        .unwrap(),
+        Frame::Accepted
+    ));
+    until(&mut pipe, &mut transcript, |view| {
+        assistant_count(view) > before && !view.activity.active
+    })
+    .await;
+    assert!(!transcript.activity.compacting);
+    assert!(
+        transcript
+            .activity
+            .last_finished_run
+            .as_ref()
+            .is_some_and(|run| !run.eligible)
+    );
+    assert!(transcript.activity.status.is_none());
+    let snapshot = server
+        .database
+        .context_snapshot(key())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.compaction_count, 1);
+    server.shutdown().await;
+}
+
+#[test]
+fn compaction_has_one_transient_status_and_preserves_other_notices() {
+    let mut live = LiveBranch::default();
+    execution::apply_live_event(&mut live, &RunEvent::State(RunState::PreparingContext));
+    for (chunk, total) in [(1, 1), (1, 2), (2, 2)] {
+        execution::apply_live_event(&mut live, &RunEvent::Compacting { chunk, total });
+        assert!(live.activity.compacting);
+        assert!(live.activity.status.is_none());
+    }
+    live.activity.status = Some("Keep this warning".into());
+    execution::apply_live_event(&mut live, &RunEvent::Compacting { chunk: 1, total: 1 });
+    execution::apply_live_event(&mut live, &RunEvent::State(RunState::WaitingForModel));
+    assert!(!live.activity.compacting);
+    assert_eq!(live.activity.status.as_deref(), Some("Keep this warning"));
+}
+
 use std::{
     env,
     process::{Child, Command, Stdio},

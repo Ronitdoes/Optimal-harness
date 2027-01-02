@@ -396,6 +396,46 @@ impl Desktop {
                                     }),
                                 ),
                             ),
+                    )
+                    .child(
+                        row_button("sidebar-automations", "Automations")
+                            .h(px(38.))
+                            .px_3()
+                            .rounded(px(8.))
+                            .text_size(px(15.5))
+                            .when(self.automations.open, |row| row.bg(rgba(NAV_SELECTED)))
+                            .tooltip("Scheduled tasks and saved workflows")
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .text_color(rgb(if self.automations.open {
+                                        TEXT
+                                    } else {
+                                        MUTED
+                                    }))
+                                    .child(icon(CALENDAR_CLOCK, 17.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.5))
+                                            .font_weight(if self.automations.open {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if self.automations.open {
+                                                TEXT
+                                            } else {
+                                                0xd4d4d4
+                                            }))
+                                            .child("Automations"),
+                                    ),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_automations(cx);
+                            })),
                     ),
             )
             .child(
@@ -643,7 +683,7 @@ impl Desktop {
     fn chat_row(&self, entry: &SessionEntry, window: &Window, cx: &mut Context<Self>) -> Div {
         let key = entry.key.clone();
         let name = self.session_title(&key).to_owned();
-        let active = self.selected.as_ref() == Some(&key);
+        let active = !self.automations.open && self.selected.as_ref() == Some(&key);
         let running = self.is_session_running(&key);
         let session = key.session.clone();
         let menu_id = SharedString::from(format!("session-menu:{}:{}", key.session, key.branch));
@@ -709,7 +749,7 @@ impl Desktop {
                 }),
         )
         .on_click(cx.listener(move |this, _, window, cx| {
-            if this.selected.as_ref() != Some(&key) {
+            if this.automations.open || this.selected.as_ref() != Some(&key) {
                 this.select(key.clone(), window, cx);
             }
         }));

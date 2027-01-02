@@ -29,9 +29,6 @@ impl Desktop {
             chat_search: input(cx, "Search"),
             model_search: input(cx, "Search models"),
             provider_search: input(cx, "Search providers"),
-            workflow_name: input(cx, "Workflow name"),
-            workflow_prompt: input(cx, "Prompt for this conversation"),
-            workflow_minutes: input(cx, "Repeat every N minutes (blank for manual)"),
             operation: input(cx, "Operation JSON"),
             composer_models: input(cx, "Search models"),
             composer_projects: input(cx, "Search projects"),
@@ -190,6 +187,7 @@ impl Desktop {
             connection.0.directory.clone(),
             channel.clone(),
         );
+        let automations = automations::AutomationsState::new(window, cx);
         let this = Self {
             stop_keys: Default::default(),
             question_drafts: BTreeMap::new(),
@@ -330,8 +328,7 @@ impl Desktop {
             copilot_signing_in: false,
             copilot_code: None,
             provider_picker_open: false,
-            automation_open: false,
-            automation_result: String::new(),
+            automations,
             operation_open: false,
             operation_running: false,
             operation_result: None,

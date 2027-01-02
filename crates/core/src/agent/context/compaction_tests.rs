@@ -5,6 +5,333 @@ use crate::session::{MemorySessionStore, tool_message};
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+#[tokio::test]
+async fn native_compaction_replays_the_binding_and_falls_back_on_rejection() {
+    struct Native(bool);
+    impl ModelProvider for Native {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn capabilities(&self, _: &str) -> Option<&ModelCapabilities> {
+            None
+        }
+        fn supports_native_compaction(&self, _: &str) -> bool {
+            true
+        }
+        fn compact<'a>(
+            &'a self,
+            request: ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<crate::model::NativeSummary, ModelError>> {
+            Box::pin(async move {
+                assert_eq!(request.messages.len(), 2);
+                if !self.0 {
+                    return Err(ModelError::ContextOverflow);
+                }
+                Ok(crate::model::NativeSummary {
+                    text: "Preserve the parser".into(),
+                    signature: "fixture".into(),
+                    usage: None,
+                })
+            })
+        }
+        fn stream<'a>(
+            &'a self,
+            _: ModelRequest<'a>,
+            sink: &'a mut ModelSink<'_>,
+        ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+            Box::pin(async move {
+                assert!(!self.0);
+                sink(ModelEvent::RequestAttempted)?;
+                sink(ModelEvent::Started { request_id: None })?;
+                sink(ModelEvent::TextDelta(reply("M1")))?;
+                Ok(FinishReason::Stop)
+            })
+        }
+    }
+    for success in [true, false] {
+        let mut store = MemorySessionStore::default();
+        store
+            .append(vec![
+                Message::text(Role::User, "Keep Rust stable"),
+                Message::text(Role::Assistant, "x".repeat(16000)),
+                Message::text(Role::User, "next"),
+            ])
+            .await
+            .unwrap();
+        let fence = RunFence::new(
+            &CancellationToken::new(),
+            std::time::Duration::from_secs(60),
+        );
+        let prepared = prepare_cached(
+            &mut store,
+            &prompt(),
+            Budget {
+                window: 32768,
+                input: 32768,
+                ..test_budget()
+            },
+            None,
+            &mut None,
+            None,
+            Some(Writer {
+                manual: true,
+                provider: &Native(success),
+                fence: &fence,
+                deadline: fence.deadline,
+                emit: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let checkpoint = store.checkpoint().unwrap();
+        assert_eq!(checkpoint.binding.is_some(), success);
+        assert_eq!(
+            prepared.messages[0].metadata.continuation.is_some(),
+            success
+        );
+        assert_eq!(prepared.messages.last(), store.history().last());
+        assert!(checkpoint.summary.contains(if success {
+            "Preserve the parser"
+        } else {
+            "Investigated"
+        }));
+    }
+}
+
+#[test]
+fn compaction_prefix_excludes_hidden_and_oversized_history() {
+    let mut history = [
+        Message::text(Role::User, "review"),
+        Message::text(Role::Assistant, "done"),
+    ];
+    let instructions = [Message::text(Role::System, "project")];
+    let prompt = Prompt {
+        instructions: &instructions,
+        ..prompt()
+    };
+    let items = [("M1".to_owned(), "review".to_owned())];
+    let (messages, input) = compactor::prefix_request(&history, &prompt, &items, 4096).unwrap();
+    assert_eq!(messages[0], instructions[0]);
+    assert_eq!(&messages[1..3], &history);
+    assert!(compactor::prefix_request(&history, &prompt, &items, input - 1).is_none());
+    history[1].metadata.hidden = true;
+    assert!(compactor::prefix_request(&history, &prompt, &items, 4096).is_none());
+}
+
+#[tokio::test]
+async fn compaction_repairs_only_missing_records_and_retains_first_pass() {
+    let mut partial: Value = serde_json::from_str(&read_reply()).unwrap();
+    partial["notes"] = json!({"M1":"First pass","T1,T2,T3,T4,T5,T6,T7":"Inspected"});
+    for repair in [reply("T8"), "invalid".into()] {
+        let mut store = read_session("other").await;
+        let mock = Mock::new(vec![Ok(partial.to_string()), Ok(repair.clone())]);
+        prepare_mock(&mut store, &mock).await.unwrap();
+        let sizes = mock.sizes.lock().unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert!(sizes[1] < sizes[0] / 2);
+        let saved = store.checkpoint().unwrap();
+        assert!(saved.summary.contains("First pass"));
+        assert_eq!(saved.fallback_reason.is_some(), repair == "invalid");
+        if repair != "invalid" {
+            assert!(saved.summary.contains("T8: Investigated"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn compaction_keeps_failed_read_evidence_and_original_results() {
+    let source = read_session("read_file").await;
+    let mut history = source.history().to_vec();
+    let Content::ToolResult { result, .. } = &mut history[2].content[0] else {
+        panic!()
+    };
+    *result = json!({"status":"failed","code":"missing_file"});
+    let mut store = MemorySessionStore::default();
+    store.append(history).await.unwrap();
+    let mock = Mock::new(vec![Ok(read_reply())]);
+    prepare_mock(&mut store, &mock).await.unwrap();
+    let saved = store.checkpoint().unwrap();
+    assert!(saved.summary.contains("T1: [check tool outcome]"));
+    assert!(saved.summary.contains("missing_file"));
+    assert_eq!(mock.sizes.lock().unwrap().len(), 1);
+    assert!(
+        records::lookup(store.history(), store.checkpoints(), Some("T1"), "", 0).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("missing_file")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn compaction_timeout_falls_back_but_run_expiry_does_not_commit() {
+    struct Stalled;
+    impl ModelProvider for Stalled {
+        fn name(&self) -> &str {
+            "stalled"
+        }
+        fn capabilities(&self, _: &str) -> Option<&ModelCapabilities> {
+            None
+        }
+        fn stream<'a>(
+            &'a self,
+            _: ModelRequest<'a>,
+            _: &'a mut ModelSink<'_>,
+        ) -> BoxFuture<'a, Result<FinishReason, ModelError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    for seconds in [5, 120] {
+        let mut store = long_session().await;
+        let fence = RunFence::new(
+            &CancellationToken::new(),
+            std::time::Duration::from_secs(seconds),
+        );
+        let result = prepare_cached(
+            &mut store,
+            &prompt(),
+            test_budget(),
+            None,
+            &mut None,
+            None,
+            Some(Writer {
+                manual: false,
+                provider: &Stalled,
+                fence: &fence,
+                deadline: fence.deadline,
+                emit: None,
+            }),
+        )
+        .await;
+        if seconds == 5 {
+            assert!(matches!(result, Err(RunError::Limit(_))));
+            assert!(store.checkpoint().is_none());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                store.checkpoint().unwrap().fallback_reason.as_deref(),
+                Some("writer_timeout")
+            );
+        }
+    }
+}
+
+fn test_budget() -> Budget {
+    Budget {
+        window: 8192,
+        input: 8192,
+        desired_output: 1024,
+        provider_selected: false,
+        source: OutputLimitSource::Default,
+        fallback: false,
+    }
+}
+
+#[test]
+fn compaction_output_respects_model_and_record_limits() {
+    let budget = Budget {
+        window: 131072,
+        input: 131072,
+        desired_output: 16384,
+        ..test_budget()
+    };
+    assert_eq!(compactor::writer_output(budget, 1, false), 560);
+    assert_eq!(compactor::writer_output(budget, 64, true), 4096);
+    assert_eq!(compactor::writer_output(budget, 65, true), 4096);
+    assert_eq!(compactor::writer_output(test_budget(), 64, true), 1024);
+}
+
+async fn read_session(tool: &str) -> MemorySessionStore {
+    let mut store = MemorySessionStore::default();
+    let mut history = vec![Message::text(
+        Role::User,
+        "Inspect src/lib.rs. Keep Rust stable.",
+    )];
+    for n in 1..=8 {
+        let id = format!("read-{n}");
+        let mut call = Message::text(Role::Assistant, "");
+        call.content.push(Content::ToolCall(ToolCall {
+            id: id.clone(),
+            name: tool.into(),
+            arguments: json!({"path":"src/lib.rs","start_line":n}).to_string(),
+        }));
+        history.push(call);
+        history.push(tool_message(
+            &id,
+            &ToolOutcome::Success {
+                result: json!({"path":"src/lib.rs","lines":[{"number":n,"text":"x".repeat(5000)}]}),
+            },
+        ));
+    }
+    history.push(Message::text(
+        Role::Assistant,
+        "The module defines the parser.",
+    ));
+    history.push(Message::text(Role::User, "continue"));
+    store.append(history).await.unwrap();
+    store
+}
+
+fn read_reply() -> String {
+    let mut full: Value = serde_json::from_str(&reply("M1")).unwrap();
+    for n in 1..=8 {
+        full["notes"][format!("T{n}")] = json!("Inspected src/lib.rs");
+    }
+    full.to_string()
+}
+
+#[tokio::test]
+async fn compact_completed_reads_without_inference() {
+    let mut store = read_session("read_file").await;
+    let mock = Mock::new(vec![Ok(read_reply())]);
+    let prepared = prepare_mock(&mut store, &mock).await.unwrap();
+    let saved = store.checkpoint().unwrap();
+    assert!(saved.summary.contains("Keep Rust stable"));
+    assert!(saved.summary.contains("defines the parser"));
+    assert!(saved.summary.contains("read-8"));
+    assert!(prepared.messages.iter().any(Message::is_user_prompt));
+    assert!(mock.sizes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore]
+async fn benchmark_compaction_writer() {
+    for tool in ["read_file", "other"] {
+        let mut timings = Vec::new();
+        let mut bytes = 0;
+        let mut calls = 0;
+        for sample in 0..33 {
+            let mut store = read_session(tool).await;
+            let mock = Mock::new(vec![Ok(read_reply())]);
+            let start = std::time::Instant::now();
+            let prepared = prepare_mock(&mut store, &mock).await.unwrap();
+            let elapsed = start.elapsed().as_micros();
+            let saved = store.checkpoint().unwrap();
+            assert!(
+                saved.summary.contains("Keep Rust stable")
+                    && saved.summary.contains("defines the parser")
+            );
+            assert!(
+                saved.summary.contains("read-8")
+                    && prepared.messages.iter().any(Message::is_user_prompt)
+            );
+            if sample >= 3 {
+                timings.push(elapsed);
+                let sizes = mock.sizes.lock().unwrap();
+                bytes += sizes.iter().sum::<usize>();
+                calls += sizes.len();
+            }
+        }
+        timings.sort_unstable();
+        println!(
+            "{tool} n=30 median_us={} p95_us={} writer_calls={} writer_data_bytes={}",
+            timings[15],
+            timings[28],
+            calls / 30,
+            bytes / 30
+        );
+    }
+}
+
 #[test]
 fn thresholds_and_window() {
     assert!(!compactor::due(819, 1000, 100));
@@ -101,6 +428,7 @@ async fn prepare_mock(
         &mut None,
         None,
         Some(Writer {
+            manual: false,
             provider,
             fence: &fence,
             deadline: fence.deadline,
@@ -184,6 +512,7 @@ async fn project_instructions_survive_compaction_without_becoming_history() {
         &mut None,
         None,
         Some(Writer {
+            manual: false,
             provider: &mock,
             fence: &fence,
             deadline: fence.deadline,
@@ -444,6 +773,7 @@ async fn writer_strips_code_fence_and_preserves_open_tasks_on_fallback() {
         &mut None,
         None,
         Some(Writer {
+            manual: false,
             provider: &mock,
             fence: &fence,
             deadline: fence.deadline,
@@ -519,6 +849,7 @@ async fn length_retry_shrinks_input_and_records_fallback_reason() {
         &mut None,
         None,
         Some(Writer {
+            manual: false,
             provider: &mock,
             fence: &fence,
             deadline: fence.deadline,

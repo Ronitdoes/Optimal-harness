@@ -9,7 +9,7 @@ gpui_platform_web = { git = "https://github.com/zed-industries/gpui.git", rev = 
 gpui_sum_tree = { git = "https://github.com/zed-industries/gpui.git", rev = "a341e85c5db3cfdf48d09cc6f4970230d0af3589" }
 
 [workspace.package]
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 rust-version = "1.101"
 

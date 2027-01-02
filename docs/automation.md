@@ -1,20 +1,28 @@
 # Desktop automation
 
-Open **Models and providers → Automation**. The runtime shares the desktop process. The default profile is `%LOCALAPPDATA%\Optimal` on Windows, `$HOME/Library/Application Support/Optimal` on macOS and `$XDG_DATA_HOME/optimal` (normally `$HOME/.local/share/optimal`) on Linux. A profile can be open in only one process at a time.
+Open **Automations** in the left sidebar. The runtime shares the desktop process. The default profile is `%LOCALAPPDATA%\Optimal` on Windows, `$HOME/Library/Application Support/Optimal` on macOS and `$XDG_DATA_HOME/optimal` (normally `$HOME/.local/share/optimal`) on Linux. A profile can be open in only one process at a time.
 
-## Workflows and background operation
+## Scheduled tasks and background operation
 
-Open a saved conversation. Enter a workflow name, a prompt and an optional repeat interval in whole minutes. Leave the interval empty for manual runs. Saving the same name replaces the workflow. Choose **Run now** to submit it immediately. Remove the workflow to stop future runs. Work already in progress continues.
+On the **Automations** tab, use **Create scheduled task** or pick a template (**Morning dev brief**, **Risk scan**, **Release brief** or **Documentation sync check**) to save a prompt bound to an existing conversation. Schedules support daily, weekday, weekly, fixed-interval (every N minutes), one-shot idle-time and manual runs. Use the row switch to pause or resume a task, **Run now** to submit it immediately, or the row menu to edit or remove it.
 
-Schedules run while Optimal is running, including when minimized. After a restart, a missed interval runs once. Schedules require a running desktop session. A run uses the current conversation's workspace settings, including Full Control if enabled. A busy session can decline a scheduled start. Reopen the panel to see the last start status.
+Tasks are stored in `workflows.json` inside the profile directory. Existing interval and manual entries remain compatible. Schedules run while Optimal is running, including when minimized. After a restart, a missed interval or calendar occurrence runs once and advances to the next future time. Idle-time tasks wait until no run is active, execute once and pause themselves. A run uses the target conversation's workspace settings, including Full control if enabled. A busy session can decline a scheduled start. Reopen **Automations** to inspect the last status.
+
+Enable **Keep your computer awake while Optimal is running a chat.** to prevent idle system sleep while a run is active. On Windows Optimal calls `SetThreadExecutionState`; on macOS it runs `caffeinate`; on Linux it uses `systemd-inhibit` when installed. The preference is saved in `preferences.json`.
 
 Automatic approval for built-in Computer Use applies only to runs started interactively in the desktop. Scheduled and API runs still require desktop approval for each computer operation. Scripts cannot steer or answer questions for an active interactive Full control run.
 
-Closing a busy window sends Optimal to the Windows tray or minimizes it on macOS and Linux. Reopen it from the tray, Dock or desktop task switcher to review approvals. In Automation, use **Stop background processes** to stop managed jobs, **Disable API and revoke key** to disconnect scripts or **Quit Optimal** to exit. Finish active work first.
+Closing a busy window sends Optimal to the Windows tray or minimizes it on macOS and Linux. Reopen it from the tray, Dock or desktop task switcher to review approvals. Inside **Automations → Local API, backups & diagnostics**, use **Stop background processes** to stop managed jobs, **Disable API and revoke key** to disconnect scripts or **Quit Optimal** to exit. Finish active work first.
+
+## Saved workflows
+
+Switch to **Automations → Workflows** to browse reusable Markdown workflows saved in your profile (`workflows/<id>.md`, visible from every project) or in open projects (`.optimal/workflows/<id>.md`). Each file uses YAML frontmatter (`name`, `description` and optional `arguments`) followed by a prompt body containing `{{argument_name}}` placeholders. Invalid files and symlinks are skipped safely.
+
+Choose **+ Create in chat** to open a new draft pre-filled with the target directory and format so Optimal can help write and save the file. Choose **Run** to fill in any arguments (or review the rendered prompt when **Workflow settings** is set to **Review before run**) and open a new chat draft using normal permissions. Substitution is single-pass and literal; workflow files never grant permissions or execute automatically.
 
 ## Desktop actions and advanced requests
 
-Use the embedded service through the desktop or the authenticated API. The standalone chat CLI has been retired. The desktop executable still supports [backup and restore](../README.md#back-up-and-restore-conversations). Open **Automation** for backups, recovery, diagnostics, the demo and advanced JSON requests. Backups are new SQLite snapshots in the profile directory. They contain private conversation data and exclude project files.
+Use the embedded service through the desktop or the authenticated API. The standalone chat CLI has been retired. The desktop executable still supports [backup and restore](../README.md#back-up-and-restore-conversations). Expand **Automations → Local API, backups & diagnostics** for backups, recovery, diagnostics, the demo and advanced JSON requests. Backups are new SQLite snapshots in the profile directory. They contain private conversation data and exclude project files.
 
 | Task | Desktop action |
 | --- | --- |

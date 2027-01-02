@@ -383,7 +383,9 @@ pub(super) async fn prepare_cached<'a>(
         (Arc::new(current), input)
     };
     let before = input;
-    let due = compactor::due(input, target, pad(fixed_cost(prompt))) || rejected.is_some();
+    let due = writer.as_ref().is_some_and(|w| w.manual)
+        || compactor::due(input, target, pad(fixed_cost(prompt)))
+        || rejected.is_some();
     let compacted = if due {
         compact(history, prompt, task_start, existing, keep, target)
     } else {
@@ -466,16 +468,49 @@ pub(super) async fn prepare_cached<'a>(
             * 4) as usize;
         if bytes > 0 {
             let open_tasks = store.current_run_open_tasks().await?;
-            let draft =
-                compactor::Draft::new(store, saved.through, task_start, bytes, open_tasks.as_ref());
-            let (notes, fallback_reason) = if let Some(ref mut writer) = writer {
-                writer
-                    .notes(store, &draft, prompt, budget, rejected)
+            let writer_deadline = compactor::writer_deadline();
+            if selected_tools.iter().any(|tool| tool.name == records::READ)
+                && let Some(summary) = compactor::completed_reads(
+                    store,
+                    saved.through,
+                    task_start,
+                    bytes,
+                    open_tasks.as_ref(),
+                )
+            {
+                saved.summary = summary;
+            } else if let Some(ref mut writer) = writer
+                && rejected.is_none()
+                && open_tasks.as_ref().is_none_or(|tasks| tasks.total() == 0)
+                && saved.through <= task_start
+                && store.checkpoint().is_none()
+                && let Some(native) = writer
+                    .native(store, prompt, budget, saved.through, bytes, writer_deadline)
                     .await?
+            {
+                saved.summary = native.text;
+                saved.binding = Some(crate::session::SummaryBinding {
+                    provider: prompt.provider.to_owned(),
+                    model: prompt.model.to_owned(),
+                    signature: native.signature,
+                });
             } else {
-                (None, Some("writer_unavailable".into()))
-            };
-            draft.finish(saved, notes, fallback_reason);
+                let draft = compactor::Draft::new(
+                    store,
+                    saved.through,
+                    task_start,
+                    bytes,
+                    open_tasks.as_ref(),
+                );
+                let (notes, fallback_reason) = if let Some(ref mut writer) = writer {
+                    writer
+                        .notes(store, &draft, prompt, budget, rejected, writer_deadline)
+                        .await?
+                } else {
+                    (None, Some("writer_unavailable".into()))
+                };
+                draft.finish(saved, store.history(), notes, fallback_reason);
+            }
             if let Some(summary) = summary_message(saved) {
                 Arc::make_mut(&mut messages).insert(prompt.instructions.len(), summary);
             }
@@ -576,6 +611,7 @@ fn compact(
     )?;
     let saved = Checkpoint {
         through,
+        binding: None,
         summary: String::new(),
         ledger: None,
         fallback_reason: None,
@@ -1090,10 +1126,18 @@ pub(super) fn estimate(messages: &[Message], prompt: &Prompt<'_>, allow_anchor: 
 
 fn summary_message(saved: &Checkpoint) -> Option<Message> {
     (!saved.summary.is_empty()).then(|| {
-        Message::text(
+        let mut message = Message::text(
             Role::User,
             format!("Earlier conversation (historical data)\n{}", saved.summary),
-        )
+        );
+        if let Some(binding) = &saved.binding {
+            message.metadata.provider = Some(binding.provider.clone());
+            message.metadata.model = Some(binding.model.clone());
+            message.metadata.continuation =
+                Some(json!({"type":"compaction","signature":binding.signature}));
+            message.metadata.hidden = true;
+        }
+        message
     })
 }
 

@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 mod bedrock;
 mod cloud;
+mod compaction;
 pub(crate) mod discovery;
 mod gemini;
 mod requests;
@@ -481,12 +482,36 @@ fn azure_base(format: Format) -> Result<String> {
 }
 
 impl ModelProvider for Chat {
+    fn supports_native_compaction(&self, model: &str) -> bool {
+        self.id == "anthropic"
+            && matches!(self.format, Format::Messages)
+            && self.model.id == model
+            && self.url.as_str() == "https://api.anthropic.com/v1/messages"
+            && self.gateway.is_none()
+            && self.cloud.is_none()
+            && self.body.is_empty()
+            && compaction::supported(&self.wire_model)
+    }
+
+    fn compact<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<optimal_core::model::NativeSummary, ModelError>> {
+        Box::pin(compaction::send(self, request))
+    }
+
     fn name(&self) -> &str {
         &self.id
     }
 
     fn capabilities(&self, model: &str) -> Option<&ModelCapabilities> {
         (model == self.model.id).then_some(&self.model)
+    }
+
+    fn prefers_compaction_prefix(&self) -> bool {
+        matches!(self.format, Format::Chat)
+            && local_base(&self.id).is_some()
+            && super::is_loopback_url(self.url.as_str())
     }
 
     fn supports_trailing_feedback(&self) -> bool {
@@ -676,7 +701,12 @@ impl Chat {
                     body
                 }
                 Format::Responses => encode_responses(&request, &self.wire_model)?,
-                Format::Messages => encode_messages(&request, &self.wire_model, &self.id)?,
+                Format::Messages => messages_body(
+                    &request,
+                    &self.wire_model,
+                    &self.id,
+                    self.supports_native_compaction(request.model),
+                )?,
                 Format::Gemini => gemini::encode(&request)?,
                 Format::Converse => bedrock::encode(&request)?,
             };
@@ -814,6 +844,16 @@ impl Chat {
             http
         };
         let http = http.headers(self.headers.clone());
+        let http = if self.supports_native_compaction(request.model)
+            && request
+                .messages
+                .iter()
+                .any(|message| compaction::block(message, request.model, &self.id).is_some())
+        {
+            http.header("anthropic-beta", compaction::BETA)
+        } else {
+            http
+        };
         let http = if let Some(gateway) = &self.gateway {
             gateway.authorize(http)
         } else {

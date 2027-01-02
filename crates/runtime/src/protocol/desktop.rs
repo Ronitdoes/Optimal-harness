@@ -288,6 +288,7 @@ pub fn parse_prompt_directives(text: &str) -> PromptDirectives {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Start {
+    Compact,
     Prompt { text: String },
     Browser { prompt: AttachedPrompt },
     Plan { text: String },
@@ -492,6 +493,8 @@ pub struct LocalServerStatus {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
+    #[serde(default)]
+    pub compacting: bool,
     pub state: Option<RunState>,
     pub active: bool,
     #[serde(default)]

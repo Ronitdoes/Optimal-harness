@@ -356,6 +356,9 @@ impl Desktop {
     pub(crate) fn sync_status_shimmers(&mut self, cx: &mut Context<Self>) {
         let visible_state = self.visible_run_state();
         let (status_label, status_active) = match visible_state {
+            Some(RunState::PreparingContext) if self.transcript.activity.compacting => {
+                ("Compacting context", self.transcript.activity.active)
+            }
             Some(RunState::PreparingContext) => (
                 self.transcript
                     .activity
