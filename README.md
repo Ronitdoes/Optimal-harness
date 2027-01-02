@@ -4,46 +4,13 @@
 
 Optimal is a local-first coding agent for Windows, macOS and Linux. Reproduce a bug, file it and test the fix from one chat.
 
-[Download](https://github.com/Ronitdoes/Optimal-harness/releases) · [Quick start](#install-and-connect) · [Permissions](#session-permissions) · [Build](#build-from-source) · [Benchmarks](#windows-benchmarks)
+[Download](https://github.com/Ronitdoes/Optimal-harness/releases) · [Quick start](#install-and-connect) · [Permissions](#session-permissions) · [Build](#build-from-source)
 
-## Windows benchmarks
+![Optimal 0.1.17 side-by-side scripted race comparing mean task time, cold start, peak memory and cancel speed against Pi, OMP and OpenCode](docs/media/optimal-v6-live-race.gif)
 
-![Median time on six scripted tasks comparing Optimal, Pi, OMP and OpenCode](docs/media/tasks.png)
+[Watch with sound (1080p, 60 fps MP4)](docs/media/optimal-v6-live-race.mp4)
 
-Optimal 0.1.17 had the lowest median time on all six tasks. The benchmark measures agent overhead with a scripted model.
-
-<details>
-<summary>Benchmark results for Optimal 0.1.17 with a scripted model</summary>
-
-| Harness | Mean task time¹ | Cold start | Peak working set | Cancel |
-| --- | ---: | ---: | ---: | ---: |
-| **Optimal 0.1.17** | **133.47 ms** | **47.3–77.5 ms** | **24.4–29.3 MiB** | **13.94 ms** |
-| Pi 1.12.0 | 447.20 ms | 275.4–554.4 ms | 95.3–119.5 MiB | 56.66 ms |
-| OMP 19.9.1 | 801.17 ms | 408.4–1,083.0 ms | 205.7–219.4 MiB | 84.71 ms |
-| OpenCode 2.7.0 | 2,412.86 ms | 727.7–1,572.9 ms | 90.9–93.8 MiB | 862.08 ms |
-
-¹ The score is the geometric mean of median times for exploration, a bug fix, Git inspection,
-history, parallel reads and a ten-file refactor. Cancellation was measured separately.
-The 50,000-file search was excluded.
-
-**How to read these numbers.** The January 1, 2027 run used a scripted local model on Windows 11
-x64 with 3 warm-ups and 10 measured round-robin runs per task (`optimal 0.1.17` from a local
-working tree at `5891cfa496`, `pi 1.12.0` at `3ae0194a72`, `omp 19.9.1` at `8475b59171`,
-`opencode 2.7.0` at `08f1ce4332`). Host clock speed shifted during
-`git`, so within-task comparisons stay balanced while absolute times are lower in later tasks.
-The chart above and the [earlier report](https://github.com/Ronitdoes/Optimal-harness/blob/e88bae95e02e942b4808987342c4281644d38db8/docs/benchmarks-desktop-2026-12-19.md)
-are from the December 19, 2026 Optimal 0.1.7 run. Treat these comparisons as directional; they
-measure harness overhead under controlled responses. Live model speed, answer quality and time to
-first visible window are separate questions. See the [benchmark scripts](scripts/perf/) for the
-current tooling.
-
-**What will Task Manager show?** The table measures individual benchmark processes.
-In a separate [Windows desktop test](docs/phase-4.md#historical-windows-benchmark-results)
-with 10,000 saved messages, Optimal's sampled working set peaked at **130.20 MiB** while
-paging and streaming. Expand the Optimal group in Task Manager to see the desktop process
-separately from PowerShell, Cargo, Clippy and other tools it launched.
-
-</details>
+*January 1, 2027 Windows 11 x64 run with a scripted local model (Optimal 0.1.17 vs Pi 1.12.0, OMP 19.9.1 and OpenCode 2.7.0). See [benchmark scripts](scripts/perf/) for the current tooling.*
 
 ## Workspace
 
